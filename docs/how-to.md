@@ -153,16 +153,6 @@ run = ['layout floating', 'move-window-to-workspace 5']
 
 Rules run once when a window first opens. Reloading the configuration does not reclassify existing windows.
 
-## Give a coding agent access to Gary WM
-
-Copy the repository's skill folder into your agent's skills directory (for example, `~/.claude/skills/gary-wm` or `~/.agents/skills/gary-wm`):
-
-```sh
-cp -R skills/gary-wm ~/.agents/skills/gary-wm
-```
-
-The skill directs the agent to run `gary-wm skill`, which prints the live command reference for the installed binary.
-
 ## Recover windows after a crash
 
 Gary WM writes each window's original frame to its recovery journal before tiling or parking it.

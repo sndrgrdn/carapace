@@ -63,7 +63,6 @@ When a display enters a native macOS full-screen Space, Gary WM suspends tiling 
 | `recover` | Ask the running app to restore windows left tiled by a crashed session. |
 | `debug events` | Print raw window events without running the full window manager. |
 | `debug windows` | Print observed windows without running the full window manager. |
-| `skill` | Print the live guide for coding agents matching the installed version. |
 | `version`, `-v`, `--version` | Print version and build number. |
 
 The daemon log is written to `~/Library/Logs/gary-wm.log`.
@@ -115,7 +114,3 @@ Commands launched via `exec-and-forget` have `gary-wm` and Homebrew on `PATH`.
 ## Recovery
 
 Gary WM journals each window's original frame before tiling or parking it. Running `enable off`, quitting, killing the daemon, or logging out unparks hidden windows and restores original frames. Any window that cannot be restored immediately (for example, because its display is disconnected or its app is unresponsive) stays in the journal for the next disable, quit, or `gary-wm recover` unless you move it first. After a crash, Gary WM starts disabled so you can run `gary-wm recover` and then `gary-wm enable on`.
-
-## Coding agents
-
-Run `gary-wm skill` to print the agent guide for the installed version. Copy [`skills/gary-wm`](../skills/gary-wm) into your agent's skills directory so the agent invokes `gary-wm skill` automatically.

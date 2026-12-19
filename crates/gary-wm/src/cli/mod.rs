@@ -11,7 +11,7 @@ pub use doctor::{
     DoctorFinding, DoctorLevel, DoctorSystemSnapshot, check_journal_dir_writable,
     doctor_protection_override_note, evaluate_system_checks,
 };
-pub use gary_wm_commands::cli_docs::{USAGE, help_text, skill_guide};
+pub use gary_wm_commands::cli_docs::{USAGE, help_text};
 use gary_wm_config::Config;
 use gary_wm_core::cx::Cx;
 use gary_wm_core::effect::Effect;
@@ -36,12 +36,11 @@ use crate::platform::sources::{Timers, start_skylight};
 use crate::platform::{Item, Queue, stamp};
 
 pub const LOG_LIMIT_BYTES: u64 = 5_000_000;
-const LOCAL: [&str; 11] = [
+const LOCAL: [&str; 10] = [
     "app",
     "recover",
     "debug",
     "doctor",
-    "skill",
     "help",
     "--help",
     "-h",
@@ -182,7 +181,6 @@ pub fn run(args: Vec<String>, env: Environment, host: &mut dyn Host) -> ExitStat
         "recover" => send("recover", &paths, host),
         "debug" => run_debug(rest, host),
         "doctor" => doctor::run_doctor(rest, &paths, &env, host),
-        "skill" => ok(host, &format!("{}\n", skill_guide())),
         "help" | "--help" | "-h" => ok(host, &help_text(&paths.socket)),
         "version" | "--version" | "-v" => ok(host, &version_text(&env.bundle)),
         _ => {

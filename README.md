@@ -115,10 +115,6 @@ just package-release 0.1.0   # sign (--timestamp), notarize, staple, verify Gate
 
 The default test suite is hermetic. It never touches Accessibility, the WindowServer, the network, or a running window manager. Contributors start with [`AGENTS.md`](AGENTS.md) and [Development](docs/development.md).
 
-## Coding agents
-
-Run `gary-wm skill` to print a compact command and workflow guide matching your installed version. Copy [`skills/gary-wm`](skills/gary-wm) into your agent's skills directory so the agent loads the live guide on demand.
-
 ## License
 
 MIT. See [`LICENSE`](LICENSE).

@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use gary_wm::cli::{
-    Bundle, Environment, ExitStatus, Host, Paths, USAGE, help_text, skill_guide, version_text,
-};
+use gary_wm::cli::{Bundle, Environment, ExitStatus, Host, Paths, USAGE, help_text, version_text};
 use gary_wm_socket::{Answer, Handler, Line, Reply, Server, ServerConfig, SubscriberId};
 use support::Scratch;
 
@@ -79,7 +77,6 @@ fn commands_local_and_launch() {
         (&["--help"][..], help_text(&sock)),
         (&["-h"][..], help_text(&sock)),
         (&["version"][..], version_text(&Bundle::default())),
-        (&["skill"][..], format!("{}\n", skill_guide())),
     ] {
         let (st, h) = run(args);
         assert_eq!((st, h.out), (ExitStatus::Success, want));

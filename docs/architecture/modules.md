@@ -43,7 +43,7 @@
 | Path | Purpose |
 |---|---|
 | `main.rs`, `lib.rs` | Daemon entry point and crate root |
-| `cli/` | Argument dispatch (`mod.rs`), `doctor` diagnostics (`doctor.rs`), `--recover-parked` crash-recovery watchdog (`recover.rs`), `skill`, `debug`, `help`, and log setup |
+| `cli/` | Argument dispatch (`mod.rs`), `doctor` diagnostics (`doctor.rs`), `--recover-parked` crash-recovery watchdog (`recover.rs`), `debug`, `help`, and log setup |
 | `app.rs`, `app/machine.rs` | Application lifecycle state machine (`AppMachine`), delegate callbacks, run loop driver, recovery watchdog spawn and shutdown, signals, single-instance check |
 | `platform/mod.rs` | Background execution lanes (`Lanes`), uptime clock, process helpers |
 | `platform/observe.rs` | `Observe` implementation over `gary-wm-macos` (including `displays_asleep`, `window_alpha`, `is_process_alive`, `screen_capture_authorized`, bounded `ax_canary`, and shared `ElementCache`/`SharedResponsiveness` backoff) |

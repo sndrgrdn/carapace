@@ -65,7 +65,7 @@ fn run_cli(argc: c_int, argv: *const *const c_char) -> c_int {
         return exec_daemon(1, argv, true);
     }
     match cmd {
-        b"app" | b"doctor" | b"debug" | b"help" | b"--help" | b"-h" | b"skill" => {
+        b"app" | b"doctor" | b"debug" | b"help" | b"--help" | b"-h" => {
             exec_daemon(argc, argv, false)
         }
         b"version" | b"--version" | b"-v" => {

@@ -48,34 +48,24 @@ pub const REFERENCE: &[Doc] = &[
     Doc { syntax: "trigger <name> [KEY=VALUE...]", description: "Run the commands [triggers] binds to name, with GARY_WM_TRIGGER and one GARY_WM_TRIGGER_<KEY> per pair for exec-and-forget, and tell subscribers. A name with no commands bound still tells them." },
 ];
 #[rustfmt::skip]
-pub const CLI_ONLY_COMMANDS: [CliOnlyCommand; 6] = [
+pub const CLI_ONLY_COMMANDS: [CliOnlyCommand; 5] = [
     Doc { syntax: "app", description: "Run the app in the foreground, logging to the terminal." },
     Doc { syntax: "recover", description: "Ask the running app to restore windows a crashed session left tiled." },
     Doc { syntax: "debug events|windows", description: "Print the live window event stream, or the current windows, for bug reports." },
     Doc { syntax: "doctor [--config <path>]", description: "Check the config and the macOS settings gary-wm depends on. Exit 1 on errors." },
-    Doc { syntax: "skill", description: "Print the guide for coding agents that the gary-wm skill points to." },
     Doc { syntax: "version, -v, --version", description: "Print the version and build number." },
 ];
 pub const USAGE: &str = "usage: gary-wm <command> (see gary-wm help) | app\n";
-fn both(f: fn(&Doc) -> String, sep: &str) -> (String, String) {
-    let g = |ds: &[Doc]| ds.iter().map(f).collect::<Vec<_>>().join(sep);
-    (g(REFERENCE), g(&CLI_ONLY_COMMANDS))
-}
 #[must_use]
 pub fn help_text(socket: &Path) -> String {
-    let (r, c) = both(|d| format!("  {}\n      {}\n", d.syntax, d.description), "");
+    let fmt = |ds: &[Doc]| {
+        ds.iter()
+            .map(|d| format!("  {}\n      {}\n", d.syntax, d.description))
+            .collect::<String>()
+    };
+    let (r, c) = (fmt(REFERENCE), fmt(&CLI_ONLY_COMMANDS));
     let s = socket.display();
     format!(
         "usage: gary-wm <command>, sent to the running app over {s}\n\n{r}\ncommand line only:\n{c}"
     )
-}
-#[must_use]
-pub fn skill_guide() -> String {
-    let (r, c) = both(|d| list_item(d.syntax, d.description), "\n");
-    let h = include_str!("skill_guide.md");
-    format!("{h}{r}\n\n### Command line only\n\n{c}")
-}
-#[must_use]
-pub fn list_item(syntax: &str, description: &str) -> String {
-    format!("- `{syntax}`: {description}")
 }
