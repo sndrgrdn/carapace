@@ -532,7 +532,6 @@ impl MotionApp {
             &self.driver,
             &mut self.checked_effects,
             &mut self.last_ws_notice_line,
-            &self.expected_mode,
         )
     }
 

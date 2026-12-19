@@ -165,6 +165,7 @@ impl Wm {
         let connected = ds.iter().map(|d| d.uuid.clone()).collect();
         let focused = self.displays.focused_display(os, &self.virtual_ws, lookup).map(|d| d.uuid.clone());
         let workspaces_snapshot = self.compute_workspaces_snapshot(focused.as_ref());
+        let initial_ws = Notice::workspaces(&workspaces_snapshot);
         self.hooks.0 = Some(Box::new(Started {
             workspaces,
             connected,
@@ -174,6 +175,7 @@ impl Wm {
             display_focus: None,
         }));
         self.emit_hook(EventName::Startup, BTreeMap::new(), os, fx);
+        fx.push(Effect::Notice(initial_ws));
     }
     fn focused_display_uuid<'a>(&'a self, hooks_focused: Option<&'a DisplayUuid>) -> Option<&'a DisplayUuid> {
         let ds = self.displays.displays();
@@ -181,6 +183,13 @@ impl Wm {
             return Some(&only.uuid);
         }
         if let FocusedBy::Display(u) = self.displays.focused_by()
+            && ds.iter().any(|d| d.uuid == *u)
+        {
+            return Some(u);
+        }
+        if let Some(pending) = self.focus.pending(self.now, &self.coordinator)
+            && let Some(ws) = self.virtual_ws.workspace_of(pending)
+            && let Some(u) = self.virtual_ws.display_of(ws)
             && ds.iter().any(|d| d.uuid == *u)
         {
             return Some(u);
@@ -198,20 +207,44 @@ impl Wm {
         }
         self.displays.main_or_first().map(|d| &d.uuid)
     }
-    fn compute_workspaces_snapshot(&self, hooks_focused: Option<&DisplayUuid>) -> WorkspacesSnapshot {
-        let ds = self.displays.displays();
-        let focused_disp = self.focused_display_uuid(hooks_focused);
-        let occupied: BTreeSet<WorkspaceNumber> = self
-            .virtual_ws
-            .managed_windows()
-            .filter(|&wid| {
-                self.coordinator
+    fn workspace_is_occupied(&self, ws: WorkspaceNumber) -> bool {
+        self.virtual_ws.managed_windows().any(|wid| {
+            self.virtual_ws.workspace_of(wid) == Some(ws)
+                && self
+                    .coordinator
                     .windows()
                     .get(wid)
                     .is_some_and(|w| w.is_normal() && !w.minimized && !self.is_excluded_native_space(w.space))
-            })
-            .filter_map(|wid| self.virtual_ws.workspace_of(wid))
-            .collect();
+        })
+    }
+    fn workspaces_snapshot_matches(&self, snap: &WorkspacesSnapshot, hooks_focused: Option<&DisplayUuid>) -> bool {
+        if snap.mode != self.hotkeys.mode() {
+            return false;
+        }
+        let ds = self.displays.displays();
+        let focused_disp = self.focused_display_uuid(hooks_focused);
+        let mut idx = 0usize;
+        for (&n, disp_uuid) in self.virtual_ws.workspaces() {
+            let Some(mon_idx) = ds.iter().position(|d| d.uuid == *disp_uuid) else { continue };
+            let Some(item) = snap.workspaces.get(idx) else { return false };
+            idx += 1;
+            let visible = self.virtual_ws.is_workspace_visible(n);
+            let focused = visible && focused_disp.is_some_and(|u| u == disp_uuid);
+            let occupied = self.workspace_is_occupied(n);
+            if item.visible != visible
+                || item.focused != focused
+                || item.occupied != occupied
+                || item.id.parse::<u64>().ok() != Some(n.get())
+                || item.monitor.parse::<usize>().ok() != Some(mon_idx + 1)
+            {
+                return false;
+            }
+        }
+        idx == snap.workspaces.len()
+    }
+    fn compute_workspaces_snapshot(&self, hooks_focused: Option<&DisplayUuid>) -> WorkspacesSnapshot {
+        let ds = self.displays.displays();
+        let focused_disp = self.focused_display_uuid(hooks_focused);
         let mut workspaces = Vec::new();
         for (&n, disp_uuid) in self.virtual_ws.workspaces() {
             let Some(i) = ds.iter().position(|d| d.uuid == *disp_uuid) else { continue };
@@ -221,20 +254,20 @@ impl Wm {
                 id: n.to_string(),
                 focused,
                 visible,
-                occupied: occupied.contains(&n),
+                occupied: self.workspace_is_occupied(n),
                 monitor: (i + 1).to_string(),
             });
         }
         WorkspacesSnapshot { mode: self.hotkeys.mode().to_owned(), workspaces }
     }
     pub(crate) fn hooks_sync_workspaces(&mut self, fx: &mut Vec<Effect>) {
-        let Some(hooks_focused) = self.hooks.0.as_ref().map(|s| s.focused.clone()) else {
+        let Some(s) = self.hooks.0.as_ref() else { return };
+        if self.workspaces_snapshot_matches(&s.workspaces_snapshot, s.focused.as_ref()) {
             return;
-        };
+        }
+        let hooks_focused = s.focused.clone();
         let next = self.compute_workspaces_snapshot(hooks_focused.as_ref());
-        if let Some(s) = &mut self.hooks.0
-            && s.workspaces_snapshot != next
-        {
+        if let Some(s) = &mut self.hooks.0 {
             s.workspaces_snapshot = next;
             fx.push(Effect::Notice(Notice::workspaces(&s.workspaces_snapshot)));
         }

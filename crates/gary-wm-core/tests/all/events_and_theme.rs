@@ -398,4 +398,20 @@ fn subscribe_workspaces_snapshot_occupancy_mode_and_dedup() {
     assert!(!ws_notices.is_empty());
     let v: serde_json::Value = serde_json::from_str(&ws_notices.last().unwrap().line()).unwrap();
     assert!(v["workspaces"].as_array().unwrap().iter().all(|w| w["monitor"] == "1"));
+
+    // Pre-startup subscriber (before Accessibility trust) receives no initial line, then receives
+    // a live workspaces snapshot immediately once startup completes.
+    let mut pre = Driver::new(WorldConfig { trusted: false, ..WorldConfig::default() });
+    pre.world.apply(Op::WriteConfig("workspaces = 3\n".into()));
+    pre.launch();
+    settle(&mut pre, Duration::from_millis(100));
+    let id = pre.command("subscribe workspaces");
+    assert!(stream(&pre, id).expect("pre-startup stream").1.initial.is_empty());
+    let from = pre.effects.len();
+    pre.world.apply(Op::GrantAccessibility);
+    settle(&mut pre, Duration::from_secs(2));
+    let startup_ws = notices(&pre, from, Some(EventName::Workspaces));
+    assert_eq!(startup_ws.len(), 1, "expected 1 workspaces notice on startup");
+    let v: serde_json::Value = serde_json::from_str(&startup_ws[0].line()).unwrap();
+    assert_eq!(v["workspaces"].as_array().unwrap().len(), 3);
 }

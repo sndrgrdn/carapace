@@ -9,65 +9,9 @@ use gary_wm_core::ports::{BorderHandle, BorderRequest};
 use gary_wm_macos::MainThread;
 use gary_wm_macos::appkit::border_panel::{BorderPanel, CoverPanelSet};
 use gary_wm_macos::spi::{BorderColor, BorderOrder, CoverColor, CoverKey, CoverSpec};
-use gary_wm_types::{Rect, WindowId};
 
 use super::done;
 use crate::platform::Seam;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DrawSpec {
-    pub target: WindowId,
-    pub frame: Rect,
-    pub corner_radius: i32,
-    pub color: Color,
-    pub width: f64,
-    pub order: gary_wm_config::BorderOrder,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PendingOp {
-    Draw(DrawSpec),
-    Place(WindowId, Rect, f64, gary_wm_config::BorderOrder),
-    Follow(Rect, f64),
-    Hide,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum LastState {
-    Hidden,
-    Drawn(DrawSpec),
-}
-
-pub fn coalesce(pending: &mut BTreeMap<BorderHandle, PendingOp>, h: BorderHandle, op: PendingOp) {
-    let merged = match (pending.get(&h).copied(), op) {
-        (Some(PendingOp::Draw(mut d)), PendingOp::Place(t, f, w, o)) => {
-            d.target = t;
-            d.frame = f;
-            d.width = w;
-            d.order = o;
-            PendingOp::Draw(d)
-        }
-        (Some(PendingOp::Draw(mut d)), PendingOp::Follow(f, w)) => {
-            d.frame = f;
-            d.width = w;
-            PendingOp::Draw(d)
-        }
-        (Some(PendingOp::Place(t, _, _, o)), PendingOp::Follow(f, w)) => {
-            PendingOp::Place(t, f, w, o)
-        }
-        (_, next) => next,
-    };
-    pending.insert(h, merged);
-}
-
-pub fn is_noop(last: Option<&LastState>, op: &PendingOp) -> bool {
-    match (last, op) {
-        (Some(LastState::Drawn(a)), PendingOp::Draw(b)) => a == b,
-        (Some(LastState::Drawn(d)), PendingOp::Follow(f, w)) => d.frame == *f && d.width == *w,
-        (Some(LastState::Hidden), PendingOp::Hide) => true,
-        _ => false,
-    }
-}
 
 const fn border_order(o: gary_wm_config::BorderOrder) -> BorderOrder {
     match o {
@@ -106,7 +50,7 @@ pub const fn cover_color(dark: bool) -> CoverColor {
     }
 }
 
-/// Maps core [`CoverPlacement`] records into SkyLight [`CoverSpec`] values.
+/// Maps core [`CoverPlacement`] records into [`CoverSpec`] values.
 #[must_use]
 pub fn cover_specs(placements: &[CoverPlacement]) -> Vec<CoverSpec> {
     placements
@@ -124,7 +68,6 @@ pub fn cover_specs(placements: &[CoverPlacement]) -> Vec<CoverSpec> {
 pub struct BorderWorker {
     seam: Seam,
     borders: BTreeMap<BorderHandle, BorderPanel>,
-    last: BTreeMap<BorderHandle, LastState>,
     cover_set: CoverPanelSet,
     next: u64,
     stopped: bool,
@@ -135,7 +78,6 @@ impl BorderWorker {
         Self {
             seam,
             borders: BTreeMap::new(),
-            last: BTreeMap::new(),
             cover_set: CoverPanelSet::new(),
             next: 1,
             stopped: false,
@@ -159,7 +101,6 @@ impl BorderWorker {
                 done(&self.seam, Completion::BorderCreated { id, border });
             }
             R::Destroy(h) => {
-                self.last.remove(&h);
                 self.borders.remove(&h);
             }
             R::Draw {
@@ -167,46 +108,32 @@ impl BorderWorker {
                 target,
                 frame,
                 corner_radius,
-                color,
-                width,
-                order,
-            } => {
-                let spec = DrawSpec {
-                    target,
-                    frame,
-                    corner_radius,
-                    color,
-                    width,
-                    order,
-                };
-                let op = PendingOp::Draw(spec);
-                if is_noop(self.last.get(&border), &op) {
-                    return;
-                }
-                let Some(panel) = self.borders.get_mut(&border) else {
-                    return;
-                };
-                let Color {
-                    red,
-                    green,
-                    blue,
-                    alpha,
-                } = spec.color;
-                panel.update(
-                    mtm,
-                    spec.target,
-                    spec.frame,
-                    spec.corner_radius,
-                    BorderColor {
+                color:
+                    Color {
                         red,
                         green,
                         blue,
                         alpha,
                     },
-                    spec.width,
-                    border_order(spec.order),
-                );
-                self.last.insert(border, LastState::Drawn(spec));
+                width,
+                order,
+            } => {
+                if let Some(panel) = self.borders.get_mut(&border) {
+                    panel.update(
+                        mtm,
+                        target,
+                        frame,
+                        corner_radius,
+                        BorderColor {
+                            red,
+                            green,
+                            blue,
+                            alpha,
+                        },
+                        width,
+                        border_order(order),
+                    );
+                }
             }
             R::Place {
                 border,
@@ -215,21 +142,8 @@ impl BorderWorker {
                 width,
                 order,
             } => {
-                let op = PendingOp::Place(target, frame, width, order);
-                if is_noop(self.last.get(&border), &op) {
-                    return;
-                }
-                let Some(panel) = self.borders.get_mut(&border) else {
-                    return;
-                };
-                panel.place(mtm, target, frame, width, border_order(order));
-                if let Some(LastState::Drawn(d)) = self.last.get_mut(&border) {
-                    d.target = target;
-                    d.frame = frame;
-                    d.width = width;
-                    d.order = order;
-                } else {
-                    self.last.remove(&border);
+                if let Some(panel) = self.borders.get_mut(&border) {
+                    panel.place(mtm, target, frame, width, border_order(order));
                 }
             }
             R::Follow {
@@ -237,29 +151,14 @@ impl BorderWorker {
                 frame,
                 width,
             } => {
-                let op = PendingOp::Follow(frame, width);
-                if is_noop(self.last.get(&border), &op) {
-                    return;
-                }
-                let Some(panel) = self.borders.get_mut(&border) else {
-                    return;
-                };
-                panel.follow(mtm, frame, width);
-                if let Some(LastState::Drawn(d)) = self.last.get_mut(&border) {
-                    d.frame = frame;
-                    d.width = width;
+                if let Some(panel) = self.borders.get_mut(&border) {
+                    panel.follow(mtm, frame, width);
                 }
             }
             R::Hide(h) => {
-                let op = PendingOp::Hide;
-                if is_noop(self.last.get(&h), &op) {
-                    return;
+                if let Some(panel) = self.borders.get_mut(&h) {
+                    panel.hide();
                 }
-                let Some(panel) = self.borders.get_mut(&h) else {
-                    return;
-                };
-                panel.hide();
-                self.last.insert(h, LastState::Hidden);
             }
         }
     }
@@ -275,6 +174,5 @@ impl BorderWorker {
         self.stopped = true;
         self.cover_set.clear();
         self.borders.clear();
-        self.last.clear();
     }
 }

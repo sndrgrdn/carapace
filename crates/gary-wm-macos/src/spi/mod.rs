@@ -14,16 +14,13 @@ pub use {
         is_desktop_focused, is_trusted_standard, needs_protection_override, os_version,
         window_number,
     },
-    borders::{Border, BorderColor, BorderError, BorderOrder},
+    borders::{BorderColor, BorderOrder},
     connection::{
         Connection, DESKTOP_WINDOW_ROLE, Display, DisplayId, FLOATING_TAG, MAX_NOTIFY_WINDOWS,
         STICKY_WINDOW_TAG, Space, SpaceType, WindowInfo, WindowRow, cap_notify_windows,
         filter_space_window_ids, is_minimized, is_sticky_window, is_visible, pick_focused_window,
     },
-    covers::{
-        COVER_WINDOW_LEVEL, Cover, CoverColor, CoverError, CoverKey, CoverSet, CoverSpec,
-        cover_window_tags,
-    },
+    covers::{COVER_WINDOW_LEVEL, CoverColor, CoverKey, CoverSpec},
     events::{CallbackFailure, Event, EventKind, EventSink, EventSubscription, SubscribeError},
     focus::{
         FOCUS_CIRCUIT_BREAKER_THRESHOLD, FOCUS_EVENT_APPKIT_DEFINED, FOCUS_EVENT_MOUSE_DOWN,

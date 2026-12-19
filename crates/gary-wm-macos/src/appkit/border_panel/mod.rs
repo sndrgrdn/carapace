@@ -157,7 +157,10 @@ impl BorderPanel {
     }
 
     /// Updates frame, corner radius, border stroke, color, and Z-order relative to `target`.
-    #[expect(clippy::too_many_arguments, reason = "matches Border::update contract")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit panel update parameters"
+    )]
     pub fn update(
         &mut self,
         mtm: MainThreadMarker,

@@ -1,5 +1,5 @@
 use super::Unavailable;
-use super::ffi::{CfRef, CgError};
+use super::ffi::CfRef;
 use std::ffi::{CStr, c_int, c_void};
 use std::sync::OnceLock;
 
@@ -45,8 +45,6 @@ macro_rules! resolve {
 }
 resolve! {
     corner_radii: unsafe extern "C" fn(CfRef) -> CfRef = ("SLSWindowIteratorGetCornerRadii", || export(c"SLSWindowIteratorGetCornerRadii"));
-    window_sub_level: unsafe extern "C" fn(c_int, u32) -> i32 = ("SLSGetWindowSubLevel", || export(c"SLSGetWindowSubLevel"));
-    transaction_set_sub_level: unsafe extern "C" fn(CfRef, u32, c_int) -> CgError = ("SLSTransactionSetWindowSubLevel", || export(c"SLSTransactionSetWindowSubLevel"));
     managed_displays_copy_role_windows: unsafe extern "C" fn(c_int, CfRef, c_int) -> CfRef = ("SLSManagedDisplaysCopyRoleWindows", || export_skylight_or_default(c"SLSManagedDisplaysCopyRoleWindows"));
 }
 

@@ -16,9 +16,7 @@ use gary_wm_macos::spi::ax_private::{
     EnhancedUiPidStatus, EnhancedUiState,
 };
 use gary_wm_macos::spi::covers::{
-    COVER_WINDOW_LEVEL, CoverColor, CoverKey, CoverSet, CoverSpec, DISABLE_SHADOW_TAG,
-    FLOATING_TAG, IGNORE_FOR_EXPOSE_TAG, IGNORES_CYCLE_TAG, IGNORES_MOUSE_TAG,
-    ON_ALL_WORKSPACES_TAG, PREVENTS_ACTIVATION_TAG, cover_window_tags,
+    COVER_WINDOW_LEVEL, CoverKey, sanitize_cover_frame, sanitize_cover_scale,
 };
 use gary_wm_macos::spi::focus::{
     FOCUS_CIRCUIT_BREAKER_THRESHOLD, FOCUS_EVENT_MOUSE_DOWN, FOCUS_EVENT_MOUSE_UP,
@@ -26,7 +24,7 @@ use gary_wm_macos::spi::focus::{
     FocusSpiError, FocusStrategy, build_focus_event_record, focus_window_private,
     is_slps_focus_supported,
 };
-use gary_wm_macos::spi::{WindowRow, filter_space_window_ids, pick_focused_window};
+use gary_wm_macos::spi::{FLOATING_TAG, WindowRow, filter_space_window_ids, pick_focused_window};
 use gary_wm_types::{Pid, Rect, WindowId};
 
 fn wid(raw: u32) -> WindowId {
@@ -146,35 +144,12 @@ fn focus_window_private_bypasses_spi_when_breaker_is_open() {
 }
 
 #[test]
-fn cover_window_tags_level_and_document_exclusion() {
+fn cover_level_sanitization_and_key_order() {
     assert_eq!(COVER_WINDOW_LEVEL, 18);
-    assert_eq!(FLOATING_TAG, 1 << 1);
-    assert_eq!(DISABLE_SHADOW_TAG, 1 << 3);
-    assert_eq!(IGNORE_FOR_EXPOSE_TAG, 1 << 7);
-    assert_eq!(IGNORES_MOUSE_TAG, 1 << 9);
-    assert_eq!(ON_ALL_WORKSPACES_TAG, 1 << 11);
-    assert_eq!(PREVENTS_ACTIVATION_TAG, 1 << 16);
-    assert_eq!(IGNORES_CYCLE_TAG, 1 << 18);
-
-    let tags = cover_window_tags();
-    for bit in [
-        FLOATING_TAG,
-        DISABLE_SHADOW_TAG,
-        IGNORE_FOR_EXPOSE_TAG,
-        IGNORES_MOUSE_TAG,
-        ON_ALL_WORKSPACES_TAG,
-        PREVENTS_ACTIVATION_TAG,
-        IGNORES_CYCLE_TAG,
-    ] {
-        assert_ne!(tags & bit, 0, "missing cover tag bit {bit:#x}");
-    }
-    assert_eq!(tags.count_ones(), 7);
-    assert_eq!(tags & 1, 0);
-
     let cover_row = WindowRow {
         id: Some(wid(42)),
         parent: None,
-        tags,
+        tags: FLOATING_TAG,
         attributes: 0x2,
         level: COVER_WINDOW_LEVEL,
         ordered_in: true,
@@ -182,43 +157,18 @@ fn cover_window_tags_level_and_document_exclusion() {
     };
     assert_eq!(pick_focused_window([cover_row]), None);
     assert!(filter_space_window_ids([cover_row], true).is_empty());
-}
 
-#[test]
-fn cover_set_empty_and_degenerate_sync_are_hermetic() {
-    let mut set = CoverSet::new();
-    assert!(set.is_empty());
-    assert_eq!(set.len(), 0);
-    assert!(set.window_ids().is_empty());
-    assert!(!set.contains(wid(1)));
-
-    assert_eq!(set.sync(&[]), Ok(Vec::new()));
-    let degenerate = [
-        CoverSpec {
-            key: CoverKey::new("D1", 0),
-            frame: Rect::ZERO,
-            scale: 2.0,
-            color: CoverColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: 1.0,
-            },
-        },
-        CoverSpec {
-            key: CoverKey::new("D1", 1),
-            frame: Rect::new(f64::NAN, 0.0, 3.0, 64.0),
-            scale: 2.0,
-            color: CoverColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: 1.0,
-            },
-        },
-    ];
-    assert_eq!(set.sync(&degenerate), Ok(Vec::new()));
-    assert!(set.is_empty());
+    assert_eq!(sanitize_cover_frame(Rect::ZERO), None);
+    assert_eq!(
+        sanitize_cover_frame(Rect::new(f64::NAN, 0.0, 3.0, 64.0)),
+        None
+    );
+    assert_eq!(
+        sanitize_cover_frame(Rect::new(10.0, 20.0, 3.0, 64.0)),
+        Some(Rect::new(10.0, 20.0, 3.0, 64.0))
+    );
+    assert_eq!(sanitize_cover_scale(0.0), 1.0);
+    assert_eq!(sanitize_cover_scale(2.0), 2.0);
     assert!(CoverKey::new("A", 1) < CoverKey::new("B", 0));
     assert!(CoverKey::new("A", 0) < CoverKey::new("A", 1));
 }

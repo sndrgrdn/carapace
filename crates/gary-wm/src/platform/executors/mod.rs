@@ -38,9 +38,7 @@ use self::ax_frames::{
     run_ax_job, run_focus_job, run_raise_job, shrink_undershoot_policy,
 };
 use self::borders::BorderWorker;
-pub use self::borders::{
-    DrawSpec, LastState, PendingOp, coalesce, cover_color, cover_specs, is_noop,
-};
+pub use self::borders::{cover_color, cover_specs};
 use self::enhanced_ui::EnhancedUiController;
 use super::{Job, Lanes, Qos, Seam, bounded, lock, mono_now};
 use crate::cli::other_tilers;

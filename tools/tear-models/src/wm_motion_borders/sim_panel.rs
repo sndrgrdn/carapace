@@ -13,7 +13,7 @@ use tear_host::Failure;
 
 #[cfg(target_os = "macos")]
 use gary_wm_macos::appkit::border_panel::{
-    BorderPanelEffect, BorderPanelEvent, BorderPanelMachine, outer_frame,
+    BorderPanelEffect, BorderPanelEvent, BorderPanelMachine,
 };
 #[cfg(target_os = "macos")]
 use gary_wm_macos::spi::borders::{BorderColor, BorderOrder as SpiOrder};
@@ -150,7 +150,6 @@ impl SimPanel {
                     | BorderPanelEffect::SetLevel(_) => {}
                 }
             }
-            let _ = outer_frame;
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -368,7 +367,6 @@ pub(super) fn verify_workspaces_notice_stream(
     driver: &Driver,
     checked_effects: &mut usize,
     last_line: &mut Option<String>,
-    expected_mode: &str,
 ) -> Result<(), Failure> {
     for eff in &driver.effects[*checked_effects..] {
         let Effect::Notice(n) = eff else { continue };
@@ -432,7 +430,6 @@ pub(super) fn verify_workspaces_notice_stream(
             }
         }
     }
-    let _ = expected_mode;
     Ok(())
 }
 

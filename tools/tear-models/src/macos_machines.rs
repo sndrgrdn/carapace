@@ -5,7 +5,7 @@
 #![cfg(target_os = "macos")]
 
 use gary_wm_macos::spi::ax_private::{EnhancedUiAction, EnhancedUiPidStatus, EnhancedUiState};
-use gary_wm_macos::spi::borders::{fitted_radius, layout_edges};
+use gary_wm_macos::spi::borders::fitted_radius;
 use gary_wm_macos::spi::covers::{sanitize_cover_frame, sanitize_cover_scale};
 use gary_wm_macos::spi::events::{self, EventKind};
 use gary_wm_macos::spi::focus::{
@@ -13,7 +13,7 @@ use gary_wm_macos::spi::focus::{
     FocusCircuitBreaker, FocusStrategy, build_focus_event_record, build_handoff_event_record,
     same_app_focus_event_records,
 };
-use gary_wm_types::{Pid, Rect, Size, SpaceId, WindowId};
+use gary_wm_types::{Pid, Rect, SpaceId, WindowId};
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
@@ -275,7 +275,7 @@ impl MacosApp {
                 w,
                 h,
                 radius,
-                border,
+                border: _,
                 scale_kind,
             } => {
                 let frame = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
@@ -285,20 +285,6 @@ impl MacosApp {
                         "border-fitted-radius",
                         format!("invalid radius {r:?} for {frame:?}"),
                     ));
-                }
-                for e in layout_edges(
-                    Size::new(f64::from(w.max(0)), f64::from(h.max(0))),
-                    r,
-                    f64::from(border),
-                ) {
-                    if !e.is_empty()
-                        && !(e.origin.x.is_finite() && e.size.width >= 0.0 && e.size.height >= 0.0)
-                    {
-                        return Err(Failure::assert(
-                            "border-edges-finite",
-                            format!("invalid edge {e:?}"),
-                        ));
-                    }
                 }
                 let scale = match scale_kind % 5 {
                     0 => f64::NAN,

@@ -12,7 +12,6 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 pub const FLOATING_TAG: u64 = 1 << 1;
-pub(crate) const IGNORES_MOUSE_TAG: u64 = 1 << 9;
 /// `kCGSOnAllWorkspacesTagBit` (`0x800`): marks a window as sticky across all Spaces.
 pub const STICKY_WINDOW_TAG: u64 = 1 << 11;
 /// Maximum window IDs passed per `SLSRequestNotificationsForWindows` call.

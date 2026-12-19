@@ -5,7 +5,6 @@ use std::ffi::{c_int as I, c_void as V};
 pub type CgError = i32;
 pub const SUCCESS: CgError = 0;
 pub type CfRef = *const V;
-pub const BACKING_STORE_BUFFERED: I = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -62,23 +61,9 @@ unsafe extern "C" {
     pub fn SLSRequestNotificationsForWindows(c: I, w: *const u32, n: I) -> CgError;
     pub fn SLSGetWindowBounds(c: I, w: u32, r: *mut CGRect) -> CgError;
     pub fn SLSWindowIsOrderedIn(c: I, w: u32, o: *mut u8) -> CgError;
-    pub fn CGSNewRegionWithRect(r: *mut CGRect, out: *mut CfRef) -> CgError;
-    pub fn SLSNewWindow(c: I, k: I, x: f32, y: f32, r: CfRef, w: *mut u32) -> CgError;
-    pub fn SLSReleaseWindow(c: I, w: u32) -> CgError;
     pub fn SLSGetWindowTags(c: I, w: u32, t: *mut u64, n: I) -> CgError;
-    pub fn SLSSetWindowTags(c: I, w: u32, t: *mut u64, n: I) -> CgError;
-    pub fn SLSSetWindowShape(c: I, w: u32, x: f32, y: f32, s: CfRef) -> CgError;
-    pub fn SLSSetWindowResolution(c: I, w: u32, res: f64) -> CgError;
-    pub fn SLSSetWindowOpacity(c: I, w: u32, opaque: bool) -> CgError;
-    pub fn SLSWindowSetShadowProperties(w: u32, props: CfRef) -> CgError;
-    pub fn SLWindowContextCreate(c: I, w: u32, opts: CfRef) -> CfRef;
-    pub fn SLSFlushWindowContentRegion(c: I, w: u32, dirty: *mut V) -> CgError;
-    pub fn SLSDisableUpdate(c: I) -> CgError;
-    pub fn SLSReenableUpdate(c: I) -> CgError;
     pub fn SLSTransactionCreate(c: I) -> CfRef;
     pub fn SLSTransactionMoveWindowWithGroup(tx: CfRef, w: u32, pt: CGPoint) -> CgError;
-    pub fn SLSTransactionSetWindowLevel(tx: CfRef, w: u32, lvl: I) -> CgError;
-    pub fn SLSTransactionOrderWindow(tx: CfRef, w: u32, ord: I, rel: u32) -> CgError;
     pub fn SLSTransactionCommit(tx: CfRef, sync: I) -> CgError;
 }
 

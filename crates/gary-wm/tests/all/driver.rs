@@ -12,18 +12,14 @@ use gary_wm::platform::executors::ax_frames::{
 use gary_wm::platform::executors::enhanced_ui::{
     ControllerMode, EnhancedUiBackend, EnhancedUiController, EnhancedUiDisableOutcome,
 };
-use gary_wm::platform::executors::{
-    DrawSpec, LastState, PendingOp, coalesce, cover_color, cover_specs, is_noop,
-};
+use gary_wm::platform::executors::{cover_color, cover_specs};
 use gary_wm::platform::observe::canary_error_ok;
 use gary_wm::platform::sources::map_power_event;
 use gary_wm::platform::{Item, Queue, lock};
-use gary_wm_config::{BorderOrder, Color};
 use gary_wm_core::effect::CoverPlacement;
 use gary_wm_core::event::Event;
 use gary_wm_core::model::DisplayUuid;
 use gary_wm_core::parking::ParkingCorner;
-use gary_wm_core::ports::BorderHandle;
 use gary_wm_core::power::PowerEvent as CorePowerEvent;
 use gary_wm_core::recovery::{Entry, JournalDate, JournalFile, encode_journal};
 use gary_wm_core::timer::{TimerId, TimerKind, Tokens};
@@ -37,10 +33,10 @@ use gary_wm_macos::ax::{Attribute, AxError as SysAxError};
 use gary_wm_macos::spi::{
     ENHANCED_UI_CONFIRMED_OFF_TTL, ENHANCED_UI_RESTORE_DELAY, EnhancedUiPidStatus,
 };
-use gary_wm_types::{Pid, Rect, Size, WindowId};
+use gary_wm_types::{Pid, Rect, Size};
 
 #[test]
-fn queue_and_border_coalescing() {
+fn queue_coalesces_wakeups() {
     let wakes = Arc::new(Mutex::new(0usize));
     let w = Arc::clone(&wakes);
     let q = Queue::new(move || *w.lock().unwrap() += 1, false);
@@ -56,47 +52,6 @@ fn queue_and_border_coalescing() {
     assert!(q.pop().is_none());
     q.deliver(Event::ActiveSpaceChanged);
     assert_eq!(*wakes.lock().unwrap(), 2);
-
-    let (h, wid, red) = (
-        BorderHandle(1),
-        WindowId::new(42).unwrap(),
-        Color::rgb(1.0, 0.0, 0.0),
-    );
-    let spec = DrawSpec {
-        target: wid,
-        frame: Rect::new(10.0, 20.0, 400.0, 300.0),
-        corner_radius: 8,
-        color: red,
-        width: 4.0,
-        order: BorderOrder::Above,
-    };
-    let moved = Rect::new(50.0, 60.0, 400.0, 300.0);
-    let expected = DrawSpec {
-        target: wid,
-        frame: moved,
-        corner_radius: 8,
-        color: red,
-        width: 4.0,
-        order: BorderOrder::Above,
-    };
-    let mut pending = BTreeMap::new();
-    coalesce(&mut pending, h, PendingOp::Draw(spec));
-    coalesce(&mut pending, h, PendingOp::Follow(moved, 4.0));
-    assert_eq!(pending.get(&h), Some(&PendingOp::Draw(expected)));
-    assert!(is_noop(
-        Some(&LastState::Drawn(spec)),
-        &PendingOp::Draw(spec)
-    ));
-    assert!(is_noop(
-        Some(&LastState::Drawn(spec)),
-        &PendingOp::Follow(spec.frame, 4.0)
-    ));
-    assert!(!is_noop(
-        Some(&LastState::Drawn(spec)),
-        &PendingOp::Draw(expected)
-    ));
-    assert!(is_noop(Some(&LastState::Hidden), &PendingOp::Hide));
-    assert!(!is_noop(Some(&LastState::Hidden), &PendingOp::Draw(spec)));
 }
 
 #[test]
