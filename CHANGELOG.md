@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1
+
 ### Added
 
 - Early window close-fade detection (`CloseWatch`) via `SLSGetWindowAlpha` so closing a tiled window hides its focus border immediately and retiles/refocuses sibling windows ahead of macOS's ~250-300 ms close animation.
