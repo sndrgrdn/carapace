@@ -26,7 +26,7 @@ of release builds.
   used by Gary WM.
 - **Apps.** pid, bundle id, name, launched date, hidden, alive, frontmost, and per-app AX fault
   behaviour (latency, hang, dies on next call, refuses resize, grid, empty `AXWindows`). Gary WM
-  itself is registered as `(OWN_PID, "com.sndrgrdn.gary-wm", "Gary WM")` and owns the border edge
+  itself is registered as `(OWN_PID, "com.sndrgrdn.gary-wm", "Gary WM")` and owns the border panel
   windows.
 - **Windows.** id, owner pid, level, frame, minimum size, Space, ordered in, document, visible,
   minimized, fullscreen (its own Space), tab group (co-framed windows where only the front tab is
@@ -106,7 +106,7 @@ produce identical traces.
 - **`World::check_invariants`:** every display has a Space and valid current Space; every Space has
   an owning display; every window references a valid Space (when set) and live app; window ids are
   unique; frontmost app is alive with a valid key window; Dock pid matches the Dock app; Mission
-  Control window belongs to `WindowManager` and border edge windows belong to Gary WM; lane `seq`
+  Control window belongs to `WindowManager` and border panels belong to Gary WM; lane `seq`
   strictly increases; trace timestamps never decrease; minimized or hidden windows are not ordered in.
 - **Full-system invariants at quiet (`Wm::check_invariants` + `sim` checks):** normal non-floating
   visible windows sit inside their display tiling area (respecting app refusals) without overlap

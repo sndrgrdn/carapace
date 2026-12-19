@@ -1,66 +1,60 @@
 # Concepts
 
-Seven nouns. The rest of the manual is verbs.
+Gary WM is built around seven concepts. Everything in [Commands](commands.md) and [Configuration](configuration.md) acts on them.
+
+## Why virtual workspaces
+
+Native macOS Spaces impose slow swoosh transitions and no longer allow reliable programmatic switching on macOS 27.3+ while System Integrity Protection is enabled. Gary WM keeps one native Desktop Space per display and manages numbered virtual workspaces inside the window manager. Switching workspaces shows the incoming workspace's windows first and parks outgoing windows off-screen, giving instant switching without disabling System Integrity Protection.
 
 ## Workspace
 
-A numbered virtual workspace managed directly by Gary WM without creating or switching native macOS
-Spaces. `workspaces = 5` gives you 1 to 5 across every display, and `workspace 3` switches
-immediately by showing workspace 3's windows first and parking hidden workspace windows off-screen.
-Each workspace has its own [layout](layouts.md). When a display shows a native macOS full-screen
-Space, Gary WM suspends tiling and switching on that display until you leave full screen.
+A workspace is a numbered virtual desktop managed by Gary WM. Setting `workspaces = 5` creates workspaces 1 through 5 across your displays. Running `workspace 3` switches to workspace 3 immediately. Each workspace owns an independent [layout](layouts.md). When a display enters a native macOS full-screen Space, Gary WM suspends tiling and switching on that display until you exit full screen.
 
-![Two displays, five workspaces, two showing.](assets/figures/workspaces.svg)
+![Two displays, five workspaces, two showing](assets/figures/workspaces.svg)
 
-*Two displays, five workspaces, two showing.*
+*Two displays, five workspaces, two active.*
 
-A workspace lives on one display: the main one, unless
-[`[workspace-to-display]`](configuration.md#workspace-to-display) says
-otherwise. When its display leaves, it moves to the main one, windows and all,
-and moves back when the display returns.
+Every workspace lives on one display: the main display by default, unless [`[workspace-to-display]`](configuration.md#workspace-to-display) assigns it elsewhere. When a secondary display disconnects, its workspaces move to the main display with their windows and layouts intact. When that display reconnects, those workspaces return to it automatically.
 
 ## Window
 
-Tiled, floating or fullscreen.
+Every managed window is tiled, floating, or fullscreen.
 
-![Tiled window](assets/figures/tiled.svg)
+![Tiled windows](assets/figures/tiled.svg)
 ![Floating window](assets/figures/floating.svg)
 ![Fullscreen window](assets/figures/fullscreen.svg)
 
-*`layout floating tiling` toggles the first two, `fullscreen` the third.*
+*`layout floating tiling` toggles tiled and floating; `fullscreen` toggles workspace fullscreen.*
 
-Tiled windows share the workspace. A floating window sits where you put it,
-over the tiles. Fullscreen fills the workspace, above the tiles, or the share
-of its width `fullscreen-width` gives it; it is not macOS full screen. Dialogs, sheets and panels float on their own. A
-[rule](#rule) decides for anything else.
+- **Tiled windows** share the workspace inside its container tree.
+- **Floating windows** stay where you place them, above tiled windows. Dialogs, sheets, panels, and fixed-size windows float automatically.
+- **Fullscreen windows** fill the workspace above tiled windows, constrained by `fullscreen-width` inside the outer gaps. Workspace fullscreen is separate from macOS native full screen.
+
+Use [`[[rules]]`](configuration.md#rules) to override automatic classification for specific apps.
 
 ## Tree
 
-A tiled workspace is a tree. Containers lay their children along one axis, as
-tiles or as an accordion. The leaves are windows.
+A tiled workspace is a tree of containers whose leaves are windows. Each container arranges its children along one axis (`horizontal` or `vertical`) as either `tiles` or an `accordion`.
 
 ![Container tree](assets/figures/tree.svg)
 
 ```text
-workspace · tiles ↔
+workspace (tiles, horizontal)
 ├── Ghostty
-└── tiles ↕
+└── tiles (vertical)
     ├── Safari
-    └── accordion ↔
+    └── accordion (horizontal)
         ├── Mail
         └── Notes
 ```
 
 *Three containers, four windows.*
 
-`focus`, `move` and `join-with` walk and edit it. `layout` sets a container's
-mode and axis. `flatten-workspace-tree` starts over from the config.
+Use `focus`, `move`, and `join-with` to navigate and restructure the tree. Use `layout` to change a container's mode or axis. Use `flatten-workspace-tree` to rebuild the tree from your default layout.
 
 ## Display
 
-A display is matched by pattern: `main`, `secondary`, or part of its name as
-`gary-wm list-displays` prints it. Patterns choose where a workspace lives and a
-display's gaps.
+Displays are matched by pattern: `main`, `secondary`, or a substring of the display name printed by `gary-wm list-displays`. Patterns determine workspace ownership and per-display outer gaps.
 
 ```toml
 [workspace-to-display]
@@ -72,37 +66,18 @@ gaps.outer.top = 44
 
 ## Focus
 
-One window has focus, and its border says so. `focus left` and friends move it
-to the nearest window that way; with `--boundaries all-monitors-outer-frame`,
-across the display edge too. When the focused window closes or is minimized
-and macOS leaves no key window, focus goes to its workspace's next tile. A close
-also repairs a redirect of the same app's key window to another display. The next
-tile is the same one shown by an accordion or focused after moving a window away.
-This also applies when quitting the
-focused app removes its window and leaves no key window. A later key, click,
-focus command or workspace switch takes precedence; dragging and merging tabs does not
-pull focus back. Another app's key window, or a key window on the original display,
-is left alone. Empty workspaces and native full-screen Spaces have no tile to focus.
+One window holds focus, highlighted by the active border. Commands such as `focus left` move focus to the nearest window in that direction; adding `--boundaries all-monitors-outer-frame` crosses display edges.
 
-The input snapshot is taken when the departure is observed. A minimize that macOS
-redirects to the app's window on another display is left alone: a late minimize
-notification cannot distinguish that redirect from the user's click on that window.
-Minimize repair only replaces no key window or the still-reported leaving window.
-With a delayed notification, an earlier Escape or desktop click may not cancel that
-repair. Pointer movement and scrolling alone do not cancel it. Hiding an app does not
-trigger close/minimize repair.
+When the focused window closes or minimizes and macOS leaves no key window, Gary WM focuses the next tile on that workspace. On a window close, Gary WM also repairs a macOS redirect that sent focus to another window of the same app on a different display. Any subsequent key press, click, focus command, or workspace switch cancels pending repair. Dragging windows, merging native tabs, and hiding an app do not pull focus back.
 
-Known limits on macOS 27: when departure ownership cannot be established, a same-app
-cross-display close redirect and a close through a discard sheet or alert are left
-alone. The separate alert can own the key window rather than its document. Focus
-stays where macOS put it; Gary WM does not infer ownership from an unconfirmed focus
-loss.
+Known macOS 27 limits:
+
+- A minimize that macOS redirects to another display is left alone because a late minimize notification cannot distinguish that redirect from a user click.
+- When a window closes through a separate discard sheet or alert, macOS may assign key focus to the alert rather than the document. Gary WM leaves focus where macOS placed it when departure ownership cannot be confirmed.
 
 ## Rule
 
-When a window opens, every [`[[rules]]`](configuration.md#rules) entry that
-matches it runs, in order. `layout floating` and `layout tiling` decide before
-the window is placed. Any other command runs on it afterwards.
+When a new window opens, every matching [`[[rules]]`](configuration.md#rules) entry runs in order. `layout floating` and `layout tiling` decide placement before the window is tiled. Every other rule command runs once the window is placed.
 
 ```toml
 [[rules]]
@@ -112,9 +87,7 @@ run = ['layout floating', 'move-window-to-workspace 5']
 
 ## Mode
 
-Key bindings live in modes, one active at a time. Gary WM starts in `main`.
-`mode service` switches to the bindings in `[mode.service]` until a binding
-there switches back.
+Key bindings are grouped into modes, with one mode active at a time. Gary WM starts in `main`. Running `mode service` switches active bindings to `[mode.service]` until a binding switches back to `main`.
 
 ```toml
 [mode.main]
@@ -124,5 +97,3 @@ alt-shift-semicolon = 'mode service'
 esc = ['reload-config', 'mode main']
 r = ['flatten-workspace-tree', 'mode main']
 ```
-
-The menu bar menu lists each command with its key in the current mode.

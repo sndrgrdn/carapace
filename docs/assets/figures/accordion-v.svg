@@ -1,9 +1,27 @@
-<svg viewBox="0 0 160 100" role="img" aria-label="A vertical accordion: neighbours peek out above and below">
-  <rect class="display" x="0.5" y="0.5" width="159" height="99" rx="4"/>
-  <rect class="tile peek" x="6.0" y="6.0" width="148.0" height="64.0" rx="2"/>
-  <text x="80.0" y="12.0">1</text>
-  <rect class="tile peek" x="6.0" y="30.0" width="148.0" height="64.0" rx="2"/>
-  <text x="80.0" y="88.0">3</text>
-  <rect class="tile focus" x="6.0" y="18.0" width="148.0" height="64.0" rx="2"/>
-  <text x="80.0" y="50.0">2</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100" width="240" height="150" role="img" aria-label="Vertical accordion: focused window in front, neighbours peeking above and below">
+  <style>
+    .bg { fill: #161822; stroke: #2f3348; stroke-width: 1; }
+    .tile { fill: #232637; stroke: #494d64; stroke-width: 1.25; }
+    .peek { fill: #1d2030; stroke: #3b3f57; stroke-width: 1.1; }
+    .focus { fill: #2a2e44; stroke: #f06595; stroke-width: 2; }
+    .bracket { fill: none; stroke: #5b6078; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      font-size: 9.5px;
+      font-weight: 600;
+      fill: #cad3f5;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
+    .dim { fill: #8087a2; font-weight: 500; font-size: 8.5px; }
+    .accent { fill: #ffffff; }
+    .caption { fill: #a5adcb; font-size: 9px; font-weight: 500; }
+  </style>
+  <rect class="bg" x="0.5" y="0.5" width="159" height="99" rx="6"/>
+  <rect class="peek" x="6" y="6" width="148" height="62" rx="4"/>
+  <text class="dim" x="80" y="12.5">1</text>
+  <rect class="peek" x="6" y="32" width="148" height="62" rx="4"/>
+  <text class="dim" x="80" y="87.5">3</text>
+  <rect class="focus" x="6" y="19" width="148" height="62" rx="4"/>
+  <text class="accent" x="80" y="50">2</text>
 </svg>

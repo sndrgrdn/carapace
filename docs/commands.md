@@ -1,214 +1,123 @@
 # Commands
 
-Key bindings, `gary-wm <command>` and the menu share one vocabulary. `gary-wm help`
-prints it.
+Key bindings, the `gary-wm` CLI, and the optional menu share one command vocabulary. Run `gary-wm help` to print the installed binary's summary.
 
-| Command | |
+## Window manager commands
+
+| Command | Behavior |
 |---|---|
-| `workspace <n\|prev\|next>` | Show a workspace and focus its display. `prev`/`next` step through the focused display's and don't wrap. |
-| `workspace-back-and-forth` | Switch to the previous workspace. |
-| `move-window-to-workspace <n\|prev\|next> [--follow] [--window-id <id>]` | Move the focused window or the window with the given ID. With `--follow`, switch to the destination. |
-| `move-window-to-display <next\|prev> [--follow] [--window-id <id>]` | Move the focused or selected window to another display's workspace. |
-| `focus <left\|down\|up\|right> [--boundaries <b>] [--boundaries-action <a>]` | Focus the nearest window. `--boundaries` is `workspace` (default) or `all-monitors-outer-frame`, which continues onto the next display. `--boundaries-action` is `stop` (default), `fail`, `wrap-around-the-workspace` (`--wrap-around`) or `wrap-around-all-monitors`, which needs `all-monitors-outer-frame`. |
+| `workspace <n\|prev\|next>` | Show a virtual workspace and focus its display. `prev` and `next` step through the focused display's workspaces without wrapping. |
+| `workspace-back-and-forth` | Switch to the previous workspace on the focused display. |
+| `move-window-to-workspace <n\|prev\|next> [--follow] [--window-id <id>]` | Move the focused window (or `<id>`) to another workspace. Pass `--follow` to switch to the destination and focus the window. |
+| `move-window-to-display <next\|prev> [--follow] [--window-id <id>]` | Move the focused window (or `<id>`) to another display's active workspace. |
+| `focus <left\|down\|up\|right> [--boundaries <b>] [--boundaries-action <a>]` | Focus the nearest window in a direction. `--boundaries` accepts `workspace` (default) or `all-monitors-outer-frame`. `--boundaries-action` accepts `stop` (default), `fail`, `wrap-around-the-workspace` (`--wrap-around`), or `wrap-around-all-monitors` (requires `all-monitors-outer-frame`). |
 | `focus-monitor <left\|down\|up\|right\|next\|prev\|n>` | Focus a display. |
-| `move <left\|down\|up\|right>` | Move the focused window in the tree. |
-| `join-with <left\|down\|up\|right>` | Put the focused window and its neighbour in a new container. |
-| `resize <smart\|width\|height> <+n\|-n>` | Resize by n points. |
-| `layout <tiles\|accordion\|horizontal\|vertical\|auto\|h_tiles\|v_tiles\|h_accordion\|v_accordion\|floating\|tiling>... [--window-id <id>]` | Set the layout of the focused or selected window's container, or float/tile the window. Given several, applies the one after the current one, so `layout floating tiling` and `layout tiles accordion` toggle. Tiles the window first if it floats, so it does nothing on an empty workspace without an ID. |
-| `fullscreen` | Toggle filling the workspace (not macOS full screen). [`fullscreen-width`](configuration.md#top-level) narrows and centres it. |
-| `flatten-workspace-tree` | Put every window back into the workspace's layout, in order, undoing tree edits. |
-| `balance-sizes` | Give every window an equal share. |
-| `retile` | Re-read windows and re-apply every layout. |
-| `clear-minimum-sizes` | Forget the minimum window sizes learned for every app and re-apply every layout. |
-| `mode <name>` | Switch binding mode. |
-| `reload-config` | Reload the config. |
-| `enable <on\|off\|toggle>` | Turn Gary WM on or off. Off unparks hidden windows, restores original frames, takes their borders away and turns key bindings off too, so turn it back on from the menu or with `gary-wm enable on`. While off, Gary WM leaves new windows, `[[rules]]` and workspaces alone; turning it on tiles what opened meanwhile, where it is. |
-| `theme <name\|auto\|--json\|set <key> <value>\|unset <key\|--all>>` | Pin a theme from `[themes]`, or with `auto` follow the macOS appearance again. `theme set <key> <value>` overrides `active-color`, `inactive-color`, `width` or `active-width` until Gary WM quits, with a value written as in the config (`theme set active-color '#ff5555'`); `theme unset` drops one override, `--all` every one. No theme can be named `auto`, `set` or `unset`. `theme --json` prints the theme in effect, the appearance, the overrides and where each value comes from. |
-| `list-workspaces`, `list-windows`, `list-monitors`, `list-displays`, `list-modes` | See [Scripting](#scripting). `list-displays` = `list-monitors`. |
-| `list-themes [--json]` | The theme names in the config, one per line, or with `--json` as a JSON array. |
-| `debug-state` | Tiling state as JSON, for bug reports. |
-| `exec-and-forget <shell command>` | Run with `/bin/sh -c` without waiting. Output goes to the log. |
-| `subscribe [--all] [--no-send-initial] [<event>...]` | Over the socket only (`gary-wm subscribe`): keep the connection open and write one JSON line per event, first a line with the present state for each subscribed event that has one, unless `--no-send-initial`. Events are the hook names, `theme-changed`, `trigger` and `workspaces`; none, or `--all`, means all of them. |
-| `trigger <name> [KEY=VALUE...]` | Run the commands `[triggers]` binds to the name, with `GARY_WM_TRIGGER` and a `GARY_WM_TRIGGER_<KEY>` per pair for `exec-and-forget`, and tell subscribers. A name with nothing bound still tells them. |
+| `move <left\|down\|up\|right>` | Move the focused window in the workspace tree. |
+| `join-with <left\|down\|up\|right>` | Combine the focused window and its neighbor into a new container. |
+| `resize <smart\|width\|height> <+n\|-n>` | Resize the focused window by `n` points. |
+| `layout <mode>... [--window-id <id>]` | Set the container layout or toggle tiling and floating. Accepts `tiles`, `accordion`, `horizontal`, `vertical`, `auto`, `h_tiles`, `v_tiles`, `h_accordion`, `v_accordion`, `floating`, and `tiling`. With multiple modes, cycles to the mode after the current one (for example, `layout floating tiling` or `layout tiles accordion`). |
+| `fullscreen` | Toggle workspace fullscreen (fills the workspace inside outer gaps; not macOS native full screen). Narrowed and centered by [`fullscreen-width`](configuration.md#top-level). |
+| `flatten-workspace-tree` | Rebuild the workspace tree from the configured default layout, undoing manual container edits. |
+| `balance-sizes` | Reset sibling proportions to equal shares. |
+| `retile` | Re-read windows and reapply every layout. |
+| `clear-minimum-sizes` | Clear learned minimum window sizes for all apps and reapply layouts. |
+| `mode <name>` | Switch active binding mode. |
+| `reload-config` | Reload `~/.config/gary/wm.toml`. |
+| `enable <on\|off\|toggle>` | Enable or disable Gary WM. Disabling unparks hidden windows, restores original frames, hides borders, and turns off key bindings. Re-enable with `gary-wm enable on` or the menu. |
+| `theme <name\|auto\|--json\|set <key> <value>\|unset <key\|--all>>` | Pin a theme, follow appearance (`auto`), inspect resolved state (`--json`), or manage runtime border overrides. See [Themes](themes.md). |
+| `list-workspaces`, `list-windows`, `list-monitors`, `list-displays`, `list-modes` | Query live state. `list-displays` is an alias for `list-monitors`. See [Queries](#queries). |
+| `list-themes [--json]` | Print configured theme names one per line, or as a JSON array with `--json`. |
+| `debug-state` | Print current tiling, display, animation, drag, and window state as JSON. Unavailable frames appear as `[]`. |
+| `exec-and-forget <shell command>` | Run a command through `/bin/sh -c` without waiting. Stdout and stderr go to `~/Library/Logs/gary-wm.log`. |
+| `subscribe [--all] [--no-send-initial] [<event>...]` | Stream JSON event lines over the socket. See [Events and triggers](events.md#subscribe). |
+| `trigger <name> [KEY=VALUE...]` | Run commands bound in `[triggers]` and broadcast a `trigger` event to subscribers. See [Events and triggers](events.md#triggers). |
 
-Workspaces are virtual and numbered across displays; see
-[`[workspace-to-display]`](configuration.md#workspace-to-display). A native full-screen
-app's Space has no number and suspends switching on that display while active, and a display
-without assigned workspaces has no active workspace number.
+### Targeting a window with `--window-id`
 
-### Native full-screen and off-screen parking
+`move-window-to-workspace`, `move-window-to-display`, and `layout` accept `--window-id <id>` before or after other arguments.
 
-Switching workspaces shows the destination workspace's windows first, then parks the outgoing
-workspace's windows off-screen without changing native macOS Spaces. If an app repeatedly moves a
-parked window back on-screen on its own, Gary WM re-parks it and after three attempts moves the
-window onto the currently visible workspace instead of fighting the app.
-
-### Targeting a window
-
-`move-window-to-workspace`, `move-window-to-display` and `layout` accept
-`--window-id <id>` before or after their other arguments.
-Without it, they act on the focused window (or the new window in a rule).
-Find IDs with `gary-wm list-windows --all`. Only managed windows on numbered
-workspaces can be targeted: tiled and floating windows, not minimized, hidden,
-native full-screen, system or border windows. A stale or ineligible ID is an error.
-`layout` changes the selected window's container without switching workspaces or
-focusing it.
-
-With an explicit ID, `move-window-to-workspace prev` and `next` step from the
-window's workspace, on its display, without wrapping. Without an ID, they step
-from the focused display's current workspace, as `workspace` does.
-Display moves always step from the window's display.
-
-Moving without `--follow` keeps focus where you are. Bringing a window to the
-current workspace does not focus it. Use `--follow` to show its destination and
-focus it, including when it is already there:
+- Without `--window-id`, these commands act on the focused window (or the newly opened window inside a rule).
+- Find IDs with `gary-wm list-windows --all`.
+- Only managed tiled or floating windows on numbered workspaces can be targeted. Minimized, hidden, native full-screen, system, and border windows return an error.
+- `layout --window-id <id>` updates the window's container without switching workspaces or changing focus.
+- Moving without `--follow` keeps focus on your current workspace. Pass `--follow` to switch to the destination and focus the window:
 
 ```sh
-Gary WM move-window-to-workspace 3 --window-id 12345 --follow
+gary-wm move-window-to-workspace 3 --window-id 12345 --follow
 ```
 
-## Command line
+### Parking and native full-screen behavior
 
-The app binary is the CLI. `gary-wm <command>` sends a command to the running app
-and exits 1 on errors or when it isn't running. A command with nothing to do
-succeeds: `move left` on a window already at the left edge prints
-`move left: nothing to do` and exits 0, as `workspace 1` does on workspace 1.
-CLI-only commands:
+On workspace switch, Gary WM shows incoming windows before parking outgoing windows off-screen, without touching native macOS Spaces. If an application moves a parked window back on-screen on its own, Gary WM re-parks it up to three times and then moves it onto the visible workspace instead of fighting the app.
 
-| Command | |
+When a display enters a native macOS full-screen Space, Gary WM suspends tiling and workspace switching on that display until you exit full screen. While Mission Control or App Expose is open, automatic layout writes, animations, and restacking pause and resume once the overview closes.
+
+## CLI-only commands
+
+`gary-wm <command>` sends a command over `$TMPDIR/gary-wm.sock` and exits `1` on errors or when the app is not running. A no-op command (such as `move left` at the left edge) prints `nothing to do` and exits `0`.
+
+| Command | Behavior |
 |---|---|
-| `app` | Run the app in the foreground, logging to the terminal. |
-| `doctor [--config <path>]` | Check the config and macOS settings, and that no other tiling window manager is running. |
-| `recover` | Ask the running app to restore windows a crashed session left tiled. |
-| `debug events\|windows` | Print window events or windows, without the app. |
-| `skill` | Print the guide for coding agents. See [Agents](#agents). |
-| `version`, `-v`, `--version` | Print the version and build number. |
+| `app` | Run `gary-wm-daemon` in the foreground, logging to the terminal. |
+| `doctor [--config <path>]` | Validate configuration, key names, permissions, display assignments, recovery journal, and gesture conflicts. |
+| `recover` | Ask the running app to restore windows left tiled by a crashed session. |
+| `debug events` | Print raw window events without running the full window manager. |
+| `debug windows` | Print observed windows without running the full window manager. |
+| `skill` | Print the live guide for coding agents matching the installed version. |
+| `version`, `-v`, `--version` | Print version and build number. |
 
-The log is `~/Library/Logs/gary-wm.log`; attach it to bug reports.
+The daemon log is written to `~/Library/Logs/gary-wm.log`.
 
-`debug-state` reports frames as `[x, y, width, height]`. An unavailable frame,
-including a transient frame during a close or minimize, is `[]`.
+## Raw socket protocol
 
-Scripts can skip the CLI and talk to the socket: one command per connection,
-answered with `ok` or `error` and the reply.
+Scripts can connect directly to `$TMPDIR/gary-wm.sock`.
+
+- Send one UTF-8 command up to 1 MiB.
+- Half-close the write half (`shutdown(SHUT_WR)`) to submit the request; a newline alone does not end a request.
+- Read the reply until EOF. The first line is `ok` or `error`, followed by any output.
+- Incomplete requests time out after two seconds without executing.
+- The `gary-wm` CLI rejects replies larger than 1 MiB. Narrow large queries with filters or `--format`, or read directly from the socket.
 
 ```sh
 printf 'workspace 2\n' | nc -U "$TMPDIR/gary-wm.sock"
 ```
 
-Requests are UTF-8, up to 1 MiB, and may contain newlines. After writing the
-request, close the connection's writing half (`shutdown(SHUT_WR)`) and read the
-reply until EOF. The CLI and macOS `nc` do this automatically. A newline alone
-does not finish a request. The app rejects an incomplete request after two seconds
-without incoming data, or an oversized or invalid UTF-8 request, without running it.
+## Queries
 
-**Upgrading raw clients from 0.23:** sending a newline and waiting is no longer
-enough; half-close the writing side to submit the command. The normal CLI and
-macOS `nc` already do this.
-
-The CLI also rejects replies over 1 MiB (including the status header), invalid
-UTF-8 replies and transport failures rather than printing partial output. The
-command may already have run when receiving its reply fails. Narrow large list
-queries with filters or `--format`, or use a raw socket client for larger replies.
-
-## Agents
-
-`gary-wm skill` prints a guide for coding agents, including the commands of the
-installed version. To give an agent a skill that reads it, copy
-[`skills/gary-wm`](../skills/gary-wm) into
-its skills folder, such as `~/.claude/skills/gary-wm` for Claude Code. The skill
-only points the agent to `gary-wm skill`, so it stays current as Gary WM updates.
-
-## Recovery
-
-Gary WM journals each window's original on-screen frame before tiling or parking it. `enable
-off`, quitting, `kill` and logging out unpark hidden windows and put them all back. A window that can't
-be put back (display gone, app not answering) stays journaled and is tried again
-by the next disable, quit or `gary-wm recover`, unless you move it first. After a
-crash, the menu offers to restore them (or `gary-wm recover`); Gary WM stays off
-until `gary-wm enable on`.
-
-While Mission Control or App Exposé is detected, automatic layout writes,
-animations and restacking pause. Visible workspaces apply their pending layout
-when the overview closes; hidden workspaces wait until shown. Disabling or
-quitting still restores the original windows during overview.
-
-## Scripting
-
-The queries follow [AeroSpace](https://nikitabobko.github.io/AeroSpace/commands)'s
-names, flags and output, so most AeroSpace bar scripts work by swapping the
-command name.
+Query commands follow AeroSpace's flag names and `--format` template syntax so existing bar scripts port cleanly.
 
 | Query | Flags | Default format |
 |---|---|---|
 | `list-workspaces` | `--all`, `--focused`, `--monitor <focused\|all\|n>...`, `--visible [no]`, `--empty [no]`, `--format` | `%{workspace}` |
-| `list-windows` | `--all`, `--focused`, `--monitor <focused\|all\|n>...`, `--workspace <focused\|visible\|n>...`, `--app-bundle-id <id>` (or `--app-id`), `--format` | `%{window-id}%{right-padding} \| %{app-name}%{right-padding} \| %{window-title}` |
+| `list-windows` | `--all`, `--focused`, `--monitor <focused\|all\|n>...`, `--workspace <focused\|visible\|n>...`, `--app-bundle-id <id>` (alias `--app-id`), `--format` | `%{window-id}%{right-padding} \| %{app-name}%{right-padding} \| %{window-title}` |
 | `list-monitors` | `--focused [no]`, `--format` | `%{monitor-id}%{right-padding} \| %{monitor-name}` |
 | `list-modes` | `--current` | Mode names, `main` first |
 
-Without a display flag, `list-workspaces` and `list-windows` cover the focused
-display; `list-monitors` lists every display. `list-windows` leaves out windows
-an app has hidden rather than closed, such as a settings window closed with
-Cmd-W that the app keeps around. Format variables:
+Without a display flag, `list-workspaces` and `list-windows` query the focused display. `list-monitors` lists every connected display. `list-windows` omits windows hidden by their application.
 
-- `%{right-padding}`, `%{newline}`, `%{tab}`
-- Workspaces: `workspace`, `workspace-is-focused`, `workspace-is-visible`,
-  `workspace-layout` (always `dwindle`, the one layout; empty on a full-screen Space), `monitor-id`, `monitor-name`, `monitor-is-main`
-- Windows: `window-id`, `window-title`, `window-layout`,
-  `window-parent-container-layout`, `window-is-floating`,
-  `window-is-fullscreen`, `app-name`, `app-bundle-id`, `app-pid`, and the
-  workspace variables
+### Format variables
 
-`%{window-identifier}` is gone in this version: Gary WM no longer reads a window's
-Accessibility identifier.
+- **Layout helpers:** `%{right-padding}`, `%{newline}`, `%{tab}`.
+- **Workspace variables:** `workspace`, `workspace-is-focused`, `workspace-is-visible`, `workspace-layout` (`dwindle`, or empty on a native full-screen Space), `monitor-id`, `monitor-name`, `monitor-is-main`.
+- **Window variables:** `window-id`, `window-title` (read via Accessibility; empty if the app does not respond), `window-layout`, `window-parent-container-layout`, `window-is-floating`, `window-is-fullscreen`, `app-name`, `app-bundle-id`, `app-pid`, plus all workspace variables.
 
-`%{window-title}` is read through Accessibility. A window
-whose app doesn't answer lists with an empty title.
+## Hook environment variables
 
-`%{monitor-is-main}` tells a bar which workspaces are on the side display.
+Commands launched via `exec-and-forget` have `gary-wm` and Homebrew on `PATH`.
 
-### SketchyBar
+| Hook | Variables |
+|---|---|
+| `workspace-changing`, `workspace-changed` | `GARY_WM_WORKSPACE` (empty on native full-screen Space), `GARY_WM_PREV_WORKSPACE`, `GARY_WM_DISPLAY` (1-based) |
+| `focused-display-changed` | `GARY_WM_DISPLAY`, `GARY_WM_PREV_DISPLAY` |
+| `mode-changed` | `GARY_WM_MODE`, `GARY_WM_PREV_MODE` |
+| `display-changed` | `GARY_WM_DISPLAYS`, `GARY_WM_PREV_DISPLAYS` |
+| `theme-changed` | See [`theme-changed`](events.md#the-theme-changed-hook) |
+| `[triggers]` | `GARY_WM_TRIGGER`, `GARY_WM_TRIGGER_<KEY>` |
 
-Drive a bar from the config's [hooks](configuration.md#hooks):
+## Recovery
 
-```toml
-[hooks]
-startup = ['exec-and-forget brew services restart sketchybar']
-workspace-changing = ['exec-and-forget sketchybar --trigger workspace_changing GARY_WM_DISPLAY=$GARY_WM_DISPLAY GARY_WM_WORKSPACE=$GARY_WM_WORKSPACE']
-workspace-changed = ['exec-and-forget sketchybar --trigger workspace_change WORKSPACE=$GARY_WM_WORKSPACE']
-focus-changed = ['exec-and-forget sketchybar --trigger focus_changed']
-mode-changed = ['exec-and-forget sketchybar --trigger mode_changed MODE=$GARY_WM_MODE']
-```
+Gary WM journals each window's original frame before tiling or parking it. Running `enable off`, quitting, killing the daemon, or logging out unparks hidden windows and restores original frames. Any window that cannot be restored immediately (for example, because its display is disconnected or its app is unresponsive) stays in the journal for the next disable, quit, or `gary-wm recover` unless you move it first. After a crash, Gary WM starts disabled so you can run `gary-wm recover` and then `gary-wm enable on`.
 
-The workspace hooks set `GARY_WM_WORKSPACE` (empty on a native full-screen Space),
-`GARY_WM_PREV_WORKSPACE` and `GARY_WM_DISPLAY` (1-based). `workspace-changing`
-fires immediately before `workspace-changed` on Gary WM workspace switches. `mode-changed` sets
-`GARY_WM_MODE` and `GARY_WM_PREV_MODE`; `gary-wm list-modes --current` prints the
-mode at any time. `exec-and-forget` has `gary-wm` and Homebrew on `PATH`.
+## Coding agents
 
-See [hooks](configuration.md#hooks) for switch settlement.
-
-### Docking
-
-`display-changed` runs once the workspaces have moved after
-a display connects or disconnects. It sets `GARY_WM_DISPLAYS` and
-`GARY_WM_PREV_DISPLAYS`, the number of displays now and before;
-`gary-wm list-monitors` names them.
-
-```toml
-[hooks]
-display-changed = ['exec-and-forget [ "$GARY_WM_DISPLAYS" = 1 ] && ~/bin/laptop-mode.sh || ~/bin/desk-mode.sh']
-```
-
-### Events and triggers
-
-A bar that keeps state can read every hook as one stream instead:
-`gary-wm subscribe` prints a JSON line per event, starting with the present state.
-Its shape follows AeroSpace's `subscribe`, but the event names and fields are
-Gary WM's own; [From AeroSpace](events.md#from-aerospace) lists what maps.
-`gary-wm trigger <name> [KEY=VALUE...]` runs the commands `[triggers]` binds to
-the name and passes it to subscribers. See [Events and triggers](events.md).
-
-`theme`, `theme set` and `list-themes` change and show the borders' look at
-runtime; `theme --json` prints what is in effect and where each value comes
-from. See [Themes](themes.md).
+Run `gary-wm skill` to print the agent guide for the installed version. Copy [`skills/gary-wm`](../skills/gary-wm) into your agent's skills directory so the agent invokes `gary-wm skill` automatically.

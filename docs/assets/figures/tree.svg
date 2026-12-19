@@ -1,11 +1,29 @@
-<svg viewBox="0 0 160 100" role="img" aria-label="A tree: Ghostty left; Safari above an accordion of Mail and Notes">
-  <rect class="display" x="0.5" y="0.5" width="159" height="99" rx="4"/>
-  <rect class="tile" x="6.0" y="6.0" width="72.0" height="88.0" rx="2"/>
-  <text x="42.0" y="50.0">Ghostty</text>
-  <rect class="tile" x="82.0" y="6.0" width="72.0" height="42.0" rx="2"/>
-  <text x="118.0" y="27.0">Safari</text>
-  <rect class="tile peek" x="82.0" y="52.0" width="60.0" height="42.0" rx="2"/>
-  <text x="88.0" y="73.0" transform="rotate(-90 88.0 73.0)">Mail</text>
-  <rect class="tile focus" x="94.0" y="52.0" width="60.0" height="42.0" rx="2"/>
-  <text x="124.0" y="73.0">Notes</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100" width="300" height="188" role="img" aria-label="A container tree: Ghostty on the left, Safari above an accordion of Mail and Notes">
+  <style>
+    .bg { fill: #161822; stroke: #2f3348; stroke-width: 1; }
+    .tile { fill: #232637; stroke: #494d64; stroke-width: 1.25; }
+    .peek { fill: #1d2030; stroke: #3b3f57; stroke-width: 1.1; }
+    .focus { fill: #2a2e44; stroke: #f06595; stroke-width: 2; }
+    .bracket { fill: none; stroke: #5b6078; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      font-size: 9.5px;
+      font-weight: 600;
+      fill: #cad3f5;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
+    .dim { fill: #8087a2; font-weight: 500; font-size: 8.5px; }
+    .accent { fill: #ffffff; }
+    .caption { fill: #a5adcb; font-size: 9px; font-weight: 500; }
+  </style>
+  <rect class="bg" x="0.5" y="0.5" width="159" height="99" rx="6"/>
+  <rect class="tile" x="6" y="6" width="71" height="88" rx="4"/>
+  <text x="41.5" y="50">Ghostty</text>
+  <rect class="tile" x="83" y="6" width="71" height="41" rx="4"/>
+  <text x="118.5" y="26.5">Safari</text>
+  <rect class="peek" x="83" y="53" width="58" height="41" rx="4"/>
+  <text class="dim" x="89.5" y="73.5" transform="rotate(-90 89.5 73.5)">Mail</text>
+  <rect class="focus" x="96" y="53" width="58" height="41" rx="4"/>
+  <text class="accent" x="125" y="73.5">Notes</text>
 </svg>

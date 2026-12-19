@@ -1,9 +1,27 @@
-<svg viewBox="0 0 160 100" role="img" aria-label="Tiles: three windows side by side">
-  <rect class="display" x="0.5" y="0.5" width="159" height="99" rx="4"/>
-  <rect class="tile" x="6.0" y="6.0" width="47.3" height="88.0" rx="2"/>
-  <text x="29.7" y="50.0">1</text>
-  <rect class="tile focus" x="57.3" y="6.0" width="45.3" height="88.0" rx="2"/>
-  <text x="80.0" y="50.0">2</text>
-  <rect class="tile" x="106.7" y="6.0" width="47.3" height="88.0" rx="2"/>
-  <text x="130.3" y="50.0">3</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100" width="240" height="150" role="img" aria-label="Tiles mode: three windows side by side">
+  <style>
+    .bg { fill: #161822; stroke: #2f3348; stroke-width: 1; }
+    .tile { fill: #232637; stroke: #494d64; stroke-width: 1.25; }
+    .peek { fill: #1d2030; stroke: #3b3f57; stroke-width: 1.1; }
+    .focus { fill: #2a2e44; stroke: #f06595; stroke-width: 2; }
+    .bracket { fill: none; stroke: #5b6078; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      font-size: 9.5px;
+      font-weight: 600;
+      fill: #cad3f5;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
+    .dim { fill: #8087a2; font-weight: 500; font-size: 8.5px; }
+    .accent { fill: #ffffff; }
+    .caption { fill: #a5adcb; font-size: 9px; font-weight: 500; }
+  </style>
+  <rect class="bg" x="0.5" y="0.5" width="159" height="99" rx="6"/>
+  <rect class="tile" x="6" y="6" width="45.3" height="88" rx="4"/>
+  <text x="28.6" y="50">1</text>
+  <rect class="focus" x="57.3" y="6" width="45.4" height="88" rx="4"/>
+  <text class="accent" x="80" y="50">2</text>
+  <rect class="tile" x="108.7" y="6" width="45.3" height="88" rx="4"/>
+  <text x="131.4" y="50">3</text>
 </svg>

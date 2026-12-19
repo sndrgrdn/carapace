@@ -1,10 +1,29 @@
-<svg viewBox="0 0 320 70" role="img" aria-label="Five workspaces: 1 to 3 on the main display, 4 and 5 on the secondary; 2 and 4 are showing">
-  <rect class="tile" x="6" y="6" width="44" height="30" rx="2"/><text x="28" y="21">1</text>
-  <rect class="tile focus" x="58" y="6" width="44" height="30" rx="2"/><text x="80" y="21">2</text>
-  <rect class="tile" x="110" y="6" width="44" height="30" rx="2"/><text x="132" y="21">3</text>
-  <rect class="tile focus" x="194" y="6" width="44" height="30" rx="2"/><text x="216" y="21">4</text>
-  <rect class="tile" x="246" y="6" width="44" height="30" rx="2"/><text x="268" y="21">5</text>
-  <path class="display" fill="none" d="M6 44 v4 h148 v-4 M194 44 v4 h96 v-4"/>
-  <text x="80" y="60">main</text>
-  <text x="242" y="60">secondary</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 76" width="540" height="128" role="img" aria-label="Five virtual workspaces: 1 to 3 on the main display, 4 and 5 on the secondary display; 2 and 4 are active">
+  <style>
+    .bg { fill: #161822; stroke: #2f3348; stroke-width: 1; }
+    .tile { fill: #232637; stroke: #494d64; stroke-width: 1.25; }
+    .peek { fill: #1d2030; stroke: #3b3f57; stroke-width: 1.1; }
+    .focus { fill: #2a2e44; stroke: #f06595; stroke-width: 2; }
+    .bracket { fill: none; stroke: #5b6078; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      font-size: 9.5px;
+      font-weight: 600;
+      fill: #cad3f5;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
+    .dim { fill: #8087a2; font-weight: 500; font-size: 8.5px; }
+    .accent { fill: #ffffff; }
+    .caption { fill: #a5adcb; font-size: 9px; font-weight: 500; }
+  </style>
+  <rect class="bg" x="0.5" y="0.5" width="319" height="75" rx="8"/>
+  <rect class="tile" x="12" y="10" width="44" height="30" rx="4"/><text x="34" y="25">1</text>
+  <rect class="focus" x="64" y="10" width="44" height="30" rx="4"/><text class="accent" x="86" y="25">2</text>
+  <rect class="tile" x="116" y="10" width="44" height="30" rx="4"/><text x="138" y="25">3</text>
+  <rect class="focus" x="198" y="10" width="44" height="30" rx="4"/><text class="accent" x="220" y="25">4</text>
+  <rect class="tile" x="250" y="10" width="44" height="30" rx="4"/><text x="272" y="25">5</text>
+  <path class="bracket" d="M12 48 v4 h148 v-4 M198 48 v4 h96 v-4"/>
+  <text class="caption" x="86" y="64">main</text>
+  <text class="caption" x="246" y="64">secondary</text>
 </svg>

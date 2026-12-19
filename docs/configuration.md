@@ -36,8 +36,8 @@ menu.
 | `default-tiling` | `true` | Set `false` to leave workspaces untiled. |
 | `follow-app-activation` | `true` | Cmd-Tab and Dock clicks switch directly to the virtual workspace holding that app's window. |
 | `float-windows-without-fullscreen` | `true` | Float windows that can't go full screen, such as Finder's copy progress, About This Mac and Calculator. Terminals and editors that can hide their title bar still tile. A `layout tiling` rule tiles a window anyway. |
-| `fullscreen-width` | `1.0` | The share of the width, inside the outer gaps, that a `fullscreen` window takes, centred. A window alone on a workspace takes it too unless `lone-window-width` is set. `0.1` to `1`. |
-| `lone-window-width` | `fullscreen-width` | The centred width of a window alone on a workspace, independently of `fullscreen`. `0.1` to `1`. If unset, uses `fullscreen-width`. |
+| `fullscreen-width` | `1.0` | The share of the width, inside the outer gaps, that a `fullscreen` window takes, centered. A window alone on a workspace takes it too unless `lone-window-width` is set. `0.1` to `1`. |
+| `lone-window-width` | `fullscreen-width` | The centered width of a window alone on a workspace, independently of `fullscreen`. `0.1` to `1`. If unset, uses `fullscreen-width`. |
 
 `follow-app-activation` works while Gary WM is running and enabled without changing any persistent
 macOS Dock preferences.
@@ -100,17 +100,12 @@ gaps.outer.top = 44
 | `enabled` | `true` | |
 | `width` | `4` | Points, 0 to 100; may be fractional. Past 100 is the error `must be 100 or less`. A negative value gives a warning but is still used as written; `inf` or `nan` is read as the default with a warning; `-0` reads as `0`. Used for inactive windows, and for active windows when `active-width` is omitted. `0` hides the border. |
 | `active-width` | `width` | Focused window border width in points, 0 to 100; may be fractional. A negative or wider value is an error (`must be a finite number, 0 or more`, `must be 100 or less`). Omitted uses `width`. Set `width = 0` and `active-width = 4` to border only the focused window. |
-| `active-color` | `'#e1e3e4'` | `'#rrggbb'`, `'#rrggbbaa'`, `'accent'` (the system accent colour, followed as it changes), `'accent/<opacity>'`, `'gary:<key>'` or `'gary:<key>/<opacity>'` (from `~/.config/gary/palette.toml`, reloaded live). See [Colours](themes.md#colours). |
+| `active-color` | `'#e1e3e4'` | `'#rrggbb'`, `'#rrggbbaa'`, `'accent'` (the system accent color, updated live), `'accent/<opacity>'`, `'gary:<key>'`, or `'gary:<key>/<opacity>'` (from `~/.config/gary/palette.toml`, reloaded live). See [Colors](themes.md#colors). |
 | `inactive-color` | `'#494d64'` | As `active-color`. |
 | `order` | `'below'` | `'above'` draws a click-through ring over the window. |
 | `exclude-apps` | `[]` | Bundle IDs that get no border. |
 
-Reloading border settings updates **existing** windows without moving/resizing
-them or replaying `[[rules]]` commands. This guarantee is for
-border-only changes; changing layout/workspace settings in the same reload still
-applies those settings. Reloading an unchanged config still reconciles displays
-and reapplies layout, as before. Placement rules remain one-shot
-rules for new windows.
+Reloading border settings updates existing windows without moving or resizing them and without replaying `[[rules]]` commands. This applies to border-only edits; changing layout or workspace settings in the same reload still applies those settings. Reloading an unchanged config reconciles displays and reapplies layout. Placement rules run once for new windows.
 
 ## `[animations]`
 
@@ -136,8 +131,8 @@ outlines.
 
 ## `[hooks]`
 
-Commands run on events. See [Scripting](commands.md#scripting) for the
-environment `exec-and-forget` gets.
+Commands run on events. See [Hook environment variables](commands.md#hook-environment-variables) for the
+environment `exec-and-forget` receives.
 
 | Key | Runs |
 |---|---|
@@ -148,7 +143,7 @@ environment `exec-and-forget` gets.
 | `focused-display-changed` | When focus moves to another display: a window there takes focus, or `focus-monitor` or a workspace switch focuses an empty one. Debounced 50 ms. Sets `GARY_WM_DISPLAY` and `GARY_WM_PREV_DISPLAY`, numbered as `list-monitors` numbers them. |
 | `mode-changed` | When the binding mode changes, including back to `main` when the config reloads. Sets `GARY_WM_MODE` and `GARY_WM_PREV_MODE`. |
 | `display-changed` | When a display connects or disconnects and virtual workspaces finish reconciling across displays. Sets `GARY_WM_DISPLAYS` and `GARY_WM_PREV_DISPLAYS`, how many displays there are now and were before. |
-| `theme-changed` | When the borders' look changes: the theme in effect, a resolved colour or width, or where one comes from. Sets `GARY_WM_THEME`, `GARY_WM_PREV_THEME`, `GARY_WM_APPEARANCE`, `GARY_WM_ACCENT`, `GARY_WM_THEME_REASON` and the resolved `GARY_WM_THEME_ACTIVE_COLOR`, `GARY_WM_THEME_INACTIVE_COLOR`, `GARY_WM_THEME_WIDTH`, `GARY_WM_THEME_ACTIVE_WIDTH`. See [the hook](events.md#the-theme-changed-hook). |
+| `theme-changed` | When border styling changes: the active theme, a resolved color or width, or its source layer. Sets `GARY_WM_THEME`, `GARY_WM_PREV_THEME`, `GARY_WM_APPEARANCE`, `GARY_WM_ACCENT`, `GARY_WM_THEME_REASON`, and the resolved `GARY_WM_THEME_ACTIVE_COLOR`, `GARY_WM_THEME_INACTIVE_COLOR`, `GARY_WM_THEME_WIDTH`, and `GARY_WM_THEME_ACTIVE_WIDTH`. See [the hook](events.md#the-theme-changed-hook). |
 
 During a Gary WM switch, `workspace-changing` fires immediately before visible windows update,
 followed by `workspace-changed`.
@@ -190,7 +185,7 @@ macOS does not intercept it (`gary-wm doctor` warns on conflict).
 |---|---|---|
 | `enabled` | `false` | Listen for multi-finger horizontal trackpad swipes. |
 | `fingers` | `3` | Finger count (`3` or `4`). |
-| `natural` | `true` | Match macOS natural direction (swipe right -> previous workspace, swipe left -> next). |
+| `natural` | `true` | Match macOS natural direction (swipe right moves to the previous workspace; swipe left moves to the next workspace). |
 | `threshold` | `0.08` | Minimum horizontal travel as a fraction of trackpad width (`0.02` to `0.5`). |
 | `wrap-around` | `false` | Wrap from the last workspace on a display back to the first, and vice versa. |
 | `skip-empty` | `false` | Skip empty workspaces when swiping. |
@@ -262,12 +257,12 @@ Modifiers (`alt`, `ctrl`, `cmd`, `shift`) and one key, joined by `-`:
 `alt-shift-h`, `ctrl-left`, `f5`. Names follow a US layout. `hyper` is all four
 modifiers and `meh` all but `cmd`, so `hyper-1` is `alt-ctrl-cmd-shift-1`.
 
-- `a`–`z`, `0`–`9`, `f1`–`f20`
+- `a` through `z`, `0` through `9`, `f1` through `f20`
 - `minus` `equal` `left-bracket` `right-bracket` `backslash` `semicolon`
   `quote` `comma` `period` `slash` `backtick` `section`
 - `space` `enter` `esc` `backspace` `tab` `forward-delete` `left` `down` `up`
   `right` `page-up` `page-down` `home` `end`
-- `keypad-0`–`keypad-9`, `keypad-clear` `keypad-decimal` `keypad-divide`
+- `keypad-0` through `keypad-9`, `keypad-clear` `keypad-decimal` `keypad-divide`
   `keypad-enter` `keypad-equal` `keypad-minus` `keypad-multiply` `keypad-plus`
 
 The default `alt-` bindings take over Option-letter characters.

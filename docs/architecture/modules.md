@@ -30,7 +30,7 @@
 | `borders.rs` | Border manager and per-window border state | M21, M22 | `windows`, `virtual_ws`, `parking`, `gary-wm-config` |
 | `theme.rs` | Dynamic theme selection, overrides, accent/palette resolution | - | `gary-wm-config` |
 | `hotkeys.rs` | Core hotkey mode state, `Keymap` prediction tracker, app switcher tracker | M23 | `gary-wm-config` |
-| `swipe.rs` | Per-device multi-finger horizontal trackpad swipe recognizer and workspace step wiring | M18 | `virtual_ws`, `gary-wm-config` |
+| `swipe/` | Per-device multi-finger horizontal trackpad swipe recognizer, GPU transition machine, and WM wiring (`mod.rs`, `transition.rs`, `wm.rs`) | M18 | `virtual_ws`, `gary-wm-config` |
 | `hooks.rs` | Hook debounces, workspace hook state, trigger execution/chain depth | M24 | `virtual_ws` |
 | `notice.rs` | Subscribe notice snapshots and folding | - | `hooks` |
 | `commands/` | Command dispatch, window/workspace queries, synchronous workspace switches and window moves (`mod.rs`, `queries.rs`, `workspaces.rs`) | M33 | `coordinator`, `virtual_ws`, `parking`, `gary-wm-commands` |
