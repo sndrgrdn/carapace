@@ -15,6 +15,10 @@
 
 mod sim_panel;
 
+pub(crate) use self::sim_panel::{
+    verify_workspaces_notice_stream, verify_workspaces_snapshot_matches,
+};
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 

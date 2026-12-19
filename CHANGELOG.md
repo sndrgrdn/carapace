@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- Early window close-fade detection (`CloseWatch`) via `SLSGetWindowAlpha` so closing a tiled window hides its focus border immediately and retiles/refocuses sibling windows ahead of macOS's ~250-300 ms close animation.
+- Live `gary:<key>` and `gary:<key>/<opacity>` palette color support in `gary-wm theme set`, resolving dynamically against `~/.config/gary/palette.toml`.
+- Rapid back-and-forth trackpad swipe interruption during `Settling` so consecutive 3-finger or 4-finger swipes are never dropped while a spring slide finishes.
+
+### Fixed
+
+- Retained Objective-C delegates and targets (`MenuDelegate`, `TickTarget`, `AppearanceKvo`, `OnboardingHandler`, `AppDelegate`) across re-entrant callbacks in `gary-wm-macos`.
+- Replaced blocking inline socket handling in `gary-wm-socket` with a non-blocking multiplexed `Connection` state machine so stalled clients never block `accept()` or subscribers, and fixed 64 KiB boundary and unterminated EOF framing.
+- Upgraded `gary-wm-cli` subscribe/reply framing from 16 KiB to full 64 KiB stream lines and 1 MiB error replies with explicit stderr diagnostics.
+- Fixed stale borders on hidden/parked windows after recovery restore, startup detection when Mission Control is already open, off-screen re-discovery rescue for previously parked floating windows, monotonic adoption timestamps across wall-clock jumps, co-held sibling tab settling, and `Keymap` prediction reset on reload.
+
+### Performance
+
+- Eliminated per-window `is_window_sticky` IPC storms, `WindowReorder` redundant window queries, and full window re-tracking on `insets.json`/gap reloads (`reconcile`: 48 -> 8 IPCs; `insets` reload: 23 -> 1 IPC; `window_reorder`: 60 -> 20 IPCs).
+- Zero-allocation idle `DisplayFrame` fast path (12x faster), stack-backed `gary-wm-layout` solver (1.8x faster cold layout, 0-alloc `layout_arc_excluding`), streaming zero-DOM `insets.json` parser (3.7x faster), single-allocation socket `Line::new` (2.6x faster), coalesced insets-only config watcher reloads, and gated idle `StatusRefresh`/`TilerScan` wakeups.
+- Wired `MacObserve` AX queries to the shared `ElementCache` and `SharedResponsiveness` backoff and moved SkyLight focus SPI calls outside the circuit-breaker mutex.
+
 ## 0.1.0
 
 ### Added

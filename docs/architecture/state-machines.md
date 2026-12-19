@@ -125,11 +125,11 @@ pub enum Onboarding {
 **Code.** `crates/gary-wm-core/src/lifecycle.rs` (`Enablement`, `Since`).
 
 ```rust
-pub enum Since { Launch, At(WallTime) }
+pub enum Since { Launch, At(Instant) }
 pub enum Enablement { Enabled(Since), Disabled }
 ```
 
-Turning on from `Disabled` sets `Enabled(Since::At(wall))`; turning off sets `Disabled`. On every
+Turning on from `Disabled` sets `Enabled(Since::At(now))` using monotonic `Instant`; turning off sets `Disabled`. On every
 `set_enabled`, the root updates hotkeys, updates the frame write gate (`M4`), updates coordinator
 tiling state, reconciles displays and virtual workspaces on rising edges after startup, and triggers
 recovery restore (unparking any parked windows) when disabling after startup.
@@ -262,8 +262,8 @@ M15 (`focus-follows-mouse`) is not part of Gary WM; numbering below stays stable
 
 ## M18 Trackpad workspace swipe recognizer and transition compositor
 
-**Code.** `crates/gary-wm-core/src/swipe/mod.rs` (`SwipeRecognizer`, `SwipeState`, `SwipeEvent`),
-`crates/gary-wm-core/src/swipe_transition.rs` (`SwipeTransition`, `TransitionState`, `TransitionEvent`),
+**Code.** `crates/gary-wm-core/src/swipe/mod.rs` (`SwipeRecognizer`, `SwipeState`, `SwipeEvent`, `SwipeTimer`),
+`crates/gary-wm-core/src/swipe_transition.rs` + `swipe_transition/kinematics.rs` (`SwipeTransition`, `TransitionState`, `TransitionEvent`, `TransitionEffect`),
 `crates/gary-wm/src/swipe_tap.rs` (`SwipeTap`), `crates/gary-wm/src/swipe_compositor.rs` (`SwipeCompositor`).
 
 1. **`SwipeRecognizer`**: per-device (`BTreeMap<SwipeDeviceId, SwipeState>`) explicit state machine
@@ -279,13 +279,19 @@ M15 (`focus-follows-mouse`) is not part of Gary WM; numbering below stays stable
      lift, cancel, or `TimerKind::SwipeTimeout` (250 ms).
    - **Suppressed**: latches until lift when disqualified or blocked during drags, Mission Control,
      sleep, or disabled tiling.
+   - **Owned timeout (`SwipeTimer::{Disarmed, Armed { token, deadline_ms }}`)**: `SwipeRecognizer`
+     owns its single-arm `TimerKind::SwipeTimeout` token via `sync_timer` and `on_timer`, avoiding
+     cancel and re-arm churn on 120 Hz frames and checking token validity in `check_timer_invariants`.
 2. **`SwipeTransition`**: explicit 120fps GPU-curtain state machine (`Idle`, `Capturing`, `Dragging`,
    `Settling`, `Cancelling`) driving a `CALayer` overlay (`NSWindowSharingNone`) with logarithmic
    boundary rubber-banding, critically damped spring physics, mid-flight re-grab during `Cancelling`,
+   immediate interrupt on `Begin` during `Settling` (so rapid consecutive swipes are never dropped),
    hidden AX pre-commit during `Settling`, and hard timeout caps (`CAPTURE_TIMEOUT`,
-   `PRE_COMMIT_DEADLINE`, `MAX_SETTLE_DURATION`) so the overlay can never remain stuck on screen.
+   `PRE_COMMIT_DEADLINE`, `MAX_SETTLE_DURATION`) so the overlay cannot remain stuck on screen.
+   `Capturing`, `Settling`, and `Cancelling` directly own their `timeout: Token` and emit
+   `TransitionEffect::{ArmTimeout, CancelTimeout}`, validated by `check_invariants(&self, tokens)`.
 
-Both reset cleanly on `PowerEvent` (sleep/wake/lock), `ScreenParametersChanged`, `Event::SwipeTapDisabled`,
+Both reset cleanly on `PowerEvent` (sleep, wake, or lock), `ScreenParametersChanged`, `Event::SwipeTapDisabled`,
 external workspace switches, disable, and quit.
 
 ---
@@ -317,15 +323,33 @@ overview open, or disable cancels the drag, cancels its `DragPoll` timers, and h
 
 ## M12-M14 Focus claim, sync debounce, and refocus repair
 
-**Code.** `crates/gary-wm-core/src/focus.rs` (`FocusTracker`, `Repair`, `Check`).
+**Code.** `crates/gary-wm-core/src/focus.rs` (`FocusTracker`, `ClaimState`, `SyncState`, `RefocusState`, `FocusLoss`, `IgnoredFocus`, `Repair`).
 
-- **M12 Focus claim:** `focus(id)` records a 500 ms monotonic `Instant` claim deadline so transient OS
-  focus lag does not clobber a pending focus switch and wall-clock steps (NTP/DST) never affect claims.
-- **M13 Sync debounce:** front-app/reorder events arm a 20 ms `FocusSync` debounce timer before syncing
-  focused window state.
-- **M14 Refocus repair:** when a focused tiled window closes or departs, `Repair` captures input
-  counters (`InputCounters`) and arms a 150 ms `RefocusCheck` (or waits for `TabRelease`); if no user
-  keyboard/mouse activity occurred, focus moves to the workspace successor or desktop.
+```rust
+pub(crate) enum ClaimState { None, Active { window: WindowId, until: Instant } }
+pub(crate) enum SyncState { Idle, Armed(Token) }
+pub(crate) enum RefocusState {
+    Idle,
+    WaitingTimer { repair: Repair, token: Token },
+    WaitingTabRelease { repair: Repair, deadline: Instant },
+}
+pub(crate) enum FocusLoss { None, Lost { window: WindowId, input: InputCounters } }
+pub(crate) enum IgnoredFocus { None, Suppressed { window: WindowId, input: InputCounters } }
+```
+
+- **M12 Focus claim (`ClaimState`):** `focus_id` enters `ClaimState::Active` with a 500 ms monotonic
+  `Instant` deadline so transient OS focus lag does not clobber a pending focus switch and wall-clock
+  steps (NTP or DST) never affect claims.
+- **M13 Sync debounce (`SyncState`):** front-app and reorder events arm a 20 ms `FocusSync` debounce
+  timer (`SyncState::Armed(Token)`) before syncing focused window state.
+- **M14 Refocus repair (`RefocusState`, `FocusLoss`, `IgnoredFocus`):** when a focused tiled window
+  closes or minimizes, `FocusTracker` captures `InputCounters` in `Repair` and enters either
+  `WaitingTimer` (150 ms `RefocusCheck`) or `WaitingTabRelease` (falling back to `WaitingTimer` via
+  `check_release_fallback` if departing ends early). If no user keyboard or mouse activity occurred,
+  focus moves to the workspace successor.
+
+**Invariants.** `FocusTracker::check_invariants(&self, tokens, table)` verifies issued `sync`,
+`refocus`, and `requests` tokens and confirms every `minimized` window exists in `WindowTable`.
 
 ---
 
@@ -425,15 +449,17 @@ when windows are parked on hidden virtual workspaces, resize, restyle via themes
 
 ```rust
 pub enum TapMode {
-    Settled(String),
-    Predicted { mode: String, outstanding: NonZeroU32 },
+    Settled,
+    Predicted { mode: String, outstanding: NonZeroU64 },
 }
-pub enum AppSwitcher { Inactive, Active }
+pub enum AppSwitcher { Idle, Showing }
 ```
 
 Matches hotkey presses on the tap thread against loaded mode bindings, predicts mode transitions for
 burst typing, tracks `Cmd-Tab` state to emit `AppSwitcherCommitted`, and reconciles against the core
-reported mode after each dispatched batch.
+reported mode after each dispatched batch. `Keymap::apply` resets `TapMode::Settled` on `Load` (and
+when the final predicted mode settles on `SetMode`), and `Keymap::check_invariants` asserts that any
+predicted mode exists in `bindings`.
 
 ---
 
@@ -462,22 +488,25 @@ reported mode after each dispatched batch.
   native Desktop Spaces). Switching (`switch`), stepping (`step_on_display`), moving windows
   (`move_window`), and display topology reconciliation (`reconcile_displays`) are synchronous, pure
   transitions returning deltas (`show`, `park`, `newly_visible`, `newly_hidden`).
-- **M26 `ParkTable` and planner** (`crates/gary-wm-core/src/parking.rs`): Plans off-screen parking
+- **M26 `ParkTable` and planner** (`crates/gary-wm-core/src/parking.rs`, `parking/geometry.rs`): Plans off-screen parking
   coordinates per window (`plan_park`) using `max(server, known)` window dimensions, picking the
   minimal-bleed corner or bottom-edge fallback across all connected displays and breaking equal-bleed
   ties away from fixed Dock edges (`inset > 4.0 pt`). `is_parked_at` accepts upward AppKit Y-clamping
   on both side corners and `BottomEdge` (within `COVER_HEIGHT`). Computes corner sliver cover strips
   (`active_cover_rects` -> `Effect::Covers`), orders parking passes back-to-front
   (`order_back_to_front`), and tracks each window through `Visible -> Settling -> Parked -> Restoring
-  -> Visible` (plus `RestoreStalled` and `Exempt`). `Restoring` retries up to `RESTORE_MAX_RETRIES`
-  (3) times at `RESTORE_RETRY_INTERVAL` (1 s via `TimerKind::ParkRestoreRetry`, suspended while
-  `layout_paused()`) before emitting `ParkAction::Abandoned` and entering `RestoreStalled { target }`,
-  stopping 1 s retries while letting periodic `TilerScan` (`ParkEvent::RetryStalled`), workspace
-  switches, or `retile` rescue the window once an unresponsive app recovers. Parking cancels in-flight
-  spring animations for parked windows and ignores stale `FramePass` completions via `LatestPasses`.
-  During `Parked`, external moves back on-screen trigger re-parking (`WritePark`); after 3 fight-back
-  strikes outside the repeat-exemption window, `ParkTable` emits `RehomeToVisible` (which also
-  restores floating windows on-screen).
+  -> Visible` (plus `RestoreStalled` and `Exempt`). `ParkState::Settling` and `ParkState::Parked`
+  directly own `display: DisplayUuid`, and `ParkState::Restoring` directly owns `retry_timer: Option<Token>`
+  (emitting `ParkAction::CancelRestoreTimer` whenever a restoring entry completes, clears, or is
+  replaced, and checked by `ParkTable::check_invariants(&self, tokens)`). `Restoring` retries up to
+  `RESTORE_MAX_RETRIES` (3) times at `RESTORE_RETRY_INTERVAL` (1 s via `TimerKind::ParkRestoreRetry`,
+  suspended while `layout_paused()`) before emitting `ParkAction::Abandoned` and entering
+  `RestoreStalled { target }`, stopping 1 s retries while letting periodic `TilerScan`
+  (`ParkEvent::RetryStalled`), workspace switches, or `retile` rescue the window once an unresponsive
+  app recovers. Parking cancels in-flight spring animations for parked windows and ignores stale
+  `FramePass` completions via `LatestPasses`. During `Parked`, external moves back on-screen trigger
+  re-parking (`WritePark`); after 3 fight-back strikes outside the repeat-exemption window,
+  `ParkTable` emits `RehomeToVisible` (which also restores floating windows on-screen).
 - **M27 `ModalRescue`** (`crates/gary-wm-core/src/modal_rescue.rs`): Tracks recently restored or
   rescued windows (`RECENT_RESTORE_WINDOW` = 5 s) and scans `ListScope::All` on window create, update,
   and unhide events while tiling is enabled and overview is closed. Any window on layer `0`, `3`, or
@@ -488,15 +517,18 @@ reported mode after each dispatched batch.
 - **M28 `SleepWake` and `LogoutGuard`** (`crates/gary-wm-core/src/power.rs`):
   - `SleepWake` tracks `Awake { grace_until }`, `Suspended { reasons }` (non-empty `BTreeSet<SuspensionReason>`
     covering `SystemSleep`, `DisplaysAsleep`, `SessionInactive`, `ScreenLocked`), and
-    `SettlingWake { last_match, ax_canary_passed }`. Entering `Suspended` emits `SuspendLayout`
-    (revoking the layout write permit, stopping animations/drags, and clearing corner covers).
-    Clearing the final reason enters `SettlingWake` and polls `TimerKind::WakeSettle` every 250 ms
-    (`WAKE_TOPOLOGY_SETTLE_POLL`) until `WAKE_TOPOLOGY_REQUIRED_MATCHES` (2) consecutive identical
-    non-empty awake `TopologySignature`s AND `os.ax_canary() == true` are observed, then emits
-    `ResumeAndReassertParked` (releasing the gate, reconciling windows/displays, re-parking any
-    hidden windows that drifted during sleep, flushing visible layouts, and restoring covers) while
-    arming a 30 s `INACCESSIBLE_GRACE` window. Unobserved wall-clock jumps exceeding 30 s while
-    `Awake` also extend `grace_until` via `note_time_gap`.
+    `SettlingWake { last_match, ax_canary_passed, poll_timer }`. `SettlingWake` owns its
+    `poll_timer: Option<Token>` directly (emitting `SleepWakeAction::CancelWakePoll(Token)` on
+    re-suspend or resume, verified by `SleepWake::check_invariants(&self, tokens)`). Entering
+    `Suspended` emits `SuspendLayout` (revoking the layout write permit, stopping animations and
+    drags, and clearing corner covers). Clearing the final reason enters `SettlingWake` and polls
+    `TimerKind::WakeSettle` every 250 ms (`WAKE_TOPOLOGY_SETTLE_POLL`) until
+    `WAKE_TOPOLOGY_REQUIRED_MATCHES` (2) consecutive identical non-empty awake `TopologySignature`s
+    and `os.ax_canary() == true` are observed, then emits `ResumeAndReassertParked` (releasing the
+    gate, reconciling windows and displays, re-parking any hidden windows that drifted during sleep,
+    flushing visible layouts, and restoring covers) while arming a 30 s `INACCESSIBLE_GRACE` window.
+    Unobserved wall-clock jumps exceeding 30 s while `Awake` also extend `grace_until` via
+    `note_time_gap`.
   - `LogoutGuard` tracks distinct terminated PIDs within `LOGOUT_BURST_WINDOW` (30 s); once
     `LOGOUT_BURST_APPS` (3) distinct apps terminate in the window, it enters
     `LogoutState::BurstDetected { since }`, cancelling pending journal saves and freezing destructive
@@ -507,12 +539,23 @@ reported mode after each dispatched batch.
 
 ## M29 Status item, menu, and tiler scan
 
-**Code.** `crates/gary-wm-core/src/ui.rs` (`Ui`).
+**Code.** `crates/gary-wm-core/src/ui.rs` (`Ui`, `UiTimers`).
 
-Computes `StatusView` (title, `status_item` visibility, disabled appearance, error `!` marker) on
-0.5 s `StatusRefresh` ticks and state changes, builds `MenuModel` on `MenuOpened`, and drives the
-5 s `TilerScan` tick (competing-tiler process scan, `TableInput::ReconcileDrift` self-healing for
-dropped SkyLight notifications, live-frame `probe_stalled_restores`, and `probe_skipped_frames`).
+```rust
+pub(crate) enum UiTimers {
+    Unstarted,
+    Started { refresh: Option<Token>, scan: Option<Token> },
+}
+```
+
+`UiTimers` gates periodic wakeups to avoid idle polling:
+- `StatusRefresh` (0.5 s) is armed only when `!sleep_wake.is_layout_suspended() && (config.status_item || !hotkeys.active())`.
+- `TilerScan` (5 s) is armed only when `!sleep_wake.is_layout_suspended()`, driving
+  `TableInput::ReconcileDrift`, live-frame `probe_stalled_restores`, and `probe_skipped_frames`.
+- `ScanRequest::OtherTilers` runs on `TilerScan` only when `!sleep_wake.is_layout_suspended() && (config.status_item || !ui.other_tilers.is_empty())`.
+
+`Ui` computes `StatusView` (title, `status_item` visibility, disabled appearance, error `!` marker)
+and builds `MenuModel` synchronously on `MenuOpened`.
 
 ---
 
@@ -540,10 +583,17 @@ daemon exits without signalling clean shutdown.
 
 ---
 
-## M32-M35 Shell runtime, command runs, and signal termination
+## M32-M35 Shell runtime, command runs, close-fade watch, and socket connections
 
-- **M32 Shell facilities** (`crates/gary-wm`): `DockPidCache`, `EventSubscription`, and `Lanes` stay
-  in `platform/`.
+- **M32 Shell facilities and `AppMachine`** (`crates/gary-wm`): `DockPidCache`, `EventSubscription`,
+  `MultiWatchState` (`platform/sources/config_watch.rs`, coalesced 100 ms debounce and insets-only
+  fast reload), `TapLifecycle` (`taps.rs`), and `Lanes` live in `platform/` and `taps.rs`. In
+  `crates/gary-wm/src/app/machine.rs`, `AppMachine` manages the AppKit delegate lifecycle across
+  `AppPhase::{NotLaunched { pending_signal }, Running { pending_signal }, Quitting { cause, deadline }, Stopped}`
+  with exhaustive transitions and `AppMachine::check_invariants()`. During `AppPhase::Quitting`,
+  `AppMachine` delivers `TerminateCause` to the core driver, answers AppKit with
+  `TerminateReply::Later`, arms `QUIT_PATIENCE` (10 s) and `ABORT_RETRY` (100 ms) deadlines, and
+  completes shutdown once `DriverStopped` arrives.
 - **M33 Command runs** (`crates/gary-wm-core/src/commands/`): `Commands` handles asynchronous
   `list-windows` title reads inside `BusyOwner::CommandRun`. Workspace switches and window moves run
   synchronously via `VirtualWorkspaces` and `ParkTable`.
@@ -553,13 +603,19 @@ daemon exits without signalling clean shutdown.
   close-capable inputs (`Event::CloseHint(Window | App)` for `Cmd+W`, `Cmd+Q`, `Ctrl+D`, `Return`,
   or `Event::LeftMouseUp` in a visible window's top-left `84 x 42` pt titlebar zone) with zero idle
   CPU when `Idle`. Polls `WindowServer::window_alpha` (`SLSGetWindowAlpha`) every 16 ms up to
-  400 ms: hides the border immediately when alpha drops below `0.98 * baseline` (`Fading`), commits
-  early untile, sibling retile, and focus repair when alpha drops monotonically to `<= 0.60 *
-  baseline` or `<= 0.05` (`Closing`), recovers cleanly (`RestoreBorder` / `AbortClose`) if alpha
-  returns `>= 0.95 * baseline`, reconciles on 800 ms `CloseTimedOut`, and resets on disable,
-  sleep/lock, or Mission Control.
-- **M35 Termination by signal** (`crates/gary-wm`): `SIGTERM`/`SIGINT` maps into
-  `Event::TerminateRequested(TerminateCause::Signal)` for clean journal restore.
+  400 ms in place via `step_tick_into`: hides the border immediately when alpha drops below
+  `0.98 * baseline` (`Fading`), commits early untile, sibling retile, and focus repair when alpha
+  drops monotonically to `<= 0.60 * baseline` or `<= 0.05` (`Closing`), recovers cleanly
+  (`RestoreBorder` or `AbortClose`) if alpha returns `>= 0.95 * baseline`, reconciles on 800 ms
+  `CloseTimedOut`, and resets on disable, sleep or lock, or Mission Control.
+- **M35 Termination by signal** (`crates/gary-wm`): `SIGTERM`, `SIGINT`, and `SIGHUP` map into
+  `AppEvent::Signal` and `Event::TerminateRequested(TerminateCause::Signal)` for clean journal restore.
+- **Socket connection (`gary_wm_socket::connection::Connection`)** (`crates/gary-wm-socket/src/connection.rs`):
+  Explicit non-blocking per-connection state machine (`Reading { buf, deadline }`, `Dispatching`,
+  `Writing { buf, sent, deadline }`, `Closed`) multiplexed inside `run_server`'s `poll()` loop.
+  Enforces request size limits, UTF-8 decoding, receive and send timeouts, and subscriber handoff
+  without letting a stalled client block `accept()` or subscriber maintenance. Checked by
+  `Connection::check_invariants`.
 
 ---
 
@@ -567,7 +623,7 @@ daemon exits without signalling clean shutdown.
 
 | # | Machine | Rust owner |
 |---|---|---|
-| M0 | Root dispatch and Busy | `root/mod.rs` |
+| M0 | Root dispatch and Busy | `root/mod.rs`, `root/types.rs` |
 | M1 | Lifecycle | `lifecycle.rs` |
 | M2 | Onboarding | `lifecycle.rs` |
 | M3 | Enablement | `lifecycle.rs` |
@@ -579,17 +635,19 @@ daemon exits without signalling clean shutdown.
 | M11 | Drag / placeholders | `coordinator/drag.rs` |
 | M12-M14 | Focus claim / sync debounce / refocus | `focus.rs` |
 | M16-M17 | Activation follower / direct switch gate | `follow/` |
+| M18 | Trackpad swipe recognizer and transition compositor | `swipe/`, `swipe_transition.rs`, `swipe_transition/kinematics.rs` |
 | M20, M20b | Frame passes / animator / driver phase | `frames/mod.rs`, `gary-wm-frames` |
 | M21-M22 | Borders | `borders.rs` |
 | M23 | Hotkeys / app switcher | `hotkeys.rs` |
 | M24, M24b | Hooks / triggers / config reload | `hooks.rs`, `theme.rs`, `root/` |
 | M25 | Virtual workspaces | `virtual_ws/` |
-| M26 | Window parking (`ParkTable`) | `parking.rs` |
+| M26 | Window parking (`ParkTable`) | `parking.rs`, `parking/geometry.rs` |
 | M27 | Off-screen modal rescue (`ModalRescue`) | `modal_rescue.rs` |
-| M28 | Sleep/wake suspension & logout guard (`SleepWake`, `LogoutGuard`) | `power.rs` |
-| M29 | Status item / menu / tilers | `ui.rs` |
+| M28 | Sleep/wake suspension and logout guard (`SleepWake`, `LogoutGuard`) | `power.rs` |
+| M29 | Status item, menu, and gated timers (`Ui`, `UiTimers`) | `ui.rs` |
 | M30-M31 | Journal / restore | `recovery/` |
-| M32 | Dock pid, event subscription, platform lanes | `crates/gary-wm/src/platform/` |
+| M32 | Shell facilities and `AppMachine` | `crates/gary-wm/src/app.rs`, `platform/` |
 | M33 | Command runs | `commands/` |
 | M34 | Close-fade watch (`CloseWatch`) | `close_watch.rs`, `root/close_watch.rs` |
-| M35 | Signals | `crates/gary-wm` -> M1 |
+| M35 | Signals | `crates/gary-wm/src/app.rs` -> M1 |
+| - | Non-blocking socket connection (`Connection`) | `crates/gary-wm-socket/src/connection.rs` |

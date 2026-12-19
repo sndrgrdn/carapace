@@ -1,195 +1,31 @@
 //! Tear model verifying `BorderPanelMachine` against a faithful macOS 27.3 AppKit + WindowServer
 //! simulator.
 //!
-//! Catches the three real regressions discovered in the Tart VM plus the 120 Hz drag fast-path
-//! contract:
-//! 1. Stale-origin snap on `Follow -> Hide -> Place` or `Follow -> Place` (AppKit's
-//!    `orderWindow:relativeTo:` resets the WindowServer frame back to AppKit's cached `ns_frame`
-//!    whenever `MoveOverlay` moved the window behind AppKit's back without a resyncing `SetFrame`).
-//! 2. Menu-bar clamping when thick borders (`active-width = 10..24`) extend above `y = 30.0`
-//!    (`OverlayPanel` returns the requested outer rect verbatim).
-//! 3. `BorderOrder::Below` vs `BorderOrder::Above` Z-ordering and matching target window level via
-//!    AppKit `OrderRelative` (which macOS 27.3's `NSWMWindowCoordinator` honors, unlike
-//!    `SLSTransactionOrderWindow`).
-//! 4. 120 Hz `Follow` fast path: moving a visible same-size border emits ONLY `MoveOverlay` (zero
-//!    `SetFrame`, `OrderRelative`, `SetLevel`, or `CALayer` property writes).
+//! Catches the real regressions discovered in the Tart VM plus `Restyle` and the 120 Hz drag
+//! fast-path contracts:
+//! 1. Stale-origin snap on `Follow -> Hide -> Place` or `Follow -> Place`.
+//! 2. `Follow -> Restyle`: emits `SetFrame` to resync AppKit without `OrderRelative`.
+//! 3. `Restyle` while `Hidden`/`Created` is a silent no-op; hostile NaN/negative-width `Restyle`
+//!    hides cleanly if shown.
+//! 4. Menu-bar clamping when thick borders (`active-width = 10..24`) extend above `y = 30.0`.
+//! 5. `BorderOrder::Below` vs `BorderOrder::Above` Z-ordering and target window level.
+//! 6. 120 Hz `Follow` fast path: visible same-size origin follow emits ONLY `MoveOverlay`.
 
 #![cfg(target_os = "macos")]
 
-use std::collections::BTreeMap;
+mod sim_os;
 
 use gary_wm_macos::appkit::border_panel::{
-    BorderPanelEffect, BorderPanelEvent, BorderPanelMachine, BorderPanelState, outer_frame,
+    BorderPanelEffect, BorderPanelEvent, BorderPanelMachine, outer_frame,
 };
 use gary_wm_macos::spi::borders::{BorderColor, BorderOrder, fitted_radius};
-use gary_wm_types::{Rect, WindowId};
+use gary_wm_types::Rect;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
+use self::sim_os::{Expected, SimMacOsPanelOs, color_for, order_for, verify_os_state, wid};
+
 const BORDER_BUG: &str = "border-panel-stale-origin";
-const MENU_BAR_HEIGHT: f64 = 30.0;
-const PANEL_WID: u32 = 9001;
-
-fn wid(n: u32) -> WindowId {
-    WindowId::new(n).expect("non-zero wid")
-}
-
-fn color_for(idx: u8) -> BorderColor {
-    match idx % 4 {
-        0 => BorderColor {
-            red: 0.23,
-            green: 0.51,
-            blue: 0.96,
-            alpha: 1.0,
-        },
-        1 => BorderColor {
-            red: 0.39,
-            green: 0.45,
-            blue: 0.55,
-            alpha: 1.0,
-        },
-        2 => BorderColor {
-            red: 1.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 1.0,
-        },
-        _ => BorderColor {
-            red: 0.1,
-            green: 0.8,
-            blue: 0.4,
-            alpha: 0.85,
-        },
-    }
-}
-
-fn order_for(below: bool) -> BorderOrder {
-    if below {
-        BorderOrder::Below
-    } else {
-        BorderOrder::Above
-    }
-}
-
-/// Faithful model of macOS 27.3 AppKit `OverlayPanel` + WindowServer Z-order and frame state.
-struct SimMacOsPanelOs {
-    /// Target windows currently on screen: front-to-back Z-order list (lower index = closer to front).
-    z_order: Vec<WindowId>,
-    target_levels: BTreeMap<WindowId, i32>,
-    /// AppKit's cached `NSWindow._frame` (updated ONLY by `SetFrame`, never by `MoveOverlay`).
-    appkit_frame: Rect,
-    /// WindowServer's live composited frame (updated by BOTH `SetFrame` and `MoveOverlay`).
-    ws_frame: Rect,
-    /// Backing `CALayer` state.
-    layer_width: f64,
-    layer_radius: f64,
-    layer_color: Option<BorderColor>,
-    /// Panel's AppKit window level.
-    panel_level: i32,
-    panel_visible: bool,
-    panel_id: WindowId,
-}
-
-impl SimMacOsPanelOs {
-    fn new() -> Self {
-        let mut target_levels = BTreeMap::new();
-        let w1 = wid(101);
-        let w2 = wid(102);
-        let w3 = wid(103);
-        target_levels.insert(w1, 0);
-        target_levels.insert(w2, 0);
-        target_levels.insert(w3, 3);
-        Self {
-            z_order: vec![w1, w2, w3],
-            target_levels,
-            appkit_frame: Rect::new(-9999.0, -9999.0, 1.0, 1.0),
-            ws_frame: Rect::new(-9999.0, -9999.0, 1.0, 1.0),
-            layer_width: 0.0,
-            layer_radius: 0.0,
-            layer_color: None,
-            panel_level: 0,
-            panel_visible: false,
-            panel_id: wid(PANEL_WID),
-        }
-    }
-
-    fn level_of(&self, target: WindowId) -> i32 {
-        self.target_levels.get(&target).copied().unwrap_or(0)
-    }
-
-    fn apply_effects(&mut self, effects: &[BorderPanelEffect]) -> Result<(), Failure> {
-        let mut saw_order_relative = false;
-        for &effect in effects {
-            match effect {
-                BorderPanelEffect::SetFrame { outer } => {
-                    if saw_order_relative {
-                        return Err(Failure::assert(
-                            "set-frame-before-order",
-                            "SetFrame must precede OrderRelative so AppKit orders at the synced frame",
-                        ));
-                    }
-                    // `OverlayPanel` overrides `constrainFrameRect:toScreen:` to return `outer` verbatim.
-                    self.appkit_frame = outer;
-                    self.ws_frame = outer;
-                }
-                BorderPanelEffect::MoveOverlay { origin } => {
-                    // `SLSTransactionMoveWindowWithGroup` moves ONLY WindowServer's live frame;
-                    // AppKit's cached `appkit_frame` stays at its previous origin!
-                    self.ws_frame.origin = origin;
-                }
-                BorderPanelEffect::SetBorderWidth(w) => {
-                    self.layer_width = w;
-                }
-                BorderPanelEffect::SetCornerRadius(r) => {
-                    self.layer_radius = r;
-                }
-                BorderPanelEffect::SetBorderColor(c) => {
-                    self.layer_color = Some(c);
-                }
-                BorderPanelEffect::SetLevel(lvl) => {
-                    if saw_order_relative {
-                        return Err(Failure::assert(
-                            "set-level-before-order",
-                            "SetLevel must precede OrderRelative",
-                        ));
-                    }
-                    self.panel_level = lvl;
-                }
-                BorderPanelEffect::OrderRelative { mode, target } => {
-                    saw_order_relative = true;
-                    // Model macOS 27.3 AppKit `orderWindow:relativeTo:` syncing the window's
-                    // frame back to AppKit's cached `NSWindow._frame`!
-                    self.ws_frame = self.appkit_frame;
-                    self.z_order.retain(|&w| w != self.panel_id);
-                    let pos = self
-                        .z_order
-                        .iter()
-                        .position(|&w| w == target)
-                        .unwrap_or(self.z_order.len());
-                    let insert_at = match mode {
-                        BorderOrder::Above => pos,
-                        BorderOrder::Below => (pos + 1).min(self.z_order.len()),
-                    };
-                    self.z_order.insert(insert_at, self.panel_id);
-                    self.panel_visible = true;
-                }
-                BorderPanelEffect::OrderOut => {
-                    self.z_order.retain(|&w| w != self.panel_id);
-                    self.panel_visible = false;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn panel_index(&self) -> Option<usize> {
-        self.z_order.iter().position(|&w| w == self.panel_id)
-    }
-
-    fn target_index(&self, target: WindowId) -> Option<usize> {
-        self.z_order.iter().position(|&w| w == target)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BorderOsAction {
@@ -203,6 +39,15 @@ pub enum BorderOsAction {
         color_idx: u8,
         width: u8,
         below: bool,
+    },
+    Restyle {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        corner_radius: i32,
+        color_idx: u8,
+        width: u8,
     },
     Place {
         target: u32,
@@ -227,11 +72,21 @@ pub enum BorderOsAction {
         dy: i32,
         below: bool,
     },
+    /// Compound regression probe: visible Follow (MoveOverlay) -> Restyle (SetFrame without OrderRelative).
+    FollowThenRestyle {
+        dx: i32,
+        dy: i32,
+        color_idx: u8,
+        width: u8,
+    },
     SetTargetLevel {
         target: u32,
         level: i32,
     },
     HostileInvalidUpdate,
+    HostileInvalidRestyle {
+        kind: u8,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -241,18 +96,6 @@ pub struct BorderOsSnap {
     pub ws_y: i64,
     pub appkit_synced: bool,
     pub level: i32,
-}
-
-/// Independent ground-truth specification of what must currently be visible on screen.
-#[derive(Clone, Copy, Debug)]
-struct Expected {
-    visible: bool,
-    target: Option<WindowId>,
-    frame: Rect,
-    width: f64,
-    order: BorderOrder,
-    style: Option<(f64, f64, BorderColor)>,
-    level: i32,
 }
 
 pub struct BorderOsApp {
@@ -267,15 +110,7 @@ impl BorderOsApp {
         Self {
             machine: BorderPanelMachine::new(),
             os: SimMacOsPanelOs::new(),
-            expected: Expected {
-                visible: false,
-                target: None,
-                frame: Rect::new(8.0, 38.0, 500.0, 664.0),
-                width: 4.0,
-                order: BorderOrder::Above,
-                style: None,
-                level: 0,
-            },
+            expected: Expected::initial(),
             bug_enabled,
         }
     }
@@ -296,8 +131,6 @@ impl BorderOsApp {
             && matches!(event, BorderPanelEvent::Place { .. })
             && self.os.appkit_frame != self.os.ws_frame
         {
-            // Simulate the real bug we caught in the VM: skipping SetFrame in Place when
-            // ws_outer already matches outer while appkit_outer is stale!
             fx.retain(|e| !matches!(e, BorderPanelEffect::SetFrame { .. }));
         }
         self.machine
@@ -349,6 +182,63 @@ impl BorderOsApp {
                 self.expected.order = order;
                 self.expected.style = Some((width_f, outer_r, color));
                 self.expected.level = target_level;
+            }
+            BorderOsAction::Restyle {
+                x,
+                y,
+                w,
+                h,
+                corner_radius,
+                color_idx,
+                width,
+            } => {
+                let was_visible = self.expected.visible;
+                let frame = Rect::new(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+                let width_f = f64::from(width);
+                let color = color_for(color_idx);
+                let outer = outer_frame(frame, width_f);
+                let outer_r = fitted_radius(
+                    Rect::new(0.0, 0.0, outer.size.width, outer.size.height),
+                    f64::from(corner_radius) + width_f,
+                );
+                let z_before = self.os.z_order.clone();
+
+                let fx = self.run_step(BorderPanelEvent::Restyle {
+                    frame,
+                    corner_radius,
+                    color,
+                    width: width_f,
+                })?;
+
+                if fx
+                    .iter()
+                    .any(|e| matches!(e, BorderPanelEffect::OrderRelative { .. }))
+                {
+                    return Err(Failure::assert(
+                        "restyle-never-orders-relative",
+                        format!("Restyle must never emit OrderRelative, got {fx:?}"),
+                    ));
+                }
+                if self.os.z_order != z_before {
+                    return Err(Failure::assert(
+                        "restyle-preserves-zorder",
+                        "Restyle mutated Z-order",
+                    ));
+                }
+                if !was_visible {
+                    if !fx.is_empty() {
+                        return Err(Failure::assert(
+                            "restyle-hidden-noop",
+                            format!(
+                                "Restyle while hidden/created must emit no effects, got {fx:?}"
+                            ),
+                        ));
+                    }
+                } else {
+                    self.expected.frame = frame;
+                    self.expected.width = width_f;
+                    self.expected.style = Some((width_f, outer_r, color));
+                }
             }
             BorderOsAction::Place {
                 target,
@@ -405,8 +295,6 @@ impl BorderOsApp {
                     width: width_f,
                 })?;
 
-                // Pin the 120 Hz zero-overhead fast path: visible same-size origin follow MUST
-                // emit ONLY MoveOverlay (zero SetFrame, OrderRelative, SetLevel, or CALayer ops)!
                 if was_visible
                     && same_size
                     && moved
@@ -442,30 +330,10 @@ impl BorderOsApp {
                 self.expected.visible = false;
             }
             BorderOsAction::FollowHidePlace { dx, dy, below } => {
+                self.ensure_visible()?;
                 let target_id = self.expected.target.unwrap_or_else(|| wid(101));
                 let target_level = self.os.level_of(target_id);
                 let width_f = self.expected.width;
-                if !self.expected.visible {
-                    let _ = self.run_step(BorderPanelEvent::Update {
-                        target: target_id,
-                        target_level,
-                        frame: self.expected.frame,
-                        corner_radius: 12,
-                        color: color_for(0),
-                        width: width_f,
-                        order: BorderOrder::Above,
-                    })?;
-                    let outer = outer_frame(self.expected.frame, width_f);
-                    let r = fitted_radius(
-                        Rect::new(0.0, 0.0, outer.size.width, outer.size.height),
-                        12.0 + width_f,
-                    );
-                    self.expected.visible = true;
-                    self.expected.target = Some(target_id);
-                    self.expected.order = BorderOrder::Above;
-                    self.expected.style = Some((width_f, r, color_for(0)));
-                    self.expected.level = target_level;
-                }
                 let dragged = Rect::new(
                     self.expected.frame.origin.x + f64::from(dx),
                     self.expected.frame.origin.y + f64::from(dy),
@@ -490,10 +358,83 @@ impl BorderOsApp {
                 self.expected.order = order;
                 self.expected.level = target_level;
             }
+            BorderOsAction::FollowThenRestyle {
+                dx,
+                dy,
+                color_idx,
+                width,
+            } => {
+                self.ensure_visible()?;
+                let follow_w = self.expected.width;
+                let dragged = Rect::new(
+                    self.expected.frame.origin.x + f64::from(dx),
+                    self.expected.frame.origin.y + f64::from(dy),
+                    self.expected.frame.size.width,
+                    self.expected.frame.size.height,
+                );
+                let follow_fx = self.run_step(BorderPanelEvent::Follow {
+                    frame: dragged,
+                    width: follow_w,
+                })?;
+                if (dx != 0 || dy != 0)
+                    && !matches!(
+                        follow_fx.as_slice(),
+                        [BorderPanelEffect::MoveOverlay { .. }]
+                    )
+                {
+                    return Err(Failure::assert(
+                        "follow-restyle-precondition-move-overlay",
+                        format!("expected MoveOverlay on Follow, got {follow_fx:?}"),
+                    ));
+                }
+                let new_w = f64::from(width);
+                let new_color = color_for(color_idx);
+                let outer = outer_frame(dragged, new_w);
+                let outer_r = fitted_radius(
+                    Rect::new(0.0, 0.0, outer.size.width, outer.size.height),
+                    12.0 + new_w,
+                );
+                let restyle_fx = self.run_step(BorderPanelEvent::Restyle {
+                    frame: dragged,
+                    corner_radius: 12,
+                    color: new_color,
+                    width: new_w,
+                })?;
+                if restyle_fx
+                    .iter()
+                    .any(|e| matches!(e, BorderPanelEffect::OrderRelative { .. }))
+                {
+                    return Err(Failure::assert(
+                        "follow-restyle-no-order-relative",
+                        format!("Follow -> Restyle emitted OrderRelative: {restyle_fx:?}"),
+                    ));
+                }
+                if (dx != 0 || dy != 0 || new_w != follow_w)
+                    && !restyle_fx.contains(&BorderPanelEffect::SetFrame { outer })
+                {
+                    return Err(Failure::assert(
+                        "follow-restyle-resyncs-set-frame",
+                        format!(
+                            "Follow -> Restyle must emit SetFrame({outer:?}), got {restyle_fx:?}"
+                        ),
+                    ));
+                }
+                if self.os.appkit_frame != outer || self.os.ws_frame != outer {
+                    return Err(Failure::assert(
+                        "follow-restyle-appkit-synced",
+                        format!(
+                            "after Follow -> Restyle appkit={:?} ws={:?} expected={outer:?}",
+                            self.os.appkit_frame, self.os.ws_frame
+                        ),
+                    ));
+                }
+                self.expected.frame = dragged;
+                self.expected.width = new_w;
+                self.expected.style = Some((new_w, outer_r, new_color));
+            }
             BorderOsAction::SetTargetLevel { target, level } => {
                 let tid = wid(target);
                 self.os.target_levels.insert(tid, level);
-                // Re-place if currently shown on this target so the OS level stays in sync.
                 if self.expected.visible && self.expected.target == Some(tid) {
                     let _ = self.run_step(BorderPanelEvent::Place {
                         target: tid,
@@ -523,112 +464,81 @@ impl BorderOsApp {
                 })?;
                 self.expected.visible = false;
             }
+            BorderOsAction::HostileInvalidRestyle { kind } => {
+                let was_visible = self.expected.visible;
+                let (frame, width, color) = match kind % 5 {
+                    0 => (Rect::new(f64::NAN, 38.0, 500.0, 400.0), 4.0, color_for(0)),
+                    1 => (Rect::new(10.0, 38.0, -25.0, 400.0), 4.0, color_for(0)),
+                    2 => (Rect::new(10.0, 38.0, 500.0, 400.0), -3.0, color_for(0)),
+                    3 => (Rect::new(10.0, 38.0, 500.0, 400.0), f64::NAN, color_for(0)),
+                    _ => (
+                        Rect::new(10.0, 38.0, 500.0, 400.0),
+                        4.0,
+                        BorderColor {
+                            red: f64::INFINITY,
+                            green: 0.0,
+                            blue: 0.0,
+                            alpha: 1.0,
+                        },
+                    ),
+                };
+                let fx = self.run_step(BorderPanelEvent::Restyle {
+                    frame,
+                    corner_radius: 12,
+                    color,
+                    width,
+                })?;
+                let expected_fx: &[BorderPanelEffect] = if was_visible {
+                    &[BorderPanelEffect::OrderOut]
+                } else {
+                    &[]
+                };
+                if fx.as_slice() != expected_fx {
+                    return Err(Failure::assert(
+                        "hostile-restyle-hides-cleanly",
+                        format!(
+                            "hostile Restyle (was_visible={was_visible}) expected {expected_fx:?}, got {fx:?}"
+                        ),
+                    ));
+                }
+                self.expected.visible = false;
+            }
         }
         self.verify_os_state()?;
         Ok(self.snap())
     }
 
-    fn verify_os_state(&self) -> Result<(), Failure> {
-        self.machine
-            .check_invariants()
-            .map_err(|e| Failure::assert("border-panel-invariants", e.0))?;
-
-        let machine_shown = matches!(self.machine.state(), BorderPanelState::Shown(_));
-        if machine_shown != self.expected.visible || self.os.panel_visible != self.expected.visible
-        {
-            return Err(Failure::assert(
-                "visibility-matches",
-                format!(
-                    "expected visible={}, machine_shown={machine_shown}, os_visible={}",
-                    self.expected.visible, self.os.panel_visible
-                ),
-            ));
-        }
-
-        if !self.expected.visible {
-            if self.os.panel_index().is_some() {
-                return Err(Failure::assert(
-                    "hidden-not-in-zorder",
-                    "hidden border panel is still present in WindowServer Z-order",
-                ));
-            }
+    fn ensure_visible(&mut self) -> Result<(), Failure> {
+        if self.expected.visible {
             return Ok(());
         }
-
-        let want_outer = outer_frame(self.expected.frame, self.expected.width);
-        if self.os.ws_frame != want_outer {
-            return Err(Failure::assert(
-                "ws-frame-exact",
-                format!(
-                    "WindowServer border frame {:?} != expected outer {:?} (appkit_frame={:?})",
-                    self.os.ws_frame, want_outer, self.os.appkit_frame
-                ),
-            ));
-        }
-        // Explicitly verify thick borders near the menu bar were NOT clamped down to MENU_BAR_HEIGHT!
-        if self.expected.frame.origin.y - self.expected.width < MENU_BAR_HEIGHT
-            && self.os.ws_frame.origin.y >= MENU_BAR_HEIGHT
-        {
-            return Err(Failure::assert(
-                "no-menubar-clamping",
-                format!(
-                    "border extending above menu bar (expected y={}) was clamped to {}",
-                    want_outer.origin.y, self.os.ws_frame.origin.y
-                ),
-            ));
-        }
-
-        if self.os.panel_level != self.expected.level {
-            return Err(Failure::assert(
-                "panel-level-matches-target",
-                format!(
-                    "panel level {} != expected target level {}",
-                    self.os.panel_level, self.expected.level
-                ),
-            ));
-        }
-
-        if let Some(target) = self.expected.target {
-            let p_idx = self
-                .os
-                .panel_index()
-                .ok_or_else(|| Failure::assert("visible-in-zorder", "missing from Z-order"))?;
-            let t_idx = self
-                .os
-                .target_index(target)
-                .ok_or_else(|| Failure::assert("target-in-zorder", "target missing"))?;
-            match self.expected.order {
-                BorderOrder::Above if !(p_idx < t_idx) => {
-                    return Err(Failure::assert(
-                        "order-above-zorder",
-                        format!("Above border idx {p_idx} must be < target idx {t_idx}"),
-                    ));
-                }
-                BorderOrder::Below if !(p_idx > t_idx) => {
-                    return Err(Failure::assert(
-                        "order-below-zorder",
-                        format!("Below border idx {p_idx} must be > target idx {t_idx}"),
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        if let Some((w, r, c)) = self.expected.style
-            && (self.os.layer_width != w
-                || self.os.layer_radius != r
-                || self.os.layer_color != Some(c))
-        {
-            return Err(Failure::assert(
-                "calayer-style-matches",
-                format!(
-                    "CALayer style ({}, {}, {:?}) != expected ({w}, {r}, {c:?})",
-                    self.os.layer_width, self.os.layer_radius, self.os.layer_color
-                ),
-            ));
-        }
-
+        let target_id = self.expected.target.unwrap_or_else(|| wid(101));
+        let target_level = self.os.level_of(target_id);
+        let width_f = self.expected.width;
+        let _ = self.run_step(BorderPanelEvent::Update {
+            target: target_id,
+            target_level,
+            frame: self.expected.frame,
+            corner_radius: 12,
+            color: color_for(0),
+            width: width_f,
+            order: BorderOrder::Above,
+        })?;
+        let outer = outer_frame(self.expected.frame, width_f);
+        let r = fitted_radius(
+            Rect::new(0.0, 0.0, outer.size.width, outer.size.height),
+            12.0 + width_f,
+        );
+        self.expected.visible = true;
+        self.expected.target = Some(target_id);
+        self.expected.order = BorderOrder::Above;
+        self.expected.style = Some((width_f, r, color_for(0)));
+        self.expected.level = target_level;
         Ok(())
+    }
+
+    fn verify_os_state(&self) -> Result<(), Failure> {
+        verify_os_state(&self.machine, &self.os, &self.expected)
     }
 }
 
@@ -670,7 +580,7 @@ impl Test for BorderPanelOsTest {
         TestInfo {
             id: "border-panel-os".to_owned(),
             description: Some(
-                "BorderPanelMachine against simulated macOS 27.3 AppKit/WindowServer (stale-origin sync, menu-bar clamping, Above/Below Z-order, 120 Hz follow fast path)"
+                "BorderPanelMachine against simulated macOS 27.3 AppKit/WindowServer (Restyle, stale-origin sync, menu-bar clamping, Above/Below Z-order, 120 Hz follow fast path)"
                     .to_owned(),
             ),
             max_steps: Some(30),
@@ -692,14 +602,13 @@ impl Test for BorderPanelOsTest {
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<BorderOsAction>> {
         let mut c = Vec::new();
-        // Thick border on menu-bar-hugging windows (y=30..38 with width=10..16 -> outer y < 30!).
         for (target, x, y, w, h, width, below) in [
             (101, 8, 38, 500, 664, 10, false),
             (101, 8, 30, 500, 664, 16, true),
             (102, 516, 38, 500, 664, 4, true),
-            (102, 200, 120, 200, 140, 4, false), // tiny window
-            (103, 100, 80, 1, 1, 6, true),       // degenerate 1x1 window
-            (103, 0, 30, 0, 0, 10, false),       // 0x0 window
+            (102, 200, 120, 200, 140, 4, false),
+            (103, 100, 80, 1, 1, 6, true),
+            (103, 0, 30, 0, 0, 10, false),
         ] {
             c.push(
                 Choice::exact(BorderOsAction::Update {
@@ -724,8 +633,16 @@ impl Test for BorderPanelOsTest {
                 width,
                 below: !below,
             }));
+            c.push(Choice::exact(BorderOsAction::Restyle {
+                x,
+                y,
+                w,
+                h,
+                corner_radius: 10,
+                color_idx: ((target + 1) % 4) as u8,
+                width,
+            }));
         }
-        // Same-size 120 Hz origin follow moves (fast path!).
         for (dx, dy) in [(160, 120), (-80, 40), (0, 0), (12, -10)] {
             c.push(
                 Choice::exact(BorderOsAction::Follow {
@@ -738,7 +655,6 @@ impl Test for BorderPanelOsTest {
                 .weight(2),
             );
         }
-        // Resize follow moves (size change -> must sync AppKit!).
         c.push(Choice::exact(BorderOsAction::Follow {
             dx: 0,
             dy: 0,
@@ -754,13 +670,23 @@ impl Test for BorderPanelOsTest {
             width: 10,
         }));
         c.push(Choice::exact(BorderOsAction::Hide).weight(2));
-        // Direct compound regression probes (Follow -> Hide -> Place).
         for below in [false, true] {
             c.push(
                 Choice::exact(BorderOsAction::FollowHidePlace {
                     dx: 160,
                     dy: 120,
                     below,
+                })
+                .weight(2),
+            );
+        }
+        for (dx, dy, color_idx, width) in [(120, 80, 2, 6), (-60, 20, 1, 4), (0, 0, 3, 10)] {
+            c.push(
+                Choice::exact(BorderOsAction::FollowThenRestyle {
+                    dx,
+                    dy,
+                    color_idx,
+                    width,
                 })
                 .weight(2),
             );
@@ -778,6 +704,11 @@ impl Test for BorderPanelOsTest {
             level: 25,
         }));
         c.push(Choice::exact(BorderOsAction::HostileInvalidUpdate));
+        for kind in 0..5 {
+            c.push(Choice::exact(BorderOsAction::HostileInvalidRestyle {
+                kind,
+            }));
+        }
         c
     }
 

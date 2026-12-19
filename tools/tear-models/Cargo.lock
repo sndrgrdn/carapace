@@ -44,6 +44,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gary-wm"
+version = "0.32.0"
+dependencies = [
+ "gary-wm-commands",
+ "gary-wm-config",
+ "gary-wm-core",
+ "gary-wm-frames",
+ "gary-wm-layout",
+ "gary-wm-macos",
+ "gary-wm-socket",
+ "gary-wm-types",
+]
+
+[[package]]
 name = "gary-wm-commands"
 version = "0.32.0"
 dependencies = [
@@ -114,6 +128,7 @@ dependencies = [
 name = "gary-wm-tear-models"
 version = "0.1.0"
 dependencies = [
+ "gary-wm",
  "gary-wm-commands",
  "gary-wm-config",
  "gary-wm-core",

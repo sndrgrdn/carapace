@@ -60,6 +60,16 @@ pub enum TabsAction {
     /// Full settle until quiet!
     SettleAll,
     Retile,
+    /// Open 2-3 newcomers of the same PID onto one tiled host, wait for `Tile::Held`,
+    /// then minimize/relocate/close/float/hide the host while all newcomers are co-held.
+    BurstCoHeldTabs {
+        host_idx: usize,
+        newcomers: u8,
+        host_op: u8,
+    },
+    /// Arm `FocusTracker::RefocusState::WaitingTabRelease` on a minimized departing host,
+    /// then run `move-window-to-workspace` (`Follow::Stay`) on it.
+    RelocateMinimizedDeparting,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -275,6 +285,186 @@ impl TabsApp {
                 self.driver.command("retile");
                 step_for(&mut self.driver, Duration::from_millis(50))?;
             }
+            TabsAction::BurstCoHeldTabs {
+                host_idx,
+                newcomers,
+                host_op,
+            } => {
+                let ids = self.driver.world.window_ids_sorted();
+                let tiled_hosts: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&w| self.driver.wm.coordinator().workspace_of(w).is_some())
+                    .collect();
+                if let Some(&host) = tiled_hosts.get(host_idx % tiled_hosts.len().max(1))
+                    && let Ok(Some(info)) = self.driver.world.window(host)
+                {
+                    let app_idx = self
+                        .driver
+                        .world
+                        .user_apps()
+                        .iter()
+                        .position(|&p| p == info.pid)
+                        .unwrap_or(0);
+                    let count = usize::from(newcomers.clamp(2, 3));
+                    let avail = 8usize.saturating_sub(self.driver.world.window_ids_sorted().len());
+                    for _ in 0..count.min(avail) {
+                        self.driver.world.apply(Op::OpenWindow(app_idx, info.frame));
+                    }
+                    // Deliver just enough for AxOp::Classify (~5ms) so newcomers enter Tile::Held
+                    // while still well inside the 1000ms TAB_HANDOFF_SETTLE window.
+                    step_for(&mut self.driver, Duration::from_millis(20))?;
+                    let cur_ids = self.driver.world.window_ids_sorted();
+                    if let Some(pos) = cur_ids.iter().position(|&w| w == host) {
+                        match host_op % 5 {
+                            0 => self.driver.world.apply(Op::Minimize(pos, true)),
+                            1 => {
+                                let cur_ws = self
+                                    .driver
+                                    .wm
+                                    .virtual_workspaces()
+                                    .workspace_of(host)
+                                    .map_or(1, |w| w.get());
+                                let target_ws = if cur_ws == 1 { 2 } else { 1 };
+                                self.driver.command(&format!(
+                                    "move-window-to-workspace --window-id {} {target_ws}",
+                                    host.get()
+                                ));
+                            }
+                            2 => self.driver.world.apply(Op::CloseWindow(pos)),
+                            3 => {
+                                self.driver.command(&format!(
+                                    "layout --window-id {} floating",
+                                    host.get()
+                                ));
+                            }
+                            _ => {
+                                self.driver.input(Event::WindowServer(SkyEvent {
+                                    kind: SkyKind::WindowHide,
+                                    window: Some(host),
+                                    pid: Some(info.pid),
+                                    space: info.space,
+                                }));
+                            }
+                        }
+                    }
+                    step_for(&mut self.driver, Duration::from_millis(120))?;
+                }
+            }
+            TabsAction::RelocateMinimizedDeparting => {
+                // Ensure a focused visible tiled window exists with a sibling so FocusTracker arms
+                // WaitingTabRelease when the host minimizes while a same-PID newcomer is classifying.
+                settle_all(&mut self.driver)?;
+                let mut ids = self.driver.world.window_ids_sorted();
+                let cur_ws = self
+                    .driver
+                    .wm
+                    .virtual_workspaces()
+                    .focused_workspace()
+                    .map_or(1, |w| w.get());
+                let tiled_on_cur: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&w| {
+                        self.driver
+                            .wm
+                            .coordinator()
+                            .workspace_of(w)
+                            .is_some_and(|ws| ws.get() == cur_ws)
+                    })
+                    .collect();
+                if tiled_on_cur.len() < 2 && ids.len() < 6 {
+                    self.driver
+                        .world
+                        .apply(Op::OpenWindow(1, Rect::new(40.0, 60.0, 500.0, 400.0)));
+                    self.driver
+                        .world
+                        .apply(Op::OpenWindow(1, Rect::new(600.0, 60.0, 500.0, 400.0)));
+                    settle_all(&mut self.driver)?;
+                    ids = self.driver.world.window_ids_sorted();
+                }
+                let focused = WindowServer::focused_window(&self.driver.world);
+                if let Some(host) = focused
+                    && let Some(host_ws) = self.driver.wm.coordinator().workspace_of(host)
+                    && self
+                        .driver
+                        .wm
+                        .virtual_workspaces()
+                        .is_workspace_visible(host_ws)
+                    && ids
+                        .iter()
+                        .filter(|&&w| self.driver.wm.coordinator().workspace_of(w) == Some(host_ws))
+                        .count()
+                        >= 2
+                    && let Ok(Some(info)) = self.driver.world.window(host)
+                    && let Some(pos) = ids.iter().position(|&w| w == host)
+                {
+                    let app_idx = self
+                        .driver
+                        .world
+                        .user_apps()
+                        .iter()
+                        .position(|&p| p == info.pid)
+                        .unwrap_or(0);
+                    // Open same-PID newcomer at host's exact frame, advance only 2ms so WindowCreate
+                    // puts newcomer into Tracked::Classifying (AX reply is at 5ms).
+                    self.driver.world.apply(Op::OpenWindow(app_idx, info.frame));
+                    step_for(&mut self.driver, Duration::from_millis(2))?;
+                    // Re-claim focus on `host` before minimizing so FocusTracker arms WaitingTabRelease.
+                    self.driver.command(&format!(
+                        "move-window-to-workspace --follow --window-id {} {}",
+                        host.get(),
+                        host_ws.get()
+                    ));
+                    self.driver.world.apply(Op::Minimize(pos, true));
+                    step_for(&mut self.driver, Duration::from_millis(2))?;
+                    let was_departing = self
+                        .driver
+                        .wm
+                        .coordinator()
+                        .departing_deadline(host)
+                        .is_some();
+                    // Now relocate the minimized departing host via implicit focused window (`Follow::Stay`,
+                    // no `--window-id`) while `focus.pending` still points at `host` and `WaitingTabRelease`
+                    // is armed!
+                    let target_ws = if host_ws.get() == 1 { 2 } else { 1 };
+                    let cmd_id = self
+                        .driver
+                        .command(&format!("move-window-to-workspace {target_ws}"));
+                    if !was_departing {
+                        return Err(Failure::assert(
+                            "relocate-precondition-departing",
+                            format!("expected host {host} to be departing before relocate"),
+                        ));
+                    }
+                    if self
+                        .driver
+                        .wm
+                        .coordinator()
+                        .departing_deadline(host)
+                        .is_some()
+                    {
+                        return Err(Failure::assert(
+                            "relocate-clears-departing",
+                            format!(
+                                "departing host {host} stayed departing after relocate (reply={:?}, phase={:?}, ws={:?})",
+                                self.driver.reply(cmd_id),
+                                self.driver.wm.phase(),
+                                self.driver.wm.virtual_workspaces().workspace_of(host),
+                            ),
+                        ));
+                    }
+                    if let Err(v) = self.driver.wm.check_invariants() {
+                        return Err(Failure::assert(
+                            "relocate-departing-invariants",
+                            format!(
+                                "invariant broken immediately after move-window-to-workspace: {v:?}"
+                            ),
+                        ));
+                    }
+                    step_for(&mut self.driver, Duration::from_millis(400))?;
+                }
+            }
         }
         Ok(self.snap())
     }
@@ -373,6 +563,17 @@ impl Test for WmGhosttyTabsTest {
         c.push(Choice::exact(TabsAction::Step1200ms).weight(2));
         c.push(Choice::exact(TabsAction::SettleAll).weight(2));
         c.push(Choice::exact(TabsAction::Retile));
+        for host_op in 0..5 {
+            c.push(
+                Choice::exact(TabsAction::BurstCoHeldTabs {
+                    host_idx: 0,
+                    newcomers: 2 + (host_op % 2),
+                    host_op,
+                })
+                .weight(2),
+            );
+        }
+        c.push(Choice::exact(TabsAction::RelocateMinimizedDeparting).weight(3));
         c
     }
 

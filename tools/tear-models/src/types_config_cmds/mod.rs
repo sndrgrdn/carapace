@@ -3,7 +3,10 @@
 //! `GaryPalette`, `ConfigWatcher` + `FakeFilesystem` state machine), and `gary-wm-commands`
 //! (`Command::parse`, `Format`, `words`/`line`, `check_config`, `next_layout`).
 
+mod geometry;
 mod insets;
+#[cfg(target_os = "macos")]
+mod multi_watch;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -22,11 +25,7 @@ use gary_wm_config::{
     Color, Config, GaryPalette, KeyCombo, Mode, NonEmpty as CfgNonEmpty, NonNegativeWidth,
     WindowWidth, gary, theme,
 };
-use gary_wm_types::swift::{
-    self,
-    text::{self, Key},
-};
-use gary_wm_types::{Point, Rect};
+use gary_wm_types::swift::text::{self, Key};
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
@@ -138,25 +137,15 @@ pub enum TccAction {
         init_kind: u8,
     },
     CheckGaryInsets(insets::InsetsCase),
+    CheckHostileGary(insets::HostileGaryCase),
+    #[cfg(target_os = "macos")]
+    MultiWatch(multi_watch::MultiWatchAction),
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TccSnap {
     pub watches: usize,
     pub reloads: usize,
-}
-
-fn bits(r: Rect) -> [u64; 4] {
-    [
-        r.origin.x.to_bits(),
-        r.origin.y.to_bits(),
-        r.size.width.to_bits(),
-        r.size.height.to_bits(),
-    ]
-}
-
-fn eqf(a: Rect, b: Rect) -> bool {
-    (a.is_null() && b.is_null()) || a == b
 }
 
 fn make_watcher(init_kind: u8) -> FakeDriver {
@@ -174,21 +163,10 @@ fn make_watcher(init_kind: u8) -> FakeDriver {
     FakeDriver::start(fs, WATCH_CFG)
 }
 
-fn float_from_kind(kind: u8) -> f64 {
-    match kind % 8 {
-        0 => 0.0,
-        1 => -0.0,
-        2 => f64::NAN,
-        3 => f64::INFINITY,
-        4 => f64::NEG_INFINITY,
-        5 => -42.5,
-        6 => 1.0,
-        _ => 1e12,
-    }
-}
-
 pub struct TccApp {
     watcher: FakeDriver,
+    #[cfg(target_os = "macos")]
+    multi: multi_watch::MultiWatchHarness,
     bug_enabled: bool,
 }
 
@@ -196,6 +174,8 @@ impl TccApp {
     fn open_fresh(bug_enabled: bool) -> Self {
         Self {
             watcher: make_watcher(0),
+            #[cfg(target_os = "macos")]
+            multi: multi_watch::MultiWatchHarness::new(),
             bug_enabled,
         }
     }
@@ -210,111 +190,13 @@ impl TccApp {
     fn apply_action(&mut self, action: TccAction) -> Result<TccSnap, Failure> {
         match action {
             TccAction::CheckRectAlgebra {
-                rect_a: [ax, ay, aw, ah],
-                rect_b: [bx, by, bw, bh],
-                delta: [dx, dy],
+                rect_a,
+                rect_b,
+                delta,
                 null_a,
-            } => {
-                let a = if null_a {
-                    Rect::NULL
-                } else {
-                    Rect::new(
-                        f64::from(ax) / 4.0,
-                        f64::from(ay) / 4.0,
-                        f64::from(aw) / 4.0,
-                        f64::from(ah) / 4.0,
-                    )
-                };
-                let b = Rect::new(
-                    f64::from(bx) / 4.0,
-                    f64::from(by) / 4.0,
-                    f64::from(bw) / 4.0,
-                    f64::from(bh) / 4.0,
-                );
-                let s = a.standardized();
-                if !a.is_null()
-                    && !(s == a
-                        && eqf(s.standardized(), s)
-                        && s.size.width >= 0.0
-                        && s.size.height >= 0.0)
-                {
-                    return Err(Failure::assert(
-                        "rect-standardize",
-                        format!("bad standardize: {a:?} -> {s:?}"),
-                    ));
-                }
-                if !eqf(a.intersection(b), b.intersection(a))
-                    || !a.intersection(Rect::NULL).is_null()
-                {
-                    return Err(Failure::assert(
-                        "rect-intersection-commutes",
-                        format!("intersection mismatch: {a:?}, {b:?}"),
-                    ));
-                }
-                if !a.contains_rect(Rect::NULL) || bits(a.union(Rect::NULL)) != bits(a) {
-                    return Err(Failure::assert(
-                        "rect-null-identity",
-                        format!("null identity failed for {a:?}"),
-                    ));
-                }
-                if !a.union(b).contains_rect(a) {
-                    return Err(Failure::assert(
-                        "rect-union-contains",
-                        format!("union failed to contain {a:?}"),
-                    ));
-                }
-                let ins = a.inset_by(f64::from(dx) / 4.0, f64::from(dy) / 4.0);
-                if !(ins.is_null()
-                    || eqf(
-                        ins.inset_by(-f64::from(dx) / 4.0, -f64::from(dy) / 4.0),
-                        a.standardized(),
-                    ))
-                {
-                    return Err(Failure::assert(
-                        "rect-inset-roundtrip",
-                        format!("inset roundtrip failed: {a:?}"),
-                    ));
-                }
-                let integral = a.integral();
-                if !(a.is_null()
-                    || (integral.contains_rect(a) && eqf(integral.integral(), integral)))
-                {
-                    return Err(Failure::assert(
-                        "rect-integral",
-                        format!("integral failed: {a:?} -> {integral:?}"),
-                    ));
-                }
-                let p = Point::new(f64::from(bx) / 4.0, f64::from(by) / 4.0);
-                let expected = !a.is_empty()
-                    && p.x >= a.min_x()
-                    && p.x < a.max_x()
-                    && p.y >= a.min_y()
-                    && p.y < a.max_y();
-                if a.contains_point(p) != expected {
-                    return Err(Failure::assert(
-                        "rect-contains-point",
-                        format!("contains_point mismatch for {a:?}, {p:?}"),
-                    ));
-                }
-                if self.bug_enabled {
-                    return Err(Failure::assert(
-                        "tcc-planted-bug",
-                        "planted bug triggered in rect algebra",
-                    ));
-                }
-            }
+            } => geometry::check_rect_algebra(rect_a, rect_b, delta, null_a, self.bug_enabled)?,
             TccAction::CheckSwiftFloat { kind_a, kind_b } => {
-                let (f1, f2) = (float_from_kind(kind_a), float_from_kind(kind_b));
-                let mx = if f2 >= f1 { f2 } else { f1 };
-                let mn = if f2 < f1 { f2 } else { f1 };
-                if swift::max(f1, f2).to_bits() != mx.to_bits()
-                    || swift::min(f1, f2).to_bits() != mn.to_bits()
-                {
-                    return Err(Failure::assert(
-                        "swift-minmax-bits",
-                        format!("min/max mismatch for {f1:?}, {f2:?}"),
-                    ));
-                }
+                geometry::check_swift_float(kind_a, kind_b)?;
             }
             TccAction::CheckSwiftText { idx_a, idx_b } => {
                 let a = HOSTILE_TEXTS[idx_a % HOSTILE_TEXTS.len()];
@@ -632,6 +514,9 @@ impl TccApp {
                 self.watcher = make_watcher(init_kind % 3);
             }
             TccAction::CheckGaryInsets(case) => insets::check_gary_insets(case)?,
+            TccAction::CheckHostileGary(case) => insets::check_hostile_gary(case)?,
+            #[cfg(target_os = "macos")]
+            TccAction::MultiWatch(act) => self.multi.apply(act)?,
         }
         Ok(self.snap())
     }
@@ -774,6 +659,8 @@ impl Test for TypesConfigCommandsTest {
             init_kind: 2,
         }));
         insets::push_inset_choices(&mut c);
+        #[cfg(target_os = "macos")]
+        multi_watch::push_multi_watch_choices(&mut c);
         c
     }
 
@@ -787,6 +674,8 @@ impl Test for TypesConfigCommandsTest {
         if let Err(v) = app.watcher.watcher.check_invariants() {
             return Err(Failure::assert("watcher-invariants", format!("{v:?}")));
         }
+        #[cfg(target_os = "macos")]
+        app.multi.check()?;
         Ok(())
     }
 }

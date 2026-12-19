@@ -19,6 +19,7 @@ serde_json = "1"
 tear-host = { git = "https://github.com/anomalyco/tear", branch = "dev" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+gary-wm = { path = "../../crates/gary-wm" }
 gary-wm-macos = { path = "../../crates/gary-wm-macos" }
 
 [profile.dev]

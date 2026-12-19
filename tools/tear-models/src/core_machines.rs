@@ -1,6 +1,8 @@
 //! Stateless Tear model directly exercising `gary-wm-core`'s pure state machines:
 //! `ParkTable` (+ `plan_park`, `is_parked_at`, `active_cover_rects`, `order_back_to_front`),
-//! `SleepWake`, `LogoutGuard`, `ModalRescue`, and `VirtualWorkspaces`.
+//! `SleepWake`, `LogoutGuard`, `ModalRescue`, `VirtualWorkspaces`, and `Keymap`.
+
+mod keymap;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -137,6 +139,7 @@ pub enum CoreMachAction {
     AdvanceMs {
         ms: u64,
     },
+    Keymap(keymap::KeymapAction),
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -150,6 +153,7 @@ pub struct CoreMachSnap {
 pub struct CoreMachApp {
     now: Instant,
     wall: WallTime,
+    tokens: gary_wm_core::timer::Tokens,
     cfg: Config,
     displays: Vec<DisplayInfo>,
     park: ParkTable,
@@ -157,6 +161,7 @@ pub struct CoreMachApp {
     logout: LogoutGuard,
     modal: ModalRescue,
     vws: VirtualWorkspaces,
+    keymap: keymap::KeymapHarness,
     bug_enabled: bool,
 }
 
@@ -172,6 +177,7 @@ impl CoreMachApp {
         Self {
             now: Instant::from_nanos(1_000_000_000),
             wall: WallTime::from_micros(1_700_000_000_000_000),
+            tokens: gary_wm_core::timer::Tokens::new(),
             cfg,
             displays,
             park: ParkTable::new(),
@@ -179,6 +185,7 @@ impl CoreMachApp {
             logout: LogoutGuard::new(),
             modal: ModalRescue::new(),
             vws,
+            keymap: keymap::KeymapHarness::new(),
             bug_enabled,
         }
     }
@@ -203,16 +210,21 @@ impl CoreMachApp {
                     &self.displays,
                 );
                 let was_exempt = self.park.is_exempt(w);
-                let fx = self
-                    .park
-                    .step(self.now, ParkEvent::ParkRequested { window: w, planned });
+                let fx = self.park.step(
+                    self.now,
+                    ParkEvent::ParkRequested {
+                        window: w,
+                        planned,
+                        display: primary.uuid.clone(),
+                    },
+                );
                 if was_exempt && !fx.is_empty() {
                     return Err(Failure::assert(
                         "exempt-ignores-park",
                         "exempt window emitted action on ParkRequested",
                     ));
                 }
-                if !was_exempt && fx != vec![ParkAction::WritePark { window: w, planned }] {
+                if !was_exempt && !fx.contains(&ParkAction::WritePark { window: w, planned }) {
                     return Err(Failure::assert(
                         "park-emits-write",
                         format!("unexpected park fx: {fx:?}"),
@@ -226,13 +238,17 @@ impl CoreMachApp {
                 let fx = self
                     .park
                     .step(self.now, ParkEvent::UnparkRequested { window: w, target });
+                if !was_exempt {
+                    let tok = self.tokens.issue();
+                    let _ = self.park.set_restore_timer(w, tok);
+                }
                 if was_exempt && !fx.is_empty() {
                     return Err(Failure::assert(
                         "exempt-ignores-unpark",
                         "exempt window emitted action on UnparkRequested",
                     ));
                 }
-                if !was_exempt && fx != vec![ParkAction::WriteRestore { window: w, target }] {
+                if !was_exempt && !fx.contains(&ParkAction::WriteRestore { window: w, target }) {
                     return Err(Failure::assert(
                         "unpark-emits-restore",
                         format!("unexpected unpark fx: {fx:?}"),
@@ -242,7 +258,7 @@ impl CoreMachApp {
             CoreMachAction::ParkObserved { w, kind } => {
                 let w = wid(w);
                 let vis = primary.visible_area;
-                let frame = match (kind % 5, self.park.state(w).copied()) {
+                let frame = match (kind % 5, self.park.state(w).cloned()) {
                     (
                         0,
                         Some(
@@ -297,8 +313,21 @@ impl CoreMachApp {
             }
             CoreMachAction::ParkRestoreTick { w } => {
                 let w = wid(w);
-                let before = self.park.state(w).copied();
-                let fx = self.park.step(self.now, ParkEvent::RestoreTick(w));
+                let before = self.park.state(w).cloned();
+                let token = self
+                    .park
+                    .restore_timer(w)
+                    .unwrap_or_else(|| self.tokens.issue());
+                let fx = self
+                    .park
+                    .step(self.now, ParkEvent::RestoreTick { window: w, token });
+                if fx
+                    .iter()
+                    .any(|a| matches!(a, ParkAction::RetryRestore { .. }))
+                {
+                    let tok = self.tokens.issue();
+                    let _ = self.park.set_restore_timer(w, tok);
+                }
                 if let Some(ParkState::Restoring { target, .. }) = before
                     && fx == vec![ParkAction::Abandoned { window: w }]
                     && self.park.state(w) != Some(&ParkState::RestoreStalled { target })
@@ -311,7 +340,7 @@ impl CoreMachApp {
             }
             CoreMachAction::ParkRetryStalled { w } => {
                 let w = wid(w);
-                let before = self.park.state(w).copied();
+                let before = self.park.state(w).cloned();
                 let target = Rect::new(120.0, 120.0, 520.0, 410.0);
                 let fx = self
                     .park
@@ -551,6 +580,9 @@ impl CoreMachApp {
                 let delta_us = i64::try_from(ms).unwrap_or(0).saturating_mul(1_000);
                 self.wall = WallTime::from_micros(self.wall.as_micros().saturating_add(delta_us));
             }
+            CoreMachAction::Keymap(ka) => {
+                self.keymap.apply(ka)?;
+            }
         }
         Ok(self.snap())
     }
@@ -713,6 +745,7 @@ impl Test for CoreMachinesDirectTest {
         c.push(Choice::exact(CoreMachAction::VwsStep { forward: false }));
         c.push(Choice::exact(CoreMachAction::AdvanceMs { ms: 2500 }).weight(2));
         c.push(Choice::exact(CoreMachAction::AdvanceMs { ms: 35_000 }));
+        keymap::push_keymap_choices(&mut c);
         c
     }
 
@@ -723,10 +756,10 @@ impl Test for CoreMachinesDirectTest {
 
     fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
         let app = w.app::<CoreMachApp>("core");
-        if let Err(v) = app.park.check_invariants() {
+        if let Err(v) = app.park.check_invariants(&app.tokens) {
             return Err(Failure::assert("park-invariants", format!("{v:?}")));
         }
-        if let Err(v) = app.sleep_wake.check_invariants() {
+        if let Err(v) = app.sleep_wake.check_invariants(&app.tokens) {
             return Err(Failure::assert("sleep-wake-invariants", format!("{v:?}")));
         }
         if let Err(v) = app.logout.check_invariants() {
@@ -737,6 +770,9 @@ impl Test for CoreMachinesDirectTest {
         }
         if let Err(v) = app.vws.check_invariants() {
             return Err(Failure::assert("virtual-ws-invariants", format!("{v:?}")));
+        }
+        if let Err(v) = app.keymap.km.check_invariants() {
+            return Err(Failure::assert("keymap-invariants", format!("{v:?}")));
         }
         Ok(())
     }

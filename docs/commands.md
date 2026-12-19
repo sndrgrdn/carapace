@@ -7,7 +7,7 @@ Key bindings, the `gary-wm` CLI, and the optional menu share one command vocabul
 | Command | Behavior |
 |---|---|
 | `workspace <n\|prev\|next>` | Show a virtual workspace and focus its display. `prev` and `next` step through the focused display's workspaces without wrapping. |
-| `workspace-back-and-forth` | Switch to the previous workspace on the focused display. |
+| `workspace-back-and-forth` | Switch to the last focused workspace across displays. |
 | `move-window-to-workspace <n\|prev\|next> [--follow] [--window-id <id>]` | Move the focused window (or `<id>`) to another workspace. Pass `--follow` to switch to the destination and focus the window. |
 | `move-window-to-display <next\|prev> [--follow] [--window-id <id>]` | Move the focused window (or `<id>`) to another display's active workspace. |
 | `focus <left\|down\|up\|right> [--boundaries <b>] [--boundaries-action <a>]` | Focus the nearest window in a direction. `--boundaries` accepts `workspace` (default) or `all-monitors-outer-frame`. `--boundaries-action` accepts `stop` (default), `fail`, `wrap-around-the-workspace` (`--wrap-around`), or `wrap-around-all-monitors` (requires `all-monitors-outer-frame`). |

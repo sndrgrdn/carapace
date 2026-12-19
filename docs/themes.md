@@ -14,10 +14,12 @@ Border colors in `[borders]`, `[themes.<name>]`, and `theme set` accept six form
 | `'#rrggbbaa'` | Hex color with alpha from `00` to `ff`. |
 | `'accent'` | Current macOS system accent color (**System Settings > Appearance**), opaque, updated live. |
 | `'accent/0.6'` | System accent color with opacity from `0` to `1`. |
-| `'gary:<key>'` | Color key from `~/.config/gary/palette.toml` (such as `'gary:accent'` or `'gary:muted'`), reloaded live when `palette.toml` changes. |
+| `'gary:<key>'` | Color key from `~/.config/gary/palette.toml` (such as `'gary:accent'` or `'gary:muted'`), resolved live when `palette.toml` changes. |
 | `'gary:<key>/0.67'` | Gary palette color with opacity from `0` to `1`. |
 
-Invalid color values return `'red' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'`. Out-of-range opacity values return `'accent/1.5' is not a colour: the accent's opacity must be a number from 0 to 1`.
+In `theme set`, a `'gary:<key>'` override stays symbolic and re-resolves whenever `~/.config/gary/palette.toml` reloads. If `<key>` is missing from `palette.toml`, Gary WM logs a warning and falls back to the system accent color (or to the layer default in `[borders]` and `[themes.<name>]`).
+
+Invalid color values return `'red' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'`. Invalid Gary palette keys return `'gary:' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'`. Out-of-range opacity values return `'accent/1.5' is not a colour: the accent's opacity must be a number from 0 to 1` (or `'gary:accent/1.5' is not a colour: the opacity must be a number from 0 to 1`).
 
 ## `[themes.<name>]`
 

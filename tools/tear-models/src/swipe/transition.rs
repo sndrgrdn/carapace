@@ -158,10 +158,10 @@ impl TransitionApp {
                     self.fallbacks += 1;
                 }
                 TransitionEffect::RefreshSnapshot { .. } => {}
-                TransitionEffect::ArmTimeout(_) => {
+                TransitionEffect::ArmTimeout { .. } => {
                     self.timeout_armed = true;
                 }
-                TransitionEffect::CancelTimeout => {
+                TransitionEffect::CancelTimeout(_) => {
                     self.timeout_armed = false;
                 }
             }
@@ -180,43 +180,57 @@ impl TransitionApp {
                 self.now = self.now.saturating_add(Duration::from_millis(8));
                 let capture_id = CaptureId(self.tokens.issue());
                 let session = Self::make_session(origin, wrap_around, natural);
-                let fx = self.tr.step(TransitionEvent::Begin {
-                    now: self.now,
-                    session,
-                    capture_id,
-                    dx: f64::from(dx_milli) / 1000.0,
-                    velocity_x: f64::from(vx_milli) / 1000.0,
-                });
+                let fx = self.tr.step(
+                    TransitionEvent::Begin {
+                        now: self.now,
+                        session,
+                        capture_id,
+                        dx: f64::from(dx_milli) / 1000.0,
+                        velocity_x: f64::from(vx_milli) / 1000.0,
+                    },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
             }
             TransitionAction::Move { dx_milli, vx_milli } => {
                 self.now = self.now.saturating_add(Duration::from_millis(8));
-                let fx = self.tr.step(TransitionEvent::Move {
-                    dx: f64::from(dx_milli) / 1000.0,
-                    velocity_x: f64::from(vx_milli) / 1000.0,
-                });
+                let fx = self.tr.step(
+                    TransitionEvent::Move {
+                        dx: f64::from(dx_milli) / 1000.0,
+                        velocity_x: f64::from(vx_milli) / 1000.0,
+                    },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
             }
             TransitionAction::MoveHostileNan => {
                 self.now = self.now.saturating_add(Duration::from_millis(8));
-                let fx = self.tr.step(TransitionEvent::Move {
-                    dx: f64::NAN,
-                    velocity_x: f64::INFINITY,
-                });
+                let fx = self.tr.step(
+                    TransitionEvent::Move {
+                        dx: f64::NAN,
+                        velocity_x: f64::INFINITY,
+                    },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
             }
             TransitionAction::Release { dx_milli, vx_milli } => {
                 self.now = self.now.saturating_add(Duration::from_millis(8));
-                let fx = self.tr.step(TransitionEvent::Release {
-                    now: self.now,
-                    dx: f64::from(dx_milli) / 1000.0,
-                    velocity_x: f64::from(vx_milli) / 1000.0,
-                });
+                let fx = self.tr.step(
+                    TransitionEvent::Release {
+                        now: self.now,
+                        dx: f64::from(dx_milli) / 1000.0,
+                        velocity_x: f64::from(vx_milli) / 1000.0,
+                    },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
             }
             TransitionAction::Cancel => {
                 self.now = self.now.saturating_add(Duration::from_millis(8));
-                let fx = self.tr.step(TransitionEvent::Cancel { now: self.now });
+                let fx = self
+                    .tr
+                    .step(TransitionEvent::Cancel { now: self.now }, &mut self.tokens);
                 self.apply_effects(fx);
             }
             TransitionAction::CaptureFinish { ok, stale_id } => {
@@ -227,42 +241,57 @@ impl TransitionApp {
                     self.last_capture
                         .unwrap_or_else(|| CaptureId(self.tokens.issue()))
                 };
-                let fx = self.tr.step(TransitionEvent::CaptureFinished {
-                    now: self.now,
-                    id,
-                    ok,
-                });
+                let fx = self.tr.step(
+                    TransitionEvent::CaptureFinished {
+                        now: self.now,
+                        id,
+                        ok,
+                    },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
             }
             TransitionAction::Tick120Hz { frames } => {
                 for _ in 0..frames {
                     self.now = self.now.saturating_add(Duration::from_millis(8));
-                    let fx = self.tr.step(TransitionEvent::Tick { now: self.now });
+                    let fx = self
+                        .tr
+                        .step(TransitionEvent::Tick { now: self.now }, &mut self.tokens);
                     self.apply_effects(fx);
                 }
             }
             TransitionAction::PreCommitDone => {
                 self.now = self.now.saturating_add(Duration::from_millis(8));
-                let fx = self
-                    .tr
-                    .step(TransitionEvent::PreCommitDone { now: self.now });
+                let fx = self.tr.step(
+                    TransitionEvent::PreCommitDone { now: self.now },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
             }
             TransitionAction::Timeout => {
                 self.now = self.now.saturating_add(MAX_SETTLE_DURATION);
-                let fx = self.tr.step(TransitionEvent::Timeout { now: self.now });
+                let token = self.tr.timeout().unwrap_or_else(|| self.tokens.issue());
+                let fx = self.tr.step(
+                    TransitionEvent::Timeout {
+                        now: self.now,
+                        token,
+                    },
+                    &mut self.tokens,
+                );
                 self.apply_effects(fx);
                 self.timeout_armed = false;
             }
             TransitionAction::Abort => {
-                let fx = self.tr.step(TransitionEvent::Abort);
+                let fx = self.tr.step(TransitionEvent::Abort, &mut self.tokens);
                 self.apply_effects(fx);
             }
             TransitionAction::AdvancePastCap => {
                 self.now = self
                     .now
                     .saturating_add(MAX_SETTLE_DURATION + Duration::from_millis(50));
-                let fx = self.tr.step(TransitionEvent::Tick { now: self.now });
+                let fx = self
+                    .tr
+                    .step(TransitionEvent::Tick { now: self.now }, &mut self.tokens);
                 self.apply_effects(fx);
             }
         }
@@ -446,7 +475,7 @@ impl Test for SwipeTransitionTest {
                 err.clone(),
             ));
         }
-        if let Err(v) = app.tr.check_invariants() {
+        if let Err(v) = app.tr.check_invariants(&app.tokens) {
             return Err(Failure::assert(
                 "swipe-transition-invariants",
                 format!("{v:?}"),

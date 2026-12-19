@@ -6,16 +6,23 @@
 
 use std::time::Duration;
 
+use gary_wm_config::Config;
+use gary_wm_config::gary::{GaryEnv, parse_insets};
 use gary_wm_core::event::Event;
 use gary_wm_core::parking::ParkState;
 use gary_wm_core::ports::{Apps, Displays, WindowServer};
 use gary_wm_core::power::PowerEvent;
 use gary_wm_core::sim::{Driver, Item, Op, WorldConfig};
+use gary_wm_core::time::WallTime;
 use gary_wm_core::timer::{TimerId, TimerKind};
 use gary_wm_core::virtual_ws::DisplayWorkspaceState;
 use gary_wm_types::Rect;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+
+use crate::wm_motion_borders::{
+    verify_workspaces_notice_stream, verify_workspaces_snapshot_matches,
+};
 
 const MULTI_BUG: &str = "multi-display-bug";
 
@@ -57,6 +64,18 @@ pub enum MultiAction {
     ReloadMonitorMap {
         split: bool,
     },
+    /// Focus across displays (`focus-monitor next` / `focus-monitor prev`).
+    FocusMonitor {
+        next: bool,
+    },
+    /// Apply live per-display `insets.json` config reload via `Config::parse_with_gary`.
+    ReloadLiveInsets {
+        top: u16,
+        bottom: u16,
+    },
+    /// Jump `WallTime` backward after launch and verify `coord_first_showing` cross-display adoption
+    /// still works monotonically.
+    BackwardWallJumpAndAdopt,
     Retile,
 }
 
@@ -76,6 +95,8 @@ pub struct MultiApp {
     display2_connected: bool,
     split_cfg: bool,
     power_mask: u8,
+    checked_effects: usize,
+    last_ws_notice_line: Option<String>,
 }
 
 fn is_repeating_ui_timer(item: &Item) -> bool {
@@ -160,6 +181,8 @@ impl MultiApp {
             display2_connected: true,
             split_cfg: true,
             power_mask: 0,
+            checked_effects: 0,
+            last_ws_notice_line: None,
         })
     }
 
@@ -274,11 +297,109 @@ impl MultiApp {
                 ));
                 self.driver.command("reload-config");
             }
+            MultiAction::FocusMonitor { next } => {
+                self.driver.command(if next {
+                    "focus-monitor next"
+                } else {
+                    "focus-monitor prev"
+                });
+            }
+            MultiAction::ReloadLiveInsets { top, bottom } => {
+                let toml = if self.split_cfg {
+                    CFG_SPLIT
+                } else {
+                    CFG_ALL_MAIN
+                };
+                let json = format!(
+                    r#"{{"pid":4242,"displays":{{"*":{{"top":{top},"bottom":{bottom}}}}}}}"#
+                );
+                let env = GaryEnv {
+                    insets: parse_insets(&json).ok_or_else(|| {
+                        Failure::assert("valid-live-insets-json", format!("failed to parse {json}"))
+                    })?,
+                    ..GaryEnv::default()
+                };
+                let cfg = Config::parse_with_gary(toml, &env)
+                    .map_err(|e| Failure::assert("valid-insets-config", format!("{e:?}")))?;
+                self.driver.input(Event::ConfigChanged(Box::new(Ok(cfg))));
+            }
+            MultiAction::BackwardWallJumpAndAdopt => {
+                let disps = self.driver.world.displays().unwrap_or_default();
+                let active_and_clean = self.display2_connected
+                    && disps.len() >= 2
+                    && !self.driver.wm.sleep_wake().is_layout_suspended()
+                    && !self.driver.world.displays_asleep
+                    && !self.driver.world.screen_locked
+                    && self.driver.world.window_ids_sorted().len() < 6;
+                if active_and_clean {
+                    // Focus display 2 and check it is not suspended (e.g. native fullscreen).
+                    self.driver.command("focus-monitor 2");
+                    settle_driver(&mut self.driver)?;
+                    let disp2_uuid = disps[1].uuid.clone();
+                    let target_ws = self
+                        .driver
+                        .wm
+                        .virtual_workspaces()
+                        .display_state(&disp2_uuid)
+                        .and_then(DisplayWorkspaceState::active);
+                    let suspended = self
+                        .driver
+                        .wm
+                        .virtual_workspaces()
+                        .display_state(&disp2_uuid)
+                        .is_some_and(DisplayWorkspaceState::is_suspended);
+                    if let Some(target_ws) = target_ws
+                        && !suspended
+                    {
+                        // Jump WallTime backward 3 hours while monotonic Instant advances slightly.
+                        let back_us = self
+                            .driver
+                            .world
+                            .wall
+                            .as_micros()
+                            .saturating_sub(3 * 3_600 * 1_000_000);
+                        self.driver.world.wall = WallTime::from_micros(back_us);
+                        self.driver.world.now = self
+                            .driver
+                            .world
+                            .now
+                            .saturating_add(Duration::from_millis(5));
+                        let before_ids = self.driver.world.window_ids_sorted();
+                        // Open a new window on Display 1 while Display 2 is focused!
+                        self.driver
+                            .world
+                            .apply(Op::OpenWindow(0, Rect::new(100.0, 100.0, 500.0, 400.0)));
+                        let new_wid = self
+                            .driver
+                            .world
+                            .window_ids_sorted()
+                            .into_iter()
+                            .find(|id| !before_ids.contains(id));
+                        settle_driver(&mut self.driver)?;
+                        if let Some(wid) = new_wid {
+                            let assigned = self.driver.wm.virtual_workspaces().workspace_of(wid);
+                            if assigned != Some(target_ws) {
+                                return Err(Failure::assert(
+                                    "backward-walltime-adopts-cross-display",
+                                    format!(
+                                        "window {wid} opened after backward WallTime jump landed on {assigned:?}, expected focused display 2 workspace {target_ws:?}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             MultiAction::Retile => {
                 self.driver.command("retile");
             }
         }
         settle_driver(&mut self.driver)?;
+        verify_workspaces_notice_stream(
+            &self.driver,
+            &mut self.checked_effects,
+            &mut self.last_ws_notice_line,
+        )?;
         Ok(self.snap())
     }
 }
@@ -396,6 +517,14 @@ impl Test for WmMultiDisplayTest {
         c.push(Choice::exact(MultiAction::ReloadMonitorMap {
             split: !app.split_cfg,
         }));
+        c.push(Choice::exact(MultiAction::FocusMonitor { next: true }).weight(2));
+        c.push(Choice::exact(MultiAction::FocusMonitor { next: false }));
+        c.push(Choice::exact(MultiAction::ReloadLiveInsets { top: 38, bottom: 0 }).weight(2));
+        c.push(Choice::exact(MultiAction::ReloadLiveInsets {
+            top: 0,
+            bottom: 44,
+        }));
+        c.push(Choice::exact(MultiAction::BackwardWallJumpAndAdopt).weight(2));
         c.push(Choice::exact(MultiAction::Retile));
         c
     }
@@ -430,6 +559,8 @@ impl Test for WmMultiDisplayTest {
         {
             return Ok(());
         }
+
+        verify_workspaces_snapshot_matches(d, "main")?;
 
         let vws = d.wm.virtual_workspaces();
         // Every window on a visible non-suspended display must be on-screen (not stranded at 2pt corner)!

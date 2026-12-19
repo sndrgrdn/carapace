@@ -19,6 +19,7 @@
     "workspaces": {
       "type": "integer",
       "minimum": 1,
+      "maximum": 10000,
       "default": 5,
       "description": "Virtual workspaces across all displays, numbered from 1. Gary WM shows the active workspace per display and parks hidden workspace windows off-screen."
     },
@@ -95,8 +96,8 @@
       "description": "The border drawn around windows.",
       "properties": {
         "enabled": { "type": "boolean", "default": true, "description": "Draw a border around windows." },
-        "width": { "type": "number", "minimum": 0, "default": 4, "description": "Border width in points. Used for inactive windows, and for the focused window when active-width is omitted. 0 hides the border." },
-        "active-width": { "type": "number", "minimum": 0, "description": "Focused window border width in points. Omitted uses width." },
+        "width": { "type": "number", "minimum": 0, "maximum": 100, "default": 4, "description": "Border width in points. Used for inactive windows, and for the focused window when active-width is omitted. 0 hides the border." },
+        "active-width": { "type": "number", "minimum": 0, "maximum": 100, "description": "Focused window border width in points. Omitted uses width." },
         "active-color": { "$ref": "#/definitions/themeColor", "default": "#e1e3e4", "description": "Colour of the focused window's border." },
         "inactive-color": { "$ref": "#/definitions/themeColor", "default": "#494d64", "description": "Colour of other windows' borders." },
         "order": {
@@ -134,8 +135,8 @@
         "properties": {
           "active-color": { "$ref": "#/definitions/themeColor", "description": "Colour of the focused window's border." },
           "inactive-color": { "$ref": "#/definitions/themeColor", "description": "Colour of other windows' borders." },
-          "width": { "type": "number", "minimum": 0, "description": "Border width in points." },
-          "active-width": { "type": "number", "minimum": 0, "description": "Focused window border width in points." }
+          "width": { "type": "number", "minimum": 0, "maximum": 100, "description": "Border width in points." },
+          "active-width": { "type": "number", "minimum": 0, "maximum": 100, "description": "Focused window border width in points." }
         }
       }
     },
@@ -222,7 +223,7 @@
         "additionalProperties": false,
         "required": ["run"],
         "properties": {
-          "app-id": { "type": "string", "minLength": 1, "description": "The app's bundle ID, e.g. com.apple.Safari." },
+          "app-id": { "type": "string", "description": "The app's bundle ID, e.g. com.apple.Safari." },
           "app-id-regex": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
           "app-name": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
           "title": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },

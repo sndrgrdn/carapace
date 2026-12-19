@@ -384,7 +384,7 @@ pub(super) fn verify_settled(
     Ok(())
 }
 
-pub(super) fn verify_workspaces_notice_stream(
+pub(crate) fn verify_workspaces_notice_stream(
     driver: &Driver,
     checked_effects: &mut usize,
     last_line: &mut Option<String>,
@@ -454,7 +454,10 @@ pub(super) fn verify_workspaces_notice_stream(
     Ok(())
 }
 
-fn verify_workspaces_snapshot_matches(driver: &Driver, expected_mode: &str) -> Result<(), Failure> {
+pub(crate) fn verify_workspaces_snapshot_matches(
+    driver: &Driver,
+    expected_mode: &str,
+) -> Result<(), Failure> {
     let sub = Subscribed::Named(NonEmpty::one(EventName::Workspaces));
     let snaps = driver.wm.snapshot(&sub);
     if snaps.len() != 1 {
@@ -509,7 +512,9 @@ fn verify_workspaces_snapshot_matches(driver: &Driver, expected_mode: &str) -> R
                 driver.wm.coordinator().windows().get(wid).is_some_and(|w| {
                     let excluded = ds.iter().any(|d| {
                         d.spaces.iter().any(|s| {
-                            Some(s.id) == w.space && s.kind != gary_wm_core::model::SpaceKind::User
+                            Some(s.id) == w.space
+                                && (s.kind != gary_wm_core::model::SpaceKind::User
+                                    || vws.home_space(&d.uuid).is_some_and(|h| h != s.id))
                         })
                     });
                     w.is_normal() && !w.minimized && !excluded

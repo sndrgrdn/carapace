@@ -67,7 +67,7 @@ All implement `std::fmt::Display` and `std::error::Error`.
 pub struct WindowInfo {
     pub id: WindowId, pub pid: Pid, pub level: i32, pub frame: Rect, pub space: Option<SpaceId>,
     pub ordered_in: bool, pub document: bool, pub visible: bool, pub minimized: bool,
-    pub parent: Option<WindowId>, pub corner_radius: f64,
+    pub sticky: bool, pub parent: Option<WindowId>, pub corner_radius: f64,
 }
 pub struct ListedWindow { pub id: WindowId, pub pid: Pid, pub level: i32, pub frame: Rect, pub alpha: f64 }
 pub struct DisplayInfo {
@@ -136,6 +136,8 @@ pub trait Apps {
     fn running_apps(&self, bundle_id: &str) -> Vec<Pid>;
     /// Gary WM's own pid; its windows are never managed.
     fn own_pid(&self) -> Pid;
+    /// Whether `pid` is currently alive (used to guard live `insets.json` PIDs).
+    fn is_process_alive(&self, pid: Pid) -> bool;
 }
 
 pub trait Settings {
@@ -145,6 +147,8 @@ pub trait Settings {
     fn boot_session_uuid(&self) -> Option<String>;
     /// Whether the login session screen is currently locked (checked on startup).
     fn is_screen_locked(&self) -> bool;
+    /// Whether Screen Recording permission is granted for animated workspace swipes.
+    fn screen_capture_authorized(&self) -> bool;
 }
 
 pub trait AxQuery {
@@ -187,7 +191,6 @@ impl Request { pub const fn answer_id(&self) -> Option<RequestId> }
 | `Ax { op: Classify }` | `Completion::Ax(Ok(Snapshot(AxSnapshot)))` | Multi-attribute AX read (subrole, resizable, fullscreen/close buttons) |
 | `Ax { op: ReadTitle }` | `Completion::Ax(Ok(Title(Option<String>)))` | `AXTitle` read for one window |
 | `Ax { op: SetPosition(Point) }` | `Completion::Ax(Ok(Done))` | `AXUIElementSetAttributeValue(position)` |
-| `Ax { op: SuppressEnhancedUi }` | none | `AXEnhancedUserInterface = false` |
 | `Focus(Window{id, pid, window, same_app})` | `Focused{result}` (`Err(Superseded)` if replaced) | Version-gated `_SLPSSetFrontProcessWithOptions` + hardened `SLPSPostEventRecordTo` (3-failure `FocusCircuitBreaker`), `AXMain`, `AXFocused`, `AXRaise`, falling back to `NSRunningApplication.activate()`; `same_app` signals same-PID handoff |
 | `Focus(Activate(pid))` | none | `NSRunningApplication.activate()` |
 | `Focus(Raise(RaisePlan))` | none | `AXRaise` in layout order, gated by `FrameWrites` and `may_raise` |
@@ -243,7 +246,6 @@ pub struct FramePass {
     pub jobs: Vec<FrameJob>,
     pub progress: Progress,
     pub focus_first: Option<Pid>,
-    pub display_max_y: Option<f64>,
 }
 pub enum Progress { Silent, PerProcess }
 ```

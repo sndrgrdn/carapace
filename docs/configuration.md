@@ -31,7 +31,7 @@ menu.
 |---|---|---|
 | `start-at-login` | `true` | Register as a login item. |
 | `status-item` | `false` | Show the native macOS menu bar icon and menu. Off by default because Gary renders workspaces and controls in its own bar. |
-| `workspaces` | `5` | Virtual workspaces across all displays, numbered from 1. Gary WM shows the active workspace per display and parks hidden workspace windows off-screen without creating or switching native Spaces. |
+| `workspaces` | `5` | Virtual workspaces across all displays, numbered from `1` to `10000`. Gary WM shows the active workspace per display and parks hidden workspace windows off-screen without creating or switching native Spaces. |
 | `default-layout` | `'tiles'` | `'tiles'` (the dwindle layout), `'dwindle'` or `'accordion'`. |
 | `default-tiling` | `true` | Set `false` to leave workspaces untiled. |
 | `follow-app-activation` | `true` | Cmd-Tab and Dock clicks switch directly to the virtual workspace holding that app's window. |
