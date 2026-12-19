@@ -1,6 +1,6 @@
 # Getting started
 
-In this tutorial, you install Gary WM, verify macOS permissions, tile two windows, switch virtual workspaces, and customize your configuration file.
+Install Gary WM, verify macOS permissions, arrange two windows, switch virtual workspaces, and edit `~/.config/gary/wm.toml`.
 
 ## Prerequisites
 
@@ -15,9 +15,9 @@ Install with Homebrew:
 brew install --cask sndrgrdn/tap/gary-wm
 ```
 
-If you build from source instead, run `just install` from the repository root.
+To build from source instead, run `just install` from the repository root.
 
-Verify that the CLI is on your `PATH`:
+Check that the CLI is on your `PATH`:
 
 ```sh
 gary-wm --version
@@ -49,7 +49,7 @@ Run the diagnostic check:
 gary-wm doctor
 ```
 
-Look for these lines at the end of the output:
+Check for these lines at the end of the output:
 
 ```text
   ok: each display has a single native Desktop Space
@@ -58,13 +58,13 @@ Look for these lines at the end of the output:
 0 errors, 0 warnings
 ```
 
-If `gary-wm doctor` reports a warning about macOS native 3-finger horizontal swipes, disable or move that gesture in **System Settings > Trackpad > More Gestures** before enabling `[swipe]`.
+If `gary-wm doctor` warns about macOS native 3-finger horizontal swipes, disable or move that gesture in **System Settings > Trackpad > More Gestures** before enabling `[swipe]`.
 
 ## 4. Tile and arrange two windows
 
 Open two normal application windows on workspace 1, such as a terminal and a browser.
 
-1. Notice that the two windows split the screen into two equal columns, with a rounded focus border around the active window.
+1. The two windows split the screen into two equal columns, with a rounded border around the focused window.
 2. Move focus between them with the default bindings (`alt-h` and `alt-l`) or the CLI:
 
 ```sh
@@ -72,7 +72,19 @@ gary-wm focus right
 gary-wm focus left
 ```
 
-3. Switch the container to an accordion stack:
+3. Rotate the workspace layout by 90 degrees so the two windows stack top to bottom:
+
+```sh
+gary-wm rotate
+```
+
+4. Rotate back to side-by-side columns:
+
+```sh
+gary-wm rotate ccw
+```
+
+5. Switch the container to an accordion stack:
 
 ```sh
 gary-wm layout accordion
@@ -80,7 +92,7 @@ gary-wm layout accordion
 
 The focused window expands while the other window peeks out at the side.
 
-4. Return to side-by-side tiles:
+6. Return to side-by-side tiles:
 
 ```sh
 gary-wm layout tiles
@@ -94,7 +106,7 @@ Move the focused window to workspace 2 and follow it:
 gary-wm move-window-to-workspace 2 --follow
 ```
 
-Workspace 2 appears with that window filling the display. Workspace 1's windows are parked off-screen without triggering a macOS Space animation.
+Workspace 2 appears with that window filling the display. Workspace 1's windows park off-screen without a macOS Space animation.
 
 Switch back to workspace 1:
 
@@ -102,7 +114,7 @@ Switch back to workspace 1:
 gary-wm workspace 1
 ```
 
-List all workspaces and see which ones hold windows:
+List all workspaces and check which ones hold windows:
 
 ```sh
 gary-wm list-workspaces --all --format '%{workspace} | focused=%{workspace-is-focused} | visible=%{workspace-is-visible}'
@@ -112,7 +124,7 @@ gary-wm list-workspaces --all --format '%{workspace} | focused=%{workspace-is-fo
 
 Gary WM watches `~/.config/gary/wm.toml` and reloads changes on save.
 
-Open `~/.config/gary/wm.toml` and enable 3-finger trackpad swipes and custom gaps:
+Open `~/.config/gary/wm.toml`, adjust `[borders]`, and set `enabled = true` under `[swipe]`:
 
 ```toml
 [gaps]
@@ -130,7 +142,7 @@ fingers = 3
 natural = true
 ```
 
-Save the file. Your borders and gaps update without restarting `GaryWM.app`.
+Save the file. Borders and gaps update without restarting `GaryWM.app`.
 
 Validate the file at any time:
 
@@ -140,6 +152,6 @@ gary-wm doctor
 
 ## Next steps
 
-- Read [How-to guides](how-to.md) for status bar integration, multi-display workspaces, and crash recovery.
-- Read [Concepts](concepts.md) and [Layouts](layouts.md) to understand trees, virtual workspaces, and focus repair.
-- Read [Configuration](configuration.md) and [Commands](commands.md) for the complete reference.
+- Read [How-to guides](how-to.md) for status bar streams, multi-display workspaces, and crash recovery.
+- Read [Concepts](concepts.md) and [Layouts](layouts.md) for virtual workspaces, container trees, and focus repair.
+- Read [Configuration](configuration.md) and [Commands](commands.md) for the full reference.

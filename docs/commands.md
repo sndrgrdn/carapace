@@ -16,8 +16,8 @@ Key bindings, the `gary-wm` CLI, and the optional menu share one command vocabul
 | `join-with <left\|down\|up\|right>` | Combine the focused window and its neighbor into a new container. |
 | `resize <smart\|width\|height> <+n\|-n>` | Resize the focused window by `n` points. |
 | `layout <mode>... [--window-id <id>]` | Set the container layout or toggle tiling and floating. Accepts `tiles`, `accordion`, `horizontal`, `vertical`, `auto`, `h_tiles`, `v_tiles`, `h_accordion`, `v_accordion`, `floating`, and `tiling`. With multiple modes, cycles to the mode after the current one (for example, `layout floating tiling` or `layout tiles accordion`). |
-| `fullscreen` | Toggle workspace fullscreen (fills the workspace inside outer gaps; not macOS native full screen). Narrowed and centered by [`fullscreen-width`](configuration.md#top-level). |
-| `rotate [cw\|ccw]` | Rotate the focused workspace's tiling layout by 90 degrees clockwise (default, or `cw`) or counter-clockwise (`ccw`), preserving nested splits and ratios. |
+| `fullscreen` | Toggle workspace fullscreen inside outer gaps (separate from macOS native full screen). Narrowed and centered by [`fullscreen-width`](configuration.md#top-level). |
+| `rotate [cw\|ccw]` | Rotate the focused workspace's tiling layout by 90 degrees clockwise (default, or `cw`) or counter-clockwise (`ccw`), keeping nested splits and ratios. |
 | `flatten-workspace-tree` | Rebuild the workspace tree from the configured default layout, undoing manual container edits. |
 | `balance-sizes` | Reset sibling proportions to equal shares. |
 | `retile` | Re-read windows and reapply every layout. |
@@ -50,7 +50,7 @@ gary-wm move-window-to-workspace 3 --window-id 12345 --follow
 
 On workspace switch, Gary WM shows incoming windows before parking outgoing windows off-screen, without touching native macOS Spaces. If an application moves a parked window back on-screen on its own, Gary WM re-parks it up to three times and then moves it onto the visible workspace instead of fighting the app.
 
-When a display enters a native macOS full-screen Space, Gary WM suspends tiling and workspace switching on that display until you exit full screen. While Mission Control or App Expose is open, automatic layout writes, animations, and restacking pause and resume once the overview closes.
+When a display enters a native macOS full-screen Space, Gary WM suspends tiling and workspace switching on that display until you exit full screen. While Mission Control or App Expose is open, layout writes, animations, and restacking pause and resume once the overview closes.
 
 ## CLI-only commands
 
@@ -58,7 +58,7 @@ When a display enters a native macOS full-screen Space, Gary WM suspends tiling 
 
 | Command | Behavior |
 |---|---|
-| `app` | Run `gary-wm-daemon` in the foreground, logging to the terminal. |
+| `app` | Run `gary-wm-daemon` in the foreground and log to the terminal. |
 | `doctor [--config <path>]` | Validate configuration, key names, permissions, display assignments, recovery journal, and gesture conflicts. |
 | `recover` | Ask the running app to restore windows left tiled by a crashed session. |
 | `debug events` | Print raw window events without running the full window manager. |
@@ -72,7 +72,7 @@ The daemon log is written to `~/Library/Logs/gary-wm.log`.
 Scripts can connect directly to `$TMPDIR/gary-wm.sock`.
 
 - Send one UTF-8 command up to 1 MiB.
-- Half-close the write half (`shutdown(SHUT_WR)`) to submit the request; a newline alone does not end a request.
+- Half-close the write half (`shutdown(SHUT_WR)`) to submit the request. A newline alone does not end a request.
 - Read the reply until EOF. The first line is `ok` or `error`, followed by any output.
 - Incomplete requests time out after two seconds without executing.
 - The `gary-wm` CLI rejects replies larger than 1 MiB. Narrow large queries with filters or `--format`, or read directly from the socket.
@@ -97,7 +97,7 @@ Without a display flag, `list-workspaces` and `list-windows` query the focused d
 
 - **Layout helpers:** `%{right-padding}`, `%{newline}`, `%{tab}`.
 - **Workspace variables:** `workspace`, `workspace-is-focused`, `workspace-is-visible`, `workspace-layout` (`dwindle`, or empty on a native full-screen Space), `monitor-id`, `monitor-name`, `monitor-is-main`.
-- **Window variables:** `window-id`, `window-title` (read via Accessibility; empty if the app does not respond), `window-layout`, `window-parent-container-layout`, `window-is-floating`, `window-is-fullscreen`, `app-name`, `app-bundle-id`, `app-pid`, plus all workspace variables.
+- **Window variables:** `window-id`, `window-title` (read via Accessibility, empty if the app does not respond), `window-layout`, `window-parent-container-layout`, `window-is-floating`, `window-is-fullscreen`, `app-name`, `app-bundle-id`, `app-pid`, plus all workspace variables.
 
 ## Hook environment variables
 

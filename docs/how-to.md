@@ -1,15 +1,15 @@
 # How-to guides
 
-Task-focused procedures for common Gary WM setups. Each section assumes Gary WM is installed and running.
+Each procedure below assumes Gary WM is installed and running.
 
 ## Enable 120 fps trackpad workspace swipes
 
-Before enabling `[swipe]`, turn off or reassign macOS's native horizontal swipe for the same finger count so macOS does not intercept the gesture.
+Before enabling `[swipe]`, disable or reassign macOS's native horizontal swipe for the same finger count so macOS does not intercept the gesture.
 
 1. Open **System Settings > Trackpad > More Gestures**.
-2. Change **Swipe between full-screen applications** so it does not use the finger count you want for Gary WM (for example, switch macOS to four fingers if Gary WM uses three).
-3. To enable the sliding GPU overlay instead of instant switching, open **System Settings > Privacy & Security > Screen & System Audio Recording** and enable **Gary WM**.
-4. Add `[swipe]` to `~/.config/gary/wm.toml`:
+2. Change **Swipe between full-screen applications** so it does not use the finger count you want for Gary WM. For example, switch macOS to four fingers if Gary WM uses three.
+3. To use the sliding GPU overlay instead of instant switching, open **System Settings > Privacy & Security > Screen & System Audio Recording** and enable **Gary WM**.
+4. Set `enabled = true` under `[swipe]` in `~/.config/gary/wm.toml`:
 
 ```toml
 [swipe]
@@ -19,7 +19,7 @@ natural = true
 animate = true
 ```
 
-5. Restart `GaryWM.app` if you just granted Screen Recording, then verify there is no conflict:
+5. Restart `GaryWM.app` if you just granted Screen Recording, then check for conflicts:
 
 ```sh
 gary-wm doctor
@@ -27,7 +27,7 @@ gary-wm doctor
 
 ## Connect a status bar with zero polling
 
-Use `gary-wm subscribe workspaces` to open one persistent JSON stream. Gary WM emits the full workspace list, occupancy, and display assignment immediately on connect, then emits a new line only when state changes.
+Run `gary-wm subscribe workspaces` to open one persistent JSON stream. Gary WM writes the full workspace list, occupancy, and display assignment on connect, then writes a new line only when state changes.
 
 ```sh
 gary-wm subscribe workspaces
@@ -39,7 +39,7 @@ Each line is one JSON object:
 {"_event":"workspaces","_initial":"true","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
 ```
 
-If your bar uses SketchyBar instead of a persistent socket reader, trigger it from `[hooks]` in `~/.config/gary/wm.toml`:
+If your bar runs shell hooks instead of reading a socket stream, bind `[hooks]` in `~/.config/gary/wm.toml`:
 
 ```toml
 [hooks]
@@ -51,7 +51,7 @@ See [Events and triggers](events.md) for every event field and stream limit.
 
 ## Reserve screen space for Gary or another bar
 
-When Gary is running, Gary publishes live per-display bar and dock reserves to `~/.config/gary/insets.json`. Gary WM watches that file and applies `[gaps] outer` on top of the per-edge maximum of macOS's `visibleFrame` and `insets.json`.
+When Gary runs, it writes per-display bar and dock reserves to `~/.config/gary/insets.json`. Gary WM watches that file and applies `[gaps] outer` on top of the per-edge maximum of macOS's `visibleFrame` and `insets.json`.
 
 Keep `[gaps]` uniform across displays when Gary manages your bar:
 
@@ -61,7 +61,7 @@ inner = 8
 outer = 8
 ```
 
-If you use a third-party bar that does not publish `insets.json`, add a display-specific outer top gap instead:
+If you use a third-party bar that does not write `insets.json`, add a display-specific outer top gap instead:
 
 ```toml
 [display.main]
@@ -97,7 +97,7 @@ workspaces = 5
 gary-wm doctor
 ```
 
-When a display disconnects, its workspaces move to the main display with their windows intact. When the display reconnects, those workspaces return to it automatically.
+When a display disconnects, its workspaces move to the main display with their windows intact. When the display reconnects, those workspaces return to it.
 
 ## Match borders to Gary palette or macOS appearance
 
@@ -128,18 +128,18 @@ active-color = 'accent/0.8'
 inactive-color = '#ffffff20'
 ```
 
-To override the focused border colour temporarily from a script (for example, while a build fails):
+To override the focused border color temporarily from a script, use `theme set` and `theme unset`:
 
 ```sh
 gary-wm theme set active-color '#ff5555'
 gary-wm theme unset active-color
 ```
 
-See [Themes](themes.md) for layering rules and `theme --json`.
+See [Themes](themes.md) for resolution order and `theme --json`.
 
 ## Float specific apps or route them to a workspace
 
-Add `[[rules]]` entries to `~/.config/gary/wm.toml`. Match apps by their macOS bundle ID, which you can inspect with `gary-wm list-windows --all --format '%{app-bundle-id} | %{app-name}'`.
+Add `[[rules]]` entries to `~/.config/gary/wm.toml`. Match apps by bundle ID, which you can inspect with `gary-wm list-windows --all --format '%{app-bundle-id} | %{app-name}'`.
 
 ```toml
 [[rules]]
@@ -158,13 +158,13 @@ Rules run once when a window first opens. Reloading the configuration does not r
 Gary WM writes each window's original frame to its recovery journal before tiling or parking it.
 
 1. Reopen `GaryWM.app`.
-2. Run the recovery command (or choose restore from the menu if `status-item = true`):
+2. Restore the journaled windows:
 
 ```sh
 gary-wm recover
 ```
 
-3. Re-enable tiling once windows are back where you expect them:
+3. Re-enable tiling once windows are back in place:
 
 ```sh
 gary-wm enable on

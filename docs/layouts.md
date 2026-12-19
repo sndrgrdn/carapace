@@ -27,7 +27,7 @@ default-layout = 'tiles'
 Every container uses either `tiles` or `accordion`:
 
 - **Tiles** divide the container's space among all children without overlap.
-- **Accordion** gives the container to the focused window while neighboring windows peek out by up to `[accordion] padding` points on each side. Peeks shrink automatically in narrow containers to preserve usable content and honor learned minimum window sizes. Focusing a neighbor brings it to the front.
+- **Accordion** gives the container to the focused window while neighboring windows peek out by up to `[accordion] padding` points on each side. Peeks shrink in narrow containers to preserve usable content and respect learned minimum window sizes. Focusing a neighbor brings it to the front.
 
 ![Tiles mode](assets/figures/tiles.svg)
 ![Horizontal accordion](assets/figures/accordion-h.svg)
@@ -35,7 +35,7 @@ Every container uses either `tiles` or `accordion`:
 
 *Three windows shown as tiles, as a horizontal accordion, and as a vertical accordion.*
 
-Each container also has an axis: `horizontal`, `vertical`, or `auto` (follows the container's longer side). Run `layout vertical` or `layout horizontal` to flip one container's axis, or `rotate` (`rotate` / `rotate ccw`) to rotate the entire workspace layout by 90 degrees without collapsing nested splits.
+Each container also has an axis: `horizontal`, `vertical`, or `auto` (follows the container's longer side). Run `layout vertical` or `layout horizontal` to flip one container's axis, or `rotate` (`rotate` or `rotate ccw`) to rotate the entire workspace layout by 90 degrees without collapsing nested splits.
 
 ## Switching layouts
 

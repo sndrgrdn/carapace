@@ -1,8 +1,8 @@
 # Events and triggers
 
-Gary WM reports state changes in two ways: [hooks](configuration.md#hooks), which run commands on each event, and `subscribe`, which streams JSON lines to a persistent reader. Triggers work in the opposite direction: an external tool names an event, and Gary WM runs any bound commands and forwards the trigger to subscribers.
+Gary WM reports state changes through [hooks](configuration.md#hooks), which run commands on each event, and through `subscribe`, which streams JSON lines to a persistent reader. Triggers work in the opposite direction: an external tool calls `gary-wm trigger <name>`, and Gary WM runs any bound commands and forwards the trigger to subscribers.
 
-For task-oriented setup examples (Gary, SketchyBar, or custom scripts), see [How-to guides](how-to.md#connect-a-status-bar-with-zero-polling).
+For status bar setup examples, see [How-to guides](how-to.md#connect-a-status-bar-with-zero-polling).
 
 ## The `theme-changed` hook
 
@@ -25,7 +25,7 @@ theme-changed = ['exec-and-forget ~/bin/recolor-bar.sh']
 | `GARY_WM_THEME_ACTIVE_COLOR`, `GARY_WM_THEME_INACTIVE_COLOR` | Resolved border colors in `#rrggbbaa` format. |
 | `GARY_WM_THEME_WIDTH`, `GARY_WM_THEME_ACTIVE_WIDTH` | Resolved border widths in points, such as `2` or `2.5`. `GARY_WM_THEME_ACTIVE_WIDTH` falls back to `width` when `active-width` is unset. |
 
-Because every resolved value is in the environment, a status bar can update colors without calling `gary-wm theme --json`. Inspect `GARY_WM_THEME_REASON` to ignore updates triggered by `theme set` (`command`).
+Because every resolved value is in the environment, a status bar can update colors without calling `gary-wm theme --json`. Check `GARY_WM_THEME_REASON` to ignore updates caused by `theme set` (`command`).
 
 ## Subscribe
 
@@ -36,7 +36,7 @@ gary-wm subscribe [--all] [--no-send-initial] [<event>...]
 `gary-wm subscribe` writes one JSON object per line as events occur, until Gary WM quits or the reader closes the stream.
 
 - With no event names, or with `--all`, Gary WM sends every event.
-- Passing `--all` with event names returns the error `--all and event names cannot be used together`.
+- Passing `--all` with event names returns `--all and event names cannot be used together`.
 - Passing an unknown event name returns `unknown event '<name>', expected one of: ...`.
 
 Available events are the seven hooks plus `trigger` and `workspaces`:
@@ -54,7 +54,7 @@ Example stream lines:
 
 - `_event` appears first, followed by fields sorted by key.
 - For hook events and `trigger`, field names match the hook variables without `GARY_WM_`, lowercased with hyphens instead of underscores (`GARY_WM_PREV_WORKSPACE=2` becomes `"prev-workspace":"2"`). Every value in hook and `trigger` lines is a string. Events with no variables, such as `focus-changed`, contain only `_event`.
-- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key) designed for status bars and launchers. Its `workspaces` field is a JSON array ordered by workspace number across connected displays. Each workspace object contains `id` (string), `focused` (boolean), `visible` (boolean), `occupied` (boolean, true when at least one managed window belongs to that workspace), and `monitor` (string, 1-based monitor ID matching `list-monitors`). Gary WM deduplicates `workspaces` lines and emits a new line only when the snapshot changes.
+- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key). Its `workspaces` field is a JSON array ordered by workspace number across connected displays. Each workspace object contains `id` (string), `focused` (boolean), `visible` (boolean), `occupied` (boolean, true when at least one managed window belongs to that workspace), and `monitor` (string, 1-based monitor ID matching `list-monitors`). Gary WM deduplicates `workspaces` lines and writes a new line only when the snapshot changes.
 
 Gary WM publishes every event to subscribers whether or not `[hooks]` binds commands to that event.
 
@@ -77,14 +77,14 @@ Before streaming live events, Gary WM sends one initial snapshot for each subscr
 
 Gary WM never blocks on a slow subscriber.
 
-- **Per-subscriber queue:** 256 lines or 1 MiB. A subscriber that falls behind receives a final line `{"_event":"overflow","dropped":"<n>"}` (where `<n>` is the dropped line count as a string) and is disconnected. Reconnecting restores current state via initial lines.
-- **Line size limit:** 65,536 bytes (64 KiB). A notice exceeding the limit is skipped and logged with `socket: a <event> notice reached no subscriber: ...`.
-- **Maximum subscribers:** 64 concurrent connections. Additional connections receive `too many subscribers (64)`.
-- **Disconnect detection:** Gary WM detects closed subscribers within one second.
+- **Per-subscriber queue.** 256 lines or 1 MiB. A subscriber that falls behind receives a final line `{"_event":"overflow","dropped":"<n>"}` (where `<n>` is the dropped line count as a string) and is disconnected. Reconnecting restores current state via initial lines.
+- **Line size limit.** 65,536 bytes (64 KiB). A notice exceeding the limit is skipped and logged with `socket: a <event> notice reached no subscriber: ...`.
+- **Maximum subscribers.** 64 concurrent connections. Additional connections receive `too many subscribers (64)`.
+- **Disconnect detection.** Gary WM detects closed subscribers within one second.
 
 ### CLI behavior and exit codes
 
-`gary-wm subscribe` prints only JSON lines (it omits the socket protocol's `ok` header).
+`gary-wm subscribe` prints only JSON lines and omits the socket protocol's `ok` header.
 
 - Exits `0` when Gary WM closes the stream or the downstream reader closes stdout.
 - Exits `1` with an error on stderr when arguments are invalid, Gary WM is not running (`gary-wm: app is not running (<socket path>)`), Gary WM refuses the subscription, or the connection drops mid-stream.
@@ -98,7 +98,7 @@ while IFS= read -r line; do
 done
 ```
 
-Fetch one current state snapshot and exit immediately:
+Fetch one current state snapshot and exit:
 
 ```sh
 gary-wm subscribe workspaces | head -1
@@ -129,7 +129,7 @@ Gary WM uses AeroSpace's one-JSON-object-per-line stream shape with `_event` and
 gary-wm trigger <name> [KEY=VALUE...]
 ```
 
-A trigger invokes any commands bound under `[triggers]` in `~/.config/gary/wm.toml` and broadcasts a `trigger` event to all subscribers.
+A trigger runs any commands bound under `[triggers]` in `~/.config/gary/wm.toml` and broadcasts a `trigger` event to all subscribers.
 
 ```toml
 [triggers]
@@ -139,10 +139,10 @@ present = 'theme paper'
 
 ### Naming and variable rules
 
-- **Trigger name:** ASCII letters, digits, `-`, and `_`. Invalid names return `'<name>': a trigger name is ASCII letters, digits, '-' and '_'`.
-- **Key:** starts with an ASCII letter or `_`, followed by ASCII letters, digits, and `_`. Keys differing only by letter case collide and return an error. Invalid pairs return `'<word>' is not KEY=VALUE: a trigger key is an ASCII letter or '_', then ASCII letters, digits and '_'`.
-- **Value:** all characters after the first `=`, parsed with standard command quoting.
-- **Unbound names:** a trigger with no `[triggers]` entry still broadcasts to subscribers and replies `ok` with `no commands bound`.
+- **Trigger name.** ASCII letters, digits, `-`, and `_`. Invalid names return `'<name>': a trigger name is ASCII letters, digits, '-' and '_'`.
+- **Key.** Starts with an ASCII letter or `_`, followed by ASCII letters, digits, and `_`. Keys differing only by letter case collide and return an error. Invalid pairs return `'<word>' is not KEY=VALUE: a trigger key is an ASCII letter or '_', then ASCII letters, digits and '_'`.
+- **Value.** All characters after the first `=`, parsed with standard command quoting.
+- **Unbound names.** A trigger with no `[triggers]` entry still broadcasts to subscribers and replies `ok` with `no commands bound`.
 
 `exec-and-forget` receives `GARY_WM_TRIGGER` and one `GARY_WM_TRIGGER_<KEY>` variable per pair:
 
@@ -159,7 +159,7 @@ Subscribers receive:
 
 ### Loop limits
 
-- **Chain depth limit:** 8 nested triggers, tracked across async completions, timers, workspace switches, and focus claims. Deeper triggers are refused and logged: `hook trigger loop: trigger loop: more than 8 triggers deep; not run`.
-- **Per-step limit:** 64 triggers per event step.
-- **Notice size limit:** triggers whose JSON line exceeds 65,536 bytes are refused and logged.
+- **Chain depth limit.** 8 nested triggers, tracked across async completions, timers, workspace switches, and focus claims. Deeper triggers are refused and logged: `hook trigger loop: trigger loop: more than 8 triggers deep; not run`.
+- **Per-step limit.** 64 triggers per event step.
+- **Notice size limit.** Triggers whose JSON line exceeds 65,536 bytes are refused and logged.
 - Spawning `exec-and-forget gary-wm trigger ...` starts a new process outside the in-process depth counter.

@@ -1,92 +1,63 @@
 # Configuration
 
-`~/.config/gary/wm.toml`, written on first run and reloaded on save.
-Symlinks in the file or its parent directories are followed, including chains
-of links. Moving a directory or retargeting a link reloads the config at that
-path. A link to a missing file is left alone, with the read error shown in the
-menu.
+Gary WM reads `~/.config/gary/wm.toml`, writes it on first run, and reloads it on save. Symlinks in the file or its parent directories are followed, including chains of links. Moving a directory or retargeting a link reloads the config at that path. A link to a missing file is left alone, and the read error shows in the menu.
 
-- Every key is optional; a missing key keeps the default below. Without
-  `[bindings]` there are no bindings, without `[[rules]]` no rules.
-- Unknown keys are errors. A broken config does not load: the previous one
-  stays and the error shows in the menu.
-- A deprecated legacy key or table (listed in `gary_wm_config::REMOVED_KEYS`)
-  is not an error: it is ignored, with a warning in `gary-wm doctor` and the menu,
-  such as `line 1, follow-space-order: no longer supported; ignored`. A
-  `[[rules]]` entry that uses a removed selector is skipped whole, with
-  `no longer supported; this rule is skipped`, since without the selector it
-  would run for windows it wasn't written for. The schema lists removed keys as
-  deprecated, so editors don't mark them as unknown.
-- An unsupported value for a key is an error:
-  `default-layout = 'master'` gives `'master' is not one of 'tiles', 'dwindle',
-  'accordion'`, a `[follow-app-activation]` table `expected true or false`, and a
-  binding written as a table `expected a command string or a list of them`.
+- Every key is optional. A missing key keeps the default below. Without `[bindings]` there are no bindings, and without `[[rules]]` there are no rules.
+- Unknown keys are errors. A broken config does not load. The previous config stays active and the error shows in the menu.
+- A deprecated legacy key or table (listed in `gary_wm_config::REMOVED_KEYS`) is ignored with a warning in `gary-wm doctor` and the menu, such as `line 1, follow-space-order: no longer supported; ignored`. A `[[rules]]` entry that uses a removed selector is skipped whole with `no longer supported; this rule is skipped`. The schema marks removed keys as deprecated so editors do not flag them as unknown.
+- An unsupported value for a key is an error. For example, `default-layout = 'master'` returns `'master' is not one of 'tiles', 'dwindle', 'accordion'`, `[follow-app-activation]` returns `expected true or false`, and a binding written as a table returns `expected a command string or a list of them`.
 - `gary-wm doctor [--config <path>]` also checks commands and key names.
-- The [JSON Schema](schemas/gary-wm.json) gives completion in editors that read
-  Taplo's `#:schema` line, such as Zed or VS Code with Even Better TOML.
+- The [JSON Schema](schemas/gary-wm.json) provides completion in editors that read Taplo's `#:schema` line, such as Zed or VS Code with Even Better TOML.
 
 ## Top level
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
 | `start-at-login` | `true` | Register as a login item. |
 | `status-item` | `false` | Show the native macOS menu bar icon and menu. Off by default because Gary renders workspaces and controls in its own bar. |
 | `workspaces` | `5` | Virtual workspaces across all displays, numbered from `1` to `10000`. Gary WM shows the active workspace per display and parks hidden workspace windows off-screen without creating or switching native Spaces. |
-| `default-layout` | `'tiles'` | `'tiles'` (the dwindle layout), `'dwindle'` or `'accordion'`. |
+| `default-layout` | `'tiles'` | `'tiles'` (dwindle), `'dwindle'`, or `'accordion'`. |
 | `default-tiling` | `true` | Set `false` to leave workspaces untiled. |
-| `follow-app-activation` | `true` | Cmd-Tab and Dock clicks switch directly to the virtual workspace holding that app's window. |
-| `float-windows-without-fullscreen` | `true` | Float windows that can't go full screen, such as Finder's copy progress, About This Mac and Calculator. Terminals and editors that can hide their title bar still tile. A `layout tiling` rule tiles a window anyway. |
-| `fullscreen-width` | `1.0` | The share of the width, inside the outer gaps, that a `fullscreen` window takes, centered. A window alone on a workspace takes it too unless `lone-window-width` is set. `0.1` to `1`. |
-| `lone-window-width` | `fullscreen-width` | The centered width of a window alone on a workspace, independently of `fullscreen`. `0.1` to `1`. If unset, uses `fullscreen-width`. |
-
-`follow-app-activation` works while Gary WM is running and enabled without changing any persistent
-macOS Dock preferences.
+| `follow-app-activation` | `true` | Cmd-Tab and Dock clicks switch directly to the virtual workspace holding that app's window. Works without changing persistent macOS Dock preferences. |
+| `float-windows-without-fullscreen` | `true` | Float windows that cannot go full screen, such as Finder copy progress, About This Mac, and Calculator. Terminals and editors that can hide their title bar still tile. A `layout tiling` rule tiles a window anyway. |
+| `fullscreen-width` | `1.0` | Centered share of the width inside outer gaps that a `fullscreen` window takes, from `0.1` to `1`. A window alone on a workspace uses this width too unless `lone-window-width` is set. |
+| `lone-window-width` | `fullscreen-width` | Centered width of a window alone on a workspace, independent of `fullscreen`, from `0.1` to `1`. If unset, uses `fullscreen-width`. |
 
 ## `[accordion]`
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
-| `padding` | `30` | Maximum points the neighbours peek out by, 0 or more; a negative value gives a warning but is still used as written. It shrinks to leave window content in narrow containers and respect recorded window minima. |
-| `orientation` | `'auto'` | On switching to accordion, `'auto'` runs along the container's longer side; `'keep'` keeps its orientation. An orientation set with `layout` is always kept. |
+| `padding` | `30` | Maximum points that neighboring windows peek out by, `0` or more. A negative value logs a warning and is still read as written. Peeks shrink in narrow containers to leave content visible and respect recorded window minima. |
+| `orientation` | `'auto'` | On switching to accordion, `'auto'` runs along the container's longer side, and `'keep'` keeps the current orientation. An orientation set with `layout` is always kept. |
 
 ## `[gaps]`
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
-| `inner` | `8` | Points between windows, 0 or more; a negative value gives a warning but is still used as written. Or `{ horizontal = 8, vertical = 6 }`. |
-| `outer` | `8` | Points to the screen edge, 0 or more; a negative value gives a warning but is still used as written. Or `{ top = 44, bottom = 8, left = 8, right = 8 }`, or `outer.top = 44`. Applied on top of each display's usable area, which automatically takes the per-edge maximum of macOS's `visibleFrame` and Gary's live `~/.config/gary/insets.json` (watched for changes and ignored if its `pid` is no longer running). `outer.top` also accepts `'gary-bar'`, `'gary-bar+<n>'` or `'gary-bar-<n>'` to follow `bar.height` in `~/.config/gary/theme.json` (default `32`), reloading when `theme.json` changes. |
+| `inner` | `8` | Points between windows, `0` or more, or `{ horizontal = 8, vertical = 6 }`. A negative value logs a warning and is still read as written. |
+| `outer` | `8` | Points to the screen edge, `0` or more, or `{ top = 44, bottom = 8, left = 8, right = 8 }`, or `outer.top = 44`. A negative value logs a warning and is still read as written. |
+
+Outer gaps apply on top of each display's usable area, which takes the per-edge maximum of macOS's `visibleFrame` and Gary's live `~/.config/gary/insets.json` (watched for changes and ignored if its `pid` is no longer running). `outer.top` also accepts `'gary-bar'`, `'gary-bar+<n>'`, or `'gary-bar-<n>'` to follow `bar.height` in `~/.config/gary/theme.json` (default `32`), reloading when `theme.json` changes.
 
 ## `[workspace-to-display]`
 
-Which display a workspace lives on, by number from 1 to `workspaces`. A
-display pattern is `main`, `secondary` (the other one, when there are two), or
-part of the name from `gary-wm list-displays`. A list tries each in turn.
-Unlisted workspaces, and listed ones whose display isn't connected, live on
-the main display. Keys are plain workspace numbers; `01` or `+1` is still read
-as workspace 1, with a warning; when two keys name one workspace, the last
-wins and the other is ignored, with a warning.
+Assign each workspace by number from `1` to `workspaces`. A display pattern is `main`, `secondary` (the other display when there are two), or a substring of the name from `gary-wm list-displays`. A list tries each pattern in turn. Unlisted workspaces, and listed ones whose display is disconnected, live on the main display.
+
+Keys are plain workspace numbers. `01` or `+1` is still read as workspace `1` with a warning. When two keys name the same workspace, the last key wins and the earlier key is ignored with a warning.
 
 ```toml
 [workspace-to-display]
-5 = 'secondary'         # on the side display while it's connected, else a normal workspace
+5 = 'secondary'         # on the side display while connected, else a normal workspace
 4 = ['dell', 'lg']
 ```
 
-`gary-wm doctor` prints where each workspace lives now, one line per display:
-`display 1 (Main): workspaces 1, 2, 3`, `display 2 (Side): workspace 4`, or
-`display 2: no workspaces`.
+`gary-wm doctor` prints where each workspace lives now, one line per display: `display 1 (Main): workspaces 1, 2, 3`, `display 2 (Side): workspace 4`, or `display 2: no workspaces`.
 
-When a display disconnects, its virtual workspaces move to the main display with their windows and
-layout intact and are recorded as orphaned for that display UUID. When the display reconnects, those
-orphaned workspaces return to their original display automatically. Changing `[workspace-to-display]`
-reassigns workspaces immediately without touching native macOS Spaces.
+When a display disconnects, its virtual workspaces move to the main display with their windows and layout intact and are recorded as orphaned for that display UUID. When the display reconnects, those workspaces return to their original display. Changing `[workspace-to-display]` reassigns workspaces immediately without touching native macOS Spaces.
 
 ## `[display.<pattern>]`
 
-Per-display `gaps`, with the patterns above. Name patterns beat
-`main`/`secondary`; longer names beat shorter. `fullscreen-width` and
-`lone-window-width` are top-level keys only; in a display table they are
-ignored with a warning.
+Per-display `gaps`, using the display patterns above. Name patterns beat `main` and `secondary`, and longer names beat shorter ones. `fullscreen-width` and `lone-window-width` are top-level keys only and are ignored with a warning inside a display table.
 
 ```toml
 [display.main]          # the display with the bar
@@ -95,44 +66,38 @@ gaps.outer.top = 44
 
 ## `[borders]`
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
-| `enabled` | `true` | |
-| `width` | `4` | Points, 0 to 100; may be fractional. Past 100 is the error `must be 100 or less`. A negative value gives a warning but is still used as written; `inf` or `nan` is read as the default with a warning; `-0` reads as `0`. Used for inactive windows, and for active windows when `active-width` is omitted. `0` hides the border. |
-| `active-width` | `width` | Focused window border width in points, 0 to 100; may be fractional. A negative or wider value is an error (`must be a finite number, 0 or more`, `must be 100 or less`). Omitted uses `width`. Set `width = 0` and `active-width = 4` to border only the focused window. |
-| `active-color` | `'#e1e3e4'` | `'#rrggbb'`, `'#rrggbbaa'`, `'accent'` (the system accent color, updated live), `'accent/<opacity>'`, `'gary:<key>'`, or `'gary:<key>/<opacity>'` (from `~/.config/gary/palette.toml`, reloaded live). See [Colors](themes.md#colors). |
-| `inactive-color` | `'#494d64'` | As `active-color`. |
-| `order` | `'below'` | `'above'` draws a click-through ring over the window. |
+| `enabled` | `true` | Draw window borders. |
+| `width` | `4` | Border width in points, from `0` to `100` (fractional values allowed). Values above `100` return `must be 100 or less`. Negative values warn and apply as written. `inf` or `nan` falls back to the default with a warning. `-0` reads as `0`. Used for inactive windows, and for active windows when `active-width` is omitted. `0` hides the border. |
+| `active-width` | `width` | Focused window border width in points, from `0` to `100` (fractional values allowed). Negative or out-of-range values return an error. Set `width = 0` and `active-width = 4` to border only the focused window. |
+| `active-color` | `'#e1e3e4'` | `'#rrggbb'`, `'#rrggbbaa'`, `'accent'`, `'accent/<opacity>'`, `'gary:<key>'`, or `'gary:<key>/<opacity>'`. See [Colors](themes.md#colors). |
+| `inactive-color` | `'#494d64'` | Same formats as `active-color`. |
+| `order` | `'below'` | `'below'` or `'above'` (a click-through ring over the window). |
 | `exclude-apps` | `[]` | Bundle IDs that get no border. |
 
-Reloading border settings updates existing windows without moving or resizing them and without replaying `[[rules]]` commands. This applies to border-only edits; changing layout or workspace settings in the same reload still applies those settings. Reloading an unchanged config reconciles displays and reapplies layout. Placement rules run once for new windows.
+Reloading border-only edits updates existing windows without moving or resizing them and without replaying `[[rules]]`. Changing layout or workspace settings in the same reload applies those settings too. Reloading an unchanged config reconciles displays and reapplies layout. Placement rules run once for new windows.
 
 ## `[animations]`
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Windows glide to their tiles instead of jumping. Off while macOS's Reduce Motion is on. |
-| `duration-ms` | `150` | Roughly how long a window takes to arrive, up to 1000. `0` jumps. |
+| `enabled` | `true` | Windows glide to their tiles instead of jumping. Off while macOS Reduce Motion is on. |
+| `duration-ms` | `150` | Approximate glide duration in milliseconds, up to `1000`. `0` jumps. |
 
-Changes to a hidden workspace are placed without gliding when you next show it,
-including when you follow a window with `move-window-to-workspace --follow`.
+Changes to a hidden workspace appear without gliding when you next show that workspace, including when you follow a window with `move-window-to-workspace --follow`.
 
 ## `[drag]`
 
-Drag a tiled window's edge to resize it; the other tiles make room. Drag the
-window itself and drop it on another tile to swap the two; dropped anywhere
-else, it goes back.
-While Gary WM is off, dragging neither swaps nor resizes tiles and shows no drop
-outlines.
+Drag a tiled window's edge to resize it, and the other tiles make room. Drag the window itself and drop it on another tile to swap the two. Dropping it elsewhere returns it to its slot. While Gary WM is off, dragging neither swaps nor resizes tiles and shows no outlines.
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
 | `placeholders` | `true` | While you drag a tiled window, outline the tile it came from and the tile it will swap with. |
 
 ## `[hooks]`
 
-Commands run on events. See [Hook environment variables](commands.md#hook-environment-variables) for the
-environment `exec-and-forget` receives.
+Commands run on events. See [Hook environment variables](commands.md#hook-environment-variables) for the variables `exec-and-forget` receives.
 
 | Key | Runs |
 |---|---|
@@ -140,23 +105,17 @@ environment `exec-and-forget` receives.
 | `workspace-changing` | Immediately before a Gary WM workspace switch updates visible windows. |
 | `workspace-changed` | When a display's active virtual workspace changes. |
 | `focus-changed` | When focus changes, debounced 50 ms. |
-| `focused-display-changed` | When focus moves to another display: a window there takes focus, or `focus-monitor` or a workspace switch focuses an empty one. Debounced 50 ms. Sets `GARY_WM_DISPLAY` and `GARY_WM_PREV_DISPLAY`, numbered as `list-monitors` numbers them. |
-| `display-changed` | When a display connects or disconnects and virtual workspaces finish reconciling across displays. Sets `GARY_WM_DISPLAYS` and `GARY_WM_PREV_DISPLAYS`, how many displays there are now and were before. |
-| `theme-changed` | When border styling changes: the active theme, a resolved color or width, or its source layer. Sets `GARY_WM_THEME`, `GARY_WM_PREV_THEME`, `GARY_WM_APPEARANCE`, `GARY_WM_ACCENT`, `GARY_WM_THEME_REASON`, and the resolved `GARY_WM_THEME_ACTIVE_COLOR`, `GARY_WM_THEME_INACTIVE_COLOR`, `GARY_WM_THEME_WIDTH`, and `GARY_WM_THEME_ACTIVE_WIDTH`. See [the hook](events.md#the-theme-changed-hook). |
+| `focused-display-changed` | When focus moves to another display, debounced 50 ms. Sets `GARY_WM_DISPLAY` and `GARY_WM_PREV_DISPLAY`, numbered as `list-monitors` numbers them. |
+| `display-changed` | When a display connects or disconnects and virtual workspaces finish reconciling across displays. Sets `GARY_WM_DISPLAYS` and `GARY_WM_PREV_DISPLAYS`. |
+| `theme-changed` | When border styling changes: the active theme, a resolved color or width, or its source layer. See [the hook](events.md#the-theme-changed-hook). |
 
-During a Gary WM switch, `workspace-changing` fires immediately before visible windows update,
-followed by `workspace-changed`.
+During a workspace switch, `workspace-changing` fires immediately before visible windows update, followed by `workspace-changed`.
 
-Every hook is also an event a script can read as a stream with
-[`gary-wm subscribe`](events.md#subscribe), instead of starting a process per
-event.
+Every hook is also available as a live JSON stream through [`gary-wm subscribe`](events.md#subscribe), without starting a process per event.
 
 ## `[theme]` and `[themes.<name>]`
 
-Named looks over `[borders]`, chosen by the system appearance or by `theme
-<name>`. `[themes.<name>]` takes `active-color`, `inactive-color`, `width` and
-`active-width`, each optional; `[theme]` names the themes for `light`, `dark`
-and `high-contrast`. Colours take the same forms as in `[borders]`.
+Named looks over `[borders]`, chosen by system appearance or by `theme <name>`. `[themes.<name>]` accepts `active-color`, `inactive-color`, `width`, and `active-width`, each optional. `[theme]` names the themes for `light`, `dark`, and `high-contrast`. Colors accept the same formats as `[borders]`.
 
 ```toml
 [theme]
@@ -175,20 +134,17 @@ See [Themes](themes.md).
 
 ## `[swipe]`
 
-Opt-in multi-finger horizontal trackpad swipe to switch virtual workspaces on the
-focused display. Off by default; disable or move macOS's native horizontal swipe
-for the same finger count in **System Settings > Trackpad > More Gestures** so
-macOS does not intercept it (`gary-wm doctor` warns on conflict).
+Opt-in multi-finger horizontal trackpad swipe to switch virtual workspaces on the focused display. Off by default. Disable or move macOS's native horizontal swipe for the same finger count in **System Settings > Trackpad > More Gestures** so macOS does not intercept it (`gary-wm doctor` warns on conflict).
 
-| Key | Default | |
+| Key | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Listen for multi-finger horizontal trackpad swipes. |
 | `fingers` | `3` | Finger count (`3` or `4`). |
-| `natural` | `true` | Match macOS natural direction (swipe right moves to the previous workspace; swipe left moves to the next workspace). |
+| `natural` | `true` | Match macOS natural direction (swipe right moves to the previous workspace, swipe left moves to the next workspace). |
 | `threshold` | `0.08` | Minimum horizontal travel as a fraction of trackpad width (`0.02` to `0.5`). |
 | `wrap-around` | `false` | Wrap from the last workspace on a display back to the first, and vice versa. |
 | `skip-empty` | `false` | Skip empty workspaces when swiping. |
-| `animate` | `true` | Slide workspaces continuously with your fingers via a GPU overlay when Screen Recording is granted (falls back to instant switching when `false`, when Reduce Motion is on, or without Screen Recording permission). |
+| `animate` | `true` | Slide workspaces continuously with your fingers via a GPU overlay when Screen Recording is granted. Falls back to instant switching when `false`, when Reduce Motion is on, or without Screen Recording permission. |
 
 ```toml
 [swipe]
@@ -199,8 +155,7 @@ natural = true
 
 ## `[triggers]`
 
-Commands run by `gary-wm trigger <name>`. Each name maps to a command or a list,
-like a hook.
+Commands run by `gary-wm trigger <name>`. Each name maps to a command or a list of commands, like a hook.
 
 ```toml
 [triggers]
@@ -211,30 +166,18 @@ See [Triggers](events.md#triggers).
 
 ## `[[rules]]`
 
-Every rule whose conditions all match a new window runs, in order. Dialogs,
-sheets, panels and fixed-size windows always float. Windows that can't go full
-screen float too while `float-windows-without-fullscreen` is on, unless a
-`layout tiling` rule tiles them. A window an app keeps above all others, like a
-browser's picture-in-picture, is left alone and never takes Gary WM's focus.
+Every rule whose conditions match a new window runs in order. Dialogs, sheets, panels, and fixed-size windows always float. Windows that cannot go full screen float while `float-windows-without-fullscreen` is on, unless a `layout tiling` rule tiles them. A window an app keeps above all others, such as picture-in-picture, is left alone and never takes Gary WM's focus.
 
-A rule that is exactly `layout floating` or `layout tiling` decides before the
-window is placed, the last one winning. Every other rule command runs once the
-window is placed, on that window.
+A rule that is `layout floating` or `layout tiling` decides placement before the window is placed, with the last match winning. Every other rule command runs after the window is placed, targeting that window.
 
-New windows that have not yet exposed their Accessibility window or resize
-capability get up to a second to settle before Gary WM decides. This lets Finder
-folders opened from the Desktop tile normally. Rules run once, after that wait;
-fixed-size windows still float. A `layout floating` or `layout tiling` command
-during the wait is remembered and takes precedence over the rule's layout choice.
+New windows that have not yet exposed their Accessibility window or resize capability get up to one second to settle before Gary WM decides. This lets Finder folders opened from the Desktop tile normally. Rules run once after that wait, and fixed-size windows still float. A `layout floating` or `layout tiling` command during the wait takes precedence over the rule's layout choice.
 
-New windows open on the focused display, whichever display the app picked. A
-rule that moves the window, such as `move-window-to-workspace`, decides where
-it goes instead.
+New windows open on the focused display, regardless of which display the app picked. A rule that moves the window, such as `move-window-to-workspace`, overrides that placement.
 
-| Key | |
+| Key | Description |
 |---|---|
 | `app-id` | Bundle ID. A rule without it runs for every new window. |
-| `run` | Required. A command or a list. |
+| `run` | Required. A command or a list of commands. |
 
 ```toml
 [[rules]]
@@ -242,19 +185,15 @@ app-id = 'com.apple.Music'
 run = ['layout floating', 'move-window-to-workspace 5']
 ```
 
-Rules run when a window is first classified; reloading the config does not
-reclassify an existing window.
+Rules run when a window is first classified. Reloading the config does not reclassify an existing window.
 
 ## `[bindings]`
 
-Global key bindings. Each key maps to a command or a list of commands. Bound
-keys are swallowed.
+Global key bindings. Each key maps to a command or a list of commands. Bound keys are swallowed.
 
 ### Keys
 
-Modifiers (`alt`, `ctrl`, `cmd`, `shift`) and one key, joined by `-`:
-`alt-shift-h`, `ctrl-left`, `f5`. Names follow a US layout. `hyper` is all four
-modifiers and `meh` all but `cmd`, so `hyper-1` is `alt-ctrl-cmd-shift-1`.
+Modifiers (`alt`, `ctrl`, `cmd`, `shift`) and one key, joined by `-`: `alt-shift-h`, `ctrl-left`, `f5`. Names follow a US layout. `hyper` is all four modifiers and `meh` is all modifiers except `cmd`, so `hyper-1` is `alt-ctrl-cmd-shift-1`.
 
 - `a` through `z`, `0` through `9`, `f1` through `f20`
 - `minus` `equal` `left-bracket` `right-bracket` `backslash` `semicolon`

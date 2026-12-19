@@ -19,7 +19,11 @@ Border colors in `[borders]`, `[themes.<name>]`, and `theme set` accept six form
 
 In `theme set`, a `'gary:<key>'` override stays symbolic and re-resolves whenever `~/.config/gary/palette.toml` reloads. If `<key>` is missing from `palette.toml`, Gary WM logs a warning and falls back to the system accent color (or to the layer default in `[borders]` and `[themes.<name>]`).
 
-Invalid color values return `'red' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'`. Invalid Gary palette keys return `'gary:' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'`. Out-of-range opacity values return `'accent/1.5' is not a colour: the accent's opacity must be a number from 0 to 1` (or `'gary:accent/1.5' is not a colour: the opacity must be a number from 0 to 1`).
+Error messages for invalid values:
+
+- Invalid color: `'red' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'`.
+- Invalid Gary palette key: `'gary:' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'`.
+- Out-of-range opacity: `'accent/1.5' is not a colour: the accent's opacity must be a number from 0 to 1` or `'gary:accent/1.5' is not a colour: the opacity must be a number from 0 to 1`.
 
 ## `[themes.<name>]`
 
@@ -47,7 +51,7 @@ active-width = 3
 
 ## `[theme]`
 
-Select automatic themes by macOS appearance. Every key is optional.
+Select themes by macOS appearance. Every key is optional.
 
 | Key | Description |
 |---|---|
@@ -55,7 +59,7 @@ Select automatic themes by macOS appearance. Every key is optional.
 | `dark` | Theme used while macOS is in Dark appearance. |
 | `high-contrast` | Theme used while **Increase Contrast** is enabled (**System Settings > Accessibility > Display**). Takes precedence over `light` and `dark`. |
 
-Referencing an undefined theme name is a warning rather than an error: `there is no theme 'x' (themes: ...); using [borders]` appears in `gary-wm doctor`, and Gary WM falls back to `[borders]`.
+Referencing an undefined theme name produces a warning rather than an error: `there is no theme 'x' (themes: ...); using [borders]` appears in `gary-wm doctor`, and Gary WM falls back to `[borders]`.
 
 ## Resolution order
 
@@ -94,7 +98,7 @@ inactive-color = '#494d6480'
 
 | Event | Pinned theme | Runtime overrides | Appearance theme |
 |---|---|---|---|
-| `reload-config` | Kept if still defined; otherwise reverts to `auto` and logs a warning. | Kept. | Re-read from config. |
+| `reload-config` | Kept if still defined. Otherwise reverts to `auto` and logs a warning. | Kept. | Re-read from config. |
 | `enable off` and `enable on` | Kept. | Kept. | Re-read from config. |
 | Quit and relaunch | Cleared. | Cleared. | Re-read from config. |
 
@@ -129,13 +133,13 @@ Colors are formatted as `#rrggbbaa`, and widths are numbers.
 | `theme` | Active theme name, or `null` when `[borders]` applies directly. |
 | `selection` | `auto` or the pinned theme name. |
 | `appearance` | `light` or `dark`. |
-| `increase-contrast` | Boolean indicating whether Increase Contrast is enabled. |
+| `increase-contrast` | Whether Increase Contrast is enabled. |
 | `accent` | Current macOS system accent color. |
 | `resolved` | Effective `active-color`, `inactive-color`, `width`, and `active-width` drawn on screen. |
 | `overrides` | Active runtime overrides set with `theme set`. |
 | `sources` | Layer providing each key: `override`, `theme:<name>`, or `borders`. |
 
-### Quick override example
+### Override example
 
 ```sh
 gary-wm theme set active-color '#ff5555'
