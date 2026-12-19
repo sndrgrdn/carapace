@@ -254,6 +254,7 @@ fn probe_spi_symbols_and_desktop_role_windows_on_macos_host() {
     assert_eq!(query.displays(), conn.displays());
     assert_eq!(query.current_space_ids(), conn.current_space_ids());
     assert_eq!(query.all_space_ids(), conn.all_space_ids());
+    assert_eq!(query.focused_window(), conn.focused_window());
     let all_desktops = query.all_desktop_role_windows();
     assert_eq!(all_desktops, conn.all_desktop_role_windows());
     if let Some(&desktop_wid) = all_desktops.first() {
@@ -270,6 +271,14 @@ fn probe_spi_symbols_and_desktop_role_windows_on_macos_host() {
             conn.window_frame(desktop_wid)
         );
         assert_eq!(query.window_pid(desktop_wid), conn.window_pid(desktop_wid));
+        let info = query.window_info(desktop_wid).expect("desktop window info");
+        assert_eq!(
+            info.frame,
+            query.window_frame(desktop_wid).unwrap_or(info.frame)
+        );
+        assert_eq!(info.pid, query.window_pid(desktop_wid));
+        let batch = query.window_infos(&[desktop_wid]);
+        assert_eq!(batch, vec![info]);
     }
     if let Some(first) = query.displays().first() {
         let per_display = query.desktop_role_windows(&first.uuid);

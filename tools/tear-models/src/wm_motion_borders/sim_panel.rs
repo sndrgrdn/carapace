@@ -87,6 +87,21 @@ impl SimPanel {
                         order: to_spi_order(order),
                     }
                 }
+                BorderRequest::Restyle {
+                    frame,
+                    corner_radius,
+                    color,
+                    width,
+                    ..
+                } => {
+                    self.width = width;
+                    BorderPanelEvent::Restyle {
+                        frame,
+                        corner_radius,
+                        color: to_spi_color(color),
+                        width,
+                    }
+                }
                 BorderRequest::Place {
                     target,
                     frame,
@@ -175,6 +190,12 @@ impl SimPanel {
                     self.ws_frame = outer;
                     self.visible = true;
                     self.order = order;
+                    self.width = width;
+                }
+                BorderRequest::Restyle { frame, width, .. } => {
+                    let outer = frame.inset_by(-width, -width);
+                    self.appkit_frame = outer;
+                    self.ws_frame = outer;
                     self.width = width;
                 }
                 BorderRequest::Follow { frame, width, .. } => {

@@ -70,6 +70,7 @@ pub struct MacObserve {
     boot_session_uuid: Option<String>,
     dock_pid: Cell<Option<Pid>>,
     multi_space: Cell<Option<bool>>,
+    single_space: Cell<Option<SpaceId>>,
     radii: RefCell<BTreeMap<(WindowId, Pid), i32>>,
 }
 
@@ -82,6 +83,7 @@ impl MacObserve {
             boot_session_uuid: process::boot_session_uuid(),
             dock_pid: Cell::new(None),
             multi_space: Cell::new(None),
+            single_space: Cell::new(None),
             radii: RefCell::default(),
         })
     }
@@ -103,7 +105,10 @@ impl MacObserve {
             pid,
             level: sys.level,
             frame: sys.frame,
-            space: self.conn.window_space(sys.id),
+            space: self
+                .single_space
+                .get()
+                .or_else(|| self.conn.window_space(sys.id)),
             ordered_in: sys.is_ordered_in,
             document: sys.is_document,
             visible: sys.is_visible,
@@ -216,6 +221,16 @@ impl Displays for MacObserve {
         }
         let total_spaces: usize = listed.iter().map(|d| d.spaces.len()).sum();
         self.multi_space.set(Some(total_spaces > 1));
+        self.single_space.set(
+            (total_spaces == 1)
+                .then(|| {
+                    listed
+                        .first()
+                        .and_then(|d| d.spaces.first())
+                        .and_then(|s| s.id)
+                })
+                .flatten(),
+        );
         let online: Vec<_> = listed
             .into_iter()
             .filter_map(|e| {

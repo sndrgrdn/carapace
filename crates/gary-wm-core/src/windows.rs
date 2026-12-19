@@ -278,6 +278,14 @@ impl WindowTable {
             SkyKind::SpaceChange | SkyKind::SpaceCreated | SkyKind::SpaceDestroyed | SkyKind::FrontApp => {
                 out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: e.space });
             }
+            SkyKind::WindowTitle => {
+                out.published.push(WindowEvent {
+                    cause,
+                    change: self.windows.get(&id).cloned().map_or(Change::None, Change::Updated),
+                    pid: e.pid,
+                    space: None,
+                });
+            }
             SkyKind::WindowMove | SkyKind::WindowResize if self.windows.contains_key(&id) => {
                 self.moved(cx, id, cause, retire, out);
             }

@@ -546,24 +546,30 @@ impl Connection {
         out
     }
     unsafe fn read_window_info(self, it: CfRef, window: WindowId) -> WindowInfo {
-        let (mut ord, mut f) = (0u8, CGRect::default());
-        // SAFETY: caller guarantees `it` is a live advanced iterator; out-pointers are locals.
-        let (parent, tags, attrs, level) = unsafe {
-            let r = (
+        // SAFETY: caller guarantees `it` is a live advanced iterator.
+        let (parent, tags, attrs, level, raw_pid, f) = unsafe {
+            (
                 WindowId::new(SLSWindowIteratorGetParentID(it)),
                 SLSWindowIteratorGetTags(it),
                 SLSWindowIteratorGetAttributes(it),
                 SLSWindowIteratorGetLevel(it),
-            );
-            SLSWindowIsOrderedIn(self.cid, window.get(), &raw mut ord);
-            SLSGetWindowBounds(self.cid, window.get(), &raw mut f);
-            r
+                SLSWindowIteratorGetPID(it),
+                SLSWindowIteratorGetBounds(it),
+            )
         };
-        let is_ordered_in = ord != 0;
+        let is_ordered_in = if attrs == 0 {
+            let mut ord = 0u8;
+            // SAFETY: local out-pointer; only queried when attributes == 0 (macOS 26.3 fallback).
+            unsafe {
+                SLSWindowIsOrderedIn(self.cid, window.get(), &raw mut ord) == SUCCESS && ord != 0
+            }
+        } else {
+            attrs & 0x2 != 0
+        };
         let frame = Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
         WindowInfo {
             id: window,
-            pid: self.window_pid(window),
+            pid: Pid::new(raw_pid).or_else(|| self.window_pid(window)),
             frame,
             level,
             parent,
@@ -625,8 +631,49 @@ impl Connection {
         // SAFETY: `capped` holds `n <= MAX_NOTIFY_WINDOWS` unique window IDs for the call.
         unsafe { SLSRequestNotificationsForWindows(self.cid, capped.as_ptr(), n) };
     }
+    fn rows_for_window_ids_pid(self, ids: &[u32], pid: Pid) -> Vec<WindowRow> {
+        let Ok(n) = c_int::try_from(ids.len()) else {
+            return Vec::new();
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let arr = num_array(ids.iter().map(|&id| i64::from(id)));
+        let Some(iter) = self.query_iter(as_ref(&*arr), n) else {
+            return Vec::new();
+        };
+        let (it, mut rows) = (as_ref(&*iter), Vec::new());
+        // SAFETY: live iterator for the loop.
+        unsafe {
+            while SLSWindowIteratorAdvance(it) != 0 {
+                if Pid::new(SLSWindowIteratorGetPID(it)) == Some(pid) {
+                    rows.push(read_row(self.cid, it));
+                }
+            }
+        }
+        rows
+    }
     pub fn focused_window(self) -> Option<WindowId> {
         let owner = self.front_connection()?;
+        if let Some(front_pid) = Self::connection_pid(owner) {
+            let mut buf = [0u32; 256];
+            let mut count: c_int = 0;
+            let cap = c_int::try_from(buf.len()).unwrap_or(256);
+            // SAFETY: `buf` holds `cap` writable `u32` elements and `count` is a local out-pointer.
+            // Passing `target = 0` queries the global on-screen list on our query connection without
+            // synchronizing the frontmost app's pending `SLSCATransaction`.
+            let rc = unsafe {
+                SLSGetOnScreenWindowList(self.cid, 0, cap, buf.as_mut_ptr(), &raw mut count)
+            };
+            if rc == SUCCESS
+                && let Ok(n) = usize::try_from(count)
+                && n < buf.len()
+            {
+                return buf.get(..n).filter(|ids| !ids.is_empty()).and_then(|ids| {
+                    pick_focused_window(self.rows_for_window_ids_pid(ids, front_pid))
+                });
+            }
+        }
         let sp: Vec<i64> = self
             .current_space_ids()
             .into_iter()

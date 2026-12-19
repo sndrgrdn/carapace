@@ -259,6 +259,13 @@ pub enum BorderRequest {
         width: f64,
         order: BorderOrder,
     },
+    Restyle {
+        border: BorderHandle,
+        frame: Rect,
+        corner_radius: i32,
+        color: Color,
+        width: f64,
+    },
     Place {
         border: BorderHandle,
         target: WindowId,

@@ -284,7 +284,9 @@ impl World {
                         });
                         self.done(MS1, Completion::BorderCreated { id, border });
                     }
-                    BorderRequest::Draw { border, width, .. } | BorderRequest::Place { border, width, .. } => {
+                    BorderRequest::Draw { border, width, .. }
+                    | BorderRequest::Restyle { border, width, .. }
+                    | BorderRequest::Place { border, width, .. } => {
                         let _ = self.borders.get_mut(&border).map(|b| b.1 = Some(width));
                     }
                     BorderRequest::Follow { border, width, .. } => {

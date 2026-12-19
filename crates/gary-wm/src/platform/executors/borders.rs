@@ -135,6 +135,34 @@ impl BorderWorker {
                     );
                 }
             }
+            R::Restyle {
+                border,
+                frame,
+                corner_radius,
+                color:
+                    Color {
+                        red,
+                        green,
+                        blue,
+                        alpha,
+                    },
+                width,
+            } => {
+                if let Some(panel) = self.borders.get_mut(&border) {
+                    panel.restyle(
+                        mtm,
+                        frame,
+                        corner_radius,
+                        BorderColor {
+                            red,
+                            green,
+                            blue,
+                            alpha,
+                        },
+                        width,
+                    );
+                }
+            }
             R::Place {
                 border,
                 target,

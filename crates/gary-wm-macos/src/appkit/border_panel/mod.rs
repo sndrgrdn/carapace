@@ -185,6 +185,26 @@ impl BorderPanel {
         self.apply_effects(mtm, &fx);
     }
 
+    /// Updates stroke style and geometry of an already-shown border panel without re-ordering it
+    /// in AppKit's window coordinator.
+    pub fn restyle(
+        &mut self,
+        mtm: MainThreadMarker,
+        frame: Rect,
+        corner_radius: i32,
+        color: BorderColor,
+        width: f64,
+    ) {
+        let fx = self.machine.step(BorderPanelEvent::Restyle {
+            frame,
+            corner_radius,
+            color,
+            width,
+        });
+        debug_assert!(self.machine.check_invariants().is_ok());
+        self.apply_effects(mtm, &fx);
+    }
+
     /// Repositions and reorders the border relative to `target` without changing stroke style.
     pub fn place(
         &mut self,
@@ -238,7 +258,7 @@ impl BorderPanel {
                     | BorderPanelEffect::SetBorderColor(_)
             )
         });
-        let run_ca = || {
+        let apply_all = || {
             for &effect in effects {
                 match effect {
                     BorderPanelEffect::SetFrame { outer } => {
@@ -266,39 +286,32 @@ impl BorderPanel {
                             let _: () = msg_send![&*self.layer, setBorderColor: &*cg];
                         }
                     }
-                    BorderPanelEffect::MoveOverlay { .. }
-                    | BorderPanelEffect::SetLevel(_)
-                    | BorderPanelEffect::OrderRelative { .. }
-                    | BorderPanelEffect::OrderOut => {}
+                    BorderPanelEffect::SetLevel(level) => {
+                        self.panel.setLevel(isize::try_from(level).unwrap_or(0));
+                    }
+                    BorderPanelEffect::OrderRelative { mode, target } => {
+                        let ns_mode = match mode {
+                            BorderOrder::Below => NSWindowOrderingMode::Below,
+                            BorderOrder::Above => NSWindowOrderingMode::Above,
+                        };
+                        let target_num = isize::try_from(target.get()).unwrap_or(0);
+                        self.panel.orderWindow_relativeTo(ns_mode, target_num);
+                    }
+                    BorderPanelEffect::OrderOut => {
+                        self.panel.orderOut(None);
+                    }
+                    BorderPanelEffect::MoveOverlay { .. } => {}
                 }
             }
         };
         if needs_ca {
-            ca_transaction_no_actions(run_ca);
+            ca_transaction_no_actions(apply_all);
+        } else {
+            apply_all();
         }
         for &effect in effects {
-            match effect {
-                BorderPanelEffect::MoveOverlay { origin } => {
-                    move_overlay_window(self.cid, self.window, origin);
-                }
-                BorderPanelEffect::SetLevel(level) => {
-                    self.panel.setLevel(isize::try_from(level).unwrap_or(0));
-                }
-                BorderPanelEffect::OrderRelative { mode, target } => {
-                    let ns_mode = match mode {
-                        BorderOrder::Below => NSWindowOrderingMode::Below,
-                        BorderOrder::Above => NSWindowOrderingMode::Above,
-                    };
-                    let target_num = isize::try_from(target.get()).unwrap_or(0);
-                    self.panel.orderWindow_relativeTo(ns_mode, target_num);
-                }
-                BorderPanelEffect::OrderOut => {
-                    self.panel.orderOut(None);
-                }
-                BorderPanelEffect::SetFrame { .. }
-                | BorderPanelEffect::SetBorderWidth(_)
-                | BorderPanelEffect::SetCornerRadius(_)
-                | BorderPanelEffect::SetBorderColor(_) => {}
+            if let BorderPanelEffect::MoveOverlay { origin } = effect {
+                move_overlay_window(self.cid, self.window, origin);
             }
         }
     }
@@ -371,6 +384,14 @@ impl CoverPanel {
             }
         });
     }
+    fn show(&mut self, mtm: MainThreadMarker, frame: Rect, color: CoverColor) {
+        self.update(mtm, frame, color);
+        self.panel.orderFrontRegardless();
+    }
+
+    fn hide(&self) {
+        self.panel.orderOut(None);
+    }
 }
 
 impl Drop for CoverPanel {
@@ -380,11 +401,14 @@ impl Drop for CoverPanel {
     }
 }
 
+const MAX_POOLED_COVERS: usize = 8;
+
 /// GPU-composited corner sliver cover set backed by tiny solid-color `NSPanel`s so parking/unparking
 /// never invokes software `SLWindowContextCreate` or `SLSDeviceLock` on the main thread.
 #[derive(Default)]
 pub struct CoverPanelSet {
     covers: BTreeMap<CoverKey, CoverPanel>,
+    hidden: Vec<CoverPanel>,
 }
 
 impl CoverPanelSet {
@@ -393,10 +417,12 @@ impl CoverPanelSet {
     pub const fn new() -> Self {
         Self {
             covers: BTreeMap::new(),
+            hidden: Vec::new(),
         }
     }
 
-    /// Reconciles active corner cover panels against `desired`.
+    /// Reconciles active corner cover panels against `desired`, pooling hidden panels across
+    /// workspace switches to avoid repeated `NSPanel` creation and teardown.
     pub fn sync(&mut self, mtm: MainThreadMarker, desired: &[CoverSpec]) {
         let mut wanted = BTreeMap::new();
         for spec in desired {
@@ -404,10 +430,26 @@ impl CoverPanelSet {
                 wanted.insert(spec.key.clone(), (frame, spec.color));
             }
         }
-        self.covers.retain(|k, _| wanted.contains_key(k));
+        let stale: Vec<CoverKey> = self
+            .covers
+            .keys()
+            .filter(|k| !wanted.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(panel) = self.covers.remove(&key)
+                && self.hidden.len() < MAX_POOLED_COVERS
+            {
+                panel.hide();
+                self.hidden.push(panel);
+            }
+        }
         for (key, (frame, color)) in wanted {
             if let Some(existing) = self.covers.get_mut(&key) {
                 existing.update(mtm, frame, color);
+            } else if let Some(mut pooled) = self.hidden.pop() {
+                pooled.show(mtm, frame, color);
+                self.covers.insert(key, pooled);
             } else {
                 self.covers
                     .insert(key, CoverPanel::create(mtm, frame, color));
@@ -418,5 +460,6 @@ impl CoverPanelSet {
     /// Removes and closes all corner cover panels.
     pub fn clear(&mut self) {
         self.covers.clear();
+        self.hidden.clear();
     }
 }

@@ -55,6 +55,12 @@ pub enum BorderPanelEvent {
         width: f64,
         order: BorderOrder,
     },
+    Restyle {
+        frame: Rect,
+        corner_radius: i32,
+        color: BorderColor,
+        width: f64,
+    },
     Place {
         target: WindowId,
         target_level: i32,
@@ -260,6 +266,45 @@ impl BorderPanelMachine {
                     }),
                     level: Some(target_level),
                 });
+            }
+            BorderPanelEvent::Restyle {
+                frame,
+                corner_radius,
+                color,
+                width,
+            } => {
+                if !finite_rect(frame) || !width.is_finite() || width < 0.0 || !finite_color(color)
+                {
+                    return self.hide_if_shown();
+                }
+                let BorderPanelState::Shown(mut snap) = self.state else {
+                    return fx;
+                };
+                let outer = outer_frame(frame, width);
+                let bounds = Rect::new(0.0, 0.0, outer.size.width, outer.size.height);
+                let outer_r = fitted_radius(bounds, f64::from(corner_radius) + width);
+
+                if snap.appkit_outer != outer || snap.ws_outer != outer {
+                    fx.push(BorderPanelEffect::SetFrame { outer });
+                    snap.appkit_outer = outer;
+                    snap.ws_outer = outer;
+                }
+                let prev_style = snap.style;
+                if prev_style.is_none_or(|st| st.width != width) {
+                    fx.push(BorderPanelEffect::SetBorderWidth(width));
+                }
+                if prev_style.is_none_or(|st| st.corner_radius != outer_r) {
+                    fx.push(BorderPanelEffect::SetCornerRadius(outer_r));
+                }
+                if prev_style.is_none_or(|st| st.color != color) {
+                    fx.push(BorderPanelEffect::SetBorderColor(color));
+                }
+                snap.style = Some(PanelStyle {
+                    width,
+                    corner_radius: outer_r,
+                    color,
+                });
+                self.state = BorderPanelState::Shown(snap);
             }
             BorderPanelEvent::Place {
                 target,

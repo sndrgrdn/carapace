@@ -193,11 +193,12 @@ impl Request { pub const fn answer_id(&self) -> Option<RequestId> }
 | `Frames(Step{permit, jobs})` | none | `FrameScheduler::step` |
 | `Frames(Forget(pid))`, `ForgetWindow(id)`, `ForgetMinimums`, `Cancel` | none | `forget_pid`, `forget`, `forget_minimums`, `cancel` |
 | `LoadConfig(id)` | `ConfigLoaded{result}` | Write default config if missing + `Config::load` |
-| `Border(Create{id, window, scale})` | `BorderCreated{border}` | Create 4 Gary WM-owned edge windows at `scale` |
-| `Border(Draw{border, target, frame, corner_radius, color, width, order})` | none | Redraw border ring and position edge windows |
-| `Border(Place{border, target, frame, width, order})` | none | Position edge windows |
-| `Border(Follow{border, frame, width})` | none | Follow target window frame without redraw |
-| `Border(Hide(b))`, `Border(Destroy(b))` | none | Order out or destroy border edge windows |
+| `Border(Create{id, window, scale})` | `BorderCreated{border}` | Create a GPU `CALayer` `BorderPanel` (`OverlayPanel`) |
+| `Border(Draw{border, target, frame, corner_radius, color, width, order})` | none | Update border style, frame, and Z-order relative to `target` |
+| `Border(Restyle{border, frame, corner_radius, color, width})` | none | Update style/frame of an already-shown border without Z-order sync |
+| `Border(Place{border, target, frame, width, order})` | none | Reposition and reorder border panel relative to `target` |
+| `Border(Follow{border, frame, width})` | none | Follow target window origin via async SkyLight move transaction |
+| `Border(Hide(b))`, `Border(Destroy(b))` | none | Order out or close border panel |
 | `Spawn{command, env}` | `Spawned{result}` | `posix_spawn` `/bin/sh -c` |
 | `File(Read/Write/Remove{path})` | `File{result}` | File worker thread (`std::fs`) |
 | `Scan(OtherTilers)` | `OtherTilers{names}` | Process scan for competing tiling window managers |

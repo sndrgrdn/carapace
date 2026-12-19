@@ -33,11 +33,20 @@ unsafe extern "C" {
         cl: *mut u64,
     ) -> CfRef;
     pub fn SLSWindowQueryWindows(c: I, w: CfRef, n: I) -> CfRef;
+    pub fn SLSGetOnScreenWindowList(
+        c: I,
+        target: I,
+        max_count: I,
+        list: *mut u32,
+        out_count: *mut I,
+    ) -> CgError;
     pub fn SLSWindowQueryResultCopyWindows(q: CfRef) -> CfRef;
     pub fn SLSWindowIteratorGetCount(it: CfRef) -> I;
     pub fn SLSWindowIteratorAdvance(it: CfRef) -> u8;
     pub fn SLSWindowIteratorGetParentID(it: CfRef) -> u32;
     pub fn SLSWindowIteratorGetWindowID(it: CfRef) -> u32;
+    pub fn SLSWindowIteratorGetPID(it: CfRef) -> libc::pid_t;
+    pub fn SLSWindowIteratorGetBounds(it: CfRef) -> CGRect;
     pub fn SLSWindowIteratorGetTags(it: CfRef) -> u64;
     pub fn SLSWindowIteratorGetAttributes(it: CfRef) -> u64;
     pub fn SLSWindowIteratorGetLevel(it: CfRef) -> I;

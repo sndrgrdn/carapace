@@ -85,6 +85,9 @@ struct BorderSync<'a> {
 
 macro_rules! sync_border {
     ($wm:ident, $os:expr, $fx:expr, $w:expr) => {
+        sync_border!($wm, $os, $fx, $w, true)
+    };
+    ($wm:ident, $os:expr, $fx:expr, $w:expr, $reorder:expr) => {
         BorderSync {
             borders: &mut $wm.borders,
             tokens: &mut $wm.tokens,
@@ -96,7 +99,7 @@ macro_rules! sync_border {
             park_table: &$wm.park_table,
             displays: $wm.displays.displays(),
         }
-        .sync($os, $fx, $w)
+        .sync($os, $fx, $w, $reorder)
     };
 }
 
@@ -146,12 +149,13 @@ impl Wm {
                 )
             })
         };
+        let order_changed = old.order != a.config.order;
         for w in self.coordinator.windows().iter() {
             let is_focused = Some(w.id) == focused;
             let changed =
                 self.borders.active.as_ref().is_some_and(|a| key(&old, w, is_focused) != key(&a.config, w, is_focused));
             if changed {
-                sync_border!(self, os, fx, w);
+                sync_border!(self, os, fx, w, order_changed);
             }
         }
     }
@@ -327,10 +331,15 @@ impl Wm {
         let Some(a) = &mut self.borders.active else { return };
         if id != a.focused {
             let old = std::mem::replace(&mut a.focused, id);
-            for wid in [old, id].into_iter().flatten() {
-                if let Some(w) = self.coordinator.windows().get(wid) {
-                    sync_border!(self, os, fx, w);
-                }
+            if let Some(wid) = old
+                && let Some(w) = self.coordinator.windows().get(wid)
+            {
+                sync_border!(self, os, fx, w, false);
+            }
+            if let Some(wid) = id
+                && let Some(w) = self.coordinator.windows().get(wid)
+            {
+                sync_border!(self, os, fx, w, true);
             }
         }
     }
@@ -339,7 +348,7 @@ impl Wm {
     }
 }
 impl BorderSync<'_> {
-    fn sync(self, os: &dyn Observe, fx: &mut Vec<Effect>, w: &Window) {
+    fn sync(self, os: &dyn Observe, fx: &mut Vec<Effect>, w: &Window, reorder: bool) {
         let animating =
             self.frames.is_animating(w.id) || (self.animate_defer && self.frames.has_in_flight_workspace_job(w.id));
         let ws_visible = self
@@ -387,11 +396,14 @@ impl BorderSync<'_> {
             fx.push(Effect::Request(Request::Border(BorderRequest::Create { id, window: w.id, scale })));
             return;
         }
+        let was_shown = matches!(*b, BorderWindow::Shown { .. });
         let (BorderWindow::Hidden { border, scale, .. } | BorderWindow::Shown { border, scale, .. }) = *b else {
             return;
         };
         let r = if drawn == Some(look) {
             BorderRequest::Place { border: border.handle, target: w.id, frame: w.frame, width, order: a.config.order }
+        } else if !reorder && was_shown {
+            BorderRequest::Restyle { border: border.handle, frame: w.frame, corner_radius, color, width }
         } else {
             BorderRequest::Draw {
                 border: border.handle,

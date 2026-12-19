@@ -236,6 +236,7 @@ impl MotionApp {
                 }
                 BorderRequest::Create { .. } => {}
                 BorderRequest::Draw { border, .. }
+                | BorderRequest::Restyle { border, .. }
                 | BorderRequest::Place { border, .. }
                 | BorderRequest::Follow { border, .. }
                 | BorderRequest::Hide(border) => {

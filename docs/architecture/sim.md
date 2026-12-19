@@ -55,7 +55,7 @@ of release builds.
 - **Input.** Cursor position, left button state, and the eight `InputCounters`.
 - **The Dock.** Tracked by `dock_pid`.
 - **Borders & placeholders.** `borders` maps each `BorderHandle` to `(WindowId, Option<f64>)` (hidden
-  when `None`, shown with width when `Some(width)`). `Hide` clears visibility, `Draw`/`Place` show it,
+  when `None`, shown with width when `Some(width)`). `Hide` clears visibility, `Draw`/`Restyle`/`Place` show or update it,
   `Follow` updates shown width, and `Destroy` removes it. `border_requests: Vec<BorderRequest>` records
   every emitted border request for Tear models, and `placeholders: PlaceholderView` tracks the latest
   drag placeholder overlay state.
