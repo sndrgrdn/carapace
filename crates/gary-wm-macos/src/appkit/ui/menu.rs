@@ -3,7 +3,7 @@ use std::cell::Cell;
 use gary_wm_types::swift::text;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont, NSFontWeightBold,
     NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
@@ -132,9 +132,17 @@ define_class!(
         // SAFETY: takes the menu about to open and returns nothing.
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
+            let _keep = self.retain();
+            let _keep_menu = menu.retain();
             let _ = guarded(|| {
                 let iv = self.ivars();
                 let entries = (iv.on_open)();
+                let still_attached = menu
+                    .delegate()
+                    .is_some_and(|d| std::ptr::addr_eq(&*d, self));
+                if !still_attached {
+                    return;
+                }
                 let mut o = iv.openings.get();
                 let opening = o.open();
                 iv.openings.set(o);
@@ -148,6 +156,7 @@ define_class!(
         // SAFETY: action method taking the chosen `NSMenuItem`.
         #[unsafe(method(chosen:))]
         fn chosen(&self, item: &NSMenuItem) {
+            let _keep = self.retain();
             let _ = guarded(|| {
                 let iv = self.ivars();
                 match iv.openings.get().chosen(item.tag()) {
@@ -228,7 +237,7 @@ fn fill_menu(
 pub struct StatusBarItem {
     mtm: MainThreadMarker,
     item: Retained<NSStatusItem>,
-    _menu: Retained<NSMenu>,
+    menu: Retained<NSMenu>,
     _delegate: Retained<MenuDelegate>,
     title: String,
     dimmed: bool,
@@ -266,7 +275,7 @@ impl StatusBarItem {
         Self {
             mtm,
             item,
-            _menu: menu,
+            menu,
             _delegate: del,
             title: String::new(),
             dimmed: false,
@@ -291,9 +300,181 @@ impl StatusBarItem {
 
 impl Drop for StatusBarItem {
     fn drop(&mut self) {
-        if let Some(m) = self.item.menu(self.mtm) {
-            m.setDelegate(None);
-        }
+        self.menu.setDelegate(None);
         NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn verify_reentrant_drop(mtm: MainThreadMarker) -> Result<(), &'static str> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use objc2::rc::autoreleasepool;
+
+    use crate::appkit::testing::SelfDropProbe;
+
+    let new_delegate = |on_open: Box<dyn Fn() -> Vec<MenuEntrySpec>>,
+                        on_choose: Box<dyn Fn(u32)>,
+                        on_stale: Box<dyn Fn(String)>|
+     -> Retained<MenuDelegate> {
+        let del = MenuDelegate::alloc(mtm).set_ivars(MenuIvars {
+            on_open,
+            on_choose,
+            on_stale,
+            openings: Cell::default(),
+        });
+        // SAFETY: `NSObject`'s `-init` returns an initialized object.
+        unsafe { msg_send![super(del), init] }
+    };
+
+    let sample_item = |id: u32, title: &str| {
+        MenuEntrySpec::Item(MenuItemSpec {
+            id,
+            title: title.to_owned(),
+            enabled: true,
+            checked: false,
+            tool_tip: None,
+            shortcut: None,
+        })
+    };
+
+    {
+        let menu = NSMenu::new(mtm);
+        let (probe, trigger) = SelfDropProbe::new();
+        let menu_cb = Retained::clone(&menu);
+        let del = new_delegate(
+            Box::new(move || {
+                menu_cb.setDelegate(None);
+                trigger.drop_owner();
+                vec![sample_item(1, "Should Not Populate")]
+            }),
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+        );
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*del)));
+        let del_ptr: *const MenuDelegate = Retained::as_ptr(&del);
+        probe.arm(del);
+
+        // SAFETY: `del_ptr` points to the live `MenuDelegate` currently owned by `probe`.
+        autoreleasepool(|_| unsafe {
+            let () = msg_send![del_ptr, menuNeedsUpdate: &*menu];
+        });
+        probe.verify(
+            "MenuDelegate deallocated while on_open was still running",
+            "MenuDelegate leaked after menuNeedsUpdate:",
+        )?;
+        if menu.numberOfItems() != 0 {
+            return Err("torn-down menu was populated after delegate detachment");
+        }
+    }
+
+    {
+        let (probe, trigger) = SelfDropProbe::<(Retained<NSMenu>, Retained<MenuDelegate>)>::new();
+        let menu = NSMenu::new(mtm);
+        let del = new_delegate(
+            Box::new(move || {
+                trigger.drop_owner_with(|(m, _)| m.setDelegate(None));
+                vec![sample_item(2, "Dropped")]
+            }),
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+        );
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*del)));
+        let del_ptr: *const MenuDelegate = Retained::as_ptr(&del);
+        let menu_ptr: *const NSMenu = Retained::as_ptr(&menu);
+        probe.arm((menu, del));
+
+        // SAFETY: both pointers refer to live objects owned by `probe` at call entry.
+        autoreleasepool(|_| unsafe {
+            let () = msg_send![del_ptr, menuNeedsUpdate: menu_ptr];
+        });
+        probe.verify(
+            "MenuDelegate deallocated while on_open dropped menu and delegate",
+            "MenuDelegate leaked after menu and delegate drop",
+        )?;
+    }
+
+    {
+        let menu = NSMenu::new(mtm);
+        let (probe, trigger) = SelfDropProbe::new();
+        let chosen_id = Rc::new(Cell::new(None));
+        let chosen_cb = Rc::clone(&chosen_id);
+        let del = new_delegate(
+            Box::new(move || vec![sample_item(42, "Tile")]),
+            Box::new(move |id| {
+                trigger.drop_owner();
+                chosen_cb.set(Some(id));
+            }),
+            Box::new(|_| {}),
+        );
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*del)));
+        let del_ptr: *const MenuDelegate = Retained::as_ptr(&del);
+        probe.arm(del);
+
+        let item = autoreleasepool(|_| {
+            // SAFETY: `del_ptr` is live and attached as `menu`'s delegate.
+            let () = unsafe { msg_send![del_ptr, menuNeedsUpdate: &*menu] };
+            menu.itemAtIndex(0)
+        });
+        let Some(item) = item else {
+            return Err("menuNeedsUpdate: did not populate menu item");
+        };
+
+        // SAFETY: `del_ptr` is still live in `probe`.
+        autoreleasepool(|_| unsafe {
+            let () = msg_send![del_ptr, chosen: &*item];
+        });
+        menu.setDelegate(None);
+
+        if chosen_id.get() != Some(42) {
+            return Err("on_choose did not receive expected item id");
+        }
+        probe.verify(
+            "MenuDelegate deallocated while on_choose was still running",
+            "MenuDelegate leaked after chosen:",
+        )?;
+    }
+
+    {
+        let (probe, trigger) = SelfDropProbe::new();
+        let stale_title = Rc::new(RefCell::new(None::<String>));
+        let stale_cb = Rc::clone(&stale_title);
+        let del = new_delegate(
+            Box::new(Vec::new),
+            Box::new(|_| {}),
+            Box::new(move |title| {
+                trigger.drop_owner();
+                *stale_cb.borrow_mut() = Some(title);
+            }),
+        );
+        let del_ptr: *const MenuDelegate = Retained::as_ptr(&del);
+        probe.arm(del);
+
+        // SAFETY: `NSMenuItem`'s designated initializer with no action selector.
+        let stale_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Old Item"),
+                None,
+                ns_string!(""),
+            )
+        };
+        stale_item.setTag(MenuTagTracker::tag(99, 7));
+
+        // SAFETY: `del_ptr` is live in `probe`.
+        autoreleasepool(|_| unsafe {
+            let () = msg_send![del_ptr, chosen: &*stale_item];
+        });
+
+        if stale_title.borrow().as_deref() != Some("Old Item") {
+            return Err("on_stale did not receive expected item title");
+        }
+        probe.verify(
+            "MenuDelegate deallocated while on_stale was still running",
+            "MenuDelegate leaked after stale chosen:",
+        )?;
+    }
+
+    Ok(())
 }

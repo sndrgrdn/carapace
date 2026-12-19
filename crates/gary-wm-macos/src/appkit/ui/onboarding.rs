@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSControl, NSFont, NSLayoutAttribute, NSStackView, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
@@ -48,6 +48,7 @@ define_class!(
         // SAFETY: takes the notification and returns nothing.
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: &NSNotification) {
+            let _keep = self.retain();
             let _ = guarded(|| (self.ivars().on_close)());
         }
     }
@@ -55,6 +56,7 @@ define_class!(
         // SAFETY: action method taking the pressed `NSControl`.
         #[unsafe(method(pressed:))]
         fn pressed(&self, sender: &NSControl) {
+            let _keep = self.retain();
             let _ = guarded(|| (self.ivars().on_button)(sender.tag()));
         }
     }
@@ -169,4 +171,75 @@ impl Drop for OnboardingWindow {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn verify_reentrant_drop(mtm: MainThreadMarker) -> Result<(), &'static str> {
+    use std::cell::Cell;
+
+    use objc2::rc::autoreleasepool;
+
+    use crate::appkit::testing::SelfDropProbe;
+
+    {
+        let (probe, trigger) = SelfDropProbe::new();
+        let h = OnboardingHandler::alloc(mtm).set_ivars(HandlerIvars {
+            on_button: Rc::new(|_| {}),
+            on_close: Rc::new(move || trigger.drop_owner()),
+        });
+        // SAFETY: `NSObject`'s `-init` returns an initialized object.
+        let handler: Retained<OnboardingHandler> = unsafe { msg_send![super(h), init] };
+        let handler_ptr: *const OnboardingHandler = Retained::as_ptr(&handler);
+        probe.arm(handler);
+
+        // SAFETY: `object` is `None`, so no borrowed object lifetime constraint applies.
+        let note = unsafe {
+            NSNotification::notificationWithName_object(
+                ns_string!("GaryWmTestWindowWillClose"),
+                None,
+            )
+        };
+        // SAFETY: `handler_ptr` is live in `probe` and implements `windowWillClose:`.
+        autoreleasepool(|_| unsafe {
+            let () = msg_send![handler_ptr, windowWillClose: &*note];
+        });
+        probe.verify(
+            "OnboardingHandler deallocated while on_close was still running",
+            "OnboardingHandler leaked after windowWillClose:",
+        )?;
+    }
+
+    {
+        let (probe, trigger) = SelfDropProbe::new();
+        let seen_tag = Rc::new(Cell::new(None));
+        let tag_cb = Rc::clone(&seen_tag);
+        let h = OnboardingHandler::alloc(mtm).set_ivars(HandlerIvars {
+            on_button: Rc::new(move |tag| {
+                trigger.drop_owner();
+                tag_cb.set(Some(tag));
+            }),
+            on_close: Rc::new(|| {}),
+        });
+        // SAFETY: `NSObject`'s `-init` returns an initialized object.
+        let handler: Retained<OnboardingHandler> = unsafe { msg_send![super(h), init] };
+        let handler_ptr: *const OnboardingHandler = Retained::as_ptr(&handler);
+        probe.arm(handler);
+
+        let control = NSControl::initWithFrame(NSControl::alloc(mtm), NSRect::ZERO);
+        control.setTag(7);
+        // SAFETY: `handler_ptr` is live in `probe` and implements `pressed:`.
+        autoreleasepool(|_| unsafe {
+            let () = msg_send![handler_ptr, pressed: &*control];
+        });
+
+        if seen_tag.get() != Some(7) {
+            return Err("OnboardingHandler::pressed did not receive expected tag");
+        }
+        probe.verify(
+            "OnboardingHandler deallocated while on_button was still running",
+            "OnboardingHandler leaked after pressed:",
+        )?;
+    }
+
+    Ok(())
 }

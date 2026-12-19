@@ -36,7 +36,7 @@ pub(crate) fn export_skylight_or_default(name: &CStr) -> Option<usize> {
 
 macro_rules! resolve {
     ($($f:ident: $t:ty = ($s:literal, $init:expr);)+) => {
-        $(pub fn $f() -> Result<$t, Unavailable> {
+        $(pub(crate) fn $f() -> Result<$t, Unavailable> {
             static CELL: OnceLock<Option<usize>> = OnceLock::new();
             // SAFETY: resolved SkyLight entry point matching the declared function signature.
             CELL.get_or_init($init).map(|a| unsafe { std::mem::transmute::<usize, $t>(a) }).ok_or(Unavailable { symbol: $s })

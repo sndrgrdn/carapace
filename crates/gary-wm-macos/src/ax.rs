@@ -179,7 +179,7 @@ impl AxElementRef<'_> {
     /// # Safety
     /// Returned pointer is valid only while the borrowed `AxElement` lives.
     #[must_use]
-    pub unsafe fn as_ptr(self) -> *const c_void {
+    pub(crate) unsafe fn as_ptr(self) -> *const c_void {
         self.0.as_ptr().cast_const().cast()
     }
 }

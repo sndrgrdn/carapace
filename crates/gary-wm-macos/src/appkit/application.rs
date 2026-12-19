@@ -2,7 +2,7 @@ use std::ffi::CStr;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSBeep, NSEventMask, NSWorkspace,
@@ -52,11 +52,13 @@ define_class!(
         // SAFETY: takes notification and returns nothing.
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _: &NSNotification) {
+            let _keep = self.retain();
             let _ = guarded(self.ivars().did_finish_launching);
         }
         // SAFETY: takes application and returns `NSApplicationTerminateReply`.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            let _keep = self.retain();
             match guarded(self.ivars().should_terminate) {
                 Some(TerminateReply::Later) => NSApplicationTerminateReply::TerminateLater,
                 _ => NSApplicationTerminateReply::TerminateNow,

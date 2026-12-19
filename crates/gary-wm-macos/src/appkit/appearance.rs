@@ -5,7 +5,7 @@ use std::rc::Rc;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace,
     NSSystemColorsDidChangeNotification,
@@ -59,6 +59,7 @@ define_class!(
                 return;
             }
             if MainThreadMarker::new().is_some() {
+                let _keep = self.retain();
                 let _ = guarded(|| (self.ivars())());
             } else {
                 // SAFETY: `garyWmAppearanceChanged` is implemented on this class.
@@ -68,6 +69,7 @@ define_class!(
         // SAFETY: takes nothing and returns nothing.
         #[unsafe(method(garyWmAppearanceChanged))]
         fn changed(&self) {
+            let _keep = self.retain();
             let _ = guarded(|| (self.ivars())());
         }
     }
@@ -190,4 +192,47 @@ pub fn read_appearance(mtm: MainThreadMarker) -> Appearance {
         accent_rgba: accent.get().unwrap_or(FALLBACK_ACCENT_RGBA),
         increase_contrast: increase_contrast(),
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn verify_reentrant_drop(mtm: MainThreadMarker) -> Result<(), &'static str> {
+    use objc2::rc::autoreleasepool;
+
+    use crate::appkit::testing::SelfDropProbe;
+
+    let make_kvo = || {
+        let (probe, trigger) = SelfDropProbe::new();
+        let obj = AppearanceKvo::alloc(mtm).set_ivars(Box::new(move || trigger.drop_owner()));
+        // SAFETY: `NSObject`'s `-init` returns an initialized object.
+        let kvo: Retained<AppearanceKvo> = unsafe { msg_send![super(obj), init] };
+        let kvo_ptr: *const AppearanceKvo = Retained::as_ptr(&kvo);
+        probe.arm(kvo);
+        (probe, kvo_ptr)
+    };
+
+    let (probe, kvo_ptr) = make_kvo();
+    // SAFETY: `kvo_ptr` is live in `probe` and matches the KVO observer signature.
+    autoreleasepool(|_| unsafe {
+        let () = msg_send![
+            kvo_ptr,
+            observeValueForKeyPath: None::<&NSString>,
+            ofObject: None::<&AnyObject>,
+            change: None::<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+            context: kvo_ctx()
+        ];
+    });
+    probe.verify(
+        "AppearanceKvo deallocated while observeValueForKeyPath: was still running",
+        "AppearanceKvo leaked after observeValueForKeyPath:",
+    )?;
+
+    let (probe, kvo_ptr) = make_kvo();
+    // SAFETY: `kvo_ptr` is live in `probe` and implements `garyWmAppearanceChanged`.
+    autoreleasepool(|_| unsafe {
+        let () = msg_send![kvo_ptr, garyWmAppearanceChanged];
+    });
+    probe.verify(
+        "AppearanceKvo deallocated while garyWmAppearanceChanged was still running",
+        "AppearanceKvo leaked after garyWmAppearanceChanged",
+    )
 }

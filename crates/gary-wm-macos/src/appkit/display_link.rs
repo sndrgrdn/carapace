@@ -5,7 +5,7 @@ use std::time::Duration;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 
@@ -61,6 +61,7 @@ define_class!(
         #[unsafe(method(tick:))]
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "nanos fit u64")]
         fn tick(&self, link: &AnyObject) {
+            let _keep = self.retain();
             let _ = guarded(|| {
                 // SAFETY: `link` is the `CADisplayLink` calling its target.
                 let (ts, dur): (f64, f64) = unsafe { (msg_send![link, timestamp], msg_send![link, duration]) };
@@ -200,6 +201,69 @@ impl DisplayLink {
         st.running = false;
         st.link = None;
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn verify_reentrant_drop(mtm: MainThreadMarker) -> Result<(), &'static str> {
+    use std::cell::Cell;
+
+    use objc2::rc::autoreleasepool;
+
+    use crate::appkit::testing::SelfDropProbe;
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and this test class has no `Drop`.
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[name = "GaryWmTestFakeDisplayLink"]
+        struct FakeDisplayLink;
+        // SAFETY: `NSObjectProtocol` has no safety requirements.
+        unsafe impl NSObjectProtocol for FakeDisplayLink {}
+        impl FakeDisplayLink {
+            // SAFETY: matches `CADisplayLink.timestamp` getter returning `CFTimeInterval` (`f64`).
+            #[unsafe(method(timestamp))]
+            fn timestamp(&self) -> f64 {
+                1.5
+            }
+            // SAFETY: matches `CADisplayLink.duration` getter returning `CFTimeInterval` (`f64`).
+            #[unsafe(method(duration))]
+            fn duration(&self) -> f64 {
+                0.016
+            }
+        }
+    );
+
+    let (probe, trigger) = SelfDropProbe::new();
+    let seen = Rc::new(Cell::new(None::<(u64, Duration)>));
+    let seen_cb = Rc::clone(&seen);
+    let cb: FrameCallback = Rc::new(move |ts, dur| {
+        trigger.drop_owner();
+        seen_cb.set(Some((ts, dur)));
+    });
+
+    let target = TickTarget::alloc(mtm).set_ivars(cb);
+    // SAFETY: `NSObject`'s `-init` returns an initialized object.
+    let target: Retained<TickTarget> = unsafe { msg_send![super(target), init] };
+    let target_ptr: *const TickTarget = Retained::as_ptr(&target);
+    probe.arm(target);
+
+    let link = FakeDisplayLink::alloc(mtm).set_ivars(());
+    // SAFETY: `NSObject`'s `-init` returns an initialized object.
+    let link: Retained<FakeDisplayLink> = unsafe { msg_send![super(link), init] };
+    let link_obj: &AnyObject = &link;
+
+    // SAFETY: `target_ptr` is live in `probe` and `link_obj` responds to `timestamp`/`duration`.
+    autoreleasepool(|_| unsafe {
+        let () = msg_send![target_ptr, tick: link_obj];
+    });
+
+    if seen.get() != Some((1_500_000_000, Duration::from_millis(16))) {
+        return Err("TickTarget::tick did not decode timestamp/duration");
+    }
+    probe.verify(
+        "TickTarget deallocated while tick callback was still running",
+        "TickTarget leaked after tick:",
+    )
 }
 
 #[cfg(test)]

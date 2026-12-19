@@ -1,5 +1,5 @@
-mod menu;
-mod onboarding;
+pub(crate) mod menu;
+pub(crate) mod onboarding;
 mod placeholders;
 
 pub use menu::{
