@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gary_wm_types::{
-    ContainerOrientation, Direction, LayoutMode, Orientation, Rect, Size, WindowId,
+    ContainerOrientation, Direction, LayoutMode, Orientation, Rect, Rotation, Size, WindowId,
 };
 
 use crate::geometry::Gaps;
@@ -40,6 +40,7 @@ pub enum Op {
         side: Direction,
     },
     Flatten,
+    Rotate(Rotation),
     Replace {
         old: WindowId,
         new: WindowId,
@@ -103,6 +104,7 @@ impl Workspace {
                 chg(self.transact(|ws| ws.split_window(*target, *id, *side)))
             }
             Op::Flatten => done(self.transact(Self::flatten_inner)),
+            Op::Rotate(rotation) => chg(self.transact(|ws| ws.rotate_tree(*rotation))),
             Op::Replace { old, new } => done(self.transact(|ws| ws.replace_window(*old, *new))),
             Op::SetDefaultLayout(m) => done(self.transact(|ws| ws.set_default_layout_inner(*m))),
             Op::SetBounds(b) => Outcome::Setting(self.set_bounds(*b)),

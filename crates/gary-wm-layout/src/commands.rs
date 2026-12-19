@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gary_wm_types::{
-    ContainerOrientation, Direction, LayoutMode, Orientation, Rect, Size, WindowId,
+    ContainerOrientation, Direction, LayoutMode, Orientation, Rect, Rotation, Size, WindowId,
 };
 
 use crate::geometry::{Gaps, Layout, Pass};
@@ -55,6 +55,7 @@ impl Workspace {
             split(target: WindowId, id: WindowId, side: Direction) => Op::Split { target, id, side },
             move_focused(direction: Direction) => Op::Move(direction),
             join(direction: Direction) => Op::Join(direction),
+            rotate(rotation: Rotation) => Op::Rotate(rotation),
             resize_by(delta: f64, along: Option<Orientation>) => Op::ResizeBy { delta, along },
     }
     pub fn can_split(&self, target: WindowId, id: WindowId) -> bool {
@@ -363,6 +364,21 @@ impl Workspace {
         }
         self.normalize();
         self.focus_window(focused)?;
+        Some(true)
+    }
+    pub(crate) fn rotate_tree(&mut self, rotation: Rotation) -> Option<bool> {
+        if self.root.len() < 2 {
+            return Some(false);
+        }
+        self.end_fullscreen();
+        let layout = self.tiled_layout();
+        let fallback = self.inset_bounds();
+        self.root
+            .rotate_with(&mut Vec::new(), &layout, fallback, rotation);
+        self.normalize();
+        if let Some(f) = self.focused() {
+            self.focus_window(f)?;
+        }
         Some(true)
     }
     pub(crate) fn join_in_tree(&mut self, dir: Direction) -> Option<bool> {

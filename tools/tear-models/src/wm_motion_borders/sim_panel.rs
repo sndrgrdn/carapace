@@ -220,7 +220,6 @@ pub(super) fn verify_settled(
     borders_enabled: bool,
     border_order: CfgOrder,
     exclude_beta: bool,
-    expected_mode: &str,
 ) -> Result<(), Failure> {
     driver
         .wm
@@ -379,7 +378,7 @@ pub(super) fn verify_settled(
     }
 
     // 6. Verify `subscribe workspaces` initial snapshot matches live Wm state in one JSON parse.
-    verify_workspaces_snapshot_matches(driver, expected_mode)?;
+    verify_workspaces_snapshot_matches(driver)?;
 
     Ok(())
 }
@@ -454,10 +453,7 @@ pub(crate) fn verify_workspaces_notice_stream(
     Ok(())
 }
 
-pub(crate) fn verify_workspaces_snapshot_matches(
-    driver: &Driver,
-    expected_mode: &str,
-) -> Result<(), Failure> {
+pub(crate) fn verify_workspaces_snapshot_matches(driver: &Driver) -> Result<(), Failure> {
     let sub = Subscribed::Named(NonEmpty::one(EventName::Workspaces));
     let snaps = driver.wm.snapshot(&sub);
     if snaps.len() != 1 {
@@ -485,13 +481,10 @@ pub(crate) fn verify_workspaces_snapshot_matches(
             format!("bad workspaces snapshot header: {line}"),
         ));
     }
-    if val["mode"] != expected_mode {
+    if val.get("mode").is_some() {
         return Err(Failure::assert(
-            "workspaces-snapshot-mode",
-            format!(
-                "snapshot mode {:?} != expected {expected_mode:?}",
-                val["mode"]
-            ),
+            "workspaces-snapshot-no-mode",
+            format!("unexpected mode field in workspaces snapshot: {line}"),
         ));
     }
     let arr = val["workspaces"].as_array().ok_or_else(|| {

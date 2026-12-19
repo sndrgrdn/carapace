@@ -2,7 +2,7 @@ use super::{Blocker, Owner, Phase, ReplyTo, Wm, log};
 use crate::effect::{Effect, Level, Reply, Stream};
 use crate::event::{CommandOrigin, ConfigLoad, Event};
 use crate::hooks::{TRIGGER_CHAIN_LIMIT, TRIGGER_STEP_LIMIT, trigger_run};
-use crate::hotkeys::{HotkeysEvent, MAIN};
+use crate::hotkeys::HotkeysEvent;
 use crate::notice::{NOTICE_LINE_LIMIT, Notice};
 use crate::ports::{Observe, Request, RequestId};
 use crate::theme::{ThemeCommand, ThemeConfig, ThemeEvent, ThemeOutput};
@@ -87,9 +87,6 @@ impl Wm {
                 let previous = std::mem::replace(&mut self.config, config);
                 self.config_error = None;
                 if unchanged {
-                    if self.hotkeys.mode() != MAIN {
-                        self.hotkeys_step(HotkeysEvent::ConfigApplied, os, fx);
-                    }
                     return warnings;
                 }
                 let e = self.theme_config();
@@ -212,7 +209,7 @@ impl Wm {
     }
     pub fn snapshot(&self, events: &Subscribed) -> Vec<Notice> {
         let theme = self.theme.reported();
-        self.hooks.snapshot(events, &self.displays, self.hotkeys.mode(), theme.as_ref())
+        self.hooks.snapshot(events, &self.displays, theme.as_ref())
     }
     pub(crate) fn subscribe(&mut self, sub: &Subscription, origin: CommandOrigin, to: ReplyTo) {
         let reply = match origin {

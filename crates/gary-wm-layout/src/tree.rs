@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use gary_wm_types::{ContainerOrientation, LayoutMode, WindowId};
+use gary_wm_types::{ContainerOrientation, LayoutMode, Orientation, Rect, Rotation, WindowId};
 
 pub(crate) mod num {
     pub(crate) fn max(x: f64, y: f64) -> f64 {
@@ -326,6 +326,36 @@ impl Container {
             }
         }
         Some(c)
+    }
+    pub(crate) fn rotate_with(
+        &mut self,
+        path: &mut Vec<usize>,
+        layout: &crate::geometry::Layout,
+        fallback: Rect,
+        rotation: Rotation,
+    ) {
+        let rect = layout.container_rect(path).unwrap_or(fallback);
+        let axis = self.axis(rect);
+        for (i, (node, _)) in self.entries.iter_mut().enumerate() {
+            if let Node::Container(child) = node {
+                path.push(i);
+                child.rotate_with(path, layout, fallback, rotation);
+                path.pop();
+            }
+        }
+        let reverse = match rotation {
+            Rotation::Clockwise => axis == Orientation::Vertical,
+            Rotation::CounterClockwise => axis == Orientation::Horizontal,
+        };
+        if self.orientation == ContainerOrientation::Auto {
+            self.choice = OrientationChoice::Chosen;
+        }
+        self.orientation = axis.opposite().into();
+        if reverse && !self.entries.is_empty() {
+            let active = self.active_index();
+            self.entries.reverse();
+            self.set_raw_active(self.entries.len().saturating_sub(1 + active));
+        }
     }
     pub(crate) fn normalize(&mut self) {
         let active_index = self.active_index();

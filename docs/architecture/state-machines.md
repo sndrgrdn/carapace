@@ -445,21 +445,16 @@ when windows are parked on hidden virtual workspaces, resize, restyle via themes
 
 ## M23 Hotkeys (`Keymap`) and app switcher
 
-**Code.** `crates/gary-wm-core/src/hotkeys.rs` (`Hotkeys`, `Keymap`, `TapMode`, `Enabled`, `AppSwitcher`).
+**Code.** `crates/gary-wm-core/src/hotkeys.rs` (`Hotkeys`, `Keymap`, `Enabled`, `AppSwitcher`).
 
 ```rust
-pub enum TapMode {
-    Settled,
-    Predicted { mode: String, outstanding: NonZeroU64 },
-}
 pub enum AppSwitcher { Idle, Showing }
 ```
 
-Matches hotkey presses on the tap thread against loaded mode bindings, predicts mode transitions for
-burst typing, tracks `Cmd-Tab` state to emit `AppSwitcherCommitted`, and reconciles against the core
-reported mode after each dispatched batch. `Keymap::apply` resets `TapMode::Settled` on `Load` (and
-when the final predicted mode settles on `SetMode`), and `Keymap::check_invariants` asserts that any
-predicted mode exists in `bindings`.
+Matches hotkey presses on the tap thread against loaded `[bindings]` entries, emits `CloseHint` for
+non-swallowed close chords (`Cmd-W`, `Cmd-Q`, `Ctrl-D`, `Enter`), and tracks `Cmd-Tab` state to emit
+`AppSwitcherCommitted`. `Keymap::apply` handles `Load(Bindings)` and `SetEnabled(Enabled)`, and
+`Keymap::check_invariants` asserts that every loaded key code is a known `Key`.
 
 ---
 

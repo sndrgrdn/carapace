@@ -326,8 +326,8 @@ pub(super) fn run_doctor(
             Config::shipped()
         }
         Some(Ok(c)) => {
-            let (ws, ms, rs) = (c.workspaces, c.modes.len(), c.rules.len());
-            ok!("parses: {ws} workspaces, {ms} modes, {rs} window rules");
+            let (ws, bs, rs) = (c.workspaces, c.bindings.len(), c.rules.len());
+            ok!("parses: {ws} workspaces, {bs} bindings, {rs} window rules");
             c
         }
         Some(Err(e)) => {

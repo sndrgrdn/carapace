@@ -39,23 +39,22 @@ gary-wm subscribe [--all] [--no-send-initial] [<event>...]
 - Passing `--all` with event names returns the error `--all and event names cannot be used together`.
 - Passing an unknown event name returns `unknown event '<name>', expected one of: ...`.
 
-Available events are the eight hooks plus `trigger` and `workspaces`:
+Available events are the seven hooks plus `trigger` and `workspaces`:
 
-`startup`, `workspace-changing`, `workspace-changed`, `focus-changed`, `focused-display-changed`, `mode-changed`, `display-changed`, `theme-changed`, `trigger`, `workspaces`.
+`startup`, `workspace-changing`, `workspace-changed`, `focus-changed`, `focused-display-changed`, `display-changed`, `theme-changed`, `trigger`, `workspaces`.
 
 Example stream lines:
 
 ```json
-{"_event":"mode-changed","mode":"main","prev-mode":"service"}
 {"_event":"workspace-changed","display":"1","prev-workspace":"2","workspace":"3"}
-{"_event":"workspaces","mode":"main","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
+{"_event":"workspaces","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
 ```
 
 ### Line format
 
 - `_event` appears first, followed by fields sorted by key.
 - For hook events and `trigger`, field names match the hook variables without `GARY_WM_`, lowercased with hyphens instead of underscores (`GARY_WM_PREV_WORKSPACE=2` becomes `"prev-workspace":"2"`). Every value in hook and `trigger` lines is a string. Events with no variables, such as `focus-changed`, contain only `_event`.
-- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key) designed for status bars and launchers. Its fields are `mode` (string, current binding mode) and `workspaces` (JSON array ordered by workspace number across connected displays). Each workspace object contains `id` (string), `focused` (boolean), `visible` (boolean), `occupied` (boolean, true when at least one managed window belongs to that workspace), and `monitor` (string, 1-based monitor ID matching `list-monitors`). Gary WM deduplicates `workspaces` lines and emits a new line only when the snapshot changes.
+- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key) designed for status bars and launchers. Its `workspaces` field is a JSON array ordered by workspace number across connected displays. Each workspace object contains `id` (string), `focused` (boolean), `visible` (boolean), `occupied` (boolean, true when at least one managed window belongs to that workspace), and `monitor` (string, 1-based monitor ID matching `list-monitors`). Gary WM deduplicates `workspaces` lines and emits a new line only when the snapshot changes.
 
 Gary WM publishes every event to subscribers whether or not `[hooks]` binds commands to that event.
 
@@ -68,10 +67,9 @@ Before streaming live events, Gary WM sends one initial snapshot for each subscr
 | `workspace-changed` | One line per display with an active workspace, in `list-monitors` order (`workspace`, `display`). |
 | `focus-changed` | One line: `{"_event":"focus-changed","_initial":"true"}`. |
 | `focused-display-changed` | One line with `display`, when focus is on a connected display. |
-| `mode-changed` | One line with `mode`. |
 | `display-changed` | One line with `displays`. |
 | `theme-changed` | One line with `theme`, `appearance`, `accent`, `theme-active-color`, `theme-inactive-color`, `theme-width`, and `theme-active-width`. |
-| `workspaces` | One line with `mode` and the full `workspaces` array. |
+| `workspaces` | One line with the full `workspaces` array. |
 
 `startup`, `workspace-changing`, and `trigger` have no initial state and emit no initial line. Pass `--no-send-initial` to skip initial lines.
 
@@ -94,7 +92,7 @@ Gary WM never blocks on a slow subscriber.
 Read events line by line in a shell script:
 
 ```sh
-gary-wm subscribe --no-send-initial mode-changed trigger |
+gary-wm subscribe --no-send-initial workspace-changed trigger |
 while IFS= read -r line; do
 	printf 'got %s\n' "$line"
 done
@@ -103,7 +101,7 @@ done
 Fetch one current state snapshot and exit immediately:
 
 ```sh
-gary-wm subscribe mode-changed | head -1
+gary-wm subscribe workspaces | head -1
 ```
 
 ### Raw socket protocol
@@ -111,7 +109,7 @@ gary-wm subscribe mode-changed | head -1
 `subscribe` runs over the Unix socket (`$TMPDIR/gary-wm.sock`). Write the command, half-close the write side (`shutdown(SHUT_WR)`), and read lines until EOF. Raw socket clients receive an initial `ok` line before the JSON lines:
 
 ```sh
-printf 'subscribe mode-changed\n' | nc -U "$TMPDIR/gary-wm.sock"
+printf 'subscribe workspaces\n' | nc -U "$TMPDIR/gary-wm.sock"
 ```
 
 Calling `subscribe` from a key binding, hook, rule, menu item, or trigger returns `subscribe works only over the socket`.
@@ -136,7 +134,7 @@ A trigger invokes any commands bound under `[triggers]` in `~/.config/gary/wm.to
 ```toml
 [triggers]
 night-shift = ['theme night', 'exec-and-forget ~/bin/dim-lights.sh']
-present = 'mode presenting'
+present = 'theme paper'
 ```
 
 ### Naming and variable rules

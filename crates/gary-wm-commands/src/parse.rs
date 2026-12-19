@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
 use gary_wm_config::Config;
-use gary_wm_types::WindowId;
 use gary_wm_types::swift::text;
+use gary_wm_types::{Rotation, WindowId};
 
 use crate::cli_docs::{Doc, REFERENCE};
 use crate::command::{self, *};
@@ -238,18 +238,21 @@ fn parse_args(name: &str, args: &[String]) -> Result<Option<Command>, String> {
             ns.map(|names| Layout { names, window })
         }
         "fullscreen" => bare(Fullscreen),
+        "rotate" => match one {
+            None if none => Some(Rotate(Rotation::Clockwise)),
+            Some("cw") => Some(Rotate(Rotation::Clockwise)),
+            Some("ccw") => Some(Rotate(Rotation::CounterClockwise)),
+            _ => None,
+        },
         "flatten-workspace-tree" => bare(FlattenWorkspaceTree),
         "balance-sizes" => bare(BalanceSizes),
         "retile" => bare(Retile),
         "clear-minimum-sizes" => bare(ClearMinimumSizes),
-        "mode" => one.map(|n| Mode(ModeName::new(n))),
         "reload-config" => bare(ReloadConfig),
         "enable" => one.and_then(Toggle::from_word).map(Enable),
         "list-windows" => Some(ListWindows(WindowQuery::parse(args)?)),
         "list-workspaces" => Some(ListWorkspaces(WorkspaceQuery::parse(args)?)),
         "list-monitors" | "list-displays" => Some(ListMonitors(MonitorQuery::parse(args)?)),
-        "list-modes" if none => Some(ListModes(ModeList::All)),
-        "list-modes" if one == Some("--current") => Some(ListModes(ModeList::Current)),
         "debug-state" => bare(DebugState),
         "theme" => ThemeCommand::parse(args)?.map(Theme),
         "list-themes" if none => Some(ListThemes { json: false }),
@@ -316,11 +319,12 @@ impl Display for Command {
                 wflags(f, Follow::Stay, *window)
             }
             Fullscreen => f.write_str("fullscreen"),
+            Rotate(Rotation::Clockwise) => f.write_str("rotate"),
+            Rotate(Rotation::CounterClockwise) => f.write_str("rotate ccw"),
             FlattenWorkspaceTree => f.write_str("flatten-workspace-tree"),
             BalanceSizes => f.write_str("balance-sizes"),
             Retile => f.write_str("retile"),
             ClearMinimumSizes => f.write_str("clear-minimum-sizes"),
-            Mode(n) => write!(f, "mode {}", quote(n.as_str())),
             ReloadConfig => f.write_str("reload-config"),
             Enable(t) => write!(f, "enable {t}"),
             ListWindows(q) => {
@@ -350,8 +354,6 @@ impl Display for Command {
                 wopt(f, "--focused", q.focus, DisplayFocus::Focused)?;
                 wfmt(f, &q.format, &Format::default())
             }
-            ListModes(ModeList::All) => f.write_str("list-modes"),
-            ListModes(ModeList::Current) => f.write_str("list-modes --current"),
             DebugState => f.write_str("debug-state"),
             Theme(t) => t.fmt(f),
             ListThemes { json: false } => f.write_str("list-themes"),
@@ -423,34 +425,25 @@ impl ConfigFinding {
 }
 display_fn! { ConfigFinding => |self, f| write!(f, "{}: {}", self.level, self.message) }
 pub fn check_config(config: &Config) -> Vec<ConfigFinding> {
-    let ks = config.modes.keys();
-    let modes: BTreeSet<_> = ks.map(|n| text::Key::new(n.as_str())).collect();
     let mk = |level, message| ConfigFinding { level, message };
     let ws = config.warnings.iter();
     let mut out: Vec<_> = ws
         .map(|w| mk(FindingLevel::Warning, w.to_string()))
         .collect();
-    if !modes.contains(&text::Key::from("main")) {
-        let m = "no [mode.main]: no key bindings are active".into();
+    if config.bindings.is_empty() {
+        let m = "no [bindings]: no key bindings are active".into();
         out.push(mk(FindingLevel::Warning, m));
     }
     let mut check = |cmds: &[String], place: &str| {
         for t in cmds {
-            let msg = match Command::parse(t) {
-                Ok(Command::Mode(n)) if !modes.contains(&text::Key::from(n.as_str())) => {
-                    format!("{place}: '{t}' names a mode that is not in the config")
-                }
-                Ok(_) => continue,
-                Err(e) => format!("{place}: {e}"),
-            };
-            out.push(mk(FindingLevel::Error, msg));
+            if let Err(e) = Command::parse(t) {
+                out.push(mk(FindingLevel::Error, format!("{place}: {e}")));
+            }
         }
     };
-    for (name, mode) in sorted(&config.modes, |(n, _)| n.as_str()) {
-        let bs = mode.bindings.iter().map(|(c, b)| (c.to_string(), b));
-        for (combo, b) in sorted(bs, |(t, _)| t.as_str()) {
-            check(b.as_slice(), &format!("mode.{name}.{combo}"));
-        }
+    let bs = config.bindings.iter().map(|(c, b)| (c.to_string(), b));
+    for (combo, b) in sorted(bs, |(t, _)| t.as_str()) {
+        check(b.as_slice(), &format!("bindings.{combo}"));
     }
     for (i, r) in config.rules.iter().enumerate() {
         check(r.run.as_slice(), &format!("rules[{i}].run"));
@@ -460,7 +453,7 @@ pub fn check_config(config: &Config) -> Vec<ConfigFinding> {
     let hooks = [
         ("startup", &h.startup), ("workspace-changing", &h.workspace_changing), ("workspace-changed", &h.workspace_changed),
         ("focus-changed", &h.focus_changed), ("focused-display-changed", &h.focused_display_changed),
-        ("mode-changed", &h.mode_changed), ("display-changed", &h.display_changed), ("theme-changed", &h.theme_changed),
+        ("display-changed", &h.display_changed), ("theme-changed", &h.theme_changed),
     ];
     for (k, v) in hooks {
         check(v, &format!("hooks.{k}"));

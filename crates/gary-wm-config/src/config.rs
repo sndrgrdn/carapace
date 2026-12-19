@@ -72,6 +72,7 @@ removed_keys!(
         "master",
         "focus-follows-mouse",
         "modifiers",
+        "mode",
     ],
     tables: [
         ("display.*", "fullscreen-width", IGNORED_MSG),
@@ -79,6 +80,7 @@ removed_keys!(
         ("borders", "rules", IGNORED_MSG),
         ("drag", "split-trigger", IGNORED_MSG),
         ("drag", "split-delay-ms", IGNORED_MSG),
+        ("hooks", "mode-changed", IGNORED_MSG),
         ("rules", "app-id-regex", SKIPPED_RULE_MSG),
         ("rules", "app-name", SKIPPED_RULE_MSG),
         ("rules", "title", SKIPPED_RULE_MSG),
@@ -135,25 +137,19 @@ impl WindowRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Mode {
-    pub bindings: BTreeMap<KeyCombo, NonEmpty<String>>,
-}
-impl Mode {
-    fn read(t: &mut Table<'_>) -> Result<Self, ConfigError> {
-        let mut bindings = BTreeMap::new();
-        for key in t.keys() {
-            let combo = KeyCombo::parse(&key).map_err(|e| t.err(&key, e.message))?;
-            if bindings.contains_key(&combo) {
-                return Err(t.err(&key, format!("'{combo}' is bound twice")));
-            }
-            if let Some(cmds) = t.commands(&key, false)?.and_then(NonEmpty::new) {
-                bindings.insert(combo, cmds);
-            }
+fn read_bindings(t: &mut Table<'_>) -> Result<BTreeMap<KeyCombo, NonEmpty<String>>, ConfigError> {
+    let mut bindings = BTreeMap::new();
+    for key in t.keys() {
+        let combo = KeyCombo::parse(&key).map_err(|e| t.err(&key, e.message))?;
+        if bindings.contains_key(&combo) {
+            return Err(t.err(&key, format!("'{combo}' is bound twice")));
         }
-        t.done()?;
-        Ok(Self { bindings })
+        if let Some(cmds) = t.commands(&key, false)?.and_then(NonEmpty::new) {
+            bindings.insert(combo, cmds);
+        }
     }
+    t.done()?;
+    Ok(bindings)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -314,7 +310,6 @@ pub struct Hooks {
     pub workspace_changed: Vec<String>,
     pub focus_changed: Vec<String>,
     pub focused_display_changed: Vec<String>,
-    pub mode_changed: Vec<String>,
     pub display_changed: Vec<String>,
     pub theme_changed: Vec<String>,
 }
@@ -347,7 +342,7 @@ def_struct!(
         hooks: Hooks = Hooks::default(),
         triggers: Triggers = Triggers::default(),
         rules: Vec<WindowRule> = Vec::new(),
-        modes: BTreeMap<String, Mode> = BTreeMap::new(),
+        bindings: BTreeMap<KeyCombo, NonEmpty<String>> = BTreeMap::new(),
         warnings: Vec<ConfigWarning> = Vec::new(),
     }
 );
@@ -494,7 +489,7 @@ impl Config {
             hk!(
                 startup = "startup", workspace_changing = "workspace-changing",
                 workspace_changed = "workspace-changed", focus_changed = "focus-changed",
-                focused_display_changed = "focused-display-changed", mode_changed = "mode-changed",
+                focused_display_changed = "focused-display-changed",
                 display_changed = "display-changed", theme_changed = "theme-changed"
             );
         });
@@ -502,16 +497,7 @@ impl Config {
         for mut r in t.tables("rules")?.unwrap_or_default() {
             c.rules.extend(WindowRule::read(&mut r)?);
         }
-        sub!("mode", mt => {
-            let mut seen = BTreeMap::new();
-            for name in mt.keys() {
-                if let Some(mut s) = mt.sub(&name, true)? {
-                    let mode = Mode::read(&mut s)?;
-                    let k = seen.entry(text::nfc(&name).into_owned()).or_insert(name).clone();
-                    c.modes.insert(k, mode);
-                }
-            }
-        });
+        sub!("bindings", s => c.bindings = read_bindings(&mut s)?);
         t.done()?;
         Ok(c)
     }

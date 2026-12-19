@@ -1,61 +1,52 @@
-use std::num::NonZeroU64;
-
 use gary_wm_config::{Config, Key};
 use gary_wm_core::hotkeys::{
-    Bindings, Decision, Enabled, EventFlags, KeyCode, KeyInput, Keymap, KeymapCommand, MAIN,
-    TapMode,
+    Bindings, Decision, Enabled, EventFlags, KeyCode, KeyInput, Keymap, KeymapCommand,
 };
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure};
 
 use super::CoreMachAction;
 
-const CFG_WITH_FOO: &str = "\
-[mode.main]
-'alt-f' = ['mode foo', 'reload-config']
-'alt-g' = 'mode foo'
+const CFG_FULL: &str = "\
+[bindings]
+'alt-f' = ['rotate', 'reload-config']
 'alt-m' = 'workspace 1'
-[mode.foo]
-'alt-x' = 'mode bar'
-'alt-y' = 'workspace 2'
-[mode.bar]
-'alt-z' = 'mode main'
+'alt-r' = 'rotate ccw'
 ";
 
-const CFG_WITHOUT_FOO: &str = "\
-[mode.main]
+const CFG_MINIMAL: &str = "\
+[bindings]
 'alt-m' = 'workspace 1'
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeymapAction {
     Press { key: u8 },
-    Load { with_foo: bool },
-    SetMode { mode_idx: u8 },
-    BatchDispatched,
+    Load { full: bool },
     SetEnabled { on: bool },
-    DropFooBeforeBatch { chained_press: bool },
+    ReloadReplacesBindings,
 }
 
 pub(super) struct KeymapHarness {
     pub(super) km: Keymap,
-    with_foo: Bindings,
-    without_foo: Bindings,
+    full: Bindings,
+    minimal: Bindings,
+    full_loaded: bool,
     enabled: bool,
 }
 
 impl KeymapHarness {
     pub(super) fn new() -> Self {
-        let with_foo =
-            Bindings::from_config(&Config::parse(CFG_WITH_FOO).expect("valid CFG_WITH_FOO"));
-        let without_foo =
-            Bindings::from_config(&Config::parse(CFG_WITHOUT_FOO).expect("valid CFG_WITHOUT_FOO"));
+        let full = Bindings::from_config(&Config::parse(CFG_FULL).expect("valid CFG_FULL"));
+        let minimal =
+            Bindings::from_config(&Config::parse(CFG_MINIMAL).expect("valid CFG_MINIMAL"));
         let mut km = Keymap::default();
-        let _ = km.apply(KeymapCommand::Load(with_foo.clone()));
+        km.apply(KeymapCommand::Load(full.clone()));
         Self {
             km,
-            with_foo,
-            without_foo,
+            full,
+            minimal,
+            full_loaded: true,
             enabled: true,
         }
     }
@@ -64,168 +55,104 @@ impl KeymapHarness {
         match action {
             KeymapAction::Press { key } => {
                 let alt = EventFlags(EventFlags::ALTERNATE);
-                let input = match key % 9 {
+                let input = match key % 7 {
                     0 => KeyInput::KeyDown {
                         code: KeyCode::of(Key::F),
                         flags: alt,
                         autorepeat: false,
                     },
                     1 => KeyInput::KeyDown {
-                        code: KeyCode::of(Key::G),
-                        flags: alt,
-                        autorepeat: false,
-                    },
-                    2 => KeyInput::KeyDown {
                         code: KeyCode::of(Key::M),
                         flags: alt,
                         autorepeat: false,
                     },
+                    2 => KeyInput::KeyDown {
+                        code: KeyCode::of(Key::R),
+                        flags: alt,
+                        autorepeat: false,
+                    },
                     3 => KeyInput::KeyDown {
-                        code: KeyCode::of(Key::X),
-                        flags: alt,
-                        autorepeat: false,
-                    },
-                    4 => KeyInput::KeyDown {
-                        code: KeyCode::of(Key::Y),
-                        flags: alt,
-                        autorepeat: false,
-                    },
-                    5 => KeyInput::KeyDown {
-                        code: KeyCode::of(Key::Z),
-                        flags: alt,
-                        autorepeat: false,
-                    },
-                    6 => KeyInput::KeyDown {
                         code: KeyCode::W,
                         flags: EventFlags(EventFlags::COMMAND),
                         autorepeat: false,
                     },
-                    7 => KeyInput::KeyDown {
+                    4 => KeyInput::KeyDown {
                         code: KeyCode::TAB,
                         flags: EventFlags(EventFlags::COMMAND),
                         autorepeat: false,
                     },
+                    5 => KeyInput::FlagsChanged {
+                        flags: EventFlags::default(),
+                    },
                     _ => KeyInput::TapDisabled,
                 };
-                let _ = self.km.decide(input);
-            }
-            KeymapAction::Load { with_foo } => {
-                let b = if with_foo {
-                    self.with_foo.clone()
-                } else {
-                    self.without_foo.clone()
-                };
-                let _ = self.km.apply(KeymapCommand::Load(b));
-                if self.km.current_mode() != MAIN || *self.km.tap() != TapMode::Settled {
+                let dec = self.km.decide(input);
+                if !self.enabled && matches!(dec, Decision::Swallow(_) | Decision::CloseHint(_)) {
                     return Err(Failure::assert(
-                        "keymap-load-resets-to-main",
-                        format!(
-                            "after Load expected main/Settled, got {}/{:?}",
-                            self.km.current_mode(),
-                            self.km.tap()
-                        ),
+                        "keymap-disabled-never-swallows",
+                        format!("disabled keymap returned {dec:?}"),
                     ));
                 }
-            }
-            KeymapAction::SetMode { mode_idx } => {
-                let name = match mode_idx % 4 {
-                    0 => "main",
-                    1 => "foo",
-                    2 => "bar",
-                    _ => "missing",
-                };
-                let _ = self.km.apply(KeymapCommand::SetMode(name.to_owned()));
-            }
-            KeymapAction::BatchDispatched => {
-                let _ = self.km.apply(KeymapCommand::BatchDispatched);
-            }
-            KeymapAction::SetEnabled { on } => {
-                self.enabled = on;
-                let _ = self.km.apply(KeymapCommand::SetEnabled(Enabled::from(on)));
-            }
-            KeymapAction::DropFooBeforeBatch { chained_press } => {
-                let alt = EventFlags(EventFlags::ALTERNATE);
-                let _ = self.km.apply(KeymapCommand::SetEnabled(Enabled::On));
-                self.enabled = true;
-                let _ = self.km.apply(KeymapCommand::Load(self.with_foo.clone()));
-                let d1 = self.km.decide(KeyInput::KeyDown {
-                    code: KeyCode::of(Key::F),
-                    flags: alt,
-                    autorepeat: false,
-                });
-                match &d1 {
-                    Decision::Swallow(m) if m.mode_after.as_deref() == Some("foo") => {}
-                    other => {
-                        return Err(Failure::assert(
-                            "keymap-predicts-foo",
-                            format!("expected Swallow predicting foo, got {other:?}"),
-                        ));
-                    }
-                }
-                if *self.km.tap()
-                    != (TapMode::Predicted {
-                        mode: "foo".to_owned(),
-                        outstanding: NonZeroU64::MIN,
-                    })
-                {
-                    return Err(Failure::assert(
-                        "keymap-tap-predicted-foo",
-                        format!("unexpected tap state: {:?}", self.km.tap()),
-                    ));
-                }
-                if chained_press {
-                    let d2 = self.km.decide(KeyInput::KeyDown {
-                        code: KeyCode::of(Key::X),
-                        flags: alt,
-                        autorepeat: false,
-                    });
-                    match &d2 {
-                        Decision::Swallow(m) if m.mode_after.as_deref() == Some("bar") => {}
+                if self.enabled && key % 7 == 1 {
+                    match &dec {
+                        Decision::Swallow(cmds) if cmds.as_slice() == ["workspace 1"] => {}
                         other => {
                             return Err(Failure::assert(
-                                "keymap-chained-predicts-bar",
-                                format!("expected Swallow predicting bar, got {other:?}"),
+                                "keymap-alt-m-matches",
+                                format!("expected Swallow(['workspace 1']), got {other:?}"),
                             ));
                         }
                     }
                 }
-                // `mode foo` runs, then `reload-config` drops `foo` BEFORE `BatchDispatched`!
-                let _ = self.km.apply(KeymapCommand::SetMode("foo".to_owned()));
-                let _ = self.km.apply(KeymapCommand::Load(self.without_foo.clone()));
-                self.km
-                    .check_invariants()
-                    .map_err(|v| Failure::assert("keymap-drop-foo-invariants", format!("{v:?}")))?;
-                let _ = self.km.apply(KeymapCommand::BatchDispatched);
-                if chained_press {
-                    let _ = self.km.apply(KeymapCommand::BatchDispatched);
-                }
-                self.km.check_invariants().map_err(|v| {
-                    Failure::assert("keymap-post-batch-invariants", format!("{v:?}"))
-                })?;
-                if self.km.current_mode() != MAIN || *self.km.tap() != TapMode::Settled {
+                if self.enabled && key % 7 == 0 && !self.full_loaded && dec != Decision::Pass {
                     return Err(Failure::assert(
-                        "keymap-settled-in-main",
-                        format!(
-                            "expected main/Settled after reload dropping foo, got {}/{:?}",
-                            self.km.current_mode(),
-                            self.km.tap()
-                        ),
+                        "keymap-removed-binding-passes",
+                        format!("removed alt-f binding returned {dec:?}"),
                     ));
                 }
-                // `main` bindings MUST still match after reload drops `foo`!
-                let d_main = self.km.decide(KeyInput::KeyDown {
-                    code: KeyCode::of(Key::M),
+            }
+            KeymapAction::Load { full } => {
+                self.full_loaded = full;
+                let b = if full {
+                    self.full.clone()
+                } else {
+                    self.minimal.clone()
+                };
+                self.km.apply(KeymapCommand::Load(b));
+            }
+            KeymapAction::SetEnabled { on } => {
+                self.enabled = on;
+                self.km.apply(KeymapCommand::SetEnabled(Enabled::from(on)));
+            }
+            KeymapAction::ReloadReplacesBindings => {
+                let alt = EventFlags(EventFlags::ALTERNATE);
+                self.km.apply(KeymapCommand::SetEnabled(Enabled::On));
+                self.enabled = true;
+                self.km.apply(KeymapCommand::Load(self.full.clone()));
+                self.full_loaded = true;
+                let d1 = self.km.decide(KeyInput::KeyDown {
+                    code: KeyCode::of(Key::R),
                     flags: alt,
                     autorepeat: false,
                 });
-                match d_main {
-                    Decision::Swallow(m) if m.commands.as_slice() == ["workspace 1"] => {}
-                    other => {
-                        return Err(Failure::assert(
-                            "keymap-main-binding-still-matches",
-                            format!("expected main alt-m binding to match, got {other:?}"),
-                        ));
-                    }
+                if !matches!(d1, Decision::Swallow(ref c) if c.as_slice() == ["rotate ccw"]) {
+                    return Err(Failure::assert(
+                        "keymap-full-matches-alt-r",
+                        format!("expected alt-r match, got {d1:?}"),
+                    ));
+                }
+                self.km.apply(KeymapCommand::Load(self.minimal.clone()));
+                self.full_loaded = false;
+                let d2 = self.km.decide(KeyInput::KeyDown {
+                    code: KeyCode::of(Key::R),
+                    flags: alt,
+                    autorepeat: false,
+                });
+                if d2 != Decision::Pass {
+                    return Err(Failure::assert(
+                        "keymap-minimal-drops-alt-r",
+                        format!("expected Pass after reload, got {d2:?}"),
+                    ));
                 }
             }
         }
@@ -237,41 +164,22 @@ impl KeymapHarness {
 }
 
 pub(super) fn push_keymap_choices(c: &mut Vec<Choice<CoreMachAction>>) {
-    for key in 0..9 {
+    for key in 0..7 {
         c.push(Choice::exact(CoreMachAction::Keymap(KeymapAction::Press {
             key,
         })));
     }
     c.push(Choice::exact(CoreMachAction::Keymap(KeymapAction::Load {
-        with_foo: true,
+        full: true,
     })));
     c.push(Choice::exact(CoreMachAction::Keymap(KeymapAction::Load {
-        with_foo: false,
+        full: false,
     })));
-    for mode_idx in 0..4 {
-        c.push(Choice::exact(CoreMachAction::Keymap(
-            KeymapAction::SetMode { mode_idx },
-        )));
-    }
-    c.push(Choice::exact(CoreMachAction::Keymap(
-        KeymapAction::BatchDispatched,
-    )));
     c.push(Choice::exact(CoreMachAction::Keymap(
         KeymapAction::SetEnabled { on: true },
     )));
     c.push(Choice::exact(CoreMachAction::Keymap(
         KeymapAction::SetEnabled { on: false },
     )));
-    c.push(
-        Choice::exact(CoreMachAction::Keymap(KeymapAction::DropFooBeforeBatch {
-            chained_press: false,
-        }))
-        .weight(2),
-    );
-    c.push(
-        Choice::exact(CoreMachAction::Keymap(KeymapAction::DropFooBeforeBatch {
-            chained_press: true,
-        }))
-        .weight(2),
-    );
+    c.push(Choice::exact(CoreMachAction::Keymap(KeymapAction::ReloadReplacesBindings)).weight(2));
 }

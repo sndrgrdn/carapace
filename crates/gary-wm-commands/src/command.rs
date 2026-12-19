@@ -5,7 +5,7 @@ use std::ops::Deref;
 use gary_wm_config::theme::{ThemeKey, ThemeName, ThemeSetting};
 use gary_wm_config::triggers::{TriggerKey, TriggerName};
 use gary_wm_types::swift::text;
-use gary_wm_types::{ContainerOrientation, Direction, LayoutMode, Orientation, WindowId};
+use gary_wm_types::{ContainerOrientation, Direction, LayoutMode, Orientation, Rotation, WindowId};
 
 use crate::expected;
 use crate::parse::{Format, Variable};
@@ -31,14 +31,13 @@ kw! {
     EventName {
         Startup = "startup", WorkspaceChanging = "workspace-changing", WorkspaceChanged = "workspace-changed",
         FocusChanged = "focus-changed", FocusedDisplayChanged = "focused-display-changed",
-        ModeChanged = "mode-changed", DisplayChanged = "display-changed", ThemeChanged = "theme-changed",
+        DisplayChanged = "display-changed", ThemeChanged = "theme-changed",
         Trigger = "trigger", Workspaces = "workspaces",
     }
 }
 kw! {
     copy
     Follow { Stay, Follow }
-    ModeList { All, Current }
     FocusEdge { Workspace(WorkspaceEdgeAction), AllMonitorsOuterFrame(BoundariesAction) }
     Visibility { Visible, Hidden }
     Occupancy { Empty, Occupied }
@@ -106,17 +105,16 @@ pub enum Command {
         window: Option<WindowId>,
     },
     Fullscreen,
+    Rotate(Rotation),
     FlattenWorkspaceTree,
     BalanceSizes,
     Retile,
     ClearMinimumSizes,
-    Mode(ModeName),
     ReloadConfig,
     Enable(Toggle),
     ListWindows(WindowQuery),
     ListWorkspaces(WorkspaceQuery),
     ListMonitors(MonitorQuery),
-    ListModes(ModeList),
     DebugState,
     ExecAndForget(ShellCommand),
     Theme(ThemeCommand),
@@ -273,16 +271,6 @@ impl Default for NonEmpty<MonitorSpec> {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModeName(text::Key);
-impl ModeName {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(text::Key::new(name))
-    }
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShellCommand(String);
 impl ShellCommand {
     pub fn new(input: impl Into<String>) -> Option<Self> {
@@ -296,7 +284,6 @@ impl ShellCommand {
 }
 display_fn! {
     Ordinal => |self, f| self.0.fmt(f);
-    ModeName => |self, f| f.write_str(self.as_str());
     ShellCommand => |self, f| f.write_str(&self.0);
 }
 #[derive(Debug, Clone)]

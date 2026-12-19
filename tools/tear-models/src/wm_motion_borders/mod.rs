@@ -75,8 +75,8 @@ pub enum MotionAction {
         idx: usize,
         ws: u32,
     },
-    SwitchMode {
-        service: bool,
+    Rotate {
+        ccw: bool,
     },
     MoveDir {
         right: bool,
@@ -149,8 +149,7 @@ fn config_toml(
     format!(
         "workspaces = 4\n\
          default-layout = 'tiles'\n\
-         [mode.main]\n\
-         [mode.service]\n\
+         [bindings]\n\
          [animations]\n\
          enabled = {animations}\n\
          duration-ms = 120\n\
@@ -190,7 +189,6 @@ pub struct MotionApp {
     borders_enabled: bool,
     border_order: CfgOrder,
     exclude_beta: bool,
-    expected_mode: String,
     checked_effects: usize,
     last_ws_notice_line: Option<String>,
     bug_enabled: bool,
@@ -215,7 +213,6 @@ impl MotionApp {
             borders_enabled: true,
             border_order: CfgOrder::Above,
             exclude_beta: false,
-            expected_mode: "main".to_owned(),
             checked_effects: 0,
             last_ws_notice_line: None,
             bug_enabled,
@@ -439,10 +436,9 @@ impl MotionApp {
                     ));
                 }
             }
-            MotionAction::SwitchMode { service } => {
-                let mode = if service { "service" } else { "main" };
-                self.expected_mode = mode.to_owned();
-                self.driver.command(&format!("mode {mode}"));
+            MotionAction::Rotate { ccw } => {
+                self.driver
+                    .command(if ccw { "rotate ccw" } else { "rotate" });
             }
             MotionAction::MoveDir { right } => {
                 self.driver
@@ -515,7 +511,6 @@ impl MotionApp {
                     CfgOrder::Above
                 };
                 self.exclude_beta = exclude_beta;
-                self.expected_mode = "main".to_owned();
                 self.driver.world.apply(Op::WriteConfig(config_toml(
                     enabled,
                     below,
@@ -548,7 +543,6 @@ impl MotionApp {
             self.borders_enabled,
             self.border_order,
             self.exclude_beta,
-            &self.expected_mode,
         )
     }
 }
@@ -649,8 +643,8 @@ impl Test for WmMotionBordersTest {
             Choice::exact(MotionAction::SwitchWorkspace { ws: 3 }),
             Choice::exact(MotionAction::MoveWindowToWs { idx: 0, ws: 2 }),
             Choice::exact(MotionAction::MoveWindowToWs { idx: 0, ws: 3 }),
-            Choice::exact(MotionAction::SwitchMode { service: true }),
-            Choice::exact(MotionAction::SwitchMode { service: false }),
+            Choice::exact(MotionAction::Rotate { ccw: false }),
+            Choice::exact(MotionAction::Rotate { ccw: true }),
             Choice::exact(MotionAction::MoveDir { right: true }),
             Choice::exact(MotionAction::MoveDir { right: false }),
             Choice::exact(MotionAction::LayoutMode { vertical: true }),

@@ -19,9 +19,9 @@ fn config_plans_and_watcher() {
     assert!(
         c == *Config::shipped() && c.start_at_login && !c.status_item && c.workspaces.get() == 5
     );
-    assert!((c.rules.len(), c.modes["main"].bindings.len()) == (1, 37));
+    assert!((c.rules.len(), c.bindings.len()) == (1, 38));
     let mut bare = c.clone();
-    (bare.rules, bare.modes) = (Vec::new(), BTreeMap::new());
+    (bare.rules, bare.bindings) = (Vec::new(), BTreeMap::new());
     assert!(bare == Config::default() && ok("") == Config::default());
     let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/configuration.md");
     let text = std::fs::read_to_string(doc).expect("docs");
@@ -41,7 +41,7 @@ fn config_plans_and_watcher() {
          [themes.paper]\nactive-color = 'accent'\ninactive-color = '#c0c0c080'\nwidth = 3\n\
          [themes.night]\nactive-width = 2\n[hooks]\nstartup = 'exec-and-forget start'\n\
          [triggers]\nnight = 'theme night'\n[[rules]]\napp-id = 'com.a'\nrun = 'layout floating'\n\
-         [mode.main]\nalt-h = 'focus left'\n[workspace-to-display]\n3 = 'secondary'\n2 = ['main', 'dell']\n",
+         [bindings]\nalt-h = 'focus left'\n[workspace-to-display]\n3 = 'secondary'\n2 = ['main', 'dell']\n",
     );
     let bi = Monitor::new("Built-in Retina Display", true, 2);
     let dl = Monitor::new("DELL U2720Q", false, 2);
@@ -107,7 +107,7 @@ gap = 8|gap|1|unknown key;fullscreen-width = 0.0|fullscreen-width|1|0.1 to 1;\
 [themes.\"\"]|themes.|1|needs a name;[hooks]\\nstartup = ''|hooks.startup|2|commands can't be empty;\
 [triggers]\\n\"a b\" = 'x'|triggers.a b|2|ASCII letters;\
 [[rules]]\\napp-id = 'x'|rules[0].run|0|every rule needs 'run';\
-[mode.main]\\nalt-cmd-h = 'x'\\ncmd-alt-h = 'y'|mode.main.cmd-alt-h|3|bound twice;\
+[bindings]\\nalt-cmd-h = 'x'\\ncmd-alt-h = 'y'|bindings.cmd-alt-h|3|bound twice;\
 [workspace-to-display]\\n6 = 'main'|workspace-to-display.6|2|workspace number;\
 [animations] # x\\nduration-ms = 5000|animations.duration-ms|2|0 to 1000;\
 [accordion]\\r\\npadding = 'x'|accordion.padding|2|expected an integer;\
@@ -451,7 +451,7 @@ fn config_diff_predicates_classify_every_field() {
         "[swipe]\nenabled = true\n",
         "[hooks]\nstartup = 'retile'\n",
         "[triggers]\nnight = 'theme night'\n",
-        "[mode.main]\nalt-h = 'focus left'\n",
+        "[bindings]\nalt-h = 'focus left'\n",
         "follow-space-order = 'yes'\n",
     ];
     for src in no_update {
@@ -609,7 +609,7 @@ fn parse_insets_hostile_inputs_and_zero_alloc_lookup() {
 fn swift_text_whitespace_and_removed_keys() {
     for src in [
         "[hooks]\nstartup = '\u{200b} \u{200b}'\n",
-        "[mode.main]\nalt-h = '\u{200b} \u{200b}'\n",
+        "[bindings]\nalt-h = '\u{200b} \u{200b}'\n",
         "[[rules]]\napp-id = 'com.a'\nrun = '\u{200b} \u{200b}'\n",
         "[triggers]\nt = '\u{200b} \u{200b}'\n",
     ] {
@@ -632,8 +632,10 @@ fn swift_text_whitespace_and_removed_keys() {
         ThemeSetting::Width(NonNegativeWidth::new(3.5).expect("3.5"))
     );
 
-    assert_eq!(REMOVED_KEYS.len(), 17);
+    assert_eq!(REMOVED_KEYS.len(), 19);
     assert!(REMOVED_KEYS.contains(&"follow-space-order"));
+    assert!(REMOVED_KEYS.contains(&"mode"));
+    assert!(REMOVED_KEYS.contains(&"hooks.mode-changed"));
     assert!(REMOVED_KEYS.contains(&"display.*.fullscreen-width"));
     assert!(REMOVED_KEYS.contains(&"borders.rules"));
     assert!(REMOVED_KEYS.contains(&"drag.split-trigger"));

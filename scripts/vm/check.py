@@ -747,7 +747,7 @@ def step15(c):
 HOOK = "/tmp/gary-wm-check-hook.sh"
 HOOK_LOG = "/tmp/gary-wm-check-hooks.log"
 EVENTS = ["startup", "workspace-changing", "workspace-changed", "focus-changed", "focused-display-changed",
-          "mode-changed", "display-changed", "theme-changed"]
+          "display-changed", "theme-changed"]
 BORDERS = ("[borders]\nenabled = true\nwidth = 6\nactive-width = 10\n"
            "active-color = '#ff0000'\ninactive-color = '#0000ff'\n")
 THEMES = ("\n[themes.night]\nactive-color = '#112233'\ninactive-color = '#44556680'\n"
@@ -1064,7 +1064,7 @@ def step21(c):
     set_dark(False)
     install_hook()
     c.write_config(BORDERS + THEMES + "\n[theme]\nlight = 'paper'\ndark = 'night'\n"
-                   + "\n[mode.main]\n\n[mode.check]\nesc = 'mode main'\n"
+                   + "\n[bindings]\n"
                    + f"\n[triggers]\ncheck-bound = 'exec-and-forget {HOOK} trigger'\n" + hooks_config())
     c.open_docs(2, "subscribe")
     time.sleep(2)
@@ -1075,8 +1075,7 @@ def step21(c):
     time.sleep(2)
     initial_count = len(lines)
     for args, wait in ((["workspace", "2"], 1.5), (["workspace", "1"], 1.5), (["focus", "left"], 1),
-                       (["focus", "right"], 1), (["mode", "check"], 1), (["mode", "main"], 1),
-                       (["trigger", "check-bound", "K=v"], 1.5)):
+                       (["focus", "right"], 1), (["trigger", "check-bound", "K=v"], 1.5)):
         c.cli(*args)
         time.sleep(wait)
     set_dark(True)
@@ -1091,7 +1090,7 @@ def step21(c):
         try: parsed.append(json.loads(l))
         except ValueError: other.append(l.rstrip())
     initial = [p for p in parsed if p.get("_initial") == "true"]
-    events = [p for p in parsed if p.get("_initial") != "true"]
+    events = [p for p in parsed if p.get("_initial") != "true" and p.get("_event") != "workspaces"]
     # What each hook run says, as a notice: the GARY_WM_ variables without the prefix, lower case, - for _.
     expected = []
     for label, env in hook_runs():
@@ -1100,35 +1099,35 @@ def step21(c):
     unmatched_hooks = [e for e in expected if e not in events]
     unmatched_lines = [e for e in events if e not in expected]
     kinds = sorted({e["_event"] for e in events})
-    checks = [("initial lines", len(initial) >= 5 and initial_count >= len(initial),
+    checks = [("initial lines", len(initial) >= 4 and initial_count >= len(initial),
                f"{len(initial)}: {[i.get('_event') for i in initial]}"),
               ("every hook run has its line, every line its hook run", not unmatched_hooks and not unmatched_lines,
                f"{len(expected)} hook runs, {len(events)} lines ({kinds}); hook runs without a line "
                f"{unmatched_hooks[:3]}; lines without a hook run {unmatched_lines[:3]}"),
-              ("the events seen", {"workspace-changed", "mode-changed", "trigger", "theme-changed",
+              ("the events seen", {"workspace-changed", "trigger", "theme-changed",
                                    "focus-changed"} <= set(kinds), f"{kinds}")]
     code, out = sh("/bin/sh", "-c", f"'{c.bin}' subscribe | head -1", timeout=10)
     checks.append(("subscribe | head -1 ends", code == 0, f"exit {code} {out!r}"))
     code, out = c.cli("subscribe", "nonsense", timeout=5)
     checks.append(("an unknown event is refused with the names", code not in (0, None) and "workspace-changed" in out,
                    f"exit {code} {out[:200]!r}"))
-    code, out = c.cli("subscribe", "--all", "mode-changed", timeout=5)
+    code, out = c.cli("subscribe", "--all", "workspace-changed", timeout=5)
     checks.append(("--all with names is refused", code not in (0, None), f"exit {code} {out[:200]!r}"))
     quiet = []
-    proc = subprocess.Popen([c.bin, "subscribe", "--no-send-initial", "mode-changed"], stdout=subprocess.PIPE,
+    proc = subprocess.Popen([c.bin, "subscribe", "--no-send-initial", "workspace-changed"], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     threading.Thread(target=lambda: quiet.extend(iter(proc.stdout.readline, "")), daemon=True).start()
     time.sleep(1.5)
-    c.cli("mode", "check")
+    c.cli("workspace", "2")
     time.sleep(1)
-    c.cli("mode", "main")
+    c.cli("workspace", "1")
     time.sleep(1)
     proc.terminate()
     try: proc.wait(3)
     except subprocess.TimeoutExpired: proc.kill()
     quiet_events = [json.loads(l) for l in quiet if l.startswith("{")]
     checks.append(("--no-send-initial, one event", quiet_events and all(q.get("_initial") != "true" and
-                   q.get("_event") == "mode-changed" for q in quiet_events), f"{[l.rstrip() for l in quiet]}"))
+                   q.get("_event") == "workspace-changed" for q in quiet_events), f"{[l.rstrip() for l in quiet]}"))
     c.clear_config()
     result, ev = verdict(checks)
     ev.append(f"lines that are not JSON (the status line, if the CLI prints one): {other[:3]}")

@@ -275,7 +275,7 @@ impl<B: TapBackend + Send + Sync> Taps<B> {
     }
 
     pub fn apply(&mut self, cmd: KeymapCommand) {
-        let _ = lock(&self.0.keymap).apply(cmd);
+        lock(&self.0.keymap).apply(cmd);
     }
 
     pub fn shutdown_within(&mut self, within: Duration) -> bool {

@@ -15,7 +15,7 @@ use gary_wm_types::Rect;
 use std::time::Duration;
 
 const THEMED: &str = "[borders]\nwidth = 2\n[theme]\ndark = 'night'\n[themes.night]\nactive-color = 'accent'\n[themes.paper]\ninactive-color = '#ff000080'\nwidth = 4\n";
-const SUB_CFG: &str = "workspaces = 4\n[mode.main]\n[mode.service]\n[themes.night]\nactive-color = 'accent'\n[themes.paper]\nwidth = 3\n[theme]\ndark = 'night'\nhigh-contrast = 'paper'\n";
+const SUB_CFG: &str = "workspaces = 4\n[bindings]\n[themes.night]\nactive-color = 'accent'\n[themes.paper]\nwidth = 3\n[theme]\ndark = 'night'\nhigh-contrast = 'paper'\n";
 fn is_repeating_ui_timer(item: &Item) -> bool {
     matches!(item, Item::Event(Event::Timer(TimerId { kind: TimerKind::StatusRefresh | TimerKind::TilerScan, .. })))
 }
@@ -177,16 +177,15 @@ fn subscribe_and_trigger_bounds_scenarios() {
     let lines: Vec<_> = s.initial.iter().map(Notice::line).collect();
     for want in [
         r#"{"_event":"workspace-changed","_initial":"true","display":"1","workspace":"1"}"#,
-        r#"{"_event":"mode-changed","_initial":"true","mode":"main"}"#,
         r#"{"_event":"display-changed","_initial":"true","displays":"2"}"#,
     ] {
         assert!(lines.contains(&want.into()));
     }
     assert!(s.initial.iter().all(|n| !n.fields.keys().any(|k| k.starts_with("prev-"))));
-    let id = d.command("subscribe mode-changed display-changed mode-changed");
+    let id = d.command("subscribe display-changed theme-changed display-changed");
     assert_eq!(
         stream(&d, id).unwrap().1.initial.iter().map(|n| n.event).collect::<Vec<_>>(),
-        [EventName::ModeChanged, EventName::DisplayChanged]
+        [EventName::DisplayChanged, EventName::ThemeChanged]
     );
     let id = d.command("subscribe --no-send-initial");
     assert!(stream(&d, id).unwrap().1.initial.is_empty());
@@ -235,7 +234,7 @@ fn subscribe_and_trigger_bounds_scenarios() {
     assert_eq!(notices(&d, from, Some(EventName::Trigger)).len(), TRIGGER_CHAIN_LIMIT as usize);
     assert!(d.logs[logs..].iter().any(|l| l.message.contains("triggers deep; not run")));
     let fixed = r#"{"_event":"trigger","trigger":"t","trigger-v":""}"#.len();
-    let mut d = launched("[mode.main]\n[mode.service]\n[triggers]\nt = 'mode service'\n", WorldConfig::default());
+    let mut d = launched("[bindings]\n[triggers]\nt = 'retile'\n", WorldConfig::default());
     let from = d.effects.len();
     let id = d.command(&format!("trigger t V={}", "x".repeat(NOTICE_LINE_LIMIT + 1 - fixed)));
     settle(&mut d, Duration::from_millis(500));
@@ -277,7 +276,7 @@ fn status_item_toggle_emits_hidden_and_shown() {
 }
 
 #[test]
-fn subscribe_workspaces_snapshot_occupancy_mode_and_dedup() {
+fn subscribe_workspaces_snapshot_occupancy_and_dedup() {
     let cfg = format!("{SUB_CFG}[workspace-to-display]\n3 = 'secondary'\n4 = 'secondary'\n");
     let mut d = launched(&cfg, two_displays());
     d.world.apply(Op::LaunchApp(Some("com.example.App".into())));
@@ -293,7 +292,7 @@ fn subscribe_workspaces_snapshot_occupancy_mode_and_dedup() {
     let init_json: serde_json::Value = serde_json::from_str(&init_line).expect("valid single-parse json");
     assert_eq!(init_json["_event"], "workspaces");
     assert_eq!(init_json["_initial"], "true");
-    assert_eq!(init_json["mode"], "main");
+    assert!(init_json.get("mode").is_none());
     let ws_arr = init_json["workspaces"].as_array().expect("workspaces array");
     // 4 workspaces across 2 displays: monitor 1 has [1, 2], monitor 2 has [3, 4].
     assert_eq!(ws_arr.len(), 4);
@@ -358,18 +357,6 @@ fn subscribe_workspaces_snapshot_occupancy_mode_and_dedup() {
     // Repeating workspace 2 is a no-op -> deduped (0 notices).
     let from = d.effects.len();
     let _ = run_cmd(&mut d, "workspace 2");
-    assert!(notices(&d, from, Some(EventName::Workspaces)).is_empty());
-
-    // Binding mode change updates `mode` and emits once; repeating same mode dedups.
-    let from = d.effects.len();
-    let _ = run_cmd(&mut d, "mode service");
-    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
-    assert_eq!(ws_notices.len(), 1);
-    let v: serde_json::Value = serde_json::from_str(&ws_notices[0].line()).unwrap();
-    assert_eq!(v["mode"], "service");
-
-    let from = d.effects.len();
-    let _ = run_cmd(&mut d, "mode service");
     assert!(notices(&d, from, Some(EventName::Workspaces)).is_empty());
 
     // Focus monitor 2 shifts focused flag to monitor 2's visible workspace (ws 3).

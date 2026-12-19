@@ -123,19 +123,19 @@ fn commands_local_and_launch() {
 fn subscribe_streams_and_stops_on_closed_stdout() {
     let s = Scratch::new();
     let ((jtx, joined), (ltx, _)) = (mpsc::channel(), mpsc::channel());
-    let init = Line::new(r#"{"_event":"mode-changed","_initial":"true"}"#).unwrap();
+    let init = Line::new(r#"{"_event":"display-changed","_initial":"true"}"#).unwrap();
     let srv = Server::start(ServerConfig::new(s.socket()), Bus(vec![init], jtx, ltx)).unwrap();
     let (tx, rx) = mpsc::channel();
     let env = s.env();
     thread::spawn(move || {
         let mut h = FakeHost::default();
-        drop(tx.send((h.run(&["subscribe", "mode-changed"], env), h.out)));
+        drop(tx.send((h.run(&["subscribe", "display-changed"], env), h.out)));
     });
     let sub = joined.recv_timeout(LIMIT).unwrap();
-    let next = Line::new(r#"{"_event":"mode-changed","mode":"resize"}"#).unwrap();
+    let next = Line::new(r#"{"_event":"display-changed","displays":"2"}"#).unwrap();
     srv.publisher().publish(&[sub], &next);
     srv.stop();
-    let want = "{\"_event\":\"mode-changed\",\"_initial\":\"true\"}\n{\"_event\":\"mode-changed\",\"mode\":\"resize\"}\n";
+    let want = "{\"_event\":\"display-changed\",\"_initial\":\"true\"}\n{\"_event\":\"display-changed\",\"displays\":\"2\"}\n";
     assert_eq!(
         rx.recv_timeout(LIMIT).unwrap(),
         (ExitStatus::Success, want.to_owned())

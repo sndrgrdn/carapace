@@ -298,10 +298,10 @@ impl Wm {
                     fx.push(Effect::Reply { id, reply: Reply::Closed });
                 }
             }
-            Event::HotkeyMatched { commands, mode_after } => {
+            Event::HotkeyMatched { commands } => {
                 if started && self.lifecycle.takes_commands() {
                     self.reset_logout_guard(fx);
-                    self.run_binding(commands, mode_after, os, fx, work);
+                    self.run_binding(commands, os, fx, work);
                 }
             }
             Event::CloseHint(kind) => {
@@ -649,11 +649,7 @@ impl Wm {
     }
     pub(crate) fn hotkeys_step(&mut self, event: HotkeysEvent, os: &dyn Observe, fx: &mut Vec<Effect>) {
         let mut cx = cx!(self, os);
-        let (out, change) = self.hotkeys.step_noting_mode(&mut cx, event);
-        fx.extend(out);
-        if let Some(ch) = change {
-            self.hooks_mode_changed(&ch.mode, &ch.previous, os, fx);
-        }
+        fx.extend(self.hotkeys.step(&mut cx, event));
         self.ui_sync_timers(fx);
     }
     pub(crate) fn sync_display_link(&mut self, fx: &mut Vec<Effect>) {

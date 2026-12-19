@@ -1,6 +1,6 @@
 # Concepts
 
-Gary WM is built around seven concepts. Everything in [Commands](commands.md) and [Configuration](configuration.md) acts on them.
+Gary WM is built around six concepts. Everything in [Commands](commands.md) and [Configuration](configuration.md) acts on them.
 
 ## Why virtual workspaces
 
@@ -50,7 +50,7 @@ workspace (tiles, horizontal)
 
 *Three containers, four windows.*
 
-Use `focus`, `move`, and `join-with` to navigate and restructure the tree. Use `layout` to change a container's mode or axis. Use `flatten-workspace-tree` to rebuild the tree from your default layout.
+Use `focus`, `move`, and `join-with` to navigate and restructure the tree. Use `rotate` (`rotate` or `rotate ccw`) to rotate the workspace layout by 90 degrees while preserving nested splits. Use `layout` to change a container's mode or axis, and `flatten-workspace-tree` to rebuild the tree from your default layout.
 
 ## Display
 
@@ -83,17 +83,4 @@ When a new window opens, every matching [`[[rules]]`](configuration.md#rules) en
 [[rules]]
 app-id = 'com.apple.Music'
 run = ['layout floating', 'move-window-to-workspace 5']
-```
-
-## Mode
-
-Key bindings are grouped into modes, with one mode active at a time. Gary WM starts in `main`. Running `mode service` switches active bindings to `[mode.service]` until a binding switches back to `main`.
-
-```toml
-[mode.main]
-alt-shift-semicolon = 'mode service'
-
-[mode.service]
-esc = ['reload-config', 'mode main']
-r = ['flatten-workspace-tree', 'mode main']
 ```

@@ -63,13 +63,7 @@ impl Hooks {
     pub const fn started(&self) -> bool {
         self.0.is_some()
     }
-    pub fn snapshot(
-        &self,
-        events: &Subscribed,
-        displays: &DisplayModel,
-        mode: &str,
-        theme: Option<&Reported>,
-    ) -> Vec<Notice> {
+    pub fn snapshot(&self, events: &Subscribed, displays: &DisplayModel, theme: Option<&Reported>) -> Vec<Notice> {
         let Some(s) = &self.0 else { return Vec::new() };
         let mut order = Vec::new();
         let slice = match events {
@@ -103,9 +97,6 @@ impl Hooks {
                     if let Some(i) = s.focused.as_ref().and_then(|u| ds.iter().position(|d| d.uuid == *u)) {
                         out.push(Notice::from_static_fields(event, [("display", (i + 1).to_string())]).initial());
                     }
-                }
-                EventName::ModeChanged => {
-                    out.push(Notice::from_static_fields(event, [("mode", mode.to_owned())]).initial());
                 }
                 EventName::DisplayChanged => {
                     out.push(Notice::from_static_fields(event, [("displays", s.connected.len().to_string())]).initial())
@@ -155,7 +146,6 @@ impl Wm {
             EventName::DisplayChanged => &h.display_changed,
             EventName::WorkspaceChanging => &h.workspace_changing,
             EventName::WorkspaceChanged => &h.workspace_changed,
-            EventName::ModeChanged => &h.mode_changed,
             EventName::ThemeChanged => &h.theme_changed,
             EventName::FocusChanged => &h.focus_changed,
             EventName::FocusedDisplayChanged => &h.focused_display_changed,
@@ -265,9 +255,6 @@ impl Wm {
         })
     }
     fn workspaces_snapshot_matches(&self, snap: &WorkspacesSnapshot, hooks_focused: Option<&DisplayUuid>) -> bool {
-        if snap.mode != self.hotkeys.mode() {
-            return false;
-        }
         let ds = self.displays.displays();
         let focused_disp = self.focused_display_uuid(hooks_focused);
         let mut idx = 0usize;
@@ -305,7 +292,7 @@ impl Wm {
                 monitor: (i + 1).to_string(),
             });
         }
-        WorkspacesSnapshot { mode: self.hotkeys.mode().to_owned(), workspaces }
+        WorkspacesSnapshot { workspaces }
     }
     pub(crate) fn workspaces_snapshot_is_synced(&self) -> bool {
         self.hooks
@@ -382,16 +369,6 @@ impl Wm {
     pub(crate) fn hooks_override_changed(&mut self, fx: &mut Vec<Effect>) {
         if let Some(s) = &mut self.hooks.0 {
             s.display_focus = Some(arm_timer(&mut self.tokens, fx, TimerKind::HookDisplayFocus, HOOK_DEBOUNCE));
-        }
-    }
-    pub(crate) fn hooks_mode_changed(&mut self, mode: &str, prev: &str, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if self.hooks.started() {
-            self.emit_static_hook(
-                EventName::ModeChanged,
-                [("GARY_WM_MODE", "mode", mode.into()), ("GARY_WM_PREV_MODE", "prev-mode", prev.into())],
-                os,
-                fx,
-            );
         }
     }
     pub(crate) fn hooks_theme_changed(&mut self, change: &ThemeChange, os: &dyn Observe, fx: &mut Vec<Effect>) {

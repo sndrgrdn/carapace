@@ -7,7 +7,7 @@ mod op;
 mod tree;
 mod workspace;
 
-pub use gary_wm_types::{ContainerOrientation, Direction, LayoutMode, Orientation};
+pub use gary_wm_types::{ContainerOrientation, Direction, LayoutMode, Orientation, Rotation};
 pub use geometry::{Gaps, Layout, USABLE_EXTENT, fit, tiling_area};
 pub use invariants::{DISPLAY_SCALE, InvariantViolation, RATIO_SUM_TOLERANCE};
 pub use op::{Op, Outcome};

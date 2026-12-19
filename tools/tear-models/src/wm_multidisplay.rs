@@ -560,7 +560,7 @@ impl Test for WmMultiDisplayTest {
             return Ok(());
         }
 
-        verify_workspaces_snapshot_matches(d, "main")?;
+        verify_workspaces_snapshot_matches(d)?;
 
         let vws = d.wm.virtual_workspaces();
         // Every window on a visible non-suspended display must be on-screen (not stranded at 2pt corner)!

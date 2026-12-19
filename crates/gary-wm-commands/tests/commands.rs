@@ -17,11 +17,11 @@ fn commands_errors_schema_and_config_check() {
 workspace 1\nworkspace-back-and-forth\nmove-window-to-workspace 2 --follow --window-id 7\n\
 move-window-to-display next\nfocus left --boundaries all-monitors-outer-frame --boundaries-action fail\n\
 focus-monitor next\nmove left\njoin-with left\nresize smart +10\nlayout floating tiling --window-id 7\n\
-fullscreen\nflatten-workspace-tree\nbalance-sizes\nretile\nclear-minimum-sizes\nmode main\n\
+fullscreen\nrotate ccw\nflatten-workspace-tree\nbalance-sizes\nretile\nclear-minimum-sizes\n\
 reload-config\nenable on\ntheme set width 2.5\n\
 list-workspaces --monitor all --format '%{monitor-id}:%{workspace}'\n\
 list-windows --workspace 1 focused --app-id com.apple.Safari\nlist-monitors --focused no\n\
-list-displays\nlist-modes --current\nlist-themes --json\ndebug-state\n\
+list-displays\nlist-themes --json\ndebug-state\n\
 exec-and-forget echo hi\nsubscribe focus-changed theme-changed trigger workspaces\n\
 trigger night-shift ROOM=4 title='a b'";
     let mut names = BTreeSet::new();
@@ -34,7 +34,7 @@ trigger night-shift ROOM=4 title='a b'";
     let eqs = "move-window-to-workspace --follow 3 --window-id 7|move-window-to-workspace 3 --follow --window-id 7\n\
 focus down --wrap-around|focus down --boundaries-action wrap-around-the-workspace\n\
 list-windows --all --app-id x|list-windows --all --app-bundle-id x\n\
-list-monitors --focused|list-displays --focused\nworkspace +3|workspace 3";
+list-monitors --focused|list-displays --focused\nworkspace +3|workspace 3\nrotate|rotate cw";
     for row in eqs.lines() {
         let (a, b) = row.split_once('|').unwrap();
         assert!(p(a) == p(b), "{a}");
@@ -44,13 +44,13 @@ list-monitors --focused|list-displays --focused\nworkspace +3|workspace 3";
     assert!(Ordinal::MAX.get() == i64::MAX);
     assert!(Command::parse("layout tiles --window-id -0").is_err());
     assert!(p("theme set width 2") != p("theme set active-width 2"));
-    assert!(ModeName::new("e\u{301}") == ModeName::new("\u{e9}"));
     let errs = "|empty command\n\
 workspace zero|can't parse 'workspace zero', expected 'workspace <number|prev|next>'\n\
+rotate side|can't parse 'rotate side', expected 'rotate [cw|ccw]'\n\
 focus left --boundaries-action wrap-around-all-monitors|wrap-around-all-monitors needs --boundaries all-monitors-outer-frame\n\
 theme set width -1|width: must be a finite number, 0 or more\n\
 theme set colour #fff|unknown theme key 'colour', expected one of: active-color, inactive-color, width, active-width\n\
-subscribe nope|unknown event 'nope', expected one of: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, mode-changed, display-changed, theme-changed, trigger, workspaces\n\
+subscribe nope|unknown event 'nope', expected one of: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, display-changed, theme-changed, trigger, workspaces\n\
 trigger t novalue|'novalue' is not KEY=VALUE\n\
 trigger t k=1 K=2|'K' names the same variable as an earlier key";
     for row in errs.lines() {
@@ -96,15 +96,15 @@ trigger t k=1 K=2|'K' names the same variable as an earlier key";
     assert!(ok && !re.is_match("fly left").unwrap());
     assert!(check_config(Config::shipped()).is_empty());
     let def = check_config(&Config::default());
-    assert!(def[0].level() == FindingLevel::Warning && def[0].message().contains("[mode.main]"));
-    let toml = "[hooks]\ntheme-changed = ['theme --json', 'bogus']\ndisplay-changed = 'mode nope'\n\
-         [triggers]\nnight = ['theme night', 'mode nope', 'subscribe nope']\n\
-         [mode.main]\nalt-h = 'fly left'\n[mode.resize]\nesc = 'mode main'";
+    assert!(def[0].level() == FindingLevel::Warning && def[0].message().contains("[bindings]"));
+    let toml = "[hooks]\ntheme-changed = ['theme --json', 'bogus']\ndisplay-changed = 'fly up'\n\
+         [triggers]\nnight = ['theme night', 'fly down', 'subscribe nope']\n\
+         [bindings]\nalt-h = 'fly left'";
     let fs = check_config(&Config::parse(toml).unwrap());
     let head = |f: &ConfigFinding| f.message().split(':').next().unwrap_or("").to_owned();
     let pl: Vec<_> = fs.iter().map(head).collect();
     let exp =
-        "mode.main.alt-h,hooks.display-changed,hooks.theme-changed,triggers.night,triggers.night";
+        "bindings.alt-h,hooks.display-changed,hooks.theme-changed,triggers.night,triggers.night";
     assert!(pl.join(",") == exp && fs[4].message().contains("unknown event 'nope'"));
 }
 
@@ -158,7 +158,7 @@ fn theme_set_gary_palette_colors() {
     );
 
     let cfg = Config::parse(
-        "[mode.main]\nalt-t = 'theme set active-color gary:accent/0.67'\n\
+        "[bindings]\nalt-t = 'theme set active-color gary:accent/0.67'\n\
          [hooks]\ntheme-changed = 'theme set inactive-color gary:muted'\n",
     )
     .expect("config");

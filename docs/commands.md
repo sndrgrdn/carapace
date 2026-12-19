@@ -17,15 +17,15 @@ Key bindings, the `gary-wm` CLI, and the optional menu share one command vocabul
 | `resize <smart\|width\|height> <+n\|-n>` | Resize the focused window by `n` points. |
 | `layout <mode>... [--window-id <id>]` | Set the container layout or toggle tiling and floating. Accepts `tiles`, `accordion`, `horizontal`, `vertical`, `auto`, `h_tiles`, `v_tiles`, `h_accordion`, `v_accordion`, `floating`, and `tiling`. With multiple modes, cycles to the mode after the current one (for example, `layout floating tiling` or `layout tiles accordion`). |
 | `fullscreen` | Toggle workspace fullscreen (fills the workspace inside outer gaps; not macOS native full screen). Narrowed and centered by [`fullscreen-width`](configuration.md#top-level). |
+| `rotate [cw\|ccw]` | Rotate the focused workspace's tiling layout by 90 degrees clockwise (default, or `cw`) or counter-clockwise (`ccw`), preserving nested splits and ratios. |
 | `flatten-workspace-tree` | Rebuild the workspace tree from the configured default layout, undoing manual container edits. |
 | `balance-sizes` | Reset sibling proportions to equal shares. |
 | `retile` | Re-read windows and reapply every layout. |
 | `clear-minimum-sizes` | Clear learned minimum window sizes for all apps and reapply layouts. |
-| `mode <name>` | Switch active binding mode. |
 | `reload-config` | Reload `~/.config/gary/wm.toml`. |
 | `enable <on\|off\|toggle>` | Enable or disable Gary WM. Disabling unparks hidden windows, restores original frames, hides borders, and turns off key bindings. Re-enable with `gary-wm enable on` or the menu. |
 | `theme <name\|auto\|--json\|set <key> <value>\|unset <key\|--all>>` | Pin a theme, follow appearance (`auto`), inspect resolved state (`--json`), or manage runtime border overrides. See [Themes](themes.md). |
-| `list-workspaces`, `list-windows`, `list-monitors`, `list-displays`, `list-modes` | Query live state. `list-displays` is an alias for `list-monitors`. See [Queries](#queries). |
+| `list-workspaces`, `list-windows`, `list-monitors`, `list-displays` | Query live state. `list-displays` is an alias for `list-monitors`. See [Queries](#queries). |
 | `list-themes [--json]` | Print configured theme names one per line, or as a JSON array with `--json`. |
 | `debug-state` | Print current tiling, display, animation, drag, and window state as JSON. Unavailable frames appear as `[]`. |
 | `exec-and-forget <shell command>` | Run a command through `/bin/sh -c` without waiting. Stdout and stderr go to `~/Library/Logs/gary-wm.log`. |
@@ -91,7 +91,6 @@ Query commands follow AeroSpace's flag names and `--format` template syntax so e
 | `list-workspaces` | `--all`, `--focused`, `--monitor <focused\|all\|n>...`, `--visible [no]`, `--empty [no]`, `--format` | `%{workspace}` |
 | `list-windows` | `--all`, `--focused`, `--monitor <focused\|all\|n>...`, `--workspace <focused\|visible\|n>...`, `--app-bundle-id <id>` (alias `--app-id`), `--format` | `%{window-id}%{right-padding} \| %{app-name}%{right-padding} \| %{window-title}` |
 | `list-monitors` | `--focused [no]`, `--format` | `%{monitor-id}%{right-padding} \| %{monitor-name}` |
-| `list-modes` | `--current` | Mode names, `main` first |
 
 Without a display flag, `list-workspaces` and `list-windows` query the focused display. `list-monitors` lists every connected display. `list-windows` omits windows hidden by their application.
 
@@ -109,7 +108,6 @@ Commands launched via `exec-and-forget` have `gary-wm` and Homebrew on `PATH`.
 |---|---|
 | `workspace-changing`, `workspace-changed` | `GARY_WM_WORKSPACE` (empty on native full-screen Space), `GARY_WM_PREV_WORKSPACE`, `GARY_WM_DISPLAY` (1-based) |
 | `focused-display-changed` | `GARY_WM_DISPLAY`, `GARY_WM_PREV_DISPLAY` |
-| `mode-changed` | `GARY_WM_MODE`, `GARY_WM_PREV_MODE` |
 | `display-changed` | `GARY_WM_DISPLAYS`, `GARY_WM_PREV_DISPLAYS` |
 | `theme-changed` | See [`theme-changed`](events.md#the-theme-changed-hook) |
 | `[triggers]` | `GARY_WM_TRIGGER`, `GARY_WM_TRIGGER_<KEY>` |

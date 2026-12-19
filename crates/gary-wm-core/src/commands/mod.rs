@@ -4,17 +4,16 @@ use crate::coordinator::FlushMode;
 use crate::displays::{FocusedBy, front_window};
 use crate::effect::{Effect, Level, LogLine, Reply};
 use crate::event::{CommandOrigin, Completion, Event};
-use crate::hotkeys::HotkeysEvent;
 use crate::model::DisplayInfo;
 use crate::ports::{AxReply, FocusRequest, ListScope, Observe, Request, RequestId, SpawnRequest};
 use crate::root::{Blocker, Owner, Phase, ReplyTo, Wm};
 use crate::timer::Token;
 use gary_wm_commands::{
-    BoundariesAction, Command, FocusEdge, LayoutName, ModeList, MonitorTarget, ResizeDimension, Toggle, WindowVariable,
+    BoundariesAction, Command, FocusEdge, LayoutName, MonitorTarget, ResizeDimension, Toggle, WindowVariable,
     WorkspaceTarget, direction_word, next_layout,
 };
 use gary_wm_layout::{Op, Outcome as LayoutOutcome, Workspace};
-use gary_wm_types::{Direction, Orientation, WindowId, swift::text};
+use gary_wm_types::{Direction, Orientation, Rotation, WindowId};
 pub use queries::{WindowEntry, window_list};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub use workspaces::TitleQuery;
@@ -90,16 +89,6 @@ impl Wm {
                 self.outbox.push((to, Reply::Ok(if on { "enabled" } else { "disabled" }.into())));
             }
             Command::ReloadConfig => self.start_reload(to, fx),
-            Command::Mode(name) => {
-                let name = name.as_str().to_owned();
-                let reply = if self.config.modes.contains_key(&name) {
-                    self.hotkeys_step(HotkeysEvent::SetMode(name.clone()), os, fx);
-                    Reply::Ok(format!("mode {name}"))
-                } else {
-                    Reply::Error(format!("no mode '{name}' in the config"))
-                };
-                self.outbox.push((to, reply));
-            }
             Command::Trigger(t) => self.run_trigger(&t.name, &t.pairs, to, os, fx),
             Command::Subscribe(sub) => self.subscribe(&sub, origin, to),
             Command::Theme(c) => self.theme_command(c, to, os, fx),
@@ -122,7 +111,6 @@ impl Wm {
     pub(crate) fn run_binding(
         &mut self,
         cmds: Vec<String>,
-        mode_after: Option<String>,
         os: &dyn Observe,
         fx: &mut Vec<Effect>,
         work: &mut VecDeque<Event>,
@@ -136,13 +124,12 @@ impl Wm {
             }
             if self.phase.is_busy() {
                 let commands: Vec<String> = rest.collect();
-                if !commands.is_empty() || mode_after.is_some() {
-                    work.push_front(Event::HotkeyMatched { commands, mode_after });
+                if !commands.is_empty() {
+                    work.push_front(Event::HotkeyMatched { commands });
                 }
                 return;
             }
         }
-        self.hotkeys_step(HotkeysEvent::BatchRan { predicted: mode_after.is_some() }, os, fx);
     }
     pub(crate) fn run_lines(&mut self, lines: impl IntoIterator<Item = Line>, os: &dyn Observe, fx: &mut Vec<Effect>) {
         let before = self.lines.len();
@@ -262,6 +249,13 @@ impl Wm {
                 self.cmd_tree(&format!("resize {} {by}", dimension.as_str()), op, os, fx)
             }
             Command::Fullscreen => self.cmd_tree("fullscreen", Op::ToggleFullscreen, os, fx),
+            Command::Rotate(rot) => {
+                let label = match rot {
+                    Rotation::Clockwise => "rotate",
+                    Rotation::CounterClockwise => "rotate ccw",
+                };
+                self.cmd_tree(label, Op::Rotate(rot), os, fx)
+            }
             Command::FlattenWorkspaceTree => self.cmd_tree("flatten-workspace-tree", Op::Flatten, os, fx),
             Command::BalanceSizes => self.cmd_tree("balance-sizes", Op::BalanceSizes, os, fx),
             Command::Retile if self.lifecycle.started() => {
@@ -281,13 +275,6 @@ impl Wm {
             Command::ListWindows(q) => return self.cmd_list_windows(q, os, fx),
             Command::ListWorkspaces(q) => Reply::Ok(self.cmd_list_workspaces(&q, os, fx)),
             Command::ListMonitors(q) => Reply::Ok(self.cmd_list_monitors(&q, os, fx)),
-            Command::ListModes(ModeList::Current) => Reply::Ok(self.hotkeys.mode().to_owned()),
-            Command::ListModes(ModeList::All) => {
-                let mut names: Vec<&str> = self.config.modes.keys().map(String::as_str).collect();
-                names.sort_by(|a, b| text::compare(a, b));
-                let (m, o): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| *n == "main");
-                Reply::Ok(m.into_iter().chain(o).collect::<Vec<_>>().join("\n"))
-            }
             Command::ExecAndForget(shell) => {
                 let id = RequestId(self.tokens.issue());
                 self.commands.spawns.insert(id);
@@ -325,7 +312,7 @@ impl Wm {
             None => return Reply::Error(format!("{name}: the focused window is not tiled")),
             Some(LayoutOutcome::Changed(c)) => c,
             Some(LayoutOutcome::Done | LayoutOutcome::Setting(_)) => true,
-            Some(LayoutOutcome::Lost) => !matches!(op, Op::Move(_) | Op::Join(_) | Op::ResizeBy { .. }),
+            Some(LayoutOutcome::Lost) => !matches!(op, Op::Move(_) | Op::Join(_) | Op::Rotate(_) | Op::ResizeBy { .. }),
         };
         Reply::Ok(if changed { name.to_owned() } else { format!("{name}: nothing to do") })
     }

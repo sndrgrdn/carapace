@@ -42,7 +42,7 @@ const MENU_SPEC: &str = "\
 >Join With\nLeft|join-with left\nDown|join-with down\nUp|join-with up\nRight|join-with right\n\
 >Resize\nGrow|resize smart +50\nShrink|resize smart -50\nWider|resize width +50\nNarrower|resize width -50\nTaller|resize height +50\nShorter|resize height -50\n\
 >Layout\nTiles|layout tiles\nAccordion|layout accordion\n-\nHorizontal|layout horizontal\nVertical|layout vertical\nFollow Longer Side|layout auto\n-\nToggle Floating|layout floating tiling\n\
-!Fullscreen|fullscreen\n!Balance Sizes|balance-sizes\n!Flatten Workspace Tree|flatten-workspace-tree\n--\n\
+!Fullscreen|fullscreen\n!Rotate|rotate\n!Balance Sizes|balance-sizes\n!Flatten Workspace Tree|flatten-workspace-tree\n--\n\
 >Display\nFocus Left|focus-monitor left\nFocus Down|focus-monitor down\nFocus Up|focus-monitor up\nFocus Right|focus-monitor right\nFocus Next|focus-monitor next\nFocus Previous|focus-monitor prev\n-\nMove Window to Next|move-window-to-display next\nMove Window to Previous|move-window-to-display prev\nMove Window to Next and Follow|move-window-to-display next --follow\nMove Window to Previous and Follow|move-window-to-display prev --follow";
 fn has_menu_key(c: &KeyCombo) -> bool {
     let k = c.key.name();
@@ -228,13 +228,10 @@ impl Wm {
         }
     }
     pub(crate) fn ui_menu_opened(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        let mode = self.hotkeys.mode();
         let mut bindings: Vec<_> = self
             .config
-            .modes
-            .get(mode)
-            .into_iter()
-            .flat_map(|m| m.bindings.iter())
+            .bindings
+            .iter()
             .map(|(c, b)| {
                 let cmds = b.as_slice().to_vec();
                 let p = if let [one] = cmds.as_slice() { Command::parse(one).ok() } else { None };
@@ -272,9 +269,6 @@ impl Wm {
             "Workspace {} of {count}",
             cur.map_or_else(|| "?".into(), |n| n.to_string())
         ))];
-        if mode != crate::hotkeys::MAIN {
-            m.push(MenuEntry::Label(format!("Mode: {mode}")));
-        }
         if let Some(e) = &self.config_error {
             m.push(MenuEntry::Label(format!("Config error: {e}")));
         }
@@ -342,13 +336,6 @@ impl Wm {
             }
         }
         flush_sub(&mut m, &mut cur_sub);
-        let mut names: Vec<&String> = self.config.modes.keys().collect();
-        names.sort_by(|x, y| text::compare(x, y));
-        let (main, others): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| n.as_str() == crate::hotkeys::MAIN);
-        m.push(sub(
-            "Mode",
-            main.into_iter().chain(others).map(|n| item(n, &format!("mode {n}"), true, n == mode)).collect(),
-        ));
         let mut tail = vec![
             MenuEntry::Separator,
             item("Re-tile", "retile", true, false),

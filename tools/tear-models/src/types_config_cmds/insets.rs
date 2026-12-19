@@ -264,12 +264,12 @@ fn check_hostile_insets_json(kind: u8) -> Result<(), Failure> {
 
 fn check_zero_width_commands(kind: u8) -> Result<(), Failure> {
     let docs = [
-        "[mode.main]\n'alt-a' = \"\u{200b} \u{200b}\"\n",
-        "[mode.main]\n'alt-a' = ['focus left', \"\u{200b} \u{200b}\"]\n",
+        "[bindings]\n'alt-a' = \"\u{200b} \u{200b}\"\n",
+        "[bindings]\n'alt-a' = ['focus left', \"\u{200b} \u{200b}\"]\n",
         "[[rules]]\napp-id = 'com.test.app'\nrun = [\"\u{200b} \u{200b}\"]\n",
         "[hooks]\nstartup = [\"\u{200b} \u{200b}\"]\n",
         "[triggers]\nmy-trig = [\"\u{200b} \u{200b}\"]\n",
-        "[mode.main]\n'alt-a' = \"\u{a0}\u{200b}\u{3000}\"\n",
+        "[bindings]\n'alt-a' = \"\u{a0}\u{200b}\u{3000}\"\n",
     ];
     let doc = docs[usize::from(kind) % docs.len()];
     match Config::parse(doc) {

@@ -27,7 +27,7 @@ gary-wm doctor
 
 ## Connect a status bar with zero polling
 
-Use `gary-wm subscribe workspaces` to open one persistent JSON stream. Gary WM emits the full workspace list, occupancy, display assignment, and binding mode immediately on connect, then emits a new line only when state changes.
+Use `gary-wm subscribe workspaces` to open one persistent JSON stream. Gary WM emits the full workspace list, occupancy, and display assignment immediately on connect, then emits a new line only when state changes.
 
 ```sh
 gary-wm subscribe workspaces
@@ -36,7 +36,7 @@ gary-wm subscribe workspaces
 Each line is one JSON object:
 
 ```json
-{"_event":"workspaces","_initial":"true","mode":"main","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
+{"_event":"workspaces","_initial":"true","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
 ```
 
 If your bar uses SketchyBar instead of a persistent socket reader, trigger it from `[hooks]` in `~/.config/gary/wm.toml`:
@@ -45,7 +45,6 @@ If your bar uses SketchyBar instead of a persistent socket reader, trigger it fr
 [hooks]
 startup = ['exec-and-forget brew services restart sketchybar']
 workspace-changed = ['exec-and-forget sketchybar --trigger workspace_change WORKSPACE=$GARY_WM_WORKSPACE']
-mode-changed = ['exec-and-forget sketchybar --trigger mode_changed MODE=$GARY_WM_MODE']
 ```
 
 See [Events and triggers](events.md) for every event field and stream limit.

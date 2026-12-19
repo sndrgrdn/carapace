@@ -17,10 +17,9 @@ pub struct WorkspaceItem {
     pub monitor: String,
 }
 
-/// Complete bar-ready workspace and binding-mode snapshot for `EventName::Workspaces`.
+/// Complete bar-ready workspace snapshot for `EventName::Workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspacesSnapshot {
-    pub mode: String,
     pub workspaces: Vec<WorkspaceItem>,
 }
 
@@ -71,7 +70,6 @@ impl Notice {
     #[must_use]
     pub fn workspaces(snapshot: &WorkspacesSnapshot) -> Self {
         let mut fields = BTreeMap::new();
-        fields.insert(Cow::Borrowed("mode"), NoticeValue::Text(snapshot.mode.clone()));
         fields.insert(Cow::Borrowed("workspaces"), NoticeValue::Workspaces(snapshot.workspaces.clone()));
         Self { event: EventName::Workspaces, fields }
     }

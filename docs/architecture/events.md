@@ -23,7 +23,7 @@ pub fn step(&mut self, input: Input, os: &dyn Observe) -> Vec<Effect>   // root:
 | 9 | `ActiveSpaceChanged` | `activeSpaceDidChangeNotification` | main |
 | 10 | `ScreenParametersChanged` | `didChangeScreenParametersNotification` | main |
 | 11 | `Power(PowerEvent)` | `PowerObserver` (`NSWorkspace` sleep/wake/screens/session + `NSDistributedNotificationCenter` screen lock/unlock) | main |
-| 12 | `HotkeyMatched { commands: Vec<String>, mode_after: Option<String> }` | Hotkey tap matched binding; commands parsed at run time and followed by `BatchRan` | tap -> main |
+| 12 | `HotkeyMatched { commands: Vec<String> }` | Hotkey tap matched a binding in `[bindings]`; commands parsed at run time | tap -> main |
 | 13 | `CloseHint(CloseHintKind)` | Non-swallowed close-capable key (`Cmd+W`, `Cmd+Q`, `Ctrl+D`, `Return`) arms `CloseWatch` (`Window` or `App` scope) | tap -> main |
 | 14 | `AppSwitcherCommitted` | Cmd-Tab committed in hotkey tap | tap -> main |
 | 15 | `LeftMouseUp { at }` | Left mouse up in event tap | tap -> main |
@@ -122,7 +122,7 @@ pub enum Effect {
     Timer(TimerCommand),          // Arm { id, after } | Cancel(id)
     Log(LogLine),                 // { level, message, stamp: Stamp::{Plain, TimeOfDay} }
     StartHotkeyTap,               // answered by TapStarted
-    Hotkeys(KeymapCommand),       // Load, SetMode, Enabled, BatchDispatched, ...
+    Hotkeys(KeymapCommand),       // Load, SetEnabled
     SwipeTap(bool),               // enable/disable ListenOnly trackpad gesture tap
     SwipeOverlay(SwipeOverlayCommand), // show/update/hide 120fps CALayer swipe curtain
     CaptureWorkspace { .. },      // async ScreenCaptureKit snapshot of a workspace viewport

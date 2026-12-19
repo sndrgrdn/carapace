@@ -22,8 +22,8 @@ use gary_wm_commands::{
 use gary_wm_config::watcher::WatcherEvent;
 use gary_wm_config::watcher::fake::{FakeDriver, FakeFilesystem};
 use gary_wm_config::{
-    Color, Config, GaryPalette, KeyCombo, Mode, NonEmpty as CfgNonEmpty, NonNegativeWidth,
-    WindowWidth, gary, theme,
+    Color, Config, GaryPalette, KeyCombo, NonEmpty as CfgNonEmpty, NonNegativeWidth, WindowWidth,
+    gary, theme,
 };
 use gary_wm_types::swift::text::{self, Key};
 use serde::{Deserialize, Serialize};
@@ -54,9 +54,10 @@ const SAMPLE_COMMANDS: &[&str] = &[
     "balance-sizes",
     "flatten-workspace-tree",
     "fullscreen",
+    "rotate",
+    "rotate ccw",
     "reload-config",
     "enable toggle",
-    "mode resize",
     "exec-and-forget echo hi",
     "list-windows --all --format %{window-id}|%{app-name}",
 ];
@@ -292,7 +293,7 @@ impl TccApp {
                 let ws_clamped = (ws % 12) + 1;
                 let bw_clamped = bw % 101;
                 let doc = format!(
-                    "workspaces = {ws_clamped}\n[gaps]\ninner = {inner}\n[borders]\nwidth = {bw_clamped}\n[mode.main]\n'alt-h' = 'focus left'\n"
+                    "workspaces = {ws_clamped}\n[gaps]\ninner = {inner}\n[borders]\nwidth = {bw_clamped}\n[bindings]\n'alt-h' = 'focus left'\n"
                 );
                 let c = Config::parse(&doc)
                     .map_err(|e| Failure::assert("config-valid-parse", format!("{e:?}")))?;
@@ -301,7 +302,7 @@ impl TccApp {
                 if c.workspaces.get() != ws_clamped
                     || c.gaps.inner.horizontal != i64::from(inner)
                     || c.borders.width != f64::from(bw_clamped)
-                    || !c.modes["main"].bindings.contains_key(&combo)
+                    || !c.bindings.contains_key(&combo)
                 {
                     return Err(Failure::assert(
                         "config-fields-match",
@@ -401,12 +402,8 @@ impl TccApp {
                 let key =
                     KeyCombo::parse("a").map_err(|e| Failure::assert("key-a", format!("{e:?}")))?;
                 let mut cfg = Config::default();
-                let mut m = Mode::default();
-                m.bindings.insert(key, CfgNonEmpty::one(formatted.clone()));
-                cfg.modes.insert("main".into(), m);
-                if let Command::Mode(ref n) = cmd {
-                    cfg.modes.insert(n.as_str().into(), Mode::default());
-                }
+                cfg.bindings
+                    .insert(key, CfgNonEmpty::one(formatted.clone()));
                 if !check_config(&cfg).is_empty() {
                     return Err(Failure::assert(
                         "check-config-valid",
@@ -415,9 +412,7 @@ impl TccApp {
                 }
                 if !matches!(cmd, Command::ExecAndForget(_)) {
                     let bad = format!("{cmd} bogus");
-                    if let Some(main) = cfg.modes.get_mut("main") {
-                        main.bindings.insert(key, CfgNonEmpty::one(bad.clone()));
-                    }
+                    cfg.bindings.insert(key, CfgNonEmpty::one(bad.clone()));
                     let fs = check_config(&cfg);
                     if fs.len() != 1 || fs[0].level() != FindingLevel::Error {
                         return Err(Failure::assert(

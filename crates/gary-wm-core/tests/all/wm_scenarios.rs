@@ -2,7 +2,6 @@
 use gary_wm_core::coordinator::{Tile, Tracked};
 use gary_wm_core::effect::{Effect, LinkCommand, Reply};
 use gary_wm_core::event::{CommandOrigin, Event, TerminateCause};
-use gary_wm_core::hotkeys::KeymapCommand;
 use gary_wm_core::lifecycle::{Enablement, Lifecycle};
 use gary_wm_core::model::DockSettings;
 use gary_wm_core::parking;
@@ -307,7 +306,7 @@ fn plain_tile_focus_skips_pass_while_accordion_runs_and_tabs_settle_on_host_depa
 
 #[test]
 fn tiling_borders_focus_workspaces_rules_disable_quit_and_recovery() {
-    let mut d = started("[borders]\nwidth = 3\nactive-width = 6\n[mode.main]\n[mode.service]\n");
+    let mut d = started("[borders]\nwidth = 3\nactive-width = 6\n[bindings]\n");
     let ids = open(&mut d, &[A, B]);
     assert!(frame(&d, ids[0]) != A && frame(&d, ids[0]).intersection(frame(&d, ids[1])).is_empty());
     let widths = |d: &Driver| {
@@ -327,9 +326,15 @@ fn tiling_borders_focus_workspaces_rules_disable_quit_and_recovery() {
         assert_eq!(d.reply(c), Some(&Reply::Ok(target.into())));
         settle(&mut d, 2000);
     }
-    let c = d.command("mode service");
-    assert_eq!(d.reply(c), Some(&Reply::Ok("mode service".into())));
-    assert!(d.effects.contains(&Effect::Hotkeys(KeymapCommand::SetMode("service".into()))));
+    let before_rot = (frame(&d, ids[0]), frame(&d, ids[1]));
+    let c = d.command("rotate");
+    assert_eq!(d.reply(c), Some(&Reply::Ok("rotate".into())));
+    settle(&mut d, 2000);
+    assert!(frame(&d, ids[0]).origin.y < frame(&d, ids[1]).origin.y);
+    let c = d.command("rotate ccw");
+    assert_eq!(d.reply(c), Some(&Reply::Ok("rotate ccw".into())));
+    settle(&mut d, 2000);
+    assert!(frame(&d, ids[0]).is_close(before_rot.0, 2.0) && frame(&d, ids[1]).is_close(before_rot.1, 2.0));
     assert!(d.effects.iter().any(|e| matches!(e, Effect::DisplayLink(LinkCommand::Stop | LinkCommand::Drop))));
     assert!(d.input(Event::DisplayFrame { timestamp: d.world.now, duration: Duration::from_millis(16) }).is_empty());
     let off = d.command("enable off");

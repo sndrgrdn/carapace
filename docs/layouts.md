@@ -35,7 +35,7 @@ Every container uses either `tiles` or `accordion`:
 
 *Three windows shown as tiles, as a horizontal accordion, and as a vertical accordion.*
 
-Each container also has an axis: `horizontal`, `vertical`, or `auto` (follows the container's longer side). Run `layout vertical` or `layout horizontal` to rotate a container.
+Each container also has an axis: `horizontal`, `vertical`, or `auto` (follows the container's longer side). Run `layout vertical` or `layout horizontal` to flip one container's axis, or `rotate` (`rotate` / `rotate ccw`) to rotate the entire workspace layout by 90 degrees without collapsing nested splits.
 
 ## Switching layouts
 
@@ -44,6 +44,7 @@ Each container also has an axis: `horizontal`, `vertical`, or `auto` (follows th
 | `layout tiles\|accordion` | Container mode | Focused window's container |
 | `layout horizontal\|vertical\|auto` | Container axis | Focused window's container |
 | `layout floating\|tiling` | Tiling state | Focused window |
+| `rotate [cw\|ccw]` | Rotates every container 90 degrees clockwise or counter-clockwise | Entire workspace |
 | `flatten-workspace-tree` | Resets tree to configured defaults | Entire workspace |
 
 Passing multiple mode names to `layout` cycles to the mode after the current one. For example, `layout tiles accordion` toggles between tiles and accordion, and `layout floating tiling` toggles floating.

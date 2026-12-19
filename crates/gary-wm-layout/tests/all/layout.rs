@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gary_wm_layout::{
     Container, ContainerOrientation as CO, Direction as D, Gaps, Layout, LayoutMode as LM, Node,
-    Orientation as O, Workspace, WorkspaceSpec, fit, tiling_area,
+    Orientation as O, Rotation, Workspace, WorkspaceSpec, fit, tiling_area,
 };
 use gary_wm_types::{Rect, Size, WindowId};
 
@@ -618,4 +618,60 @@ fn large_containers_and_deep_trees_spill_scratch_buffers_cleanly() {
     assert_eq!(tiled.frames.len(), 40);
     assert_eq!(tiled.order.len(), 40);
     assert!(tiled.container_rect(&[]).is_some());
+}
+
+#[test]
+fn rotate_workspace_preserves_nested_splits_and_invariants() {
+    let mut empty = build(0, spec());
+    assert!(!empty.rotate(Rotation::Clockwise));
+    let mut one = build(1, spec());
+    one.toggle_fullscreen();
+    assert!(!one.rotate(Rotation::Clockwise));
+    assert_eq!(one.fullscreen(), Some(w(1)));
+
+    // 2 on top (A | B), 1 on bottom (C) -> 90° CW puts C tall on left and A / B stacked on right.
+    let mut ws = build(2, spec());
+    ws.set_orientation(CO::Vertical);
+    ws.focus(w(1));
+    ws.insert(w(3));
+    // Root is v[h[1 3] 2] (top half has 1 | 3, bottom half has 2).
+    assert_eq!(shape(ws.root()), "v[h[1 3] 2]");
+    let start = ws.root().clone();
+
+    assert!(ws.rotate(Rotation::Clockwise));
+    assert_eq!(shape(ws.root()), "h[2 v[1 3]]");
+    assert_eq!(ws.focused(), Some(w(3)));
+    assert!(ws.check_invariants().is_ok());
+
+    // CW followed by CCW is exact identity.
+    assert!(ws.rotate(Rotation::CounterClockwise));
+    assert_eq!(ws.root(), &start);
+    assert!(ws.check_invariants().is_ok());
+
+    // 4x CW visits all four quadrants and returns to start.
+    assert!(ws.rotate(Rotation::Clockwise));
+    assert_eq!(shape(ws.root()), "h[2 v[1 3]]");
+    assert!(ws.rotate(Rotation::Clockwise));
+    assert_eq!(shape(ws.root()), "v[2 h[3 1]]");
+    assert!(ws.rotate(Rotation::Clockwise));
+    assert_eq!(shape(ws.root()), "h[v[3 1] 2]");
+    assert!(ws.rotate(Rotation::Clockwise));
+    assert_eq!(ws.root(), &start);
+
+    // 4x CCW also returns to start.
+    assert!(ws.rotate(Rotation::CounterClockwise));
+    assert_eq!(shape(ws.root()), "h[v[3 1] 2]");
+    for _ in 0..3 {
+        assert!(ws.rotate(Rotation::CounterClockwise));
+    }
+    assert_eq!(ws.root(), &start);
+
+    // 2 stacked windows flip to side-by-side and back.
+    let mut pair = build(2, spec());
+    pair.set_orientation(CO::Vertical);
+    assert_eq!(shape(pair.root()), "v[1 2]");
+    assert!(pair.rotate(Rotation::Clockwise));
+    assert_eq!(shape(pair.root()), "h[2 1]");
+    assert!(pair.rotate(Rotation::CounterClockwise));
+    assert_eq!(shape(pair.root()), "v[1 2]");
 }

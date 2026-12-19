@@ -12,8 +12,8 @@ pub mod watcher;
 
 pub use config::{
     Accordion, AccordionOrientation, Animations, BorderOrder, BorderStyle, Borders, Config, Drag,
-    Focus, Hooks, InvariantViolation, LayoutKind, MAX_WORKSPACES, Mode, REMOVED_KEYS, Swipe,
-    WindowRule, default_config_path, write_default_if_missing,
+    Focus, Hooks, InvariantViolation, LayoutKind, MAX_WORKSPACES, REMOVED_KEYS, Swipe, WindowRule,
+    default_config_path, write_default_if_missing,
 };
 pub use gary::{GaryEnv, GaryInsets, GaryMode, GaryPalette, ScreenInsets};
 pub use key_combo::{Key, KeyCombo, Modifiers};

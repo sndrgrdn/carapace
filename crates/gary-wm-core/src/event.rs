@@ -135,7 +135,7 @@ pub enum Event {
     ActiveSpaceChanged,
     ScreenParametersChanged,
     Power(crate::power::PowerEvent),
-    HotkeyMatched { commands: Vec<String>, mode_after: Option<String> },
+    HotkeyMatched { commands: Vec<String> },
     CloseHint(crate::close_watch::CloseHintKind),
     AppSwitcherCommitted,
     LeftMouseUp { at: Point },

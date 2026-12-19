@@ -4,14 +4,10 @@ use crate::cx::Cx;
 use crate::effect::{Effect, Level, LogLine, Verdict};
 use crate::event::Event;
 use crate::invariant::InvariantViolation;
-use gary_wm_config::{Config, Key, Mode, Modifiers, NonEmpty};
-use gary_wm_types::{Point, swift::text};
-use std::collections::{BTreeMap, BTreeSet};
+use gary_wm_config::{Config, Key, KeyCombo, Modifiers, NonEmpty};
+use gary_wm_types::Point;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroU64;
-
-pub const MAIN: &str = "main";
-pub type ModeBindings = BTreeMap<KeyPress, NonEmpty<String>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyCode(pub i64);
@@ -69,47 +65,23 @@ pub enum AppSwitcher {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Bindings {
-    modes: BTreeMap<text::Key, ModeBindings>,
+    entries: BTreeMap<KeyPress, NonEmpty<String>>,
 }
 impl Bindings {
     pub fn from_config(config: &Config) -> Self {
-        Self::new(&config.modes)
+        Self::new(&config.bindings)
     }
-    pub fn new(modes: &BTreeMap<String, Mode>) -> Self {
+    pub fn new(bindings: &BTreeMap<KeyCombo, NonEmpty<String>>) -> Self {
         Self {
-            modes: modes
+            entries: bindings
                 .iter()
-                .map(|(n, m)| {
-                    (
-                        text::Key::new(n.clone()),
-                        m.bindings
-                            .iter()
-                            .map(|(c, b)| (KeyPress { code: c.key.code(), modifiers: c.modifiers }, b.clone()))
-                            .collect(),
-                    )
-                })
+                .map(|(c, b)| (KeyPress { code: c.key.code(), modifiers: c.modifiers }, b.clone()))
                 .collect(),
         }
     }
-    pub fn has_mode(&self, name: &str) -> bool {
-        self.mode(name).is_some()
+    pub fn get(&self, press: &KeyPress) -> Option<&NonEmpty<String>> {
+        self.entries.get(press)
     }
-    pub fn mode(&self, name: &str) -> Option<&ModeBindings> {
-        let normal = text::nfc(name);
-        self.modes.iter().find(|(k, _)| k.normalized() == normal).map(|(_, b)| b)
-    }
-}
-pub fn predicted_mode<'a>(commands: &'a [String], bindings: &Bindings) -> Option<&'a str> {
-    commands.iter().rev().find_map(|line| {
-        let mut w = text::split_whitespace(line).into_iter();
-        let (first, target) = (w.next()?, w.next()?);
-        (text::equal(first, "mode") && w.next().is_none() && bindings.has_mode(target)).then_some(target)
-    })
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TapMode {
-    Settled,
-    Predicted { mode: String, outstanding: NonZeroU64 },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Enabled {
@@ -130,16 +102,11 @@ pub enum KeyInput {
     LeftMouseUp { at: Point },
     TapDisabled,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Matched {
-    pub commands: NonEmpty<String>,
-    pub mode_after: Option<String>,
-}
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum Decision {
     Pass,
-    Swallow(Matched),
+    Swallow(NonEmpty<String>),
     CloseHint(CloseHintKind),
     AppSwitcherCommitted,
     LeftMouseUp { at: Point },
@@ -150,9 +117,7 @@ impl Decision {
     }
     pub fn into_event(self) -> Option<Event> {
         match self {
-            Self::Swallow(m) => {
-                Some(Event::HotkeyMatched { commands: m.commands.into_vec(), mode_after: m.mode_after })
-            }
+            Self::Swallow(commands) => Some(Event::HotkeyMatched { commands: commands.into_vec() }),
             Self::CloseHint(kind) => Some(Event::CloseHint(kind)),
             Self::AppSwitcherCommitted => Some(Event::AppSwitcherCommitted),
             Self::LeftMouseUp { at } => Some(Event::LeftMouseUp { at }),
@@ -163,47 +128,15 @@ impl Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeymapCommand {
     Load(Bindings),
-    SetMode(String),
-    BatchDispatched,
     SetEnabled(Enabled),
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModeChange {
-    pub mode: String,
-    pub previous: String,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
     bindings: Bindings,
-    reported: String,
-    tap: TapMode,
     enabled: Enabled,
     switcher: AppSwitcher,
 }
-impl Default for Keymap {
-    fn default() -> Self {
-        Self {
-            bindings: Bindings::default(),
-            reported: MAIN.into(),
-            tap: TapMode::Settled,
-            enabled: Enabled::On,
-            switcher: AppSwitcher::Idle,
-        }
-    }
-}
 impl Keymap {
-    pub fn current_mode(&self) -> &str {
-        &self.reported
-    }
-    pub fn tap_mode(&self) -> &str {
-        match &self.tap {
-            TapMode::Settled => &self.reported,
-            TapMode::Predicted { mode, .. } => mode,
-        }
-    }
-    pub const fn tap(&self) -> &TapMode {
-        &self.tap
-    }
     pub const fn switcher(&self) -> AppSwitcher {
         self.switcher
     }
@@ -227,7 +160,7 @@ impl Keymap {
             }
             KeyInput::KeyUp { .. } => Decision::Pass,
             KeyInput::KeyDown { code, flags, autorepeat } => match self.match_event(code, flags) {
-                Some(m) => Decision::Swallow(m),
+                Some(cmds) => Decision::Swallow(cmds),
                 None => {
                     if code == KeyCode::TAB
                         && flags.contains(EventFlags::COMMAND)
@@ -252,7 +185,7 @@ impl Keymap {
         debug_assert_eq!(self.check_invariants(), Ok(()));
         d
     }
-    fn match_event(&mut self, code: KeyCode, flags: EventFlags) -> Option<Matched> {
+    fn match_event(&self, code: KeyCode, flags: EventFlags) -> Option<NonEmpty<String>> {
         if self.enabled == Enabled::Off {
             return None;
         }
@@ -260,74 +193,27 @@ impl Keymap {
             .iter()
             .fold(Modifiers::NONE, |m, &(mask, f)| if flags.contains(mask) { m.union(f) } else { m });
         let press = KeyPress { code: u16::try_from(code.0).ok()?, modifiers };
-        let commands = self.bindings.mode(self.tap_mode())?.get(&press)?.clone();
-        let Some(next) = predicted_mode(&commands, &self.bindings).map(str::to_owned) else {
-            return Some(Matched { commands, mode_after: None });
-        };
-        self.tap = TapMode::Predicted {
-            mode: next.clone(),
-            outstanding: match &self.tap {
-                TapMode::Settled => NonZeroU64::MIN,
-                TapMode::Predicted { outstanding, .. } => outstanding.saturating_add(1),
-            },
-        };
-        Some(Matched { commands, mode_after: Some(next) })
+        self.bindings.get(&press).cloned()
     }
-    pub fn apply(&mut self, command: KeymapCommand) -> Option<ModeChange> {
-        let change = match command {
-            KeymapCommand::Load(b) => {
-                self.bindings = b;
-                self.tap = TapMode::Settled;
-                self.set_reported(MAIN)
-            }
-            KeymapCommand::SetMode(n) => {
-                if self.bindings.has_mode(&n) {
-                    if matches!(&self.tap, TapMode::Predicted { outstanding, .. } if *outstanding == NonZeroU64::MIN) {
-                        self.tap = TapMode::Settled;
-                    }
-                    self.set_reported(&n)
-                } else {
-                    None
-                }
-            }
-            KeymapCommand::BatchDispatched => {
-                self.tap = match std::mem::replace(&mut self.tap, TapMode::Settled) {
-                    TapMode::Predicted { mode, outstanding } => NonZeroU64::new(outstanding.get() - 1)
-                        .map_or(TapMode::Settled, |outstanding| TapMode::Predicted { mode, outstanding }),
-                    TapMode::Settled => TapMode::Settled,
-                };
-                None
-            }
-            KeymapCommand::SetEnabled(e) => {
-                self.enabled = e;
-                None
-            }
-        };
+    pub fn apply(&mut self, command: KeymapCommand) {
+        match command {
+            KeymapCommand::Load(b) => self.bindings = b,
+            KeymapCommand::SetEnabled(e) => self.enabled = e,
+        }
         debug_assert_eq!(self.check_invariants(), Ok(()));
-        change
-    }
-    fn set_reported(&mut self, name: &str) -> Option<ModeChange> {
-        (!text::equal(name, &self.reported)).then(|| {
-            let previous = std::mem::replace(&mut self.reported, name.to_owned());
-            ModeChange { mode: name.to_owned(), previous }
-        })
     }
     pub fn check_invariants(&self) -> Result<(), InvariantViolation> {
-        chk!(text::equal(&self.reported, MAIN) || self.bindings.has_mode(&self.reported), "hotkeys::Keymap", "mode");
-        if let TapMode::Predicted { mode, .. } = &self.tap {
-            chk!(self.bindings.has_mode(mode), "hotkeys::Keymap", "predicted_mode");
-        }
-        for m in self.bindings.modes.values() {
-            chk!(m.keys().all(|p| Key::ALL.iter().any(|k| k.code() == p.code)), "hotkeys::Keymap", "key");
-        }
+        chk!(
+            self.bindings.entries.keys().all(|p| Key::ALL.iter().any(|k| k.code() == p.code)),
+            "hotkeys::Keymap",
+            "key"
+        );
         Ok(())
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeysEvent {
     ConfigApplied,
-    SetMode(String),
-    BatchRan { predicted: bool },
     Enabled(Enabled),
     Refresh,
     TapStarted { running: bool },
@@ -340,8 +226,6 @@ enum HotkeyTap {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hotkeys {
-    modes: BTreeSet<text::Key>,
-    reported: String,
     tap: HotkeyTap,
 }
 impl Default for Hotkeys {
@@ -351,10 +235,7 @@ impl Default for Hotkeys {
 }
 impl Hotkeys {
     pub fn new() -> Self {
-        Self { modes: BTreeSet::new(), reported: MAIN.into(), tap: HotkeyTap::Absent(true) }
-    }
-    pub fn mode(&self) -> &str {
-        &self.reported
+        Self { tap: HotkeyTap::Absent(true) }
     }
     pub const fn active(&self) -> bool {
         match self.tap {
@@ -362,34 +243,10 @@ impl Hotkeys {
             HotkeyTap::Running => true,
         }
     }
-    pub fn step_noting_mode(&mut self, cx: &mut Cx<'_>, event: HotkeysEvent) -> (Vec<Effect>, Option<ModeChange>) {
-        let previous = self.reported.clone();
-        let fx = match event {
+    pub fn step(&mut self, cx: &mut Cx<'_>, event: HotkeysEvent) -> Vec<Effect> {
+        match event {
             HotkeysEvent::ConfigApplied => {
-                let b = Bindings::from_config(cx.config);
-                self.modes = b.modes.keys().cloned().collect();
-                MAIN.clone_into(&mut self.reported);
-                vec![Effect::Hotkeys(KeymapCommand::Load(b))]
-            }
-            HotkeysEvent::SetMode(name) => {
-                if self.modes.contains(&text::Key::new(name.as_str())) {
-                    if !text::equal(&name, &self.reported) {
-                        self.reported.clone_from(&name);
-                    }
-                    vec![Effect::Hotkeys(KeymapCommand::SetMode(name))]
-                } else {
-                    vec![Effect::Log(LogLine::plain(
-                        Level::Warning,
-                        format!("hotkeys: unknown mode '{name}', staying in '{}'", self.reported),
-                    ))]
-                }
-            }
-            HotkeysEvent::BatchRan { predicted } => {
-                if predicted {
-                    vec![Effect::Hotkeys(KeymapCommand::BatchDispatched)]
-                } else {
-                    Vec::new()
-                }
+                vec![Effect::Hotkeys(KeymapCommand::Load(Bindings::from_config(cx.config)))]
             }
             HotkeysEvent::Enabled(e) => vec![Effect::Hotkeys(KeymapCommand::SetEnabled(e))],
             HotkeysEvent::Refresh => match self.tap {
@@ -413,17 +270,9 @@ impl Hotkeys {
                     vec![Effect::Log(LogLine::plain(Level::Info, msg.into()))]
                 }
             }
-        };
-        debug_assert_eq!(self.check_invariants(), Ok(()));
-        let change = (self.reported != previous).then(|| ModeChange { mode: self.reported.clone(), previous });
-        (fx, change)
+        }
     }
-    pub fn check_invariants(&self) -> Result<(), InvariantViolation> {
-        chk!(
-            text::equal(&self.reported, MAIN) || self.modes.contains(&text::Key::new(self.reported.as_str())),
-            "hotkeys::Hotkeys",
-            "mode"
-        );
+    pub const fn check_invariants(&self) -> Result<(), InvariantViolation> {
         Ok(())
     }
 }
@@ -511,7 +360,7 @@ mod tests {
             Decision::Pass
         );
         // Disabled keymap never emits CloseHint.
-        let _ = km.apply(KeymapCommand::SetEnabled(Enabled::Off));
+        km.apply(KeymapCommand::SetEnabled(Enabled::Off));
         assert_eq!(
             km.decide(KeyInput::KeyDown {
                 code: KeyCode::W,

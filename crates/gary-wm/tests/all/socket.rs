@@ -41,7 +41,7 @@ fn desk_and_subscribers() {
     assert!(too_many_subscribers().contains("64"));
     subs.leave(SubscriberId::new(0));
     assert_eq!(
-        subs.covering(EventName::ModeChanged).len(),
+        subs.covering(EventName::DisplayChanged).len(),
         MAX_SUBSCRIBERS - 1
     );
     subs.clear();
@@ -77,7 +77,7 @@ fn bridge_request_close_and_stream() {
     assert!(b.is_idle());
 
     let sock = s.socket();
-    let sub = thread::spawn(move || gary_wm_socket::subscribe("subscribe mode-changed", &sock));
+    let sub = thread::spawn(move || gary_wm_socket::subscribe("subscribe display-changed", &sock));
     woken.recv_timeout(LIMIT).unwrap();
     let (id, _) = next(&mut b);
     b.reply(
@@ -91,7 +91,7 @@ fn bridge_request_close_and_stream() {
     let reader = thread::spawn(move || lines.flatten().collect::<Vec<String>>());
     assert_eq!(b.subscribers().len(), 1);
     b.publish(&Notice::from_variables(
-        EventName::ModeChanged,
+        EventName::DisplayChanged,
         &BTreeMap::new(),
     ));
     thread::sleep(Duration::from_millis(50));
@@ -109,6 +109,6 @@ fn bridge_request_close_and_stream() {
             .join()
             .unwrap()
             .iter()
-            .any(|l| l.contains("\"mode-changed\""))
+            .any(|l| l.contains("\"display-changed\""))
     );
 }

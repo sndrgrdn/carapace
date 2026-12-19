@@ -7,7 +7,7 @@ path. A link to a missing file is left alone, with the read error shown in the
 menu.
 
 - Every key is optional; a missing key keeps the default below. Without
-  `[mode.main]` there are no bindings, without `[[rules]]` no rules.
+  `[bindings]` there are no bindings, without `[[rules]]` no rules.
 - Unknown keys are errors. A broken config does not load: the previous one
   stays and the error shows in the menu.
 - A deprecated legacy key or table (listed in `gary_wm_config::REMOVED_KEYS`)
@@ -21,7 +21,7 @@ menu.
   `default-layout = 'master'` gives `'master' is not one of 'tiles', 'dwindle',
   'accordion'`, a `[follow-app-activation]` table `expected true or false`, and a
   binding written as a table `expected a command string or a list of them`.
-- `gary-wm doctor [--config <path>]` also checks commands, modes and key names.
+- `gary-wm doctor [--config <path>]` also checks commands and key names.
 - The [JSON Schema](schemas/gary-wm.json) gives completion in editors that read
   Taplo's `#:schema` line, such as Zed or VS Code with Even Better TOML.
 
@@ -141,7 +141,6 @@ environment `exec-and-forget` receives.
 | `workspace-changed` | When a display's active virtual workspace changes. |
 | `focus-changed` | When focus changes, debounced 50 ms. |
 | `focused-display-changed` | When focus moves to another display: a window there takes focus, or `focus-monitor` or a workspace switch focuses an empty one. Debounced 50 ms. Sets `GARY_WM_DISPLAY` and `GARY_WM_PREV_DISPLAY`, numbered as `list-monitors` numbers them. |
-| `mode-changed` | When the binding mode changes, including back to `main` when the config reloads. Sets `GARY_WM_MODE` and `GARY_WM_PREV_MODE`. |
 | `display-changed` | When a display connects or disconnects and virtual workspaces finish reconciling across displays. Sets `GARY_WM_DISPLAYS` and `GARY_WM_PREV_DISPLAYS`, how many displays there are now and were before. |
 | `theme-changed` | When border styling changes: the active theme, a resolved color or width, or its source layer. Sets `GARY_WM_THEME`, `GARY_WM_PREV_THEME`, `GARY_WM_APPEARANCE`, `GARY_WM_ACCENT`, `GARY_WM_THEME_REASON`, and the resolved `GARY_WM_THEME_ACTIVE_COLOR`, `GARY_WM_THEME_INACTIVE_COLOR`, `GARY_WM_THEME_WIDTH`, and `GARY_WM_THEME_ACTIVE_WIDTH`. See [the hook](events.md#the-theme-changed-hook). |
 
@@ -205,7 +204,7 @@ like a hook.
 
 ```toml
 [triggers]
-present = ['mode presenting', 'theme night']
+present = ['theme night', 'retile']
 ```
 
 See [Triggers](events.md#triggers).
@@ -246,10 +245,10 @@ run = ['layout floating', 'move-window-to-workspace 5']
 Rules run when a window is first classified; reloading the config does not
 reclassify an existing window.
 
-## `[mode.<name>]`
+## `[bindings]`
 
-Key bindings. Gary WM starts in `main`; `mode <name>` switches. Each key maps to
-a command or a list of commands. Bound keys are swallowed.
+Global key bindings. Each key maps to a command or a list of commands. Bound
+keys are swallowed.
 
 ### Keys
 
@@ -304,13 +303,13 @@ outer = 8                       # or { top = 8, bottom = 8, left = 8, right = 8 
 enabled = true
 width = 4
 # active-width = 4              # focused window only; omitted uses width
-active-color = '#e1e3e4'        # '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'
+active-color = '#e1e3e4'        # '#rrggbb', '#rrggbbaa', 'accent', 'gary:<key>', or '<token>/<opacity>'
 inactive-color = '#494d64'
 order = 'below'                 # below | above (a click-through ring over the window)
 exclude-apps = []               # bundle IDs whose windows get no border
 
 # Themes: named looks over [borders], picked per appearance; `gary-wm theme <name>` switches by hand.
-# A key a theme leaves out keeps its [borders] value. Colours may also be 'accent' or 'accent/<opacity>'.
+# A key a theme leaves out keeps its [borders] value. Colours take the same forms as [borders].
 # [theme]
 # light = 'paper'
 # dark = 'night'
@@ -320,7 +319,7 @@ exclude-apps = []               # bundle IDs whose windows get no border
 # inactive-color = '#c0c0c080'
 #
 # [themes.night]
-# active-color = 'accent/0.8'
+# active-color = 'gary:accent/0.8'
 # inactive-color = '#494d6480'
 # width = 3
 
@@ -331,28 +330,36 @@ duration-ms = 150               # roughly how long a window takes to arrive
 [drag]
 placeholders = true             # outline where a dragged tile came from and the tile it will swap with
 
+[swipe]
+enabled = false                 # 3- or 4-finger horizontal trackpad swipe to switch workspaces
+fingers = 3                     # 3 or 4
+natural = true                  # swipe right goes to previous workspace, swipe left goes to next
+threshold = 0.08                # minimum horizontal travel as a share of trackpad width (0.02 to 0.5)
+wrap-around = false             # wrap past the first/last workspace on a display
+skip-empty = false              # skip workspaces with no windows
+animate = true                  # 120 fps sliding curtain (needs Screen Recording; falls back to instant)
+
 # gary-wm commands run on events. exec-and-forget gets $GARY_WM_WORKSPACE, $GARY_WM_PREV_WORKSPACE and $GARY_WM_DISPLAY
-# in the workspace hooks, $GARY_WM_MODE, $GARY_WM_PREV_MODE in mode-changed, $GARY_WM_DISPLAY, $GARY_WM_PREV_DISPLAY in
-# focused-display-changed, and $GARY_WM_DISPLAYS, $GARY_WM_PREV_DISPLAYS (how many displays) in display-changed.
+# in the workspace hooks, $GARY_WM_DISPLAY and $GARY_WM_PREV_DISPLAY in focused-display-changed, and $GARY_WM_DISPLAYS,
+# $GARY_WM_PREV_DISPLAYS (how many displays) in display-changed.
 # [hooks]
-# startup = ['exec-and-forget brew services restart sketchybar']
-# workspace-changed = ['exec-and-forget sketchybar --trigger workspace_change']
+# startup = []
+# workspace-changed = []
 # focus-changed = []
 # focused-display-changed = []
-# mode-changed = []
 # display-changed = []
 # theme-changed = []            # $GARY_WM_THEME, $GARY_WM_PREV_THEME, $GARY_WM_APPEARANCE, $GARY_WM_THEME_REASON
 
 # Commands `gary-wm trigger <name> [KEY=VALUE...]` runs; each pair reaches exec-and-forget as $GARY_WM_TRIGGER_<KEY>.
 # [triggers]
-# focus-time = ['theme night', 'mode main']
+# focus-time = ['theme night']
 
 # Every rule whose app-id matches a new window's app runs, in order; a rule without one runs for every window.
 [[rules]]
 app-id = 'com.apple.systempreferences'
 run = 'layout floating'
 
-[mode.main]
+[bindings]
 ctrl-left = 'workspace prev'
 ctrl-right = 'workspace next'
 alt-1 = 'workspace 1'
@@ -386,16 +393,9 @@ alt-minus = 'resize smart -50'
 alt-equal = 'resize smart +50'
 alt-f = 'fullscreen'
 alt-shift-f = 'layout floating tiling'
+alt-r = 'rotate'
+alt-shift-r = 'rotate ccw'
 alt-comma = 'layout accordion'
 alt-slash = 'layout tiles'
 alt-shift-n = 'move-window-to-display next'
-alt-shift-semicolon = 'mode service'
-
-[mode.service]
-esc = ['reload-config', 'mode main']
-r = ['flatten-workspace-tree', 'mode main']
-alt-shift-h = ['join-with left', 'mode main']
-alt-shift-j = ['join-with down', 'mode main']
-alt-shift-k = ['join-with up', 'mode main']
-alt-shift-l = ['join-with right', 'mode main']
 ```

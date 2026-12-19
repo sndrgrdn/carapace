@@ -8,7 +8,7 @@ use gary_wm_config::{Color, Config, WorkspaceNumber};
 use gary_wm_core::coordinator::{Tile, Tracked};
 use gary_wm_core::effect::{Effect, Level, Reply};
 use gary_wm_core::event::Event;
-use gary_wm_core::hotkeys::{Bindings, Decision, EventFlags, KeyCode, KeyInput, Keymap, KeymapCommand, TapMode};
+use gary_wm_core::hotkeys::{Bindings, Decision, EventFlags, KeyCode, KeyInput, Keymap, KeymapCommand};
 use gary_wm_core::ports::{BorderRequest, WindowServer};
 use gary_wm_core::recovery::{Entry, JournalDate, JournalFile, encode_journal};
 use gary_wm_core::sim::{Driver, Item, Op, WorldConfig};
@@ -119,62 +119,37 @@ fn backward_wall_time_jump_does_not_disable_cross_display_adoption() {
 }
 
 #[test]
-fn keymap_resets_predicted_mode_on_load_and_set_mode() {
-    let cfg_with_foo = Config::parse(
-        "[mode.main]\nalt-a = ['mode foo', 'reload-config']\nalt-c = 'workspace 1'\n[mode.foo]\nalt-b = 'workspace 2'\n[mode.bar]\nalt-d = 'workspace 3'\n",
-    )
-    .expect("valid config with foo");
-    let cfg_without_foo = Config::parse("[mode.main]\nalt-c = 'workspace 1'\n").expect("valid config without foo");
+fn keymap_load_replaces_bindings_and_enforces_invariants() {
+    let cfg_a = Config::parse("[bindings]\nalt-a = 'workspace 1'\nalt-c = 'rotate'\n").expect("valid config a");
+    let cfg_b = Config::parse("[bindings]\nalt-c = 'rotate ccw'\n").expect("valid config b");
 
     let mut km = Keymap::default();
-    let _ = km.apply(KeymapCommand::Load(Bindings::from_config(&cfg_with_foo)));
+    km.apply(KeymapCommand::Load(Bindings::from_config(&cfg_a)));
     assert_eq!(km.check_invariants(), Ok(()));
 
-    // Pressing alt-a predicts mode "foo" with outstanding = 1.
-    let dec = km.decide(KeyInput::KeyDown {
+    let dec_a = km.decide(KeyInput::KeyDown {
         code: KeyCode::of(gary_wm_config::Key::A),
         flags: EventFlags(EventFlags::ALTERNATE),
         autorepeat: false,
     });
-    assert!(matches!(dec, Decision::Swallow(m) if m.mode_after.as_deref() == Some("foo")));
-    assert_eq!(km.tap_mode(), "foo");
-    assert!(matches!(km.tap(), TapMode::Predicted { mode, .. } if mode == "foo"));
-    assert_eq!(km.check_invariants(), Ok(()));
+    assert!(matches!(dec_a, Decision::Swallow(cmds) if cmds.as_slice() == ["workspace 1"]));
 
-    // Reloading a config that drops mode "foo" BEFORE BatchDispatched must reset TapMode::Predicted
-    // so check_invariants passes and subsequent keys match "main".
-    let _ = km.apply(KeymapCommand::Load(Bindings::from_config(&cfg_without_foo)));
-    assert_eq!(km.tap(), &TapMode::Settled);
-    assert_eq!(km.tap_mode(), "main");
+    km.apply(KeymapCommand::Load(Bindings::from_config(&cfg_b)));
     assert_eq!(km.check_invariants(), Ok(()));
-
+    assert_eq!(
+        km.decide(KeyInput::KeyDown {
+            code: KeyCode::of(gary_wm_config::Key::A),
+            flags: EventFlags(EventFlags::ALTERNATE),
+            autorepeat: false,
+        }),
+        Decision::Pass,
+    );
     let dec_c = km.decide(KeyInput::KeyDown {
         code: KeyCode::of(gary_wm_config::Key::C),
         flags: EventFlags(EventFlags::ALTERNATE),
         autorepeat: false,
     });
-    assert!(matches!(dec_c, Decision::Swallow(_)), "main binding must still match after Load");
-
-    // Late BatchDispatched after Load is a harmless no-op.
-    assert_eq!(km.apply(KeymapCommand::BatchDispatched), None);
-    assert_eq!(km.tap(), &TapMode::Settled);
-    assert_eq!(km.check_invariants(), Ok(()));
-
-    // SetMode while a single prediction is outstanding settles TapMode so tap_mode reflects the
-    // authoritative mode immediately.
-    let _ = km.apply(KeymapCommand::Load(Bindings::from_config(&cfg_with_foo)));
-    let dec2 = km.decide(KeyInput::KeyDown {
-        code: KeyCode::of(gary_wm_config::Key::A),
-        flags: EventFlags(EventFlags::ALTERNATE),
-        autorepeat: false,
-    });
-    assert!(matches!(dec2, Decision::Swallow(_)));
-    assert_eq!(km.tap_mode(), "foo");
-    let ch = km.apply(KeymapCommand::SetMode("bar".into()));
-    assert!(ch.is_some());
-    assert_eq!(km.tap(), &TapMode::Settled);
-    assert_eq!(km.tap_mode(), "bar");
-    assert_eq!(km.check_invariants(), Ok(()));
+    assert!(matches!(dec_c, Decision::Swallow(cmds) if cmds.as_slice() == ["rotate ccw"]));
 }
 
 #[test]

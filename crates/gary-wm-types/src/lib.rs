@@ -76,6 +76,7 @@ vocab! {
     pub enum ContainerOrientation { Horizontal, Vertical, Auto }
     pub enum LayoutMode { Tiles, Accordion }
     pub enum Direction { Left, Right, Up, Down }
+    pub enum Rotation { Clockwise, CounterClockwise }
 }
 
 impl Orientation {

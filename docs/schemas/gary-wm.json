@@ -201,7 +201,7 @@
         },
         "focus-changed": { "$ref": "#/definitions/hook", "description": "When the focused window changes, debounced by 50 ms." },
         "focused-display-changed": { "$ref": "#/definitions/hook", "description": "When focus moves to another display, debounced by 50 ms. exec-and-forget gets GARY_WM_DISPLAY and GARY_WM_PREV_DISPLAY, numbered as list-monitors numbers them." },
-        "mode-changed": { "$ref": "#/definitions/hook", "description": "When the binding mode changes, including back to main when the config reloads. exec-and-forget gets GARY_WM_MODE and GARY_WM_PREV_MODE." },
+        "mode-changed": { "deprecated": true, "description": "No longer supported; ignored with a warning.", "x-taplo": { "hidden": true } },
         "display-changed": { "$ref": "#/definitions/hook", "description": "When a display connects or disconnects. exec-and-forget gets GARY_WM_DISPLAYS and GARY_WM_PREV_DISPLAYS, how many displays there are now and were before." },
         "theme-changed": {
           "$ref": "#/definitions/hook",
@@ -234,15 +234,16 @@
         }
       }
     },
-    "mode": {
+    "bindings": {
       "type": "object",
-      "description": "Key bindings, grouped in modes. Gary WM starts in main; the `mode <name>` command switches.",
-      "additionalProperties": {
-        "type": "object",
-        "description": "Key combinations mapped to the command or commands they run.",
-        "propertyNames": { "$ref": "#/definitions/keyCombo" },
-        "additionalProperties": { "$ref": "#/definitions/binding" }
-      }
+      "description": "Global key bindings: key combinations mapped to the command or commands they run.",
+      "propertyNames": { "$ref": "#/definitions/keyCombo" },
+      "additionalProperties": { "$ref": "#/definitions/binding" }
+    },
+    "mode": {
+      "deprecated": true,
+      "description": "No longer supported; ignored with a warning. Use [bindings] instead.",
+      "x-taplo": { "hidden": true }
     }
   },
   "definitions": {
@@ -311,7 +312,7 @@
     },
     "command": {
       "type": "string",
-      "pattern": "^\\s*(workspace|workspace-back-and-forth|move-window-to-workspace|move-window-to-display|focus|focus-monitor|move|join-with|resize|layout|fullscreen|flatten-workspace-tree|balance-sizes|retile|clear-minimum-sizes|mode|reload-config|enable|theme|list-workspaces|list-windows|list-monitors|list-displays|list-modes|list-themes|debug-state|exec-and-forget|subscribe|trigger)(\\s.*)?$",
+      "pattern": "^\\s*(workspace|workspace-back-and-forth|move-window-to-workspace|move-window-to-display|focus|focus-monitor|move|join-with|resize|layout|fullscreen|rotate|flatten-workspace-tree|balance-sizes|retile|clear-minimum-sizes|reload-config|enable|theme|list-workspaces|list-windows|list-monitors|list-displays|list-themes|debug-state|exec-and-forget|subscribe|trigger)(\\s.*)?$",
       "description": "A Gary WM command, as `gary-wm help` lists them: `workspace 3`, `layout floating`, `exec-and-forget open -a Safari`. move-window-to-workspace, move-window-to-display and layout accept --window-id <id> to target a managed window on a numbered workspace."
     },
     "commands": {

@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gary_wm_layout::{
-    ContainerOrientation, Direction, Gaps, LayoutMode, Op, Orientation, Workspace, WorkspaceSpec,
+    ContainerOrientation, Direction, Gaps, LayoutMode, Op, Orientation, Rotation, Workspace,
+    WorkspaceSpec,
 };
 use gary_wm_types::{Rect, Size, WindowId};
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,9 @@ pub enum LayoutAction {
         side: Dir,
     },
     Flatten,
+    Rotate {
+        ccw: bool,
+    },
     Replace {
         old: usize,
         new_wid: u32,
@@ -274,6 +278,14 @@ impl LayoutApp {
             }
             LayoutAction::Flatten => {
                 let _ = self.ws.apply(&Op::Flatten);
+            }
+            LayoutAction::Rotate { ccw } => {
+                let rot = if ccw {
+                    Rotation::CounterClockwise
+                } else {
+                    Rotation::Clockwise
+                };
+                let _ = self.ws.apply(&Op::Rotate(rot));
             }
             LayoutAction::Replace { old, new_wid } => {
                 if let Some(o) = wid_at(old) {
@@ -473,6 +485,8 @@ impl Test for LayoutTreeTest {
         c.push(Choice::exact(LayoutAction::ToggleFullscreen).weight(2));
         c.push(Choice::exact(LayoutAction::BalanceSizes));
         c.push(Choice::exact(LayoutAction::Flatten));
+        c.push(Choice::exact(LayoutAction::Rotate { ccw: false }).weight(2));
+        c.push(Choice::exact(LayoutAction::Rotate { ccw: true }).weight(2));
         c.push(Choice::exact(LayoutAction::SetDefaultLayout {
             accordion: true,
         }));
@@ -581,6 +595,40 @@ impl Test for LayoutTreeTest {
                     cached.order
                 ),
             ));
+        }
+
+        // 5. Rotating CW then CCW (and 4x CW) must preserve invariants and return to the same
+        //    layout once explicit orientations are settled.
+        if ws.windows().len() >= 2 {
+            let mut probe = ws.clone();
+            let _ = probe.apply(&Op::Rotate(Rotation::Clockwise));
+            if let Err(v) = probe.check_invariants() {
+                return Err(Failure::assert("rotate-cw-invariants", format!("{v:?}")));
+            }
+            let after_one = probe.root().clone();
+            let _ = probe.apply(&Op::Rotate(Rotation::Clockwise));
+            let _ = probe.apply(&Op::Rotate(Rotation::CounterClockwise));
+            if probe.root() != &after_one {
+                return Err(Failure::assert(
+                    "rotate-cw-ccw-inverse",
+                    format!(
+                        "CW then CCW changed tree:\nexpected={after_one:?}\ngot={:?}",
+                        probe.root()
+                    ),
+                ));
+            }
+            for _ in 0..4 {
+                let _ = probe.apply(&Op::Rotate(Rotation::Clockwise));
+            }
+            if probe.root() != &after_one {
+                return Err(Failure::assert(
+                    "rotate-four-is-identity",
+                    format!(
+                        "4x CW changed tree:\nexpected={after_one:?}\ngot={:?}",
+                        probe.root()
+                    ),
+                ));
+            }
         }
 
         Ok(())

@@ -30,7 +30,7 @@
 | `recovery/` | Window journal, codec/salvage, disable/quit restore (`mod.rs`, `restore.rs`, `codec.rs`) | M30, M31 | `frames`, `parking` |
 | `borders.rs` | Border manager and per-window border state | M21, M22 | `windows`, `virtual_ws`, `parking`, `gary-wm-config` |
 | `theme.rs` | Dynamic theme selection, overrides, accent/palette resolution | - | `gary-wm-config` |
-| `hotkeys.rs` | Core hotkey mode state, `Keymap` prediction tracker, app switcher tracker | M23 | `gary-wm-config` |
+| `hotkeys.rs` | Global hotkey tap lifecycle, `Keymap` binding lookup, close hints, app switcher tracker | M23 | `gary-wm-config` |
 | `swipe/` | Per-device multi-finger horizontal trackpad swipe recognizer and WM wiring (`mod.rs`, `wm.rs`) | M18 | `virtual_ws`, `gary-wm-config` |
 | `swipe_transition.rs`, `swipe_transition/kinematics.rs` | 120fps GPU-curtain swipe transition state machine (`SwipeTransition` in `swipe_transition.rs`) and spring and rubber-band kinematics (`swipe_transition/kinematics.rs`) | M18 | `swipe`, `virtual_ws`, `timer` |
 | `hooks.rs` | Hook debounces, workspace hook state, trigger execution/chain depth | M24 | `virtual_ws` |
