@@ -67,6 +67,13 @@ pub enum MotionAction {
     SwitchWorkspace {
         ws: u32,
     },
+    MoveWindowToWs {
+        idx: usize,
+        ws: u32,
+    },
+    SwitchMode {
+        service: bool,
+    },
     MoveDir {
         right: bool,
     },
@@ -138,6 +145,8 @@ fn config_toml(
     format!(
         "workspaces = 4\n\
          default-layout = 'tiles'\n\
+         [mode.main]\n\
+         [mode.service]\n\
          [animations]\n\
          enabled = {animations}\n\
          duration-ms = 120\n\
@@ -177,6 +186,9 @@ pub struct MotionApp {
     borders_enabled: bool,
     border_order: CfgOrder,
     exclude_beta: bool,
+    expected_mode: String,
+    checked_effects: usize,
+    last_ws_notice_line: Option<String>,
     bug_enabled: bool,
 }
 
@@ -199,6 +211,9 @@ impl MotionApp {
             borders_enabled: true,
             border_order: CfgOrder::Above,
             exclude_beta: false,
+            expected_mode: "main".to_owned(),
+            checked_effects: 0,
+            last_ws_notice_line: None,
             bug_enabled,
         };
         app.settle()?;
@@ -410,6 +425,20 @@ impl MotionApp {
             MotionAction::SwitchWorkspace { ws } => {
                 self.driver.command(&format!("workspace {ws}"));
             }
+            MotionAction::MoveWindowToWs { idx, ws } => {
+                let ids = self.driver.world.window_ids_sorted();
+                if let Some(&wid) = ids.get(idx % ids.len().max(1)) {
+                    self.driver.command(&format!(
+                        "move-window-to-workspace --window-id {} {ws}",
+                        wid.get()
+                    ));
+                }
+            }
+            MotionAction::SwitchMode { service } => {
+                let mode = if service { "service" } else { "main" };
+                self.expected_mode = mode.to_owned();
+                self.driver.command(&format!("mode {mode}"));
+            }
             MotionAction::MoveDir { right } => {
                 self.driver
                     .command(if right { "move right" } else { "move left" });
@@ -481,6 +510,7 @@ impl MotionApp {
                     CfgOrder::Above
                 };
                 self.exclude_beta = exclude_beta;
+                self.expected_mode = "main".to_owned();
                 self.driver.world.apply(Op::WriteConfig(config_toml(
                     enabled,
                     below,
@@ -492,8 +522,18 @@ impl MotionApp {
             }
         }
         self.settle()?;
+        self.verify_ws_notices_dedup()?;
         self.check_settled()?;
         Ok(self.snap())
+    }
+
+    fn verify_ws_notices_dedup(&mut self) -> Result<(), Failure> {
+        sim_panel::verify_workspaces_notice_stream(
+            &self.driver,
+            &mut self.checked_effects,
+            &mut self.last_ws_notice_line,
+            &self.expected_mode,
+        )
     }
 
     fn check_settled(&self) -> Result<(), Failure> {
@@ -504,6 +544,7 @@ impl MotionApp {
             self.borders_enabled,
             self.border_order,
             self.exclude_beta,
+            &self.expected_mode,
         )
     }
 }
@@ -602,6 +643,10 @@ impl Test for WmMotionBordersTest {
             Choice::exact(MotionAction::SwitchWorkspace { ws: 1 }).weight(2),
             Choice::exact(MotionAction::SwitchWorkspace { ws: 2 }).weight(2),
             Choice::exact(MotionAction::SwitchWorkspace { ws: 3 }),
+            Choice::exact(MotionAction::MoveWindowToWs { idx: 0, ws: 2 }),
+            Choice::exact(MotionAction::MoveWindowToWs { idx: 0, ws: 3 }),
+            Choice::exact(MotionAction::SwitchMode { service: true }),
+            Choice::exact(MotionAction::SwitchMode { service: false }),
             Choice::exact(MotionAction::MoveDir { right: true }),
             Choice::exact(MotionAction::MoveDir { right: false }),
             Choice::exact(MotionAction::LayoutMode { vertical: true }),

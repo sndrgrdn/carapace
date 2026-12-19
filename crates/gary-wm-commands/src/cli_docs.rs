@@ -45,7 +45,7 @@ pub const REFERENCE: &[Doc] = &[
     Doc { syntax: "list-themes [--json]", description: "Print the theme names in the config, one per line, or with --json as a JSON array." },
     Doc { syntax: "debug-state", description: "Print the tiling state as JSON: displays, each workspace's tree and expected frames, placements and windows. For tests and bug reports." },
     Doc { syntax: "exec-and-forget <shell command>", description: "Run the rest of the line with /bin/sh -c without waiting. Its output goes to gary-wm's log." },
-    Doc { syntax: "subscribe [--all] [--no-send-initial] [<event>...]", description: "Over the socket only: keep the connection and write one JSON line per event, first one line per subscribed event with the present state unless --no-send-initial. Events: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, mode-changed, display-changed, theme-changed, trigger. No events, or --all, means all of them." },
+    Doc { syntax: "subscribe [--all] [--no-send-initial] [<event>...]", description: "Over the socket only: keep the connection and write one JSON line per event, first one line per subscribed event with the present state unless --no-send-initial. Events: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, mode-changed, display-changed, theme-changed, trigger, workspaces. No events, or --all, means all of them." },
     Doc { syntax: "trigger <name> [KEY=VALUE...]", description: "Run the commands [triggers] binds to name, with GARY_WM_TRIGGER and one GARY_WM_TRIGGER_<KEY> per pair for exec-and-forget, and tell subscribers. A name with no commands bound still tells them." },
 ];
 #[rustfmt::skip]

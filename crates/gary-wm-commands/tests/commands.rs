@@ -22,7 +22,7 @@ reload-config\nenable on\ntheme set width 2.5\n\
 list-workspaces --monitor all --format '%{monitor-id}:%{workspace}'\n\
 list-windows --workspace 1 focused --app-id com.apple.Safari\nlist-monitors --focused no\n\
 list-displays\nlist-modes --current\nlist-themes --json\ndebug-state\n\
-exec-and-forget echo hi\nsubscribe focus-changed theme-changed trigger\n\
+exec-and-forget echo hi\nsubscribe focus-changed theme-changed trigger workspaces\n\
 trigger night-shift ROOM=4 title='a b'";
     let mut names = BTreeSet::new();
     for l in lines.lines() {
@@ -50,7 +50,7 @@ workspace zero|can't parse 'workspace zero', expected 'workspace <number|prev|ne
 focus left --boundaries-action wrap-around-all-monitors|wrap-around-all-monitors needs --boundaries all-monitors-outer-frame\n\
 theme set width -1|width: must be a finite number, 0 or more\n\
 theme set colour #fff|unknown theme key 'colour', expected one of: active-color, inactive-color, width, active-width\n\
-subscribe nope|unknown event 'nope', expected one of: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, mode-changed, display-changed, theme-changed, trigger\n\
+subscribe nope|unknown event 'nope', expected one of: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, mode-changed, display-changed, theme-changed, trigger, workspaces\n\
 trigger t novalue|'novalue' is not KEY=VALUE\n\
 trigger t k=1 K=2|'K' names the same variable as an earlier key";
     for row in errs.lines() {

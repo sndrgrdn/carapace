@@ -160,10 +160,7 @@ fn theme_commands_hooks_appearance_and_reload_law() {
     d.world.apply(Op::SetDark(true));
     let from = d.effects.len();
     settle(&mut d, Duration::from_millis(500));
-    assert_eq!(
-        notices(&d, from, Some(EventName::ThemeChanged))[0].fields.get("theme-reason").map(String::as_str),
-        Some("appearance")
-    );
+    assert_eq!(notices(&d, from, Some(EventName::ThemeChanged))[0].text_field("theme-reason"), Some("appearance"));
     let mut d = Driver::new(WorldConfig { trusted: false, ..WorldConfig::default() });
     d.world.apply(Op::WriteConfig(THEMED.into()));
     d.launch();
@@ -277,4 +274,128 @@ fn status_item_toggle_emits_hidden_and_shown() {
     let from = d.effects.len();
     d.input(Event::ConfigChanged(Box::new(gary_wm_config::Config::parse("status-item = false\n"))));
     assert_eq!(statuses(&d, from).last(), Some(&StatusView::Hidden));
+}
+
+#[test]
+fn subscribe_workspaces_snapshot_occupancy_mode_and_dedup() {
+    let cfg = format!("{SUB_CFG}[workspace-to-display]\n3 = 'secondary'\n4 = 'secondary'\n");
+    let mut d = launched(&cfg, two_displays());
+    d.world.apply(Op::LaunchApp(Some("com.example.App".into())));
+    settle(&mut d, Duration::from_millis(500));
+
+    // Initial snapshot on subscribe workspaces carries "_initial":"true" and structured workspaces array.
+    let id = d.command("subscribe workspaces");
+    let (_, s) = stream(&d, id).expect("workspaces stream");
+    assert_eq!(s.initial.len(), 1);
+    assert_eq!(s.initial[0].event, EventName::Workspaces);
+    let init_line = s.initial[0].line();
+    assert!(init_line.len() <= NOTICE_LINE_LIMIT);
+    let init_json: serde_json::Value = serde_json::from_str(&init_line).expect("valid single-parse json");
+    assert_eq!(init_json["_event"], "workspaces");
+    assert_eq!(init_json["_initial"], "true");
+    assert_eq!(init_json["mode"], "main");
+    let ws_arr = init_json["workspaces"].as_array().expect("workspaces array");
+    // 4 workspaces across 2 displays: monitor 1 has [1, 2], monitor 2 has [3, 4].
+    assert_eq!(ws_arr.len(), 4);
+    assert_eq!(ws_arr[0]["id"], "1");
+    assert_eq!(ws_arr[0]["focused"], true);
+    assert_eq!(ws_arr[0]["visible"], true);
+    assert_eq!(ws_arr[0]["occupied"], false);
+    assert_eq!(ws_arr[0]["monitor"], "1");
+    assert_eq!(ws_arr[1]["id"], "2");
+    assert_eq!(ws_arr[1]["visible"], false);
+    assert_eq!(ws_arr[1]["focused"], false);
+    assert_eq!(ws_arr[1]["monitor"], "1");
+    assert_eq!(ws_arr[2]["id"], "3");
+    assert_eq!(ws_arr[2]["visible"], true);
+    assert_eq!(ws_arr[2]["focused"], false);
+    assert_eq!(ws_arr[2]["monitor"], "2");
+
+    // --no-send-initial suppresses the initial snapshot line.
+    let id = d.command("subscribe --no-send-initial workspaces");
+    assert!(stream(&d, id).expect("no-initial stream").1.initial.is_empty());
+
+    // Opening a window flips workspace 1 occupied=true.
+    let from = d.effects.len();
+    d.world.apply(Op::OpenWindow(0, Rect::new(40.0, 60.0, 500.0, 400.0)));
+    settle(&mut d, Duration::from_millis(500));
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert_eq!(ws_notices.len(), 1, "expected 1 workspaces notice on window open");
+    let v: serde_json::Value = serde_json::from_str(&ws_notices[0].line()).unwrap();
+    assert!(v.get("_initial").is_none());
+    assert_eq!(v["workspaces"][0]["occupied"], true);
+
+    // Opening a second window on the SAME workspace does not change occupancy -> deduped (0 notices).
+    let from = d.effects.len();
+    d.world.apply(Op::OpenWindow(0, Rect::new(560.0, 60.0, 500.0, 400.0)));
+    settle(&mut d, Duration::from_millis(500));
+    assert!(notices(&d, from, Some(EventName::Workspaces)).is_empty(), "unchanged occupancy must dedup");
+
+    // Moving one window from ws 1 to ws 2 marks ws 2 occupied while ws 1 stays occupied.
+    let wid0 = d.world.window_ids_sorted()[0];
+    let from = d.effects.len();
+    let _ = run_cmd(&mut d, &format!("move-window-to-workspace --window-id {} 2", wid0.get()));
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert_eq!(ws_notices.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(&ws_notices[0].line()).unwrap();
+    assert_eq!(v["workspaces"][0]["occupied"], true);
+    assert_eq!(v["workspaces"][1]["id"], "2");
+    assert_eq!(v["workspaces"][1]["occupied"], true);
+
+    // Switching workspace 1 -> 2 updates visible/focused while keeping ws 1 occupied (parked window).
+    let from = d.effects.len();
+    let _ = run_cmd(&mut d, "workspace 2");
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert!(!ws_notices.is_empty());
+    let v: serde_json::Value = serde_json::from_str(&ws_notices.last().unwrap().line()).unwrap();
+    assert_eq!(v["workspaces"][0]["visible"], false);
+    assert_eq!(v["workspaces"][0]["focused"], false);
+    assert_eq!(v["workspaces"][0]["occupied"], true);
+    assert_eq!(v["workspaces"][1]["visible"], true);
+    assert_eq!(v["workspaces"][1]["focused"], true);
+    assert_eq!(v["workspaces"][1]["occupied"], true);
+
+    // Repeating workspace 2 is a no-op -> deduped (0 notices).
+    let from = d.effects.len();
+    let _ = run_cmd(&mut d, "workspace 2");
+    assert!(notices(&d, from, Some(EventName::Workspaces)).is_empty());
+
+    // Binding mode change updates `mode` and emits once; repeating same mode dedups.
+    let from = d.effects.len();
+    let _ = run_cmd(&mut d, "mode service");
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert_eq!(ws_notices.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(&ws_notices[0].line()).unwrap();
+    assert_eq!(v["mode"], "service");
+
+    let from = d.effects.len();
+    let _ = run_cmd(&mut d, "mode service");
+    assert!(notices(&d, from, Some(EventName::Workspaces)).is_empty());
+
+    // Focus monitor 2 shifts focused flag to monitor 2's visible workspace (ws 3).
+    let from = d.effects.len();
+    let _ = run_cmd(&mut d, "focus-monitor 2");
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert_eq!(ws_notices.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(&ws_notices[0].line()).unwrap();
+    assert_eq!(v["workspaces"][2]["focused"], true);
+    assert_eq!(v["workspaces"][1]["focused"], false);
+
+    // Closing the window on ws 2 flips ws 2 occupied=false.
+    let from = d.effects.len();
+    d.world.apply(Op::CloseWindow(0));
+    settle(&mut d, Duration::from_millis(500));
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert_eq!(ws_notices.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(&ws_notices[0].line()).unwrap();
+    assert_eq!(v["workspaces"][1]["occupied"], false);
+
+    // Disconnecting display 2 reassigns all 4 workspaces to monitor 1 and emits a snapshot.
+    let from = d.effects.len();
+    d.world.apply(Op::DisconnectDisplay(1));
+    settle(&mut d, Duration::from_millis(500));
+    let ws_notices = notices(&d, from, Some(EventName::Workspaces));
+    assert!(!ws_notices.is_empty());
+    let v: serde_json::Value = serde_json::from_str(&ws_notices.last().unwrap().line()).unwrap();
+    assert!(v["workspaces"].as_array().unwrap().iter().all(|w| w["monitor"] == "1"));
 }

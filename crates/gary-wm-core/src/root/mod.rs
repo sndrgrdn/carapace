@@ -297,6 +297,7 @@ impl Wm {
         self.sync_display_link(fx);
         self.sync_covers(fx);
         self.borders_flush(os, fx);
+        self.hooks_sync_workspaces(fx);
         let outbox = std::mem::take(&mut self.outbox);
         match &mut self.phase {
             Phase::Idle => send(outbox, fx),

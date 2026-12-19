@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use gary_wm_commands::{EventName, NonEmpty, Subscribed};
 use gary_wm_config::BorderOrder as CfgOrder;
 #[cfg(target_os = "macos")]
 use gary_wm_config::Color;
-use gary_wm_core::effect::PlaceholderView;
-use gary_wm_core::ports::{Apps, BorderHandle, BorderRequest, WindowServer};
+use gary_wm_core::effect::{Effect, PlaceholderView};
+use gary_wm_core::notice::NOTICE_LINE_LIMIT;
+use gary_wm_core::ports::{Apps, BorderHandle, BorderRequest, Displays, WindowServer};
 use gary_wm_core::sim::Driver;
 use gary_wm_types::{Rect, WindowId};
 use tear_host::Failure;
@@ -198,6 +200,7 @@ pub(super) fn verify_settled(
     borders_enabled: bool,
     border_order: CfgOrder,
     exclude_beta: bool,
+    expected_mode: &str,
 ) -> Result<(), Failure> {
     driver
         .wm
@@ -355,5 +358,188 @@ pub(super) fn verify_settled(
         }
     }
 
+    // 6. Verify `subscribe workspaces` initial snapshot matches live Wm state in one JSON parse.
+    verify_workspaces_snapshot_matches(driver, expected_mode)?;
+
+    Ok(())
+}
+
+pub(super) fn verify_workspaces_notice_stream(
+    driver: &Driver,
+    checked_effects: &mut usize,
+    last_line: &mut Option<String>,
+    expected_mode: &str,
+) -> Result<(), Failure> {
+    for eff in &driver.effects[*checked_effects..] {
+        let Effect::Notice(n) = eff else { continue };
+        if n.event != EventName::Workspaces {
+            continue;
+        }
+        let line = n.line();
+        if line.len() > NOTICE_LINE_LIMIT {
+            return Err(Failure::assert(
+                "workspaces-notice-size",
+                format!("workspaces notice exceeded limit: {} bytes", line.len()),
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
+            Failure::assert(
+                "workspaces-notice-valid-json",
+                format!("invalid JSON: {e}: {line}"),
+            )
+        })?;
+        if parsed["_event"] != "workspaces" || parsed.get("_initial").is_some() {
+            return Err(Failure::assert(
+                "workspaces-live-notice-shape",
+                format!("unexpected live workspaces notice: {line}"),
+            ));
+        }
+        if last_line.as_deref() == Some(line.as_str()) {
+            return Err(Failure::assert(
+                "workspaces-notice-dedup",
+                format!("duplicate consecutive workspaces notice emitted: {line}"),
+            ));
+        }
+        *last_line = Some(line);
+    }
+    *checked_effects = driver.effects.len();
+
+    // If any live notice has been emitted, it must agree with the current settled snapshot.
+    if let Some(last) = last_line.as_deref() {
+        let sub = Subscribed::Named(NonEmpty::one(EventName::Workspaces));
+        let snaps = driver.wm.snapshot(&sub);
+        if snaps.len() == 1 {
+            let mut snap_val: serde_json::Value =
+                serde_json::from_str(&snaps[0].line()).map_err(|e| {
+                    Failure::assert(
+                        "workspaces-snapshot-valid-json",
+                        format!("invalid JSON: {e}"),
+                    )
+                })?;
+            if let Some(obj) = snap_val.as_object_mut() {
+                obj.remove("_initial");
+            }
+            let last_val: serde_json::Value = serde_json::from_str(last).map_err(|e| {
+                Failure::assert("workspaces-last-valid-json", format!("invalid JSON: {e}"))
+            })?;
+            if last_val != snap_val {
+                return Err(Failure::assert(
+                    "workspaces-stream-matches-snapshot",
+                    format!(
+                        "last emitted workspaces notice {last_val} != settled snapshot {snap_val}"
+                    ),
+                ));
+            }
+        }
+    }
+    let _ = expected_mode;
+    Ok(())
+}
+
+fn verify_workspaces_snapshot_matches(driver: &Driver, expected_mode: &str) -> Result<(), Failure> {
+    let sub = Subscribed::Named(NonEmpty::one(EventName::Workspaces));
+    let snaps = driver.wm.snapshot(&sub);
+    if snaps.len() != 1 {
+        return Err(Failure::assert(
+            "workspaces-snapshot-count",
+            format!("expected 1 initial workspaces notice, got {}", snaps.len()),
+        ));
+    }
+    let line = snaps[0].line();
+    if line.len() > NOTICE_LINE_LIMIT {
+        return Err(Failure::assert(
+            "workspaces-snapshot-size",
+            format!("snapshot exceeded limit: {} bytes", line.len()),
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
+        Failure::assert(
+            "workspaces-snapshot-valid-json",
+            format!("invalid JSON: {e}: {line}"),
+        )
+    })?;
+    if val["_event"] != "workspaces" || val["_initial"] != "true" {
+        return Err(Failure::assert(
+            "workspaces-snapshot-header",
+            format!("bad workspaces snapshot header: {line}"),
+        ));
+    }
+    if val["mode"] != expected_mode {
+        return Err(Failure::assert(
+            "workspaces-snapshot-mode",
+            format!(
+                "snapshot mode {:?} != expected {expected_mode:?}",
+                val["mode"]
+            ),
+        ));
+    }
+    let arr = val["workspaces"].as_array().ok_or_else(|| {
+        Failure::assert(
+            "workspaces-snapshot-array",
+            format!("missing array: {line}"),
+        )
+    })?;
+    let vws = driver.wm.virtual_workspaces();
+    let ds = driver.world.displays().unwrap_or_default();
+    let expected_ws: Vec<_> = vws
+        .workspaces()
+        .iter()
+        .filter_map(|(&n, disp_uuid)| {
+            let mon = ds.iter().position(|d| d.uuid == *disp_uuid)? + 1;
+            let visible = vws.is_workspace_visible(n);
+            let occupied = vws.windows_on(n).into_iter().any(|wid| {
+                driver.wm.coordinator().windows().get(wid).is_some_and(|w| {
+                    let excluded = ds.iter().any(|d| {
+                        d.spaces.iter().any(|s| {
+                            Some(s.id) == w.space && s.kind != gary_wm_core::model::SpaceKind::User
+                        })
+                    });
+                    w.is_normal() && !w.minimized && !excluded
+                })
+            });
+            Some((n.to_string(), visible, occupied, mon.to_string()))
+        })
+        .collect();
+    if arr.len() != expected_ws.len() {
+        return Err(Failure::assert(
+            "workspaces-snapshot-len",
+            format!(
+                "snapshot has {} workspaces, expected {}",
+                arr.len(),
+                expected_ws.len()
+            ),
+        ));
+    }
+    let mut focused_count = 0usize;
+    for (got, (id, visible, occupied, monitor)) in arr.iter().zip(&expected_ws) {
+        let got_focused = got["focused"].as_bool().unwrap_or(false);
+        if got_focused {
+            focused_count += 1;
+            if !*visible {
+                return Err(Failure::assert(
+                    "workspaces-focused-implies-visible",
+                    format!("workspace {id} reported focused=true while visible=false"),
+                ));
+            }
+        }
+        if got["id"] != id.as_str()
+            || got["visible"] != *visible
+            || got["occupied"] != *occupied
+            || got["monitor"] != monitor.as_str()
+        {
+            return Err(Failure::assert(
+                "workspaces-snapshot-item-mismatch",
+                format!(
+                    "workspace {id}: got {got}, expected visible={visible} occupied={occupied} monitor={monitor}"
+                ),
+            ));
+        }
+    }
+    if focused_count > 1 {
+        return Err(Failure::assert(
+            "workspaces-at-most-one-focused",
+            format!("expected at most 1 focused workspace, got {focused_count}"),
+        ));
+    }
     Ok(())
 }

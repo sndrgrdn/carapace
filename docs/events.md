@@ -48,25 +48,36 @@ stop it. Without event names, or with `--all`, it sends every event; `--all`
 with names is the error `--all and event names cannot be used together`, and an
 unknown name is `unknown event '<name>', expected one of: startup, …`.
 
-The events are the hooks, plus `trigger`:
+The events are the hooks, plus `trigger` and `workspaces`:
 
 `startup`, `workspace-changing`, `workspace-changed`, `focus-changed`,
 `focused-display-changed`, `mode-changed`, `display-changed`, `theme-changed`,
-`trigger`.
+`trigger`, `workspaces`.
 
 Every line is one event:
 
 ```json
 {"_event":"mode-changed","mode":"main","prev-mode":"service"}
 {"_event":"workspace-changed","display":"1","prev-workspace":"2","workspace":"3"}
+{"_event":"workspaces","mode":"main","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
 ```
 
 - `_event` comes first, then the fields, sorted by name.
-- The fields are exactly the variables the event's hook gets, without `GARY_WM_`,
-  in lower case with `-` for `_`: `GARY_WM_PREV_WORKSPACE=2` is
-  `"prev-workspace":"2"`. An event whose hook gets no variables, such as
-  `focus-changed`, has only `_event`.
-- Every value is a string, the variable's text.
+- For hook events and `trigger`, the fields are the hook variables without
+  `GARY_WM_`, in lower case with `-` for `_` (`GARY_WM_PREV_WORKSPACE=2` is
+  `"prev-workspace":"2"`), and every value is a string. An event whose hook gets
+  no variables, such as `focus-changed`, has only `_event`.
+- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key) built
+  for status bars and launchers that want the full workspace list, occupancy,
+  display assignment and binding mode in one parse with zero extra CLI calls.
+  Its fields are `mode` (string, current binding mode) and `workspaces` (a JSON
+  array ordered by workspace number across connected displays). Each element has
+  `id` (string), `focused` (bool), `visible` (bool), `occupied` (bool, true when
+  at least one managed window belongs to that workspace) and `monitor` (string,
+  1-based monitor id matching `list-monitors`). Gary WM deduplicates
+  `workspaces` lines and emits a new line only when the snapshot changes
+  (workspace switch, window open/close/move/minimize/hide, display
+  connect/disconnect/reassignment, focused display change, or mode change).
 
 Each line is sent whether or not the hook has commands, and a hook run and its
 line always agree.
@@ -87,6 +98,7 @@ last reported, no `prev-` fields, and `"_initial":"true"`:
 | `mode-changed` | One, `mode`. |
 | `display-changed` | One, `displays`. |
 | `theme-changed` | One, the values reported now: `theme`, `appearance`, `accent`, `theme-active-color`, `theme-inactive-color`, `theme-width` and `theme-active-width`, without `prev-theme` and `theme-reason`. |
+| `workspaces` | One, the current `mode` and full `workspaces` array (`id`, `focused`, `visible`, `occupied`, `monitor`) with `"_initial":"true"`. |
 
 `startup`, `workspace-changing` and `trigger` describe no state and have no
 first line. Before Gary WM has started there is nothing to describe and no first
@@ -166,8 +178,16 @@ start, and no shell started per event. `focus-changed` comes often.
 
 ### A bar
 
-A status line that shows the workspace and the mode, redrawn from the stream
-([jq](https://jqlang.org) reads the JSON):
+A status bar can subscribe to `workspaces` alone to receive the full workspace
+list, occupancy, monitor assignment and binding mode in one JSON parse per
+change without spawning any extra `gary-wm list-*` commands:
+
+```sh
+gary-wm subscribe workspaces
+# {"_event":"workspaces","_initial":"true","mode":"main","workspaces":[{"focused":true,"id":"1","monitor":"1","occupied":true,"visible":true},{"focused":false,"id":"2","monitor":"1","occupied":false,"visible":false}]}
+```
+
+Or combine individual hook events with [jq](https://jqlang.org):
 
 ```sh
 #!/bin/sh

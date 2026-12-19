@@ -32,7 +32,7 @@ kw! {
         Startup = "startup", WorkspaceChanging = "workspace-changing", WorkspaceChanged = "workspace-changed",
         FocusChanged = "focus-changed", FocusedDisplayChanged = "focused-display-changed",
         ModeChanged = "mode-changed", DisplayChanged = "display-changed", ThemeChanged = "theme-changed",
-        Trigger = "trigger",
+        Trigger = "trigger", Workspaces = "workspaces",
     }
 }
 kw! {

@@ -28,7 +28,7 @@ prints it.
 | `list-themes [--json]` | The theme names in the config, one per line, or with `--json` as a JSON array. |
 | `debug-state` | Tiling state as JSON, for bug reports. |
 | `exec-and-forget <shell command>` | Run with `/bin/sh -c` without waiting. Output goes to the log. |
-| `subscribe [--all] [--no-send-initial] [<event>...]` | Over the socket only (`gary-wm subscribe`): keep the connection open and write one JSON line per event, first a line with the present state for each subscribed event that has one, unless `--no-send-initial`. Events are the hook names, `theme-changed` and `trigger`; none, or `--all`, means all of them. |
+| `subscribe [--all] [--no-send-initial] [<event>...]` | Over the socket only (`gary-wm subscribe`): keep the connection open and write one JSON line per event, first a line with the present state for each subscribed event that has one, unless `--no-send-initial`. Events are the hook names, `theme-changed`, `trigger` and `workspaces`; none, or `--all`, means all of them. |
 | `trigger <name> [KEY=VALUE...]` | Run the commands `[triggers]` binds to the name, with `GARY_WM_TRIGGER` and a `GARY_WM_TRIGGER_<KEY>` per pair for `exec-and-forget`, and tell subscribers. A name with nothing bound still tells them. |
 
 Workspaces are virtual and numbered across displays; see
