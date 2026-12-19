@@ -133,7 +133,7 @@ impl Wm {
                 }
                 self.borders.active = None;
             }
-            _ => {}
+            (true, Some(_)) | (false, None) => {}
         }
     }
     pub(crate) fn borders_redraw(&mut self, look: BorderConfig, os: &dyn Observe, fx: &mut Vec<Effect>) {
@@ -217,8 +217,17 @@ impl Wm {
                     .get_or_insert_with(|| arm_timer(&mut self.tokens, fx, TimerKind::BorderRefocus, REFOCUS_DELAY));
             }
             SkyKind::WindowUpdate | SkyKind::WindowCreate | SkyKind::WindowDestroy => refocus = true,
-            SkyKind::WindowTitle if !e.is_removal() => return,
-            _ => {}
+            SkyKind::WindowTitle => {
+                if !e.is_removal() {
+                    return;
+                }
+            }
+            SkyKind::WindowClose
+            | SkyKind::WindowMove
+            | SkyKind::WindowResize
+            | SkyKind::WindowLevel
+            | SkyKind::WindowUnhide
+            | SkyKind::WindowHide => {}
         }
         let (mut id, mut moved, mut extra) = (None, None, Vec::new());
         match &e.change {
@@ -244,7 +253,19 @@ impl Wm {
                         }
                     }
                 }
-                _ => id = Some(w.id),
+                SkyKind::WindowUpdate
+                | SkyKind::WindowClose
+                | SkyKind::WindowResize
+                | SkyKind::WindowLevel
+                | SkyKind::WindowUnhide
+                | SkyKind::WindowHide
+                | SkyKind::WindowTitle
+                | SkyKind::WindowCreate
+                | SkyKind::WindowDestroy
+                | SkyKind::SpaceCreated
+                | SkyKind::SpaceDestroyed
+                | SkyKind::SpaceChange
+                | SkyKind::FrontApp => id = Some(w.id),
             },
             Change::None => {}
         }
@@ -394,7 +415,7 @@ impl BorderSync<'_> {
         let drawn = match *b {
             BorderWindow::Hidden { drawn, .. } => drawn,
             BorderWindow::Shown { drawn, .. } => Some(drawn),
-            _ => None,
+            BorderWindow::Uncreated | BorderWindow::Creating { .. } | BorderWindow::Failed { .. } => None,
         };
         if animating && drawn.map(|d| Look { color, ..d }) != Some(look) {
             return b.hide(fx);
@@ -449,7 +470,7 @@ fn destroy_border(b: BorderWindow, orphans: &mut BTreeSet<RequestId>, fx: &mut V
         BorderWindow::Creating { request, .. } => {
             orphans.insert(request);
         }
-        _ => {}
+        BorderWindow::Uncreated | BorderWindow::Failed { .. } => {}
     }
 }
 pub(crate) fn visible_workspaces(virtual_ws: &VirtualWorkspaces) -> BTreeSet<WorkspaceNumber> {

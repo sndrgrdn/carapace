@@ -8,12 +8,14 @@ use std::time::Duration;
 use gary_wm::cli::{Bundle, Environment, ExitStatus, Host, run};
 use gary_wm::platform::executors::ax_frames::{
     apply_lookup_result, record_ax_outcome, resolve_window_lookup, should_evict_handle,
+    window_answer_with,
 };
 use gary_wm::platform::executors::enhanced_ui::{
     ControllerMode, EnhancedUiBackend, EnhancedUiController, EnhancedUiDisableOutcome,
 };
+use gary_wm::platform::executors::focus::run_private_focus_unlocked;
 use gary_wm::platform::executors::{cover_color, cover_specs};
-use gary_wm::platform::observe::canary_error_ok;
+use gary_wm::platform::observe::{ax_query_if_responsive, canary_error_ok};
 use gary_wm::platform::sources::map_power_event;
 use gary_wm::platform::{Item, Queue, lock};
 use gary_wm_core::effect::CoverPlacement;
@@ -662,4 +664,142 @@ fn lookup_cannot_complete_short_circuits_fallbacks_and_engages_backoff() {
         Err(SysAxError::CannotComplete)
     );
     assert!(resp.should_skip(hung2, t0));
+}
+
+#[test]
+fn focus_private_spi_does_not_hold_circuit_breaker_mutex() {
+    use gary_wm_macos::spi::{FOCUS_CIRCUIT_BREAKER_THRESHOLD, FocusCircuitBreaker, FocusSpiError};
+
+    let breaker = Mutex::new(FocusCircuitBreaker::new());
+
+    // 1. Mutex must be unlocked while the SPI closure runs.
+    let (ok, tripped) = run_private_focus_unlocked(&breaker, |_probe| {
+        assert!(
+            breaker.try_lock().is_ok(),
+            "FocusCircuitBreaker mutex must not be held during private SPI call"
+        );
+        Ok(())
+    });
+    assert_eq!((ok, tripped), (true, false));
+    assert_eq!(lock(&breaker).consecutive_failures(), 0);
+
+    // 2. Non-SPI errors (ProcessLookupFailed, UnsupportedOs) do not increment failure count.
+    assert_eq!(
+        run_private_focus_unlocked(&breaker, |_| Err(FocusSpiError::ProcessLookupFailed(-600))),
+        (false, false)
+    );
+    assert_eq!(
+        run_private_focus_unlocked(&breaker, |_| Err(FocusSpiError::UnsupportedOs)),
+        (false, false)
+    );
+    assert_eq!(lock(&breaker).consecutive_failures(), 0);
+
+    // 3. SPI failures increment streak, Ok resets streak, 3 consecutive failures trip open once.
+    assert_eq!(
+        run_private_focus_unlocked(&breaker, |_| Err(FocusSpiError::SetFrontFailed(1))),
+        (false, false)
+    );
+    assert_eq!(lock(&breaker).consecutive_failures(), 1);
+    assert_eq!(
+        run_private_focus_unlocked(&breaker, |_| Ok(())),
+        (true, false)
+    );
+    assert_eq!(lock(&breaker).consecutive_failures(), 0);
+
+    for step in 1..FOCUS_CIRCUIT_BREAKER_THRESHOLD {
+        assert_eq!(
+            run_private_focus_unlocked(&breaker, |_| Err(FocusSpiError::PostEventFailed(2))),
+            (false, false)
+        );
+        assert_eq!(lock(&breaker).consecutive_failures(), step);
+    }
+    assert_eq!(
+        run_private_focus_unlocked(&breaker, |_| Err(FocusSpiError::SymbolUnavailable("sym"))),
+        (false, true)
+    );
+    assert!(lock(&breaker).is_open());
+
+    // 4. Once open, subsequent calls short-circuit without invoking SPI closure.
+    let mut called = false;
+    assert_eq!(
+        run_private_focus_unlocked(&breaker, |_| {
+            called = true;
+            Ok(())
+        }),
+        (false, false)
+    );
+    assert!(!called);
+}
+
+#[test]
+fn observe_ax_queries_short_circuit_during_hang_backoff_and_record_timeouts() {
+    use gary_wm_core::ports::AxAnswer;
+    use gary_wm_types::WindowId;
+
+    let own = Pid::new(10).unwrap();
+    let hung = Pid::new(501).unwrap();
+    let resp = Arc::new(Mutex::new(Responsiveness::new()));
+    let t0 = Time::from_duration(Duration::from_secs(30));
+
+    // Timeout during window_answer_with trips hang backoff for `hung`.
+    let mut calls = 0usize;
+    let ans = window_answer_with(hung, &resp, t0, || {
+        calls += 1;
+        (Err(SysAxError::CannotComplete), HANG_THRESHOLD)
+    });
+    assert_eq!(ans, AxAnswer::Unknown);
+    assert_eq!(calls, 1);
+
+    // Immediate follow-up short-circuits without invoking AX.
+    let ans2 = window_answer_with(hung, &resp, t0, || {
+        calls += 1;
+        (
+            Ok(Some(WindowId::new(9).unwrap())),
+            Duration::from_millis(1),
+        )
+    });
+    assert_eq!(ans2, AxAnswer::Unknown);
+    assert_eq!(calls, 1);
+
+    // ax_query_if_responsive skips own_pid and hung PID during backoff.
+    let mut body_ran = false;
+    assert!(!ax_query_if_responsive(own, own, &resp, t0, false, || {
+        body_ran = true;
+        true
+    }));
+    assert!(!ax_query_if_responsive(hung, own, &resp, t0, false, || {
+        body_ran = true;
+        true
+    }));
+    assert!(!body_ran);
+
+    // Once backoff expires, queries execute again and map NoValue/Some properly.
+    let after = t0.saturating_add(HANG_BACKOFF);
+    assert!(ax_query_if_responsive(
+        hung,
+        own,
+        &resp,
+        after,
+        false,
+        || {
+            body_ran = true;
+            true
+        }
+    ));
+    assert!(body_ran);
+    let wid = WindowId::new(42).unwrap();
+    assert_eq!(
+        window_answer_with(hung, &resp, after, || (
+            Ok(Some(wid)),
+            Duration::from_millis(2)
+        )),
+        AxAnswer::Known(Some(wid))
+    );
+    assert_eq!(
+        window_answer_with(hung, &resp, after, || (
+            Err(SysAxError::NoValue),
+            Duration::from_millis(2)
+        )),
+        AxAnswer::Known(None)
+    );
 }

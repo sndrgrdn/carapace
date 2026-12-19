@@ -33,7 +33,7 @@ fn skipped_frame_pass_does_not_poison_landed_and_recovers_on_tiler_scan() {
     let req_id =
         d.wm.frames_submit(
             PassKind::Workspace(WorkspaceNumber::new(1).unwrap()),
-            Layout::new(layout_frames, vec![w1]),
+            Arc::new(Layout::new(layout_frames, vec![w1])),
             pids,
             None,
             &mut Vec::new(),
@@ -83,7 +83,7 @@ fn learned_minimum_matched_noop_and_superseded_pass_never_queue_skipped_retry() 
     let req1 =
         d.wm.frames_submit(
             PassKind::Workspace(WorkspaceNumber::new(1).unwrap()),
-            Layout::new(layout_frames.clone(), vec![w0]),
+            Arc::new(Layout::new(layout_frames.clone(), vec![w0])),
             pids.clone(),
             None,
             &mut Vec::new(),
@@ -107,7 +107,7 @@ fn learned_minimum_matched_noop_and_superseded_pass_never_queue_skipped_retry() 
     let old_req =
         d.wm.frames_submit(
             PassKind::Workspace(WorkspaceNumber::new(1).unwrap()),
-            Layout::new(layout_frames.clone(), vec![w0]),
+            Arc::new(Layout::new(layout_frames.clone(), vec![w0])),
             pids.clone(),
             None,
             &mut Vec::new(),
@@ -116,7 +116,7 @@ fn learned_minimum_matched_noop_and_superseded_pass_never_queue_skipped_retry() 
     let _newer_req =
         d.wm.frames_submit(
             PassKind::Workspace(WorkspaceNumber::new(1).unwrap()),
-            Layout::new(layout_frames, vec![w0]),
+            Arc::new(Layout::new(layout_frames, vec![w0])),
             pids,
             None,
             &mut Vec::new(),

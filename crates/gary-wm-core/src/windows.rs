@@ -2,10 +2,11 @@ use crate::cx::Cx;
 use crate::effect::{Effect, arm_timer, cancel_timer};
 use crate::event::{SkyEvent, SkyKind};
 use crate::model::WindowInfo;
-use crate::time::WallTime;
+use crate::time::{Instant, WallTime};
 use crate::timer::{TimerId, TimerKind, Token};
 use gary_wm_types::{Pid, Rect, SpaceId, WindowId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const WINDOW_MANAGER_BUNDLE: &str = "com.apple.WindowManager";
@@ -31,9 +32,10 @@ pub fn window_kind(subrole: Option<&str>) -> Option<WindowKind> {
 pub struct Window {
     pub id: WindowId,
     pub pid: Pid,
-    pub first_seen: WallTime,
-    pub app_name: Option<String>,
-    pub bundle_id: Option<String>,
+    pub first_seen: Instant,
+    pub first_seen_wall: WallTime,
+    pub app_name: Option<Arc<str>>,
+    pub bundle_id: Option<Arc<str>>,
     pub frame: Rect,
     pub level: i32,
     pub space: Option<SpaceId>,
@@ -41,14 +43,22 @@ pub struct Window {
     pub document: bool,
     pub visible: bool,
     pub minimized: bool,
+    pub sticky: bool,
     pub corner_radius: f64,
 }
 impl Window {
-    pub fn new(info: &WindowInfo, first_seen: WallTime, app_name: Option<String>, bundle_id: Option<String>) -> Self {
+    pub fn new(
+        info: &WindowInfo,
+        first_seen: Instant,
+        first_seen_wall: WallTime,
+        app_name: Option<Arc<str>>,
+        bundle_id: Option<Arc<str>>,
+    ) -> Self {
         let mut w = Self {
             id: info.id,
             pid: info.pid,
             first_seen,
+            first_seen_wall,
             app_name,
             bundle_id,
             frame: Rect::ZERO,
@@ -58,6 +68,7 @@ impl Window {
             document: false,
             visible: false,
             minimized: false,
+            sticky: false,
             corner_radius: 0.0,
         };
         w.apply(info);
@@ -79,9 +90,23 @@ impl Window {
         self.document = info.document;
         self.visible = info.visible;
         self.minimized = info.minimized;
+        self.sticky = info.sticky;
         if self.document && self.corner_radius == 0.0 {
             self.corner_radius = info.corner_radius.trunc();
         }
+    }
+    pub(crate) fn would_change(&self, info: &WindowInfo) -> bool {
+        let next_radius =
+            if info.document && self.corner_radius == 0.0 { info.corner_radius.trunc() } else { self.corner_radius };
+        self.frame != info.frame
+            || self.level != info.level
+            || self.space != info.space
+            || self.ordered_in != info.ordered_in
+            || self.document != info.document
+            || self.visible != info.visible
+            || self.minimized != info.minimized
+            || self.sticky != info.sticky
+            || self.corner_radius.to_bits() != next_radius.to_bits()
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +158,7 @@ pub enum TableInput {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WindowTable {
     pub(crate) windows: BTreeMap<WindowId, Window>,
-    pub(crate) seeded: Option<(WallTime, Pid)>,
+    pub(crate) seeded: Option<(Instant, Pid)>,
     pub(crate) settling: BTreeMap<WindowId, Token>,
     pub(crate) watched: BTreeSet<WindowId>,
     pub(crate) watch_dirty: bool,
@@ -164,7 +189,7 @@ impl WindowTable {
             w.frame = frame;
         }
     }
-    pub const fn seeded_at(&self) -> Option<WallTime> {
+    pub const fn seeded_at(&self) -> Option<Instant> {
         match self.seeded {
             Some((at, _)) => Some(at),
             None => None,
@@ -178,7 +203,7 @@ impl WindowTable {
         match input {
             TableInput::Seed if self.seeded.is_none() => {
                 let own_pid = cx.os.own_pid();
-                self.seeded = Some((cx.wall, own_pid));
+                self.seeded = Some((cx.now, own_pid));
                 let ids = cx.os.window_ids().unwrap_or_default();
                 let batch = cx.os.windows_batch(&ids).ok();
                 for id in ids {
@@ -187,7 +212,7 @@ impl WindowTable {
                         None => cx.os.window(id).ok().flatten(),
                     };
                     if let Some(info) = info
-                        && let Some(w) = make_window_from_info(cx, info, None, cx.wall, own_pid)
+                        && let Some(w) = make_window_from_info(cx, info, None, cx.now, cx.wall, own_pid)
                     {
                         self.windows.insert(id, w);
                         self.watch_dirty = true;
@@ -286,11 +311,33 @@ impl WindowTable {
                     space: None,
                 });
             }
-            SkyKind::WindowMove | SkyKind::WindowResize if self.windows.contains_key(&id) => {
-                self.moved(cx, id, cause, retire, out);
+            SkyKind::WindowMove | SkyKind::WindowResize => {
+                if self.windows.contains_key(&id) {
+                    self.moved(cx, id, cause, retire, out);
+                } else {
+                    out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: None });
+                }
             }
-            _ if self.windows.contains_key(&id) => self.refresh(cx, id, cause, retire, out),
-            _ => out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: None }),
+            SkyKind::WindowReorder => {
+                if let Some(existing) = self.windows.get(&id).cloned() {
+                    let pid = existing.pid;
+                    out.published.push(WindowEvent {
+                        cause,
+                        change: Change::Updated(existing),
+                        pid: Some(pid),
+                        space: None,
+                    });
+                } else {
+                    out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: None });
+                }
+            }
+            SkyKind::WindowUpdate | SkyKind::WindowLevel | SkyKind::WindowUnhide | SkyKind::WindowHide => {
+                if self.windows.contains_key(&id) {
+                    self.refresh(cx, id, cause, retire, out);
+                } else {
+                    out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: None });
+                }
+            }
         }
     }
     fn retire_missing(&mut self, cx: &mut Cx<'_>, live: &[WindowId], retire: RetirePolicy, out: &mut TableStep) {
@@ -337,7 +384,8 @@ impl WindowTable {
                     || existing.ordered_in != info.ordered_in
                     || existing.document != info.document
                     || existing.visible != info.visible
-                    || existing.minimized != info.minimized;
+                    || existing.minimized != info.minimized
+                    || existing.sticky != info.sticky;
                 let frame_changed = check_frame && !info.frame.is_null() && !existing.frame.is_close(info.frame, 1.0);
                 if state_changed {
                     self.refresh_with_info(cx, id, Ok(Some(info)), SkyKind::WindowUpdate, retire, out);
@@ -357,11 +405,18 @@ impl WindowTable {
         let own_pid = cx.os.own_pid();
         for &id in ids {
             if self.windows.contains_key(&id) {
-                match &batch {
-                    Some(map) => {
-                        self.refresh_with_info(cx, id, Ok(map.get(&id).cloned()), SkyKind::WindowUpdate, retire, out);
+                let fetched = match &batch {
+                    Some(map) => Ok(map.get(&id).cloned()),
+                    None => cx.os.window(id),
+                };
+                if let Ok(Some(info)) = fetched {
+                    self.stop_settling(id, out);
+                    if self.windows.get(&id).is_some_and(|w| !w.would_change(&info)) {
+                        continue;
                     }
-                    None => self.refresh(cx, id, SkyKind::WindowUpdate, retire, out),
+                    self.refresh_with_info(cx, id, Ok(Some(info)), SkyKind::WindowUpdate, retire, out);
+                } else {
+                    self.refresh_with_info(cx, id, fetched, SkyKind::WindowUpdate, retire, out);
                 }
             } else {
                 match &batch {
@@ -465,7 +520,7 @@ impl WindowTable {
         pid: Option<Pid>,
         out: &mut TableStep,
     ) {
-        match info.and_then(|i| make_window_from_info(cx, i, space, cx.wall, own_pid)) {
+        match info.and_then(|i| make_window_from_info(cx, i, space, cx.now, cx.wall, own_pid)) {
             Some(w) => {
                 let owner = w.pid;
                 self.windows.insert(id, w.clone());
@@ -491,15 +546,18 @@ fn make_window_from_info(
     cx: &Cx<'_>,
     info: WindowInfo,
     space: Option<SpaceId>,
-    first_seen: WallTime,
+    first_seen: Instant,
+    first_seen_wall: WallTime,
     own_pid: Pid,
 ) -> Option<Window> {
     if info.pid == own_pid || info.parent.is_some() {
         return None;
     }
-    let app = cx.os.app(info.pid);
-    let mut w =
-        Window::new(&info, first_seen, app.as_ref().and_then(|a| a.name.clone()), app.and_then(|a| a.bundle_id));
+    let (app_name, bundle_id) = match cx.os.app(info.pid) {
+        Some(a) => (a.name.map(Arc::from), a.bundle_id.map(Arc::from)),
+        None => (None, None),
+    };
+    let mut w = Window::new(&info, first_seen, first_seen_wall, app_name, bundle_id);
     w.space = space.or(info.space);
     Some(w)
 }

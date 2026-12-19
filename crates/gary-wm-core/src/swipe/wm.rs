@@ -1,12 +1,21 @@
-use crate::effect::{Effect, arm_timer, cancel_timer};
+use crate::effect::{Effect, cancel_timer};
 use crate::lifecycle::Lifecycle;
 use crate::ports::Observe;
 use crate::root::Wm;
-use crate::swipe::{INACTIVITY_TIMEOUT, SwipeAction, SwipeConfig, SwipeDeviceId, SwipeDir, SwipeEvent, SwipeTouch};
+use crate::swipe::{SwipeAction, SwipeConfig, SwipeDeviceId, SwipeDir, SwipeEvent, SwipeTimerEffect, SwipeTouch};
 use crate::swipe_transition::{CaptureId, SwipeSession, TransitionEffect, TransitionEvent, swipe_viewport};
 use crate::time::Instant;
-use crate::timer::{TimerId, TimerKind};
+use crate::timer::{TimerCommand, TimerId, TimerKind};
 use gary_wm_config::WorkspaceNumber;
+
+fn push_swipe_timer_effect(eff: SwipeTimerEffect, fx: &mut Vec<Effect>) {
+    match eff {
+        SwipeTimerEffect::Arm { token, after } => {
+            fx.push(Effect::Timer(TimerCommand::Arm { id: TimerId { kind: TimerKind::SwipeTimeout, token }, after }));
+        }
+        SwipeTimerEffect::Cancel(token) => cancel_timer(fx, TimerKind::SwipeTimeout, token),
+    }
+}
 
 impl Wm {
     pub(crate) fn swipe_interactive_available(&self, os: &dyn Observe) -> bool {
@@ -46,23 +55,19 @@ impl Wm {
     }
 
     pub(crate) fn swipe_timer(&mut self, id: TimerId, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if self.swipe_timeout != Some(id.token) {
-            return;
-        }
-        self.swipe_timeout = None;
         let now_ms = self.now.as_nanos() / 1_000_000;
-        if let Some(action) = self.swipe.step_action(SwipeEvent::Tick { now_ms }) {
+        let (action, timer_fx) = self.swipe.on_timer(now_ms, id.token, &mut self.tokens);
+        if let Some(eff) = timer_fx {
+            push_swipe_timer_effect(eff, fx);
+        }
+        if let Some(action) = action {
             self.swipe_apply_action(action, os, fx);
         }
-        self.swipe_sync_timeout(fx);
     }
 
     pub(crate) fn swipe_transition_timeout(&mut self, id: TimerId, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if self.swipe_transition_timeout != Some(id.token) {
-            return;
-        }
-        self.swipe_transition_timeout = None;
-        let effects = self.swipe_transition.step(TransitionEvent::Timeout { now: self.now });
+        let effects =
+            self.swipe_transition.step(TransitionEvent::Timeout { now: self.now, token: id.token }, &mut self.tokens);
         self.swipe_apply_transition_effects(effects, os, fx);
     }
 
@@ -73,7 +78,8 @@ impl Wm {
         os: &dyn Observe,
         fx: &mut Vec<Effect>,
     ) {
-        let effects = self.swipe_transition.step(TransitionEvent::CaptureFinished { now: self.now, id, ok });
+        let effects =
+            self.swipe_transition.step(TransitionEvent::CaptureFinished { now: self.now, id, ok }, &mut self.tokens);
         self.swipe_apply_transition_effects(effects, os, fx);
     }
 
@@ -82,7 +88,7 @@ impl Wm {
             return;
         }
         let now = self.now.max(timestamp);
-        let effects = self.swipe_transition.step(TransitionEvent::Tick { now });
+        let effects = self.swipe_transition.step(TransitionEvent::Tick { now }, &mut self.tokens);
         self.swipe_apply_transition_effects(effects, os, fx);
     }
 
@@ -90,19 +96,17 @@ impl Wm {
         if self.swipe_transition.is_idle() {
             return;
         }
-        for eff in self.swipe_transition.step(TransitionEvent::Abort) {
+        for eff in self.swipe_transition.step(TransitionEvent::Abort, &mut self.tokens) {
             match eff {
                 TransitionEffect::Overlay(cmd) => fx.push(Effect::SwipeOverlay(cmd)),
-                TransitionEffect::CancelTimeout => {
-                    if let Some(tok) = self.swipe_transition_timeout.take() {
-                        cancel_timer(fx, TimerKind::SwipeTransitionTimeout, tok);
-                    }
+                TransitionEffect::CancelTimeout(tok) => {
+                    cancel_timer(fx, TimerKind::SwipeTransitionTimeout, tok);
                 }
                 TransitionEffect::CaptureCurrent { .. }
                 | TransitionEffect::StartPreCommit { .. }
                 | TransitionEffect::InstantFallback { .. }
                 | TransitionEffect::RefreshSnapshot { .. }
-                | TransitionEffect::ArmTimeout(_) => {}
+                | TransitionEffect::ArmTimeout { .. } => {}
             }
         }
         self.sync_display_link(fx);
@@ -113,7 +117,8 @@ impl Wm {
             && self.frames.in_flight.is_empty()
             && self.frames.running.is_none()
         {
-            let effects = self.swipe_transition.step(TransitionEvent::PreCommitDone { now: self.now });
+            let effects =
+                self.swipe_transition.step(TransitionEvent::PreCommitDone { now: self.now }, &mut self.tokens);
             self.swipe_apply_transition_effects(effects, os, fx);
         }
     }
@@ -184,25 +189,24 @@ impl Wm {
                     return;
                 };
                 let capture_id = CaptureId(self.tokens.issue());
-                let effects = self.swipe_transition.step(TransitionEvent::Begin {
-                    now: self.now,
-                    session,
-                    capture_id,
-                    dx,
-                    velocity_x,
-                });
+                let effects = self.swipe_transition.step(
+                    TransitionEvent::Begin { now: self.now, session, capture_id, dx, velocity_x },
+                    &mut self.tokens,
+                );
                 self.swipe_apply_transition_effects(effects, os, fx);
             }
             SwipeAction::Move { dx, velocity_x, .. } => {
-                let effects = self.swipe_transition.step(TransitionEvent::Move { dx, velocity_x });
+                let effects = self.swipe_transition.step(TransitionEvent::Move { dx, velocity_x }, &mut self.tokens);
                 self.swipe_apply_transition_effects(effects, os, fx);
             }
             SwipeAction::Release { dx, velocity_x, .. } => {
-                let effects = self.swipe_transition.step(TransitionEvent::Release { now: self.now, dx, velocity_x });
+                let effects = self
+                    .swipe_transition
+                    .step(TransitionEvent::Release { now: self.now, dx, velocity_x }, &mut self.tokens);
                 self.swipe_apply_transition_effects(effects, os, fx);
             }
             SwipeAction::Cancel { .. } => {
-                let effects = self.swipe_transition.step(TransitionEvent::Cancel { now: self.now });
+                let effects = self.swipe_transition.step(TransitionEvent::Cancel { now: self.now }, &mut self.tokens);
                 self.swipe_apply_transition_effects(effects, os, fx);
             }
         }
@@ -273,17 +277,14 @@ impl Wm {
                     let id = CaptureId(self.tokens.issue());
                     fx.push(Effect::CaptureWorkspace { id, display, viewport, scale, workspace });
                 }
-                TransitionEffect::ArmTimeout(after) => {
-                    if let Some(prev) = self.swipe_transition_timeout.take() {
-                        cancel_timer(fx, TimerKind::SwipeTransitionTimeout, prev);
-                    }
-                    self.swipe_transition_timeout =
-                        Some(arm_timer(&mut self.tokens, fx, TimerKind::SwipeTransitionTimeout, after));
+                TransitionEffect::ArmTimeout { token, after } => {
+                    fx.push(Effect::Timer(TimerCommand::Arm {
+                        id: TimerId { kind: TimerKind::SwipeTransitionTimeout, token },
+                        after,
+                    }));
                 }
-                TransitionEffect::CancelTimeout => {
-                    if let Some(prev) = self.swipe_transition_timeout.take() {
-                        cancel_timer(fx, TimerKind::SwipeTransitionTimeout, prev);
-                    }
+                TransitionEffect::CancelTimeout(tok) => {
+                    cancel_timer(fx, TimerKind::SwipeTransitionTimeout, tok);
                 }
             }
         }
@@ -291,15 +292,9 @@ impl Wm {
     }
 
     fn swipe_sync_timeout(&mut self, fx: &mut Vec<Effect>) {
-        if self.swipe.is_idle() {
-            if let Some(tok) = self.swipe_timeout.take() {
-                cancel_timer(fx, TimerKind::SwipeTimeout, tok);
-            }
-        } else {
-            if let Some(prev) = self.swipe_timeout.take() {
-                cancel_timer(fx, TimerKind::SwipeTimeout, prev);
-            }
-            self.swipe_timeout = Some(arm_timer(&mut self.tokens, fx, TimerKind::SwipeTimeout, INACTIVITY_TIMEOUT));
+        let now_ms = self.now.as_nanos() / 1_000_000;
+        if let Some(eff) = self.swipe.sync_timer(now_ms, &mut self.tokens) {
+            push_swipe_timer_effect(eff, fx);
         }
     }
 
@@ -521,8 +516,10 @@ mod tests {
                 })
                 .collect();
             d.input(Event::SwipeFrame { device: SwipeDeviceId(1), touches });
-            // Let async simulated capture deliver mid-drag.
-            let _ = d.deliver();
+            // Let async simulated capture deliver mid-drag without fast-forwarding into SwipeTimeout.
+            while d.world.outbox.iter().any(|p| p.due <= d.world.now) {
+                let _ = d.deliver();
+            }
             assert_eq!(d.wm.check_invariants(), Ok(()));
         }
         assert!(d.wm.swipe_transition.overlay_visible());

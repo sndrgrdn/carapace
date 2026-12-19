@@ -178,15 +178,30 @@ pub enum Request {
 impl Request {
     pub const fn answer_id(&self) -> Option<RequestId> {
         match self {
-            Self::Ax(AxRequest { id, op, .. }) if !matches!(op, AxOp::SuppressEnhancedUi) => Some(*id),
-            Self::Focus(FocusRequest::Window { id, .. })
+            Self::Ax(AxRequest { id, .. })
+            | Self::Focus(FocusRequest::Window { id, .. })
             | Self::Frames(FrameRequest::Apply(FramePass { id, .. }))
             | Self::Border(BorderRequest::Create { id, .. })
             | Self::Spawn(SpawnRequest { id, .. })
             | Self::File(FileRequest { id, .. })
             | Self::Scan(ScanRequest::OtherTilers(id))
             | Self::LoadConfig(id) => Some(*id),
-            _ => None,
+            Self::Focus(FocusRequest::Activate(_) | FocusRequest::Raise(_))
+            | Self::Frames(
+                FrameRequest::Step { .. }
+                | FrameRequest::Forget(_)
+                | FrameRequest::ForgetWindow(_)
+                | FrameRequest::ForgetMinimums
+                | FrameRequest::Cancel,
+            )
+            | Self::Border(
+                BorderRequest::Draw { .. }
+                | BorderRequest::Restyle { .. }
+                | BorderRequest::Place { .. }
+                | BorderRequest::Follow { .. }
+                | BorderRequest::Hide(_)
+                | BorderRequest::Destroy(_),
+            ) => None,
         }
     }
 }
@@ -202,7 +217,6 @@ pub enum AxOp {
     Classify,
     ReadTitle,
     SetPosition(Point),
-    SuppressEnhancedUi,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AxSnapshot {
@@ -244,7 +258,6 @@ pub struct FramePass {
     pub jobs: Vec<FrameJob>,
     pub progress: Progress,
     pub focus_first: Option<Pid>,
-    pub display_max_y: Option<f64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BorderHandle(pub u64);

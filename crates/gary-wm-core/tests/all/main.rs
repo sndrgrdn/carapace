@@ -9,4 +9,5 @@ mod phase4_power_wiring;
 mod power;
 mod virtual_workspaces;
 mod virtual_ws_regressions;
+mod wave3a_regressions;
 mod wm_scenarios;

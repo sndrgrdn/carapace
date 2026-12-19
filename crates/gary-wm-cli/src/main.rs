@@ -1,12 +1,16 @@
-#![cfg_attr(not(debug_assertions), no_std)]
-#![cfg_attr(not(debug_assertions), no_main)]
+#![cfg_attr(all(not(debug_assertions), not(test)), no_std)]
+#![cfg_attr(all(not(debug_assertions), not(test)), no_main)]
 #![allow(unsafe_code)]
 
+mod framing;
+
 use core::ffi::{CStr, c_char, c_int};
+use core::ops::{Deref, DerefMut};
 use core::ptr::{null, null_mut};
 use core::slice;
 
-const MAX_REPLY: usize = 1 << 20;
+use framing::{OutputSink, ReplyIo, ReplyRead, StreamRead, SubscribeIo, WriteStatus};
+
 const USAGE: &[u8] = b"usage: gary-wm <command> (see gary-wm help) | app\n";
 
 #[link(name = "System")]
@@ -14,20 +18,20 @@ unsafe extern "C" {
     fn _NSGetExecutablePath(buf: *mut c_char, bufsize: *mut u32) -> c_int;
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(debug_assertions), not(test)))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     // SAFETY: `_exit` terminates immediately without unwinding.
     unsafe { libc::_exit(1) }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(debug_assertions), not(test)))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     run_cli(argc, argv)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn main() -> std::process::ExitCode {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -53,7 +57,7 @@ fn run_cli(argc: c_int, argv: *const *const c_char) -> c_int {
         if plen > 0 && plist_value(&plist[..plen], b"CFBundleIdentifier").is_some() {
             return exec_daemon(1, argv, true);
         }
-        write_all(2, USAGE);
+        write_stderr_fd(USAGE);
         return 64;
     }
     let cmd = arg_bytes(argv, 1);
@@ -76,7 +80,7 @@ fn run_cli(argc: c_int, argv: *const *const c_char) -> c_int {
             k = push_bytes(&mut out, k, b" (");
             k = push_bytes(&mut out, k, bld);
             k = push_bytes(&mut out, k, b")\n");
-            let _ = write_all(1, &out[..k]);
+            let _ = write_all_fd(1, &out[..k]);
             0
         }
         b"recover" => send_or_exec(b"recover", argc, argv),
@@ -160,7 +164,68 @@ fn join_args(argc: c_int, argv: *const *const c_char, out: &mut [u8]) -> Option<
     Some(k)
 }
 
-fn connect_and_send(line: &[u8]) -> Option<c_int> {
+struct OwnedFd(c_int);
+
+impl OwnedFd {
+    fn raw(&self) -> c_int {
+        self.0
+    }
+}
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open file descriptor owned by this wrapper and closed once on drop.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+struct HeapBuf {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl HeapBuf {
+    fn alloc(len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `len` is non-zero; `calloc` returns null or a valid zero-initialized allocation freed in `Drop`.
+        let ptr = unsafe { libc::calloc(len, 1).cast::<u8>() };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr, len })
+    }
+}
+
+impl Deref for HeapBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is non-null, zero-initialized, and valid for `self.len` bytes until `Drop`.
+        unsafe { slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl DerefMut for HeapBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` is uniquely owned, non-null, initialized, and valid for `self.len` bytes until `Drop`.
+        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for HeapBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` came from `libc::calloc` and is freed exactly once on drop.
+        unsafe {
+            libc::free(self.ptr.cast());
+        }
+    }
+}
+
+fn connect_and_send(line: &[u8]) -> Option<OwnedFd> {
     let mut path = [0u8; 256];
     let plen = socket_path(&mut path)?;
     if plen >= 104 {
@@ -172,6 +237,7 @@ fn connect_and_send(line: &[u8]) -> Option<c_int> {
         if fd < 0 {
             return None;
         }
+        let fd = OwnedFd(fd);
         let mut addr: libc::sockaddr_un = core::mem::zeroed();
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         for (i, &b) in path[..plen].iter().enumerate() {
@@ -179,23 +245,161 @@ fn connect_and_send(line: &[u8]) -> Option<c_int> {
         }
         let addr_len =
             (core::mem::offset_of!(libc::sockaddr_un, sun_path) + plen + 1) as libc::socklen_t;
-        if libc::connect(fd, (&raw const addr).cast(), addr_len) != 0 {
-            libc::close(fd);
+        if libc::connect(fd.raw(), (&raw const addr).cast(), addr_len) != 0 {
             return None;
         }
         let mut req = [0u8; 8193];
         let wrote = if line.len() < req.len() {
             req[..line.len()].copy_from_slice(line);
             req[line.len()] = b'\n';
-            write_all(fd, &req[..=line.len()])
+            write_all_fd(fd.raw(), &req[..=line.len()]) == WriteStatus::Ok
         } else {
-            write_all(fd, line) && write_all(fd, b"\n")
+            write_all_fd(fd.raw(), line) == WriteStatus::Ok
+                && write_all_fd(fd.raw(), b"\n") == WriteStatus::Ok
         };
-        if !wrote || libc::shutdown(fd, libc::SHUT_WR) != 0 {
-            libc::close(fd);
+        if !wrote || libc::shutdown(fd.raw(), libc::SHUT_WR) != 0 {
             return None;
         }
         Some(fd)
+    }
+}
+
+struct FdReplyIo {
+    fd: OwnedFd,
+}
+
+impl OutputSink for FdReplyIo {
+    fn write_stdout(&mut self, data: &[u8]) -> WriteStatus {
+        write_all_fd(1, data)
+    }
+
+    fn write_stderr(&mut self, data: &[u8]) {
+        write_stderr_fd(data);
+    }
+}
+
+impl ReplyIo for FdReplyIo {
+    type ReplyBuf = HeapBuf;
+
+    fn read_reply(&mut self, buf: &mut [u8]) -> ReplyRead {
+        read_fd(self.fd.raw(), buf)
+    }
+
+    fn alloc_reply_buf(&mut self, len: usize) -> Option<Self::ReplyBuf> {
+        HeapBuf::alloc(len)
+    }
+}
+
+struct KqueueSubscribeIo {
+    fd: OwnedFd,
+    kq: OwnedFd,
+}
+
+impl KqueueSubscribeIo {
+    fn new(fd: OwnedFd) -> Option<Self> {
+        // SAFETY: `kqueue` returns a new kqueue file descriptor or `-1` on failure.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return None;
+        }
+        let kq = OwnedFd(kq_raw);
+        let fd_ident = usize::try_from(fd.raw()).ok()?;
+        // SAFETY: zero-initialized `kevent` and `stat` structs registered on valid `kq` and `fd`.
+        unsafe {
+            let mut ch = [core::mem::zeroed::<libc::kevent>(); 2];
+            ch[0].ident = fd_ident;
+            ch[0].filter = libc::EVFILT_READ;
+            ch[0].flags = libc::EV_ADD;
+            let mut nch = 1;
+            let mut st: libc::stat = core::mem::zeroed();
+            if libc::fstat(1, &raw mut st) == 0
+                && matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
+            {
+                ch[1].ident = 1;
+                ch[1].filter = libc::EVFILT_WRITE;
+                ch[1].flags = libc::EV_ADD | libc::EV_CLEAR;
+                nch = 2;
+            }
+            if libc::kevent(kq.raw(), ch.as_ptr(), nch, null_mut(), 0, null()) < 0 {
+                return None;
+            }
+        }
+        Some(Self { fd, kq })
+    }
+}
+
+impl OutputSink for KqueueSubscribeIo {
+    fn write_stdout(&mut self, data: &[u8]) -> WriteStatus {
+        write_all_fd(1, data)
+    }
+
+    fn write_stderr(&mut self, data: &[u8]) {
+        write_stderr_fd(data);
+    }
+}
+
+impl ReplyIo for KqueueSubscribeIo {
+    type ReplyBuf = HeapBuf;
+
+    fn read_reply(&mut self, buf: &mut [u8]) -> ReplyRead {
+        read_fd(self.fd.raw(), buf)
+    }
+
+    fn alloc_reply_buf(&mut self, len: usize) -> Option<Self::ReplyBuf> {
+        HeapBuf::alloc(len)
+    }
+}
+
+impl SubscribeIo for KqueueSubscribeIo {
+    fn read_stream(&mut self, buf: &mut [u8]) -> StreamRead {
+        let Ok(fd_ident) = usize::try_from(self.fd.raw()) else {
+            return StreamRead::ReadError;
+        };
+        // SAFETY: `self.kq` and `self.fd` are open descriptors; `evs` and `buf` are valid writable buffers.
+        unsafe {
+            let mut evs = [core::mem::zeroed::<libc::kevent>(); 2];
+            loop {
+                let nev = libc::kevent(self.kq.raw(), null(), 0, evs.as_mut_ptr(), 2, null());
+                if nev < 0 {
+                    if errno() == libc::EINTR {
+                        continue;
+                    }
+                    return StreamRead::PollError;
+                }
+                let Ok(count) = usize::try_from(nev) else {
+                    return StreamRead::PollError;
+                };
+                let Some(events) = evs.get(..count) else {
+                    return StreamRead::PollError;
+                };
+                let mut got_read = false;
+                for ev in events {
+                    if ev.ident == 1 && (ev.flags & libc::EV_EOF) != 0 {
+                        return StreamRead::StdoutClosed;
+                    }
+                    if ev.ident == fd_ident {
+                        got_read = true;
+                    }
+                }
+                if !got_read {
+                    continue;
+                }
+                let n = libc::read(self.fd.raw(), buf.as_mut_ptr().cast(), buf.len());
+                if n < 0 {
+                    if errno() == libc::EINTR {
+                        continue;
+                    }
+                    return StreamRead::ReadError;
+                }
+                if n == 0 {
+                    return StreamRead::Eof;
+                }
+                return match usize::try_from(n) {
+                    Ok(bytes) => StreamRead::Bytes(bytes),
+                    Err(_) => StreamRead::ReadError,
+                };
+            }
+        }
     }
 }
 
@@ -203,228 +407,72 @@ fn send_or_exec(line: &[u8], argc: c_int, argv: *const *const c_char) -> c_int {
     let Some(fd) = connect_and_send(line) else {
         return exec_daemon(argc, argv, false);
     };
-    let mut small = [0u8; 8192];
-    let mut used = 0;
-    loop {
-        if used == small.len() {
-            break;
-        }
-        // SAFETY: `fd` is open and `small[used..]` is writable.
-        let n = unsafe { libc::read(fd, small[used..].as_mut_ptr().cast(), small.len() - used) };
-        if n == 0 {
-            // SAFETY: `fd` is owned by this function.
-            unsafe { libc::close(fd) };
-            return deliver_raw_reply(&small[..used]);
-        }
-        if n < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
-            // SAFETY: `fd` is owned by this function.
-            unsafe { libc::close(fd) };
-            write_all(2, b"gary-wm: read failed\n");
-            return 1;
-        }
-        used += n as usize;
-    }
-    // SAFETY: allocate MAX_REPLY + 1 bytes on heap for large replies, freed before returning.
-    let heap = unsafe { libc::malloc(MAX_REPLY + 1).cast::<u8>() };
-    if heap.is_null() {
-        // SAFETY: `fd` is owned by this function.
-        unsafe { libc::close(fd) };
-        return 1;
-    }
-    // SAFETY: `heap` has `MAX_REPLY + 1` writable bytes.
-    let buf = unsafe { slice::from_raw_parts_mut(heap, MAX_REPLY + 1) };
-    buf[..used].copy_from_slice(&small[..used]);
-    while used <= MAX_REPLY {
-        // SAFETY: `fd` is open and `buf[used..]` is writable.
-        let n = unsafe { libc::read(fd, buf[used..].as_mut_ptr().cast(), MAX_REPLY + 1 - used) };
-        if n == 0 {
-            break;
-        }
-        if n < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
-            // SAFETY: close `fd` and free `heap`.
-            unsafe {
-                libc::close(fd);
-                libc::free(heap.cast());
-            }
-            write_all(2, b"gary-wm: read failed\n");
-            return 1;
-        }
-        used += n as usize;
-    }
-    // SAFETY: `fd` is owned by this function.
-    unsafe { libc::close(fd) };
-    let code = if used > MAX_REPLY {
-        write_all(2, b"reply exceeded 1 MiB\n");
-        1
-    } else {
-        deliver_raw_reply(&buf[..used])
-    };
-    // SAFETY: `heap` came from `malloc`.
-    unsafe { libc::free(heap.cast()) };
-    code
+    let mut io = FdReplyIo { fd };
+    framing::run_reply(&mut io)
 }
 
 fn subscribe_or_exec(line: &[u8], argc: c_int, argv: *const *const c_char) -> c_int {
     let Some(fd) = connect_and_send(line) else {
         return exec_daemon(argc, argv, false);
     };
-    // SAFETY: `kqueue` and `kevent` watch both `fd` (read) and stdout (pipe EOF) with zero threads.
-    unsafe {
-        let kq = libc::kqueue();
-        if kq < 0 {
-            libc::close(fd);
-            return 1;
-        }
-        let mut ch = [core::mem::zeroed::<libc::kevent>(); 2];
-        ch[0].ident = fd as usize;
-        ch[0].filter = libc::EVFILT_READ;
-        ch[0].flags = libc::EV_ADD;
-        let mut nch = 1;
-        let mut st: libc::stat = core::mem::zeroed();
-        if libc::fstat(1, &raw mut st) == 0
-            && matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
-        {
-            ch[1].ident = 1;
-            ch[1].filter = libc::EVFILT_WRITE;
-            ch[1].flags = libc::EV_ADD | libc::EV_CLEAR;
-            nch = 2;
-        }
-        if libc::kevent(kq, ch.as_ptr(), nch, null_mut(), 0, null()) < 0 {
-            libc::close(kq);
-            libc::close(fd);
-            return 1;
-        }
-        let mut header_ok = false;
-        let mut buf = [0u8; 16384];
-        let mut used = 0usize;
-        let mut evs = [core::mem::zeroed::<libc::kevent>(); 2];
-        loop {
-            let nev = libc::kevent(kq, null(), 0, evs.as_mut_ptr(), 2, null());
-            if nev < 0 {
-                if errno() == libc::EINTR {
-                    continue;
-                }
-                break;
-            }
-            for ev in &evs[..nev as usize] {
-                if ev.ident == 1 && (ev.flags & libc::EV_EOF) != 0 {
-                    libc::close(kq);
-                    libc::close(fd);
-                    return 0;
-                }
-            }
-            let mut got_read = false;
-            for ev in &evs[..nev as usize] {
-                if ev.ident == fd as usize {
-                    got_read = true;
-                }
-            }
-            if !got_read {
-                continue;
-            }
-            let n = libc::read(fd, buf[used..].as_mut_ptr().cast(), buf.len() - used);
-            if n < 0 {
-                if errno() == libc::EINTR {
-                    continue;
-                }
-                libc::close(kq);
-                libc::close(fd);
-                return 1;
-            }
-            if n == 0 {
-                libc::close(kq);
-                libc::close(fd);
-                return if header_ok {
-                    0
-                } else {
-                    deliver_raw_reply(&buf[..used])
-                };
-            }
-            used += n as usize;
-            let mut start = 0;
-            while let Some(rel) = buf[start..used].iter().position(|&b| b == b'\n') {
-                let end = start + rel;
-                let line = &buf[start..end];
-                start = end + 1;
-                if !header_ok {
-                    if line == b"ok" {
-                        header_ok = true;
-                        continue;
-                    }
-                    while used < buf.len() {
-                        let m = libc::read(fd, buf[used..].as_mut_ptr().cast(), buf.len() - used);
-                        if m < 0 {
-                            if errno() == libc::EINTR {
-                                continue;
-                            }
-                            break;
-                        }
-                        if m == 0 {
-                            break;
-                        }
-                        used += m as usize;
-                    }
-                    libc::close(kq);
-                    libc::close(fd);
-                    return deliver_raw_reply(&buf[..used]);
-                }
-                let trimmed = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
-                if !write_all(1, trimmed) || !write_all(1, b"\n") {
-                    libc::close(kq);
-                    libc::close(fd);
-                    return 0;
-                }
-            }
-            if start > 0 {
-                buf.copy_within(start..used, 0);
-                used -= start;
-            } else if used == buf.len() {
-                libc::close(kq);
-                libc::close(fd);
-                return 1;
-            }
-        }
-        libc::close(kq);
-        libc::close(fd);
-        0
-    }
-}
-
-fn deliver_raw_reply(raw: &[u8]) -> c_int {
-    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
-    let Some(nl) = raw.iter().position(|&b| b == b'\n') else {
-        write_all(2, b"no reply from the app\n");
+    let Some(mut io) = KqueueSubscribeIo::new(fd) else {
+        write_stderr_fd(framing::ERR_POLL_FAILED);
         return 1;
     };
-    let header = &raw[..nl];
-    let body = &raw[nl + 1..];
-    let ok = header == b"ok";
-    if !body.is_empty() {
-        let fd = if ok { 1 } else { 2 };
-        let _ = write_all(fd, body) && write_all(fd, b"\n");
-    }
-    c_int::from(!ok)
+    framing::run_subscribe(&mut io)
 }
 
-fn write_all(fd: c_int, mut data: &[u8]) -> bool {
-    while !data.is_empty() {
-        // SAFETY: `data` is a live byte slice.
-        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+fn read_fd(fd: c_int, buf: &mut [u8]) -> ReplyRead {
+    loop {
+        // SAFETY: `fd` is an open file descriptor and `buf` is a writable byte slice.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             if errno() == libc::EINTR {
                 continue;
             }
-            return false;
+            return ReplyRead::ReadError;
         }
-        data = &data[n as usize..];
+        if n == 0 {
+            return ReplyRead::Eof;
+        }
+        return match usize::try_from(n) {
+            Ok(bytes) => ReplyRead::Bytes(bytes),
+            Err(_) => ReplyRead::ReadError,
+        };
     }
-    true
+}
+
+fn write_all_fd(fd: c_int, mut data: &[u8]) -> WriteStatus {
+    while !data.is_empty() {
+        // SAFETY: `data` is a live byte slice.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n < 0 {
+            let err = errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            return if err == libc::EPIPE {
+                WriteStatus::BrokenPipe
+            } else {
+                WriteStatus::Error
+            };
+        }
+        let Ok(written) = usize::try_from(n) else {
+            return WriteStatus::Error;
+        };
+        if written == 0 {
+            return WriteStatus::Error;
+        }
+        let Some(rest) = data.get(written..) else {
+            return WriteStatus::Error;
+        };
+        data = rest;
+    }
+    WriteStatus::Ok
+}
+
+fn write_stderr_fd(data: &[u8]) {
+    let _ = write_all_fd(2, data);
 }
 
 fn errno() -> c_int {
@@ -454,11 +502,11 @@ fn canonical_exe(out: &mut [u8; 1024]) -> Option<usize> {
 fn exec_daemon(argc: c_int, argv: *const *const c_char, strip_args: bool) -> c_int {
     let mut exe = [0u8; 1024];
     let Some(len) = canonical_exe(&mut exe) else {
-        write_all(2, b"gary-wm: could not locate gary-wm-daemon\n");
+        write_stderr_fd(b"gary-wm: could not locate gary-wm-daemon\n");
         return 1;
     };
     let Some(slash) = exe[..len].iter().rposition(|&b| b == b'/') else {
-        write_all(2, b"gary-wm: could not locate gary-wm-daemon\n");
+        write_stderr_fd(b"gary-wm: could not locate gary-wm-daemon\n");
         return 1;
     };
     let mut daemon = [0u8; 1024];
@@ -479,13 +527,13 @@ fn exec_daemon(argc: c_int, argv: *const *const c_char, strip_args: bool) -> c_i
             .checked_add(1)
             .and_then(|n| n.checked_mul(core::mem::size_of::<*const c_char>()))
         else {
-            write_all(2, b"gary-wm: failed to launch gary-wm-daemon\n");
+            write_stderr_fd(b"gary-wm: failed to launch gary-wm-daemon\n");
             return 1;
         };
         // SAFETY: allocates `count + 1` pointers for `execv`, freed if `execv` returns.
         let p = unsafe { libc::malloc(bytes).cast::<*const c_char>() };
         if p.is_null() {
-            write_all(2, b"gary-wm: failed to launch gary-wm-daemon\n");
+            write_stderr_fd(b"gary-wm: failed to launch gary-wm-daemon\n");
             return 1;
         }
         p
@@ -510,7 +558,7 @@ fn exec_daemon(argc: c_int, argv: *const *const c_char, strip_args: bool) -> c_i
         // SAFETY: `heap` came from `malloc`.
         unsafe { libc::free(heap.cast()) };
     }
-    write_all(2, b"gary-wm: failed to launch gary-wm-daemon\n");
+    write_stderr_fd(b"gary-wm: failed to launch gary-wm-daemon\n");
     1
 }
 

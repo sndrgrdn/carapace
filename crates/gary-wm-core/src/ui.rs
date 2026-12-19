@@ -1,5 +1,7 @@
 use crate::displays::FocusLookup;
-use crate::effect::{Effect, Level, LogLine, MenuEntry, MenuItem, MenuModel, Reply, Stamp, StatusView, arm_timer};
+use crate::effect::{
+    Effect, Level, LogLine, MenuEntry, MenuItem, MenuModel, Reply, Stamp, StatusView, arm_timer, cancel_timer,
+};
 use crate::event::MenuItemId;
 use crate::ports::{Observe, Request, RequestId, ScanRequest};
 use crate::root::{Owner, Wm};
@@ -77,9 +79,27 @@ pub fn menu_reply(command: &str, reply: &Reply) -> Vec<Effect> {
         _ => Vec::new(),
     }
 }
+/// Explicit lifecycle and timer state for the menu-bar UI and periodic drift/tiler timers.
+///
+/// States:
+/// - `Unstarted`: UI has not launched yet; no timers armed.
+/// - `Started { refresh, scan }`: UI is running; each timer is `Some(token)` iff its
+///   wakeup condition is currently active:
+///   - `refresh`: armed iff `!sleep_wake.is_layout_suspended() && (config.status_item || !hotkeys.active())`.
+///   - `scan`: armed iff `!sleep_wake.is_layout_suspended()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum UiTimers {
+    #[default]
+    Unstarted,
+    Started {
+        refresh: Option<Token>,
+        scan: Option<Token>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Ui {
-    pub(crate) timers: Option<(Token, Token)>,
+    pub(crate) timers: UiTimers,
     pub(crate) scan: Option<RequestId>,
     pub(crate) other_tilers: Vec<String>,
     pub(crate) shown: Option<StatusView>,
@@ -88,12 +108,18 @@ pub struct Ui {
 }
 impl Ui {
     pub const fn started(&self) -> bool {
-        self.timers.is_some()
+        matches!(self.timers, UiTimers::Started { .. })
     }
     pub const fn refresh_token(&self) -> Option<Token> {
         match self.timers {
-            Some((r, _)) => Some(r),
-            None => None,
+            UiTimers::Started { refresh, .. } => refresh,
+            UiTimers::Unstarted => None,
+        }
+    }
+    pub const fn scan_token(&self) -> Option<Token> {
+        match self.timers {
+            UiTimers::Started { scan, .. } => scan,
+            UiTimers::Unstarted => None,
         }
     }
     pub fn choose(&self, id: MenuItemId) -> Result<MenuAction, LogLine> {
@@ -114,28 +140,76 @@ impl Wm {
         )?;
         self.active_workspace_on(&display.uuid)
     }
+    pub(crate) fn wants_status_refresh(&self) -> bool {
+        !self.sleep_wake.is_layout_suspended() && (self.config.status_item || !self.hotkeys.active())
+    }
+    pub(crate) fn wants_tiler_scan(&self) -> bool {
+        !self.sleep_wake.is_layout_suspended()
+    }
+    fn wants_other_tilers_scan(&self) -> bool {
+        !self.sleep_wake.is_layout_suspended() && (self.config.status_item || !self.ui.other_tilers.is_empty())
+    }
+    pub(crate) fn ui_sync_timers(&mut self, fx: &mut Vec<Effect>) {
+        let want_refresh = self.wants_status_refresh();
+        let want_scan = self.wants_tiler_scan();
+        let UiTimers::Started { refresh, scan } = &mut self.ui.timers else {
+            return;
+        };
+        match (*refresh, want_refresh) {
+            (None, true) => {
+                *refresh = Some(arm_timer(&mut self.tokens, fx, TimerKind::StatusRefresh, REFRESH_INTERVAL));
+            }
+            (Some(tok), false) => {
+                cancel_timer(fx, TimerKind::StatusRefresh, tok);
+                *refresh = None;
+            }
+            (Some(_), true) | (None, false) => {}
+        }
+        match (*scan, want_scan) {
+            (None, true) => {
+                *scan = Some(arm_timer(&mut self.tokens, fx, TimerKind::TilerScan, TILER_INTERVAL));
+            }
+            (Some(tok), false) => {
+                cancel_timer(fx, TimerKind::TilerScan, tok);
+                *scan = None;
+            }
+            (Some(_), true) | (None, false) => {}
+        }
+    }
     pub(crate) fn ui_start(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if self.ui.timers.is_some() {
+        if self.ui.started() {
             return;
         }
-        let r = arm_timer(&mut self.tokens, fx, TimerKind::StatusRefresh, REFRESH_INTERVAL);
-        let t = arm_timer(&mut self.tokens, fx, TimerKind::TilerScan, TILER_INTERVAL);
-        self.ui.timers = Some((r, t));
-        self.ui_start_scan(fx);
+        self.ui.timers = UiTimers::Started { refresh: None, scan: None };
+        self.ui_sync_timers(fx);
+        if self.wants_other_tilers_scan() {
+            self.ui_start_scan(fx);
+        }
         self.ui_redraw(os, fx);
     }
     pub(crate) fn ui_refresh(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
         if self.ui.started() {
+            self.ui_sync_timers(fx);
             self.ui_redraw(os, fx);
         }
     }
+    pub(crate) fn ui_status_item_enabled(&mut self, fx: &mut Vec<Effect>) {
+        if self.ui.started() && self.wants_other_tilers_scan() {
+            self.ui_start_scan(fx);
+        }
+    }
     pub(crate) fn ui_timer(&mut self, id: TimerId, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if let Some((r, t)) = self.ui.timers {
-            if id.kind == TimerKind::StatusRefresh && id.token == r {
-                self.ui.timers = Some((arm_timer(&mut self.tokens, fx, TimerKind::StatusRefresh, REFRESH_INTERVAL), t));
-                self.ui_redraw(os, fx);
-            } else if id.kind == TimerKind::TilerScan && id.token == t {
-                self.ui.timers = Some((r, arm_timer(&mut self.tokens, fx, TimerKind::TilerScan, TILER_INTERVAL)));
+        let UiTimers::Started { refresh, scan } = &mut self.ui.timers else {
+            return;
+        };
+        if id.kind == TimerKind::StatusRefresh && *refresh == Some(id.token) {
+            *refresh = None;
+            self.ui_sync_timers(fx);
+            self.ui_redraw(os, fx);
+        } else if id.kind == TimerKind::TilerScan && *scan == Some(id.token) {
+            *scan = None;
+            self.ui_sync_timers(fx);
+            if self.wants_other_tilers_scan() {
                 self.ui_start_scan(fx);
             }
         }

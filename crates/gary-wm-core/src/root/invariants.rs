@@ -4,15 +4,15 @@ use crate::chk;
 use crate::coordinator::{DragState, OverviewState, Tile, Tracked};
 use crate::effect::PlaceholderView;
 use crate::event::Event;
-use crate::focus::Check;
+use crate::focus::RefocusState;
+use crate::frames::{DisplayLinkState, MinimumsLoad};
 use crate::hooks::{TRIGGER_CHAIN_LIMIT, TRIGGER_STEP_LIMIT};
 use crate::invariant::InvariantViolation;
 use crate::lifecycle::{Enablement, Lifecycle, Onboarding, Since, Started};
-use crate::parking::ParkState;
 use crate::ports::BorderHandle;
 use crate::power::SleepWakePhase;
 use crate::recovery::{Mode, Phase as RecPhase, Restore};
-use crate::ui::tilers_named;
+use crate::ui::{UiTimers, tilers_named};
 use gary_wm_frames::WriteState;
 use gary_wm_types::WindowId;
 use std::collections::BTreeSet;
@@ -95,14 +95,16 @@ impl Wm {
         self.tokens.check_invariants()?;
         self.hotkeys.check_invariants()?;
         self.swipe.check_invariants()?;
-        self.swipe_transition.check_invariants()?;
+        self.swipe.check_timer_invariants(&self.tokens)?;
+        self.swipe_transition.check_invariants(&self.tokens)?;
         self.theme.check_invariants()?;
         self.virtual_ws.check_invariants()?;
-        self.park_table.check_invariants()?;
+        self.park_table.check_invariants(&self.tokens)?;
         self.modal_rescue.check_invariants()?;
         self.close_watch.check_invariants(&self.tokens)?;
-        self.sleep_wake.check_invariants()?;
+        self.sleep_wake.check_invariants(&self.tokens)?;
         self.logout_guard.check_invariants()?;
+        self.focus.check_invariants(&self.tokens, &self.coordinator.table)?;
         self.frames.gate.check_invariants().map_err(|e| InvariantViolation::new(S, e.to_string()))?;
         self.frames.latest.check_invariants().map_err(|e| InvariantViolation::new(S, e.to_string()))?;
         if let Phase::Busy { queued, .. } = &self.phase {
@@ -112,6 +114,12 @@ impl Wm {
         chk!(
             self.frames.gate.state() == self.desired_write_state()
                 && self.frames.timeout >= 1.0
+                && match self.frames.min_load {
+                    MinimumsLoad::Loading(id) => {
+                        self.tokens.issued(id.0) && self.requests.get(&id) == Some(&Owner::Frames)
+                    }
+                    MinimumsLoad::Unstarted | MinimumsLoad::Loaded => true,
+                }
                 && self.frames.in_flight.values().all(|p| {
                     p.jobs.iter().all(|j| {
                         p.pids.get(&j.id) == Some(&j.pid)
@@ -119,7 +127,8 @@ impl Wm {
                     }) && p.gone.iter().all(|g| p.jobs.iter().any(|j| j.id == *g))
                 })
                 && self.frames.running.as_ref().is_none_or(|r| {
-                    !(r.entries.is_empty() && r.finishes.is_empty())
+                    self.tokens.issued(r.watchdog)
+                        && !(r.entries.is_empty() && r.finishes.is_empty())
                         && r.entries.values().all(|e| r.finishes.contains_key(&e.key))
                         && r.finishes.iter().all(|(ws, f)| f.workspace == *ws)
                 }),
@@ -134,13 +143,24 @@ impl Wm {
         chk!(
             r.entries.iter().all(|(id, e)| id.get() == e.id)
                 && r.carried.iter().all(|id| r.entries.contains_key(id))
-                && r.pending_writes.iter().all(|id| self.requests.get(id) == Some(&Owner::Recovery))
+                && r.save.is_none_or(|t| self.tokens.issued(t))
+                && match r.phase {
+                    RecPhase::Loading { read, .. } | RecPhase::LoadingForRestore { read, .. } => {
+                        self.tokens.issued(read.0) && self.requests.get(&read) == Some(&Owner::Recovery)
+                    }
+                    RecPhase::Unstarted(_) | RecPhase::Started(_) => true,
+                }
+                && r.pending_writes
+                    .iter()
+                    .all(|id| self.tokens.issued(id.0) && self.requests.get(id) == Some(&Owner::Recovery))
                 && (matches!(r.phase, RecPhase::Started(_))
                     || (r.entries.is_empty() && r.carried.is_empty() && r.save.is_none()))
                 && (matches!(r.phase, RecPhase::LoadingForRestore { .. })
                     == matches!(r.restore, Restore::AwaitingJournal))
                 && match &r.restore {
-                    Restore::Writing { run, .. } => rec_run(run),
+                    Restore::Writing { run, pass, deadline } => {
+                        rec_run(run) && self.tokens.issued(pass.0) && self.tokens.issued(*deadline)
+                    }
                     Restore::Idle | Restore::AwaitingJournal | Restore::Finished(_) => true,
                 },
             S,
@@ -161,20 +181,13 @@ impl Wm {
         }
         let mut reqs: SmallUnique<u64, 8> = SmallUnique::new(0);
         chk!(
-            table.settling.keys().all(|id| table.windows.contains_key(id))
+            table.settling.iter().all(|(id, tok)| table.windows.contains_key(id) && self.tokens.issued(*tok))
                 && table.windows.iter().all(|(&id, w)| w.id == id && table.seeded.is_none_or(|(_, own)| w.pid != own))
                 && table.windows.keys().eq(table.watched.iter())
                 && self.coordinator.tracked.keys().all(|id| table.contains(*id))
                 && self.pre_park_frames.keys().all(|id| table.contains(*id))
                 && self.park_table.tracked_windows().all(|id| table.contains(id))
-                && self
-                    .park_displays
-                    .keys()
-                    .all(|id| table.contains(*id) && self.park_table.is_parked_or_settling(*id))
-                && self.park_restore_timers.iter().all(|(&wid, &tok)| {
-                    self.tokens.issued(tok) && matches!(self.park_table.state(wid), Some(ParkState::Restoring { .. }))
-                })
-                && (!self.layout_paused() || self.park_restore_timers.is_empty())
+                && (!self.layout_paused() || !self.park_table.has_any_restore_timers())
                 && match self.coordinator.overview {
                     OverviewState::Settling(tok) => self.tokens.issued(tok),
                     OverviewState::Closed | OverviewState::Open => true,
@@ -186,15 +199,33 @@ impl Wm {
                             .workspaces
                             .get(workspace)
                             .is_some_and(|ws| ws.layout_ref().frames.contains_key(&id))
-                            && departing.is_none_or(|d| d.settle_cycles >= 1)
+                            && departing.is_none_or(|d| d.settle_cycles >= 1 && self.tokens.issued(d.release))
                     }
-                    Tracked::Tiling(Tile::Held { host, settle_cycles, .. }) => *host != id && *settle_cycles >= 1,
-                    Tracked::Classifying { request, .. } => reqs.insert(request.0.get()),
-                    _ => true,
+                    Tracked::Tiling(Tile::Held { host, release, settle_cycles }) => {
+                        *host != id
+                            && *settle_cycles >= 1
+                            && self.tokens.issued(*release)
+                            && matches!(self.coordinator.tracked.get(host), Some(Tracked::Tiling(Tile::Tiled { .. })))
+                    }
+                    Tracked::Classifying { request, .. } => {
+                        self.tokens.issued(request.0)
+                            && self.requests.get(request) == Some(&Owner::Coordinator)
+                            && reqs.insert(request.0.get())
+                    }
+                    Tracked::Settling { retry, .. } => retry.is_none_or(|tok| self.tokens.issued(tok)),
+                    Tracked::Floating { .. } | Tracked::Tiling(Tile::Untiled { .. }) => true,
                 })
                 && self.classifier.pending.keys().all(|t| self.tokens.issued(*t)),
             S,
             "coordinator"
+        );
+        chk!(
+            self.borders
+                .orphans
+                .iter()
+                .all(|id| self.tokens.issued(id.0) && self.requests.get(id) == Some(&Owner::Borders)),
+            S,
+            "borders: orphans"
         );
         if let Some(a) = &self.borders.active {
             let mut cr: SmallUnique<u64, 8> = SmallUnique::new(0);
@@ -202,6 +233,7 @@ impl Wm {
             let mut es: UniqueBuf<WindowId, 256> = UniqueBuf::new(WindowId::MAX);
             let borders_entries_ok = a.config == self.look()
                 && a.pending.is_empty()
+                && a.refocus.is_none_or(|t| self.tokens.issued(t))
                 && a.borders.iter().all(|(&id, b)| {
                     table.contains(id)
                         && match *b {
@@ -228,7 +260,11 @@ impl Wm {
                                 scale > 0.0
                             }
                             BorderWindow::Creating { scale, request } => {
-                                scale > 0.0 && cr.insert(request.0.get()) && !self.borders.orphans.contains(&request)
+                                scale > 0.0
+                                    && self.tokens.issued(request.0)
+                                    && self.requests.get(&request) == Some(&Owner::Borders)
+                                    && cr.insert(request.0.get())
+                                    && !self.borders.orphans.contains(&request)
                             }
                             BorderWindow::Failed { scale } => scale > 0.0,
                         }
@@ -245,14 +281,16 @@ impl Wm {
             .chain(self.chain.focus.iter().map(|(_, d)| d))
             .any(|&d| d == 0 || d > TRIGGER_CHAIN_LIMIT);
         chk!(
-            self.focus.refocus.as_ref().is_none_or(|(r, c)| {
-                r.leaving.id.is_some()
-                    && r.leaving.workspace.is_some()
-                    && !matches!(c, Check::Release(w, _) if r.leaving.id != Some(*w))
-            }) && match &self.drag.state {
+            match &self.focus.refocus {
+                RefocusState::Idle | RefocusState::WaitingTimer { .. } => true,
+                RefocusState::WaitingTabRelease { repair, deadline } => {
+                    self.coordinator.departing_deadline(repair.leaving.id) == Some(*deadline)
+                }
+            } && match &self.drag.state {
                 DragState::Idle => true,
                 DragState::Active { window, placeholders, polls, .. } => {
                     !polls.is_empty()
+                        && polls.iter().all(|t| self.tokens.issued(*t))
                         && self.tiling().is_on()
                         && !self.coordinator.overview_active()
                         && !self.sleep_wake.is_layout_suspended()
@@ -262,11 +300,26 @@ impl Wm {
                         && !matches!(placeholders, PlaceholderView::Shown { below, .. } if below != window)
                 }
             } && (self.ui.started() || self.ui.scan.is_none())
+                && self.ui.scan.is_none_or(|id| self.tokens.issued(id.0) && self.requests.get(&id) == Some(&Owner::Ui))
                 && self.ui.started() == self.ui.shown.is_some()
                 && (self.ui.other_tilers.is_empty() || tilers_named(&self.ui.other_tilers) == self.ui.other_tilers)
                 && self.ui.actions.as_ref().is_none_or(|a| a.keys().all(|id| id.0 <= self.ui.last_item))
-                && self.ui.timers.is_none_or(|(a, b)| a != b)
-                && self.hooks.0.as_ref().is_none_or(|s| !(s.focus.is_some() && s.focus == s.display_focus))
+                && match self.ui.timers {
+                    UiTimers::Unstarted => true,
+                    UiTimers::Started { refresh, scan } => {
+                        refresh.is_some() == self.wants_status_refresh()
+                            && scan.is_some() == self.wants_tiler_scan()
+                            && refresh.is_none_or(|t| self.tokens.issued(t))
+                            && scan.is_none_or(|t| self.tokens.issued(t))
+                            && !(refresh.is_some() && refresh == scan)
+                    }
+                }
+                && self.hooks.0.as_ref().is_none_or(|s| {
+                    !(s.focus.is_some() && s.focus == s.display_focus)
+                        && s.focus.is_none_or(|t| self.tokens.issued(t))
+                        && s.display_focus.is_none_or(|t| self.tokens.issued(t))
+                })
+                && self.chain.timers.keys().all(|id| self.tokens.issued(id.token))
                 && self.chain.runs <= TRIGGER_STEP_LIMIT
                 && !bad_depth,
             S,
@@ -318,8 +371,15 @@ impl Wm {
         );
         chk!(self.outbox.is_empty(), S, "root: outbox_empty");
         chk!(!self.in_command, S, "root: not_in_command");
+        chk!(!self.draining, S, "root: not_draining");
+        chk!(
+            self.display_link_active
+                == (self.frames.running.as_ref().is_some_and(|r| r.link == DisplayLinkState::Started)
+                    || self.swipe_transition.needs_display_link()),
+            S,
+            "root: display_link_active"
+        );
         chk!(self.lines.is_empty() || self.phase.is_busy() || !self.lifecycle.takes_commands(), S, "root: lines");
-        chk!(self.focus.minimized.iter().all(|id| table.contains(*id)), S, "root: focus_minimized");
         chk!(self.close_watch.windows().all(|id| table.contains(id)), S, "root: close_watch_known");
         chk!(
             self.close_watch.is_idle()
@@ -342,21 +402,11 @@ impl Wm {
             S,
             "root: chain_focus"
         );
-        chk!(self.wake_poll.is_none_or(|t| self.tokens.issued(t)), S, "root: wake_poll_token");
-        chk!(
-            self.swipe_timeout.is_none_or(|t| self.tokens.issued(t) && !self.swipe.is_idle()),
-            S,
-            "root: swipe_timeout"
-        );
-        chk!(
-            self.swipe_transition_timeout.is_none_or(|t| self.tokens.issued(t) && !self.swipe_transition.is_idle()),
-            S,
-            "root: swipe_transition_timeout"
-        );
         chk!(
             (matches!(self.lifecycle, Lifecycle::Running)
-                && self.wake_poll.is_some() == matches!(self.sleep_wake.phase(), SleepWakePhase::SettlingWake { .. }))
-                || (!matches!(self.lifecycle, Lifecycle::Running) && self.wake_poll.is_none()),
+                && self.sleep_wake.poll_timer().is_some()
+                    == matches!(self.sleep_wake.phase(), SleepWakePhase::SettlingWake { .. }))
+                || (!matches!(self.lifecycle, Lifecycle::Running) && self.sleep_wake.poll_timer().is_none()),
             S,
             "root: wake_poll_phase"
         );
@@ -399,8 +449,10 @@ impl Wm {
                         && self.onboarding == Onboarding::Closed
                         && !r.is_restoring(),
                 Lifecycle::Quitting(_) => !self.enablement.is_enabled(),
-                Lifecycle::AwaitingTrust { .. } =>
-                    matches!(self.enablement, Enablement::Enabled(Since::Launch) | Enablement::Disabled),
+                Lifecycle::AwaitingTrust { poll } => {
+                    self.tokens.issued(poll)
+                        && matches!(self.enablement, Enablement::Enabled(Since::Launch) | Enablement::Disabled)
+                }
                 Lifecycle::Starting => false,
                 Lifecycle::Running => true,
             },
@@ -409,19 +461,33 @@ impl Wm {
         );
         chk!(
             self.requests.iter().all(|(&id, &owner)| {
+                let cmd_owns = self.commands.owns_spawn(id) || title_query.is_some_and(|t| t.owns_request(id));
+                let border_owns = self.borders.orphans.contains(&id)
+                    || self.borders.active.as_ref().is_some_and(|a| {
+                        a.borders
+                            .values()
+                            .any(|b| matches!(b, BorderWindow::Creating { request, .. } if *request == id))
+                    });
                 let live = match owner {
                     Owner::Reload => reload_id == Some(id),
-                    _ => true,
+                    Owner::Ui => self.ui.scan == Some(id),
+                    Owner::Borders => border_owns,
+                    Owner::Commands => cmd_owns,
+                    Owner::Coordinator | Owner::Frames | Owner::Recovery | Owner::Focus => true,
                 };
-                let cmd_owns = self.commands.owns_spawn(id) || title_query.is_some_and(|t| t.owns_request(id));
                 self.tokens.issued(id.0)
                     && live
                     && (!self.coordinator.owns_request(id) || owner == Owner::Coordinator)
                     && (!self.focus.owns_request(id) || owner == Owner::Focus)
                     && (!cmd_owns || owner == Owner::Commands)
+                    && (!border_owns || owner == Owner::Borders)
+                    && (self.ui.scan != Some(id) || owner == Owner::Ui)
             }) && reload_id.is_none_or(|id| self.requests.get(&id) == Some(&Owner::Reload))
                 && self.frames.in_flight.keys().all(|id| self.requests.get(id) == Some(&Owner::Frames))
-                && self.focus.requests.iter().all(|id| self.requests.get(id) == Some(&Owner::Focus)),
+                && self.focus.requests.iter().all(|id| self.requests.get(id) == Some(&Owner::Focus))
+                && self.commands.spawns.iter().all(|id| self.requests.get(id) == Some(&Owner::Commands))
+                && title_query
+                    .is_none_or(|t| t.pending.keys().all(|id| self.requests.get(id) == Some(&Owner::Commands))),
             S,
             "requests"
         );

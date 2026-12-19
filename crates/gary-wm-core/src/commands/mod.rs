@@ -502,16 +502,13 @@ impl Wm {
         Reply::Ok(format!("focused display {ord}"))
     }
     fn cmd_focus_window(&mut self, id: WindowId, os: &dyn Observe, fx: &mut Vec<Effect>) -> Reply {
-        let Some(app) = self
-            .lifecycle
-            .started()
-            .then(|| self.coordinator.windows().get(id).map(|w| w.app_name.clone().unwrap_or_default()))
-            .flatten()
+        let Some(app) =
+            self.lifecycle.started().then(|| self.coordinator.windows().get(id).map(|w| w.app_name.clone())).flatten()
         else {
             return Reply::Error(format!("window {id} is gone"));
         };
         self.focus_id(id, os, fx);
-        Reply::Ok(format!("focused window {id} {app}"))
+        Reply::Ok(format!("focused window {id} {}", app.as_deref().unwrap_or_default()))
     }
     fn focus_on_screen(&mut self, dir: Direction, os: &dyn Observe, fx: &mut Vec<Effect>) -> Reply {
         self.reconcile_displays(os, fx);

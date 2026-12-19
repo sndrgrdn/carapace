@@ -17,9 +17,14 @@ use gary_wm_frames::{FrameResult, RestoreProblem, WindowPosition};
 use gary_wm_layout::Layout;
 use gary_wm_types::{Pid, Rect, WindowId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 impl Wm {
     pub(super) fn rescue_stranded_parked_windows(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        let live_ids: Vec<WindowId> = self.coordinator.windows().iter().map(|w| w.id).collect();
+        self.rescue_stranded_windows(&live_ids, os, fx);
+    }
+    pub(crate) fn rescue_stranded_windows(&mut self, ids: &[WindowId], os: &dyn Observe, fx: &mut Vec<Effect>) {
         if !self.tiling().is_on() || self.layout_paused() {
             return;
         }
@@ -30,8 +35,7 @@ impl Wm {
         let fallback = main_or_first_display(&displays).cloned();
         let mut rescue_jobs = Vec::new();
         let mut journal_dirty = false;
-        let live_ids: Vec<WindowId> = self.coordinator.windows().iter().map(|w| w.id).collect();
-        for wid in live_ids {
+        for &wid in ids {
             let Some(w) = self.coordinator.windows().get(wid) else { continue };
             let (w_space, w_frame) = (w.space, w.frame);
             if !w.is_normal()
@@ -52,6 +56,9 @@ impl Wm {
                 .workspace_of(wid)
                 .and_then(|ws| self.workspace_display(ws).cloned())
                 .or_else(|| fallback.clone());
+            if disp.as_ref().is_some_and(|d| self.display_suspended(&d.uuid)) {
+                continue;
+            }
             if let Some(ws) = self.coordinator.workspace_of(wid)
                 && self.virtual_ws.is_workspace_visible(ws)
             {
@@ -125,8 +132,8 @@ impl Wm {
             || self.park_table.restoring_windows().next().is_some()
             || self.park_table.stalled_restores().next().is_some();
         if !matches!(self.recovery.phase, Phase::Started(_)) || (self.recovery.entries.is_empty() && !has_parked) {
-            drop(self.park_table.step(self.now, ParkEvent::ClearRestoring));
-            self.cancel_all_park_restore_retries(fx);
+            let actions = self.park_table.step(self.now, ParkEvent::ClearRestoring);
+            Self::park_cancel_emitted_timers(&actions, fx);
             self.recovery.restore = Restore::Finished("nothing to restore".into());
             return;
         }
@@ -201,8 +208,8 @@ impl Wm {
             live.push(Entry {
                 id: w.id.get(),
                 pid: w.pid.get(),
-                bundle_id: w.bundle_id.clone(),
-                first_seen: JournalDate::from_wall(w.first_seen),
+                bundle_id: w.bundle_id.as_deref().map(str::to_owned),
+                first_seen: JournalDate::from_wall(w.first_seen_wall),
                 frame: target,
                 workspace: self.virtual_ws.workspace_of(id),
             });
@@ -213,8 +220,9 @@ impl Wm {
                     || self.park_table.is_restore_stalled(id)
                     || matches!(self.park_table.state(id), Some(crate::parking::ParkState::Restoring { .. })))
             {
-                drop(self.park_table.step(self.now, ParkEvent::UnparkRequested { window: id, target: e.frame }));
-                self.park_displays.remove(&id);
+                let actions =
+                    self.park_table.step(self.now, ParkEvent::UnparkRequested { window: id, target: e.frame });
+                Self::park_cancel_emitted_timers(&actions, fx);
                 drop(self.modal_rescue.step(self.now, ModalRescueEvent::NoteRestored(id)));
             }
         }
@@ -306,8 +314,8 @@ impl Wm {
         for &id in &retry {
             self.recovery.failed.remember(id, position(os, id));
         }
-        drop(self.park_table.step(self.now, ParkEvent::ClearRestoring));
-        self.cancel_all_park_restore_retries(fx);
+        let actions = self.park_table.step(self.now, ParkEvent::ClearRestoring);
+        Self::park_cancel_emitted_timers(&actions, fx);
         self.recovery_save(os, fx);
         fx.push(log(Level::Info, format!("recovery: {summary}")));
         self.recovery.restore = Restore::Finished(summary);
@@ -330,7 +338,7 @@ impl Wm {
                 pids.insert(id, pid);
             }
         }
-        self.frames_submit(PassKind::Restore, Layout::new(lf, order), pids, None, fx)
+        self.frames_submit(PassKind::Restore, Arc::new(Layout::new(lf, order)), pids, None, fx)
     }
 }
 
@@ -377,6 +385,41 @@ mod tests {
         d.command("enable off");
         settle_for(&mut d, 300);
         assert_eq!(d.wm.park_table.state(wid), None);
+        assert_eq!(d.wm.check_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn rediscovered_floating_window_at_parking_corner_is_rescued_onscreen() {
+        let mut d = Driver::new(WorldConfig::default());
+        d.world.apply(Op::WriteConfig("workspaces = 2\n[animations]\nenabled = false\n".into()));
+        d.world.apply(Op::GrantAccessibility);
+        d.world.apply(Op::LaunchApp(Some("com.example.a".into())));
+        d.world.apply(Op::OpenWindow(0, Rect::new(100.0, 100.0, 600.0, 400.0)));
+        d.launch();
+        settle_for(&mut d, 600);
+        let wid = d.world.window_ids_sorted()[0];
+
+        // Make window transiently inaccessible and non-resizable, then park it via workspace switch.
+        d.world.inaccessible_windows.insert(wid);
+        d.world.apply(Op::Inject(crate::sim::Fault::RefusesResize(0)));
+        d.command("workspace 2");
+        settle_for(&mut d, 400);
+
+        // Window reappears accessible while still sitting at the 2 pt parking corner on visible ws 2.
+        d.world.inaccessible_windows.remove(&wid);
+        d.command("retile");
+        settle_for(&mut d, 1500);
+
+        assert!(d.wm.coordinator().windows().contains(wid));
+        assert_eq!(d.wm.coordinator().is_floating(wid), Some(true));
+        let info = crate::ports::WindowServer::window(&d.world, wid).unwrap().unwrap();
+        let disp = crate::ports::Displays::displays(&d.world).unwrap()[0].visible_area;
+        let inter = info.frame.intersection(disp);
+        assert!(
+            inter.width() > 20.0 && inter.height() > 20.0,
+            "rediscovered floating window {wid} remained stranded at {:?}",
+            info.frame
+        );
         assert_eq!(d.wm.check_invariants(), Ok(()));
     }
 }

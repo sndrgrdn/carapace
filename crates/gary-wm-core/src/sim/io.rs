@@ -192,7 +192,7 @@ impl World {
     }
     fn submit(&mut self, req: &Request) {
         match req {
-            Request::Ax(r) if r.op != AxOp::SuppressEnhancedUi => {
+            Request::Ax(r) => {
                 let (d, result) = match self.ax_call(r.pid) {
                     Err((d, e)) => (d, Err(e)),
                     Ok(d) => (
@@ -220,7 +220,6 @@ impl World {
                                         .ok_or(AxError::NoElement)?;
                                     Ok(AxReply::Done)
                                 }
-                                AxOp::SuppressEnhancedUi => Ok(AxReply::Done),
                             }),
                     ),
                 };
@@ -558,6 +557,7 @@ impl WindowServer for World {
                 document: w.level == 0,
                 visible: o,
                 minimized: w.minimized,
+                sticky: self.sticky_windows.contains(&id),
                 parent: None,
                 corner_radius: 10.0,
             }

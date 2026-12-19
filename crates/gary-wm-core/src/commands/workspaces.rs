@@ -294,6 +294,7 @@ impl Wm {
             };
             self.place_tiled_in_workspace(window, to_ws, None, tabs, outcome.now_visible, os, fx);
             self.coord_settle_tabs(window, os, fx);
+            self.check_release_fallback(fx);
         }
         let tiled_at_dest = self.coordinator.workspace_of(window) == Some(to_ws);
         if !tiled_at_dest

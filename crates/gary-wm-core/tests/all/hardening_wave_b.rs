@@ -281,25 +281,33 @@ fn park_table_restore_retries_3x_then_abandons_in_unit_and_driver() {
     assert_eq!(RESTORE_MAX_RETRIES, 3);
 
     let mut table = ParkTable::new();
+    let mut tokens = gary_wm_core::timer::Tokens::new();
     let target = Rect::new(100.0, 100.0, 600.0, 400.0);
     assert_eq!(
         table.step(t(0), ParkEvent::UnparkRequested { window: wid(1), target }),
         vec![ParkAction::WriteRestore { window: wid(1), target }]
     );
     for retry in 1..=RESTORE_MAX_RETRIES {
+        let tok = tokens.issue();
+        assert_eq!(table.set_restore_timer(wid(1), tok), None);
         assert_eq!(
-            table.step(t(u64::from(retry)), ParkEvent::RestoreTick(wid(1))),
+            table.step(t(u64::from(retry)), ParkEvent::RestoreTick { window: wid(1), token: tok }),
             vec![ParkAction::RetryRestore { window: wid(1), target }]
         );
         assert_eq!(
             table.state(wid(1)),
-            Some(&ParkState::Restoring { target, started_at: t(u64::from(retry)), retries: retry })
+            Some(&ParkState::Restoring { target, started_at: t(u64::from(retry)), retries: retry, retry_timer: None })
         );
-        assert_eq!(table.check_invariants(), Ok(()));
+        assert_eq!(table.check_invariants(&tokens), Ok(()));
     }
-    assert_eq!(table.step(t(4), ParkEvent::RestoreTick(wid(1))), vec![ParkAction::Abandoned { window: wid(1) }]);
+    let last_tok = tokens.issue();
+    assert_eq!(table.set_restore_timer(wid(1), last_tok), None);
+    assert_eq!(
+        table.step(t(4), ParkEvent::RestoreTick { window: wid(1), token: last_tok }),
+        vec![ParkAction::Abandoned { window: wid(1) }]
+    );
     assert_eq!(table.state(wid(1)), Some(&ParkState::RestoreStalled { target }));
-    assert_eq!(table.check_invariants(), Ok(()));
+    assert_eq!(table.check_invariants(&tokens), Ok(()));
 
     // Driver end-to-end: unpark a window whose app hangs -> retries 3x at 1s intervals then abandons.
     let mut d = started("workspaces = 2\n[animations]\nenabled = false\n");
@@ -769,9 +777,12 @@ fn frame_pass_populates_focus_first_and_display_max_y() {
     });
     let pass: &FramePass = ws_pass.expect("layout pass must be emitted");
     assert_eq!(pass.focus_first, Some(app_b));
-    assert_eq!(pass.display_max_y, Some(disp_max_y));
+    let expected_ws_opts = gary_wm_frames::WritePlanOptions::new()
+        .with_shrink_undershoot(gary_wm_frames::ShrinkUndershoot::bottom_edge(disp_max_y));
+    assert!(!pass.jobs.is_empty());
+    assert!(pass.jobs.iter().all(|j| j.write_options == expected_ws_opts));
 
-    // Parking pass leaves display_max_y as None.
+    // Parking pass leaves shrink undershoot as None.
     let from_park = d.effects.len();
     assert_eq!(cmd(&mut d, "workspace 2"), Some(Reply::Ok("workspace 2".into())));
     settle(&mut d, 500);
@@ -779,5 +790,7 @@ fn frame_pass_populates_focus_first_and_display_max_y() {
         Effect::Request(Request::Frames(FrameRequest::Apply(p))) => Some(p),
         _ => None,
     });
-    assert_eq!(park_pass.expect("park pass").display_max_y, None);
+    let park_pass = park_pass.expect("park pass");
+    assert!(!park_pass.jobs.is_empty());
+    assert!(park_pass.jobs.iter().all(|j| j.write_options == gary_wm_frames::WritePlanOptions::new()));
 }

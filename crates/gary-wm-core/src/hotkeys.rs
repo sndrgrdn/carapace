@@ -143,7 +143,6 @@ pub enum Decision {
     CloseHint(CloseHintKind),
     AppSwitcherCommitted,
     LeftMouseUp { at: Point },
-    Reenable,
 }
 impl Decision {
     pub const fn verdict(&self) -> Verdict {
@@ -157,7 +156,7 @@ impl Decision {
             Self::CloseHint(kind) => Some(Event::CloseHint(kind)),
             Self::AppSwitcherCommitted => Some(Event::AppSwitcherCommitted),
             Self::LeftMouseUp { at } => Some(Event::LeftMouseUp { at }),
-            Self::Pass | Self::Reenable => None,
+            Self::Pass => None,
         }
     }
 }
@@ -212,7 +211,7 @@ impl Keymap {
         let d = match input {
             KeyInput::TapDisabled => {
                 self.switcher = AppSwitcher::Idle;
-                Decision::Reenable
+                Decision::Pass
             }
             KeyInput::FlagsChanged { flags } => {
                 if self.switcher == AppSwitcher::Showing && !flags.contains(EventFlags::COMMAND) {
@@ -278,9 +277,19 @@ impl Keymap {
         let change = match command {
             KeymapCommand::Load(b) => {
                 self.bindings = b;
+                self.tap = TapMode::Settled;
                 self.set_reported(MAIN)
             }
-            KeymapCommand::SetMode(n) => self.bindings.has_mode(&n).then(|| self.set_reported(&n)).flatten(),
+            KeymapCommand::SetMode(n) => {
+                if self.bindings.has_mode(&n) {
+                    if matches!(&self.tap, TapMode::Predicted { outstanding, .. } if *outstanding == NonZeroU64::MIN) {
+                        self.tap = TapMode::Settled;
+                    }
+                    self.set_reported(&n)
+                } else {
+                    None
+                }
+            }
             KeymapCommand::BatchDispatched => {
                 self.tap = match std::mem::replace(&mut self.tap, TapMode::Settled) {
                     TapMode::Predicted { mode, outstanding } => NonZeroU64::new(outstanding.get() - 1)
@@ -305,6 +314,9 @@ impl Keymap {
     }
     pub fn check_invariants(&self) -> Result<(), InvariantViolation> {
         chk!(text::equal(&self.reported, MAIN) || self.bindings.has_mode(&self.reported), "hotkeys::Keymap", "mode");
+        if let TapMode::Predicted { mode, .. } = &self.tap {
+            chk!(self.bindings.has_mode(mode), "hotkeys::Keymap", "predicted_mode");
+        }
         for m in self.bindings.modes.values() {
             chk!(m.keys().all(|p| Key::ALL.iter().any(|k| k.code() == p.code)), "hotkeys::Keymap", "key");
         }
@@ -319,7 +331,6 @@ pub enum HotkeysEvent {
     Enabled(Enabled),
     Refresh,
     TapStarted { running: bool },
-    TapDisabled,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyTap {
@@ -386,7 +397,7 @@ impl Hotkeys {
                     self.tap = HotkeyTap::Requested(on);
                     vec![Effect::StartHotkeyTap]
                 }
-                _ => Vec::new(),
+                HotkeyTap::Requested(_) | HotkeyTap::Running => Vec::new(),
             },
             HotkeysEvent::TapStarted { running } => {
                 let was = self.active();
@@ -402,7 +413,6 @@ impl Hotkeys {
                     vec![Effect::Log(LogLine::plain(Level::Info, msg.into()))]
                 }
             }
-            HotkeysEvent::TapDisabled => Vec::new(),
         };
         debug_assert_eq!(self.check_invariants(), Ok(()));
         let change = (self.reported != previous).then(|| ModeChange { mode: self.reported.clone(), previous });

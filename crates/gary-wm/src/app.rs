@@ -1,3 +1,5 @@
+pub mod machine;
+
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -8,7 +10,7 @@ use std::time::Duration;
 
 use gary_wm_config::Color;
 use gary_wm_core::effect::{Effect, Level, LinkCommand, MenuModel};
-use gary_wm_core::event::{ConfigLoad, Event, Input, LaunchInfo, TerminateCause};
+use gary_wm_core::event::{ConfigLoad, Event, Input, LaunchInfo};
 use gary_wm_core::ports::Observe;
 use gary_wm_core::root::Wm;
 use gary_wm_core::theme::AppearanceSample;
@@ -42,105 +44,10 @@ use crate::swipe_compositor::SwipeCompositor;
 use crate::swipe_tap::SwipeTap;
 use crate::taps::{MacTaps, Taps};
 
-pub const QUIT_PATIENCE: Duration = Duration::from_secs(10);
-pub const ABORT_RETRY: Duration = Duration::from_millis(100);
+pub use self::machine::{ABORT_RETRY, AppAction, AppEvent, AppMachine, AppPhase, QUIT_PATIENCE};
+
 pub const WATCHED_SIGNALS: [Signal; 3] = [Signal::Terminate, Signal::Interrupt, Signal::Hangup];
 const STOP_BUDGET: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AppPhase {
-    #[default]
-    NotLaunched,
-    Running,
-    Quitting,
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppEvent {
-    DidFinishLaunching,
-    StartFailed,
-    Signal(i32),
-    ShouldTerminate,
-    DriverStopped,
-    Deadline(u64),
-    AbortRefused,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppAction {
-    StartDriver,
-    Deliver(TerminateCause),
-    AnswerNow,
-    AnswerLater,
-    ReplyTerminate,
-    Terminate,
-    Abort,
-    ArmDeadline(u64, Duration),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AppMachine {
-    phase: AppPhase,
-    cause: Option<TerminateCause>,
-    deadline: u64,
-}
-
-impl AppMachine {
-    pub const fn new() -> Self {
-        Self {
-            phase: AppPhase::NotLaunched,
-            cause: None,
-            deadline: 0,
-        }
-    }
-    pub const fn phase(&self) -> AppPhase {
-        self.phase
-    }
-
-    pub fn step(&mut self, event: AppEvent) -> Vec<AppAction> {
-        use {AppAction as A, AppEvent as E, AppPhase as P};
-        match (self.phase, event) {
-            (P::NotLaunched, E::DidFinishLaunching) => {
-                self.phase = P::Running;
-                vec![A::StartDriver]
-            }
-            (P::NotLaunched | P::Running, E::Signal(n)) => {
-                self.cause = Some(TerminateCause::Signal(n));
-                vec![A::Terminate]
-            }
-            (P::NotLaunched | P::Stopped, E::ShouldTerminate) => {
-                self.phase = P::Stopped;
-                vec![A::AnswerNow]
-            }
-            (P::Running, E::StartFailed | E::DriverStopped) => {
-                self.phase = P::Stopped;
-                vec![A::Terminate]
-            }
-            (P::Running, E::ShouldTerminate) => {
-                (self.phase, self.deadline) = (P::Quitting, 1);
-                let cause = self.cause.unwrap_or(TerminateCause::Quit);
-                vec![
-                    A::Deliver(cause),
-                    A::AnswerLater,
-                    A::ArmDeadline(1, QUIT_PATIENCE),
-                ]
-            }
-            (P::Quitting, E::ShouldTerminate) => vec![A::Abort, A::AnswerLater],
-            (P::Quitting, E::Signal(_)) => vec![A::Abort],
-            (P::Quitting, E::Deadline(t)) if t == self.deadline => vec![A::Abort],
-            (P::Quitting, E::AbortRefused) => {
-                self.deadline = self.deadline.saturating_add(1);
-                vec![A::ArmDeadline(self.deadline, ABORT_RETRY)]
-            }
-            (P::Quitting, E::DriverStopped) => {
-                self.phase = P::Stopped;
-                vec![A::ReplyTerminate]
-            }
-            _ => vec![],
-        }
-    }
-}
 
 pub fn support_directory(home: &Path) -> PathBuf {
     home.join("Library/Application Support/gary-wm")
@@ -394,9 +301,14 @@ impl Host {
         let sample = appearance_sample(raw_sample);
         self.appearance = Some(obs);
         let mut launch = launch_info(&self.paths, &self.home, config, sample);
-        let observe = MacObserve::new(self.mtm).ok_or("this process has no pid")?;
         let cfg = PathBuf::from(&launch.config_path);
         let executors = Executors::new(&self.queue, self.sender.clone(), cfg.clone());
+        let observe = MacObserve::new(
+            self.mtm,
+            executors.element_cache(),
+            executors.responsiveness(),
+        )
+        .ok_or("this process has no pid")?;
         let rl = RunLoop::main(self.mtm).map_err(|e| format!("main run loop: {e}"))?;
         let q = Arc::clone(&self.queue);
         let socket = SocketBridge::start(ServerConfig::new(&self.paths.socket), move || {
@@ -414,7 +326,8 @@ impl Host {
                 )
             })
             .ok();
-        let cfg_watch = ConfigWatchSource::start(&cfg, Arc::clone(&self.queue))
+        let initial_config = launch.config.as_ref().ok().cloned();
+        let cfg_watch = ConfigWatchSource::start(&cfg, initial_config, Arc::clone(&self.queue))
             .map_err(|e| {
                 self.queue
                     .log(Level::Warning, format!("config: not watched: {e}"))

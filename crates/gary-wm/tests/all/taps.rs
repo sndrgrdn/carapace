@@ -81,3 +81,111 @@ fn fake_tap_starts_refuses_and_shuts_down() {
     assert_eq!(fake2.0.lock().unwrap().1, None);
     assert!(taps2.shutdown_within(LIMIT));
 }
+
+#[derive(Clone)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn new() -> Self {
+        Self(Arc::new((Mutex::new(false), Condvar::new())))
+    }
+    fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+    fn wait(&self) {
+        let mut g = self.0.0.lock().unwrap();
+        while !*g {
+            let (next, res) = self.0.1.wait_timeout(g, LIMIT).unwrap();
+            assert!(!res.timed_out(), "timed out waiting on tap race gate");
+            g = next;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlockPoint {
+    Create,
+    Enable,
+}
+
+#[derive(Clone)]
+struct RacingTaps {
+    point: BlockPoint,
+    entered: Gate,
+    release: Gate,
+    counts: Arc<Mutex<(usize, usize, usize)>>,
+}
+
+impl RacingTaps {
+    fn new(point: BlockPoint) -> Self {
+        Self {
+            point,
+            entered: Gate::new(),
+            release: Gate::new(),
+            counts: Arc::new(Mutex::new((0, 0, 0))),
+        }
+    }
+}
+
+impl TapBackend for RacingTaps {
+    type Tap = ();
+    fn create(&self, _: TapSpec, _: TapHandler) -> Result<(), TapError> {
+        self.counts.lock().unwrap().0 += 1;
+        if matches!(self.point, BlockPoint::Create) {
+            self.entered.open();
+            self.release.wait();
+        }
+        Ok(())
+    }
+    fn enable(&self, (): &()) {
+        self.counts.lock().unwrap().1 += 1;
+        if matches!(self.point, BlockPoint::Enable) {
+            self.entered.open();
+            self.release.wait();
+        }
+    }
+    fn disable(&self, (): &()) {
+        self.counts.lock().unwrap().2 += 1;
+    }
+}
+
+#[test]
+fn shutdown_before_or_during_start_never_emits_late_tap_started() {
+    // 1. Shutdown before start: start() is a no-op and never invokes backend.
+    let before = RacingTaps::new(BlockPoint::Create);
+    let q0 = Queue::new(|| {}, false);
+    let mut taps0 = Taps::with_backend(before.clone(), Arc::clone(&q0));
+    assert!(taps0.shutdown_within(LIMIT));
+    assert_eq!(taps0.state(), TapState::Shut);
+    taps0.start();
+    assert_eq!(*before.counts.lock().unwrap(), (0, 0, 0));
+    assert!(q0.pop().is_none());
+
+    // 2. Shutdown racing while backend.create is in flight: never enables, never emits TapStarted.
+    let during_create = RacingTaps::new(BlockPoint::Create);
+    let q1 = Queue::new(|| {}, false);
+    let mut taps1 = Taps::with_backend(during_create.clone(), Arc::clone(&q1));
+    taps1.start();
+    during_create.entered.wait();
+    assert!(!taps1.shutdown_within(Duration::ZERO));
+    assert_eq!(taps1.state(), TapState::Shut);
+    during_create.release.open();
+    assert!(taps1.shutdown_within(LIMIT));
+    assert_eq!(taps1.state(), TapState::Shut);
+    assert_eq!(*during_create.counts.lock().unwrap(), (1, 0, 0));
+    assert!(q1.pop().is_none());
+
+    // 3. Shutdown racing while backend.enable is in flight: disables tap, never emits TapStarted.
+    let during_enable = RacingTaps::new(BlockPoint::Enable);
+    let q2 = Queue::new(|| {}, false);
+    let mut taps2 = Taps::with_backend(during_enable.clone(), Arc::clone(&q2));
+    taps2.start();
+    during_enable.entered.wait();
+    assert!(!taps2.shutdown_within(Duration::ZERO));
+    during_enable.release.open();
+    assert!(taps2.shutdown_within(LIMIT));
+    assert_eq!(taps2.state(), TapState::Shut);
+    assert_eq!(*during_enable.counts.lock().unwrap(), (1, 1, 1));
+    assert!(q2.pop().is_none());
+}

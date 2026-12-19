@@ -10,7 +10,7 @@ use gary_wm_macos::appkit::workspace;
 use gary_wm_macos::ax::{Action, Attribute, AxElement, MessagingTimeout};
 use gary_wm_macos::run_loop::MailboxSender;
 use gary_wm_macos::spi::{
-    FocusCircuitBreaker, focus_same_app_window_private, focus_window_private,
+    FocusCircuitBreaker, FocusSpiError, focus_same_app_window_private, focus_window_private,
 };
 use gary_wm_types::{Pid, WindowId};
 
@@ -138,6 +138,42 @@ fn map_attempt(
     }
 }
 
+/// Executes a private SkyLight focus SPI call without holding `breaker`'s mutex across IPC.
+///
+/// Returns `(succeeded, tripped_open)`.
+pub fn run_private_focus_unlocked(
+    breaker: &Mutex<FocusCircuitBreaker>,
+    call: impl FnOnce(&mut FocusCircuitBreaker) -> Result<(), FocusSpiError>,
+) -> (bool, bool) {
+    if lock(breaker).is_open() {
+        return (false, false);
+    }
+    let mut probe = FocusCircuitBreaker::new();
+    let result = call(&mut probe);
+    let mut guard = lock(breaker);
+    let was_open = guard.is_open();
+    match result {
+        Ok(()) => {
+            let _ = guard.record_success();
+        }
+        Err(
+            FocusSpiError::SymbolUnavailable(_)
+            | FocusSpiError::SetFrontFailed(_)
+            | FocusSpiError::PostEventFailed(_),
+        ) => {
+            let _ = guard.record_failure();
+        }
+        Err(
+            FocusSpiError::UnsupportedOs
+            | FocusSpiError::CircuitOpen
+            | FocusSpiError::ProcessLookupFailed(_),
+        ) => {}
+    }
+    let tripped = !was_open && guard.is_open();
+    drop(guard);
+    (result.is_ok(), tripped)
+}
+
 impl<F: Fn() -> bool> FocusOps for MacFocusOps<'_, F> {
     fn set_main_and_focused(&mut self) -> Result<(), AxError> {
         let attempt = self.cache.with_element(self.pid, self.window, |el| {
@@ -158,14 +194,15 @@ impl<F: Fn() -> bool> FocusOps for MacFocusOps<'_, F> {
     }
 
     fn private_focus(&mut self, same_app: bool) -> bool {
-        let mut guard = lock(self.breaker);
-        let was_open = guard.is_open();
-        let ok = if same_app {
-            focus_same_app_window_private(self.pid, self.window, &mut guard).is_ok()
-        } else {
-            focus_window_private(self.pid, self.window, &mut guard).is_ok()
-        };
-        if !was_open && guard.is_open() {
+        let (pid, window) = (self.pid, self.window);
+        let (ok, tripped) = run_private_focus_unlocked(self.breaker, |probe| {
+            if same_app {
+                focus_same_app_window_private(pid, window, probe)
+            } else {
+                focus_window_private(pid, window, probe)
+            }
+        });
+        if tripped {
             self.seam.log(
                 Level::Warning,
                 "focus: private SPI circuit breaker tripped open; falling back to AppKit activation",

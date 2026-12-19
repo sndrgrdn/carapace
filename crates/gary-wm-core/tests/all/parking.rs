@@ -9,6 +9,7 @@ use gary_wm_core::parking::{
     UNHIDE_GRACE, active_cover_rects, is_parked_at, order_back_to_front, plan_park,
 };
 use gary_wm_core::time::Instant;
+use gary_wm_core::timer::Tokens;
 use gary_wm_types::{Rect, Size, SpaceId, WindowId};
 
 fn wid(n: u32) -> WindowId {
@@ -49,7 +50,7 @@ fn t(secs: u64) -> Instant {
 fn run_strikes(table: &mut ParkTable, start: Instant, w: WindowId, planned: ParkedPlacement, d: &DisplayInfo) {
     let on_screen = Rect::new(100.0, 100.0, 600.0, 400.0);
     assert_eq!(
-        table.step(start, ParkEvent::ParkRequested { window: w, planned }),
+        table.step(start, ParkEvent::ParkRequested { window: w, planned, display: d.uuid.clone() }),
         vec![ParkAction::WritePark { window: w, planned }]
     );
     for strike in 1..=REPARK_ATTEMPT_LIMIT {
@@ -210,8 +211,9 @@ fn park_table_settle_grace_ignores_early_noise_and_confirms_parked() {
     let on_screen = Rect::new(100.0, 100.0, 600.0, 400.0);
 
     let mut table = ParkTable::new();
+    let tokens = Tokens::new();
     assert_eq!(
-        table.step(t(10), ParkEvent::ParkRequested { window: wid(1), planned }),
+        table.step(t(10), ParkEvent::ParkRequested { window: wid(1), planned, display: d.uuid.clone() }),
         vec![ParkAction::WritePark { window: wid(1), planned }]
     );
     assert!(
@@ -224,10 +226,12 @@ fn park_table_settle_grace_ignores_early_noise_and_confirms_parked() {
     );
     assert!(matches!(table.state(wid(1)), Some(ParkState::Settling { attempts: 0, .. })));
     assert!(
-        table.step(t(11), ParkEvent::ObservedFrame { window: wid(1), frame: planned.frame, display: d }).is_empty()
+        table
+            .step(t(11), ParkEvent::ObservedFrame { window: wid(1), frame: planned.frame, display: d.clone() })
+            .is_empty()
     );
-    assert_eq!(table.state(wid(1)), Some(&ParkState::Parked { planned, attempts: 0 }));
-    assert_eq!(table.check_invariants(), Ok(()));
+    assert_eq!(table.state(wid(1)), Some(&ParkState::Parked { planned, display: d.uuid, attempts: 0 }));
+    assert_eq!(table.check_invariants(&tokens), Ok(()));
 }
 
 #[test]
@@ -238,7 +242,7 @@ fn park_table_unhide_grace_shields_parked_windows_until_expiry() {
 
     let mut table = ParkTable::new();
     assert_eq!(
-        table.step(t(0), ParkEvent::ParkRequested { window: wid(1), planned }),
+        table.step(t(0), ParkEvent::ParkRequested { window: wid(1), planned, display: d.uuid.clone() }),
         vec![ParkAction::WritePark { window: wid(1), planned }]
     );
     assert!(
@@ -274,6 +278,7 @@ fn park_table_three_strikes_rehomes_and_repeat_within_window_exempts() {
     let on_screen = Rect::new(100.0, 100.0, 600.0, 400.0);
 
     let mut table = ParkTable::new();
+    let tokens = Tokens::new();
     run_strikes(&mut table, t(0), wid(1), planned, &d);
     assert_eq!(table.state(wid(1)), None);
     let first_truce = table.last_truce_at(wid(1)).unwrap();
@@ -287,7 +292,10 @@ fn park_table_three_strikes_rehomes_and_repeat_within_window_exempts() {
     assert!(table.is_exempt(wid(1)));
     assert!(
         table
-            .step(soon.saturating_add(Duration::from_secs(50)), ParkEvent::ParkRequested { window: wid(1), planned })
+            .step(
+                soon.saturating_add(Duration::from_secs(50)),
+                ParkEvent::ParkRequested { window: wid(1), planned, display: d.uuid }
+            )
             .is_empty()
     );
     assert!(
@@ -298,7 +306,7 @@ fn park_table_three_strikes_rehomes_and_repeat_within_window_exempts() {
             )
             .is_empty()
     );
-    assert_eq!(table.check_invariants(), Ok(()));
+    assert_eq!(table.check_invariants(&tokens), Ok(()));
 }
 
 #[test]
@@ -308,8 +316,9 @@ fn park_table_restore_confirmation_topology_reset_and_close() {
     let target = Rect::new(100.0, 100.0, 600.0, 400.0);
 
     let mut table = ParkTable::new();
+    let tokens = Tokens::new();
     assert_eq!(
-        table.step(t(0), ParkEvent::ParkRequested { window: wid(1), planned }),
+        table.step(t(0), ParkEvent::ParkRequested { window: wid(1), planned, display: d.uuid.clone() }),
         vec![ParkAction::WritePark { window: wid(1), planned }]
     );
     assert_eq!(
@@ -330,14 +339,14 @@ fn park_table_restore_confirmation_topology_reset_and_close() {
     assert!(matches!(table.state(wid(1)), Some(ParkState::Restoring { .. })));
 
     let near = Rect::new(100.0 + RESTORE_CONFIRM_TOLERANCE, 100.0, 600.0, 400.0);
-    assert!(table.step(t(7), ParkEvent::ObservedFrame { window: wid(1), frame: near, display: d }).is_empty());
+    assert!(table.step(t(7), ParkEvent::ObservedFrame { window: wid(1), frame: near, display: d.clone() }).is_empty());
     assert_eq!(table.state(wid(1)), None);
 
     assert_eq!(
-        table.step(t(8), ParkEvent::ParkRequested { window: wid(2), planned }),
+        table.step(t(8), ParkEvent::ParkRequested { window: wid(2), planned, display: d.uuid }),
         vec![ParkAction::WritePark { window: wid(2), planned }]
     );
     assert!(table.step(t(9), ParkEvent::WindowClosed(wid(2))).is_empty());
     assert_eq!(table.state(wid(2)), None);
-    assert_eq!(table.check_invariants(), Ok(()));
+    assert_eq!(table.check_invariants(&tokens), Ok(()));
 }

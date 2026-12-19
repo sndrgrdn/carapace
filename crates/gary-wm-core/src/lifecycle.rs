@@ -1,7 +1,7 @@
 use crate::effect::{Effect, OnboardingView, arm_timer};
 use crate::event::OnboardingAction;
 use crate::ports::Observe;
-use crate::time::WallTime;
+use crate::time::Instant;
 use crate::timer::{TimerKind, Token, Tokens};
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ impl Lifecycle {
         match *self {
             Self::Launching | Self::AwaitingTrust { .. } => *self = Self::Quitting(Started::Never),
             Self::Starting | Self::Running => *self = Self::Quitting(Started::Yes),
-            _ => {}
+            Self::Quitting(_) | Self::Gone => {}
         }
     }
     pub const fn started(&self) -> bool {
@@ -51,7 +51,7 @@ impl Lifecycle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Since {
     Launch,
-    At(WallTime),
+    At(Instant),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enablement {
@@ -64,10 +64,10 @@ impl Default for Enablement {
     }
 }
 impl Enablement {
-    pub const fn set(&mut self, wall: WallTime, on: bool) {
+    pub const fn set(&mut self, now: Instant, on: bool) {
         *self = match (*self, on) {
             (Self::Enabled(s), true) => Self::Enabled(s),
-            (Self::Disabled, true) => Self::Enabled(Since::At(wall)),
+            (Self::Disabled, true) => Self::Enabled(Since::At(now)),
             (_, false) => Self::Disabled,
         };
     }

@@ -6,13 +6,14 @@ macro_rules! cx {
 mod close_watch;
 mod config;
 mod invariants;
+mod types;
 use crate::borders::Borders;
 use crate::close_watch::CloseWatch;
 pub use crate::commands::{Commands, Line, TitleQuery};
-use crate::coordinator::{Classifier, Coordinator, Drag, FlushMode, Tiling};
+use crate::coordinator::{Classifier, Coordinator, Drag, Tiling};
 use crate::displays::DisplayModel;
-use crate::effect::{CoverPlacement, Effect, Level, LogLine, Reply, arm_timer, cancel_timer};
-use crate::event::{CommandId, CommandOrigin, Completion, Event, Input, SkyKind};
+use crate::effect::{CoverPlacement, Effect, Level, LogLine, Reply, cancel_timer};
+use crate::event::{CommandOrigin, Completion, Event, Input, SkyKind};
 use crate::focus::FocusTracker;
 use crate::follow::{DirectSwitch, Follower};
 use crate::frames::Frames;
@@ -20,102 +21,22 @@ use crate::hooks::Hooks;
 use crate::hotkeys::{Enabled, Hotkeys, HotkeysEvent};
 use crate::lifecycle::{Enablement, Lifecycle, Onboarding, Since};
 use crate::modal_rescue::{ModalRescue, ModalRescueEvent};
-use crate::model::DisplayUuid;
 use crate::parking::{ParkEvent, ParkTable};
 use crate::ports::{FrameRequest, Observe, Request, RequestId};
-use crate::power::{LogoutGuard, LogoutState, PowerEvent, SleepWake, SleepWakeAction, WAKE_TOPOLOGY_SETTLE_POLL};
+use crate::power::{LogoutGuard, LogoutState, PowerEvent, SleepWake};
 use crate::recovery::Recovery;
 use crate::theme::{Theme, ThemeEvent};
 use crate::time::{Instant, WallTime};
-use crate::timer::{TimerId, TimerKind, Token, Tokens};
+use crate::timer::{TimerId, TimerKind, Tokens};
 use crate::ui::{MenuAction, Ui};
 use crate::virtual_ws::VirtualWorkspaces;
 use gary_wm_config::{Config, ConfigError};
 use gary_wm_types::{Rect, WindowId};
 use std::collections::{BTreeMap, VecDeque};
+pub(crate) use types::CoversKey;
+pub use types::{Blocker, BusyOwner, Outgoing, Owner, Phase, ReplyTo};
 
 pub const QUITTING_REPLY: &str = "gary-wm is quitting";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BusyOwner {
-    Reload,
-    Restore,
-    CommandRun,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplyTo {
-    Command(CommandId),
-    Binding(String),
-    Hook(String),
-    Menu(String),
-    Rule,
-}
-pub type Outgoing = (ReplyTo, Reply);
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Blocker {
-    Reload { request: RequestId, reply_to: ReplyTo },
-    Restore { reply_to: Option<ReplyTo> },
-    CommandRun { reply_to: ReplyTo, titles: TitleQuery },
-}
-impl Blocker {
-    pub const fn owner(&self) -> BusyOwner {
-        match self {
-            Self::Reload { .. } => BusyOwner::Reload,
-            Self::Restore { .. } => BusyOwner::Restore,
-            Self::CommandRun { .. } => BusyOwner::CommandRun,
-        }
-    }
-    pub(crate) const fn reply_to(&self) -> Option<&ReplyTo> {
-        match self {
-            Self::Reload { reply_to, .. } | Self::CommandRun { reply_to, .. } => Some(reply_to),
-            Self::Restore { reply_to } => reply_to.as_ref(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub enum Phase {
-    #[default]
-    Idle,
-    Busy {
-        blocker: Blocker,
-        queued: VecDeque<Input>,
-        replies: Vec<Outgoing>,
-    },
-}
-impl Phase {
-    pub const fn is_busy(&self) -> bool {
-        matches!(self, Self::Busy { .. })
-    }
-    pub const fn owner(&self) -> Option<BusyOwner> {
-        match self {
-            Self::Idle => None,
-            Self::Busy { blocker, .. } => Some(blocker.owner()),
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Owner {
-    Reload,
-    Coordinator,
-    Frames,
-    Recovery,
-    Focus,
-    Commands,
-    Ui,
-    Borders,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CoversKey {
-    pub(crate) started: bool,
-    pub(crate) quitting: bool,
-    pub(crate) tiling_on: bool,
-    pub(crate) paused: bool,
-    pub(crate) park_rev: u64,
-    pub(crate) displays_rev: u64,
-    pub(crate) dark_mode: bool,
-}
 #[derive(Debug, Clone, Default)]
 pub struct Wm {
     pub(crate) config: Config,
@@ -128,7 +49,6 @@ pub struct Wm {
     pub(crate) wall: WallTime,
     pub(crate) last_wall: Option<WallTime>,
     pub(crate) sleep_wake: SleepWake,
-    pub(crate) wake_poll: Option<Token>,
     pub(crate) logout_guard: LogoutGuard,
     pub(crate) phase: Phase,
     pub(crate) lifecycle: Lifecycle,
@@ -143,8 +63,6 @@ pub struct Wm {
     pub(crate) outbox: Vec<Outgoing>,
     pub(crate) virtual_ws: VirtualWorkspaces,
     pub(crate) park_table: ParkTable,
-    pub(crate) park_displays: BTreeMap<WindowId, DisplayUuid>,
-    pub(crate) park_restore_timers: BTreeMap<WindowId, Token>,
     pub(crate) pre_park_frames: BTreeMap<WindowId, Rect>,
     pub(crate) covers: Vec<CoverPlacement>,
     pub(crate) covers_displays_rev: u64,
@@ -153,10 +71,8 @@ pub struct Wm {
     pub(crate) close_watch: CloseWatch,
     pub(crate) hotkeys: Hotkeys,
     pub(crate) swipe: crate::swipe::SwipeRecognizer,
-    pub(crate) swipe_timeout: Option<Token>,
     pub(crate) swipe_tap_on: bool,
     pub(crate) swipe_transition: crate::swipe_transition::SwipeTransition,
-    pub(crate) swipe_transition_timeout: Option<Token>,
     pub(crate) screen_capture_prompted: bool,
     pub(crate) display_link_active: bool,
     pub(crate) frames: Frames,
@@ -186,6 +102,7 @@ impl Wm {
             }
             return fx;
         }
+        let prev_claim = self.focus.claimed(self.now);
         self.now = self.now.max(input.now);
         if let Some(prev_wall) = self.last_wall {
             self.sleep_wake.note_time_gap(prev_wall, input.wall, self.now);
@@ -196,6 +113,25 @@ impl Wm {
         self.logout_guard.expire(self.now);
         if was_burst && self.logout_guard.state() == LogoutState::Normal {
             self.recovery_resume_after_logout_burst(&mut fx);
+        }
+        if matches!(input.event, Event::DisplayFrame { .. })
+            && matches!(self.lifecycle, Lifecycle::Running)
+            && !self.phase.is_busy()
+            && fx.is_empty()
+            && self.lines.is_empty()
+            && self.frames.running.is_none()
+            && !self.swipe_transition.needs_display_link()
+            && !self.swipe_transition.is_pre_committing()
+            && !self.display_link_active
+            && self
+                .coordinator
+                .pending_flush
+                .keys()
+                .all(|&ws| self.coordinator.workspaces.contains_key(&ws) && !self.virtual_ws.is_workspace_visible(ws))
+            && self.focus.claimed(self.now) == prev_claim
+        {
+            debug_assert_eq!(self.check_invariants(), Ok(()));
+            return fx;
         }
         self.chain.runs = 0;
         self.chain.flood_said = false;
@@ -215,9 +151,16 @@ impl Wm {
                 }
                 continue;
             }
+            let is_display_frame = matches!(event, Event::DisplayFrame { .. });
+            let was_swipe_active = !self.swipe_transition.is_idle();
             let depth = self.chain.depth_of(&event);
             self.at_depth(depth, &mut fx, |wm, fx| wm.dispatch(event, os, fx, &mut work));
-            self.settle(os, &mut fx, &mut work);
+            let check_workspaces = !is_display_frame
+                || was_swipe_active
+                || !self.swipe_transition.is_idle()
+                || !work.is_empty()
+                || self.focus.claimed(self.now) != prev_claim;
+            self.settle(os, &mut fx, &mut work, check_workspaces);
         }
         let claim = self.focus.claimed(self.now);
         let table = self.coordinator.windows();
@@ -271,7 +214,7 @@ impl Wm {
             work.push_front(input.event);
         }
     }
-    fn settle(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>, work: &mut VecDeque<Event>) {
+    fn settle(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>, work: &mut VecDeque<Event>, check_workspaces: bool) {
         self.resume_lines(os, fx);
         if matches!(self.lifecycle, Lifecycle::Starting) {
             self.lifecycle = Lifecycle::Running;
@@ -300,7 +243,11 @@ impl Wm {
         self.sync_display_link(fx);
         self.sync_covers(fx);
         self.borders_flush(os, fx);
-        self.hooks_sync_workspaces(fx);
+        if check_workspaces {
+            self.hooks_sync_workspaces(fx);
+        } else {
+            debug_assert!(self.workspaces_snapshot_is_synced());
+        }
         let outbox = std::mem::take(&mut self.outbox);
         match &mut self.phase {
             Phase::Idle => send(outbox, fx),
@@ -319,21 +266,23 @@ impl Wm {
     fn dispatch(&mut self, event: Event, os: &dyn Observe, fx: &mut Vec<Effect>, work: &mut VecDeque<Event>) {
         let started = self.lifecycle.started();
         match event {
-            Event::Launched(info) if matches!(self.lifecycle, Lifecycle::Launching) => {
-                self.config_path = info.config_path;
-                self.socket_path = info.socket_path;
-                self.subscribed = info.window_server_events;
-                self.frames = Frames::new(info.support_directory);
-                self.recovery = Recovery::new(info.journal_path, self.wall);
-                self.theme_step(ThemeEvent::Launched(info.appearance), os, fx);
-                self.apply_config(info.config, os, fx);
-                if matches!(self.theme, Theme::Unstarted(..)) {
-                    let e = self.theme_config();
-                    self.theme_step(e, os, fx);
-                }
-                self.check_trust(os, fx);
-                if !self.lifecycle.started() {
-                    self.onboarding.on_untrusted(fx);
+            Event::Launched(info) => {
+                if matches!(self.lifecycle, Lifecycle::Launching) {
+                    self.config_path = info.config_path;
+                    self.socket_path = info.socket_path;
+                    self.subscribed = info.window_server_events;
+                    self.frames = Frames::new(info.support_directory);
+                    self.recovery = Recovery::new(info.journal_path, self.wall);
+                    self.theme_step(ThemeEvent::Launched(info.appearance), os, fx);
+                    self.apply_config(info.config, os, fx);
+                    if matches!(self.theme, Theme::Unstarted(..)) {
+                        let e = self.theme_config();
+                        self.theme_step(e, os, fx);
+                    }
+                    self.check_trust(os, fx);
+                    if !self.lifecycle.started() {
+                        self.onboarding.on_untrusted(fx);
+                    }
                 }
             }
             Event::TerminateRequested(_) => self.terminate(os, fx),
@@ -349,16 +298,26 @@ impl Wm {
                     fx.push(Effect::Reply { id, reply: Reply::Closed });
                 }
             }
-            Event::HotkeyMatched { commands, mode_after } if started && self.lifecycle.takes_commands() => {
-                self.reset_logout_guard(fx);
-                self.run_binding(commands, mode_after, os, fx, work);
+            Event::HotkeyMatched { commands, mode_after } => {
+                if started && self.lifecycle.takes_commands() {
+                    self.reset_logout_guard(fx);
+                    self.run_binding(commands, mode_after, os, fx, work);
+                }
             }
-            Event::CloseHint(kind) if started => self.close_watch_hint(kind, os, fx),
-            Event::Onboarding(a) if !matches!(self.lifecycle, Lifecycle::Launching) => {
-                self.onboarding.on_action(a, fx);
+            Event::CloseHint(kind) => {
+                if started {
+                    self.close_watch_hint(kind, os, fx);
+                }
             }
-            Event::ConfigChanged(load) if !matches!(self.lifecycle, Lifecycle::Launching) => {
-                self.apply_config(*load, os, fx);
+            Event::Onboarding(a) => {
+                if !matches!(self.lifecycle, Lifecycle::Launching) {
+                    self.onboarding.on_action(a, fx);
+                }
+            }
+            Event::ConfigChanged(load) => {
+                if !matches!(self.lifecycle, Lifecycle::Launching) {
+                    self.apply_config(*load, os, fx);
+                }
             }
             Event::Appearance(s) => {
                 self.theme_step(ThemeEvent::Appearance(s), os, fx);
@@ -376,83 +335,124 @@ impl Wm {
                     self.coord_reconcile(os, fx);
                 }
             }
-            Event::WindowServer(sky) if started => {
-                if !self.sleep_wake.is_layout_suspended()
-                    && matches!(sky.kind, SkyKind::SpaceChange | SkyKind::SpaceCreated | SkyKind::SpaceDestroyed)
-                {
-                    self.reconcile_displays(os, fx);
+            Event::WindowServer(sky) => {
+                if started {
+                    if !self.sleep_wake.is_layout_suspended()
+                        && matches!(sky.kind, SkyKind::SpaceChange | SkyKind::SpaceCreated | SkyKind::SpaceDestroyed)
+                    {
+                        self.reconcile_displays(os, fx);
+                    }
+                    self.coord_window_server(sky, os, fx);
                 }
-                self.coord_window_server(sky, os, fx);
             }
-            Event::AppHidden(pid) if started => {
-                self.follow_app_gone(pid);
-                self.coord_reconcile(os, fx);
-            }
-            Event::AppUnhidden(_) if started => {
-                drop(self.park_table.step(self.now, ParkEvent::AppUnhidden));
-                self.coord_reconcile(os, fx);
-            }
-            Event::AppTerminated(pid) if started => {
-                if self.logout_guard.note_app_terminated(self.now, pid) {
-                    self.recovery_cancel_pending_save(fx);
+            Event::AppHidden(pid) => {
+                if started {
+                    self.follow_app_gone(pid);
+                    self.coord_reconcile(os, fx);
                 }
-                self.follow_app_gone(pid);
-                fx.push(Effect::Request(Request::Frames(FrameRequest::Forget(pid))));
             }
-            Event::ActiveSpaceChanged if started => {
-                if !self.sleep_wake.is_layout_suspended() {
-                    self.reconcile_displays(os, fx);
+            Event::AppUnhidden(_) => {
+                if started {
+                    drop(self.park_table.step(self.now, ParkEvent::AppUnhidden));
+                    self.coord_reconcile(os, fx);
                 }
-                self.recovery_record(fx);
             }
-            Event::ScreenParametersChanged if started => {
-                self.swipe_transition_abort(fx);
-                if !self.sleep_wake.is_layout_suspended() {
-                    self.reconcile_displays(os, fx);
+            Event::AppLaunched(_) => {}
+            Event::AppTerminated(pid) => {
+                if started {
+                    if self.logout_guard.note_app_terminated(self.now, pid) {
+                        self.recovery_cancel_pending_save(fx);
+                    }
+                    self.follow_app_gone(pid);
+                    fx.push(Effect::Request(Request::Frames(FrameRequest::Forget(pid))));
                 }
-                self.frames_screens_changed(fx);
-                self.swipe_capture_wallpapers(os, fx);
             }
-            Event::Power(ev) if matches!(self.lifecycle, Lifecycle::Running) => self.handle_power(ev, os, fx),
+            Event::ActiveSpaceChanged => {
+                if started {
+                    if !self.sleep_wake.is_layout_suspended() {
+                        self.reconcile_displays(os, fx);
+                    }
+                    self.recovery_record(fx);
+                }
+            }
+            Event::ScreenParametersChanged => {
+                if started {
+                    self.swipe_transition_abort(fx);
+                    if !self.sleep_wake.is_layout_suspended() {
+                        self.reconcile_displays(os, fx);
+                    }
+                    self.frames_screens_changed(fx);
+                    self.swipe_capture_wallpapers(os, fx);
+                }
+            }
+            Event::Power(ev) => {
+                if matches!(self.lifecycle, Lifecycle::Running) {
+                    self.handle_power(ev, os, fx);
+                }
+            }
             Event::DisplayFrame { timestamp, duration } => {
                 self.frames_display_frame(timestamp, duration, os, fx);
                 self.swipe_transition_tick(timestamp, os, fx);
             }
-            Event::AppActivated(pid) if started => {
-                if self.coordinator.overview_active() {
-                    self.coord_reconcile(os, fx);
+            Event::AppActivated(pid) => {
+                if started {
+                    if self.coordinator.overview_active() {
+                        self.coord_reconcile(os, fx);
+                    }
+                    self.follow_activated(pid, os, fx);
                 }
-                self.follow_activated(pid, os, fx);
             }
             Event::TapStarted { running } => self.hotkeys_step(HotkeysEvent::TapStarted { running }, os, fx),
-            Event::TapDisabled => self.hotkeys_step(HotkeysEvent::TapDisabled, os, fx),
-            Event::SwipeFrame { device, touches } if started => self.swipe_handle_frame(device, touches, os, fx),
-            Event::SwipeTapDisabled if started => self.swipe_reset(crate::swipe::SwipeEvent::TapReset, fx),
-            Event::WorkspaceCaptured { id, ok } if started => self.swipe_transition_captured(id, ok, os, fx),
-            Event::AppSwitcherCommitted if started => self.gate_switcher(),
-            Event::LeftMouseUp { at } if started => {
-                self.gate_mouse_up(at, os);
-                self.close_watch_mouse_up(at, os, fx);
-            }
-            Event::MenuOpened if started => self.ui_menu_opened(os, fx),
-            Event::MenuChosen(id) if started => {
-                self.reset_logout_guard(fx);
-                match self.ui.choose(id) {
-                    Err(line) => fx.push(Effect::Log(line)),
-                    Ok(MenuAction::Run(lines)) => {
-                        let ls = lines.into_iter().map(|line| Line {
-                            to: ReplyTo::Menu(line.clone()),
-                            line,
-                            origin: CommandOrigin::Menu,
-                            env: BTreeMap::new(),
-                            depth: 0,
-                        });
-                        self.run_lines(ls, os, fx);
-                    }
-                    Ok(MenuAction::Quit) => self.terminate(os, fx),
+            Event::SwipeFrame { device, touches } => {
+                if started {
+                    self.swipe_handle_frame(device, touches, os, fx);
                 }
             }
-            _ => {}
+            Event::SwipeTapDisabled => {
+                if started {
+                    self.swipe_reset(crate::swipe::SwipeEvent::TapReset, fx);
+                }
+            }
+            Event::WorkspaceCaptured { id, ok } => {
+                if started {
+                    self.swipe_transition_captured(id, ok, os, fx);
+                }
+            }
+            Event::AppSwitcherCommitted => {
+                if started {
+                    self.gate_switcher();
+                }
+            }
+            Event::LeftMouseUp { at } => {
+                if started {
+                    self.gate_mouse_up(at, os);
+                    self.close_watch_mouse_up(at, os, fx);
+                }
+            }
+            Event::MenuOpened => {
+                if started {
+                    self.ui_menu_opened(os, fx);
+                }
+            }
+            Event::MenuChosen(id) => {
+                if started {
+                    self.reset_logout_guard(fx);
+                    match self.ui.choose(id) {
+                        Err(line) => fx.push(Effect::Log(line)),
+                        Ok(MenuAction::Run(lines)) => {
+                            let ls = lines.into_iter().map(|line| Line {
+                                to: ReplyTo::Menu(line.clone()),
+                                line,
+                                origin: CommandOrigin::Menu,
+                                env: BTreeMap::new(),
+                                depth: 0,
+                            });
+                            self.run_lines(ls, os, fx);
+                        }
+                        Ok(MenuAction::Quit) => self.terminate(os, fx),
+                    }
+                }
+            }
         }
     }
     fn timer(&mut self, id: TimerId, os: &dyn Observe, fx: &mut Vec<Effect>) {
@@ -473,22 +473,26 @@ impl Wm {
             TimerKind::StatusRefresh => {
                 if self.ui.refresh_token() == Some(id.token) {
                     self.hotkeys_step(HotkeysEvent::Refresh, os, fx);
+                    self.ui_timer(id, os, fx);
                 }
-                self.ui_timer(id, os, fx);
             }
             TimerKind::TilerScan => {
-                self.ui_timer(id, os, fx);
-                self.coord_reconcile_drift(os, fx);
-                self.probe_stalled_restores(os, fx);
-                self.probe_skipped_frames();
+                if self.ui.scan_token() == Some(id.token) {
+                    self.ui_timer(id, os, fx);
+                    if !self.sleep_wake.is_layout_suspended() {
+                        self.coord_reconcile_drift(os, fx);
+                        self.probe_stalled_restores(os, fx);
+                        self.probe_skipped_frames();
+                    }
+                }
             }
             TimerKind::BorderRefocus => self.borders_timer(id, os, fx),
             TimerKind::DragPoll => self.drag_timer(id, os, fx),
             TimerKind::FocusSync | TimerKind::RefocusCheck => self.focus_timer(id, os, fx),
             TimerKind::FollowGrace | TimerKind::FollowPoll => self.follow_timer(id, os, fx),
             TimerKind::HookFocus | TimerKind::HookDisplayFocus => self.hooks_timer(id, os, fx),
-            TimerKind::WakeSettle if self.wake_poll == Some(id.token) => {
-                self.wake_poll = None;
+            TimerKind::WakeSettle if self.sleep_wake.matches_poll_timer(id.token) => {
+                let _ = self.sleep_wake.take_poll_timer();
                 self.wake_settle_tick(os, fx);
             }
             TimerKind::WakeSettle => {}
@@ -539,7 +543,7 @@ impl Wm {
         let before = self.lifecycle;
         self.lifecycle.terminate();
         if before != self.lifecycle {
-            if let Some(tok) = self.wake_poll.take() {
+            if let Some(tok) = self.sleep_wake.take_poll_timer() {
                 cancel_timer(fx, TimerKind::WakeSettle, tok);
             }
             self.lines.clear();
@@ -564,7 +568,7 @@ impl Wm {
         }
         let was = self.enablement.is_enabled();
         if started {
-            self.enablement.set(self.wall, on);
+            self.enablement.set(self.now, on);
         } else {
             self.enablement.set_before_start(on);
         }
@@ -650,67 +654,7 @@ impl Wm {
         if let Some(ch) = change {
             self.hooks_mode_changed(&ch.mode, &ch.previous, os, fx);
         }
-    }
-    fn handle_power(&mut self, event: PowerEvent, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        self.swipe_reset(crate::swipe::SwipeEvent::PowerReset, fx);
-        let actions = self.sleep_wake.step_power(event);
-        self.apply_sleep_wake_actions(actions, os, fx);
-    }
-    fn wake_settle_tick(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        let displays = os.displays().unwrap_or_default();
-        let displays_asleep = os.displays_asleep();
-        let ax_canary_ok = os.ax_canary();
-        let actions = self.sleep_wake.step_wake_observation(self.now, &displays, displays_asleep, ax_canary_ok);
-        self.apply_sleep_wake_actions(actions, os, fx);
-    }
-    fn apply_sleep_wake_actions(&mut self, actions: Vec<SleepWakeAction>, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        for action in actions {
-            match action {
-                SleepWakeAction::SuspendLayout => self.power_suspend_layout(os, fx),
-                SleepWakeAction::ArmWakePoll => self.arm_wake_poll(fx),
-                SleepWakeAction::ResumeAndReassertParked => self.power_resume_and_reassert(os, fx),
-            }
-        }
-    }
-    fn arm_wake_poll(&mut self, fx: &mut Vec<Effect>) {
-        if let Some(prev) = self.wake_poll.take() {
-            cancel_timer(fx, TimerKind::WakeSettle, prev);
-        }
-        self.wake_poll = Some(arm_timer(&mut self.tokens, fx, TimerKind::WakeSettle, WAKE_TOPOLOGY_SETTLE_POLL));
-    }
-    fn power_suspend_layout(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if let Some(prev) = self.wake_poll.take() {
-            cancel_timer(fx, TimerKind::WakeSettle, prev);
-        }
-        self.close_watch_reset(os, fx);
-        self.coordinator.mark_all_flush(FlushMode::Animate);
-        self.frames_sync_gate(true, fx);
-        self.cancel_all_park_restore_retries(fx);
-        self.drag_cancel(fx);
-        self.follow_clear_pending(fx);
-    }
-    fn power_resume_and_reassert(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        if let Some(prev) = self.wake_poll.take() {
-            cancel_timer(fx, TimerKind::WakeSettle, prev);
-        }
-        self.frames_sync_gate(false, fx);
-        self.coord_reconcile_windows(None, os, fx);
-        let parked_all = self.reconcile_displays_returning_parked(os, fx);
-        if !parked_all {
-            drop(self.park_table.step(self.now, ParkEvent::TopologyChanged));
-            self.park_hidden_workspaces_reassert(os, fx);
-        }
-        self.show_parked_visible_workspaces(os, fx);
-        self.coordinator.mark_all_flush(FlushMode::Snap);
-        self.flush(os, fx);
-        self.sync_covers(fx);
-    }
-    pub(crate) fn reset_logout_guard(&mut self, fx: &mut Vec<Effect>) {
-        let was_burst = self.logout_guard.state() != LogoutState::Normal;
-        self.logout_guard.reset();
-        if was_burst {
-            self.recovery_resume_after_logout_burst(fx);
-        }
+        self.ui_sync_timers(fx);
     }
     pub(crate) fn sync_display_link(&mut self, fx: &mut Vec<Effect>) {
         let frames_need =
@@ -791,7 +735,10 @@ fn send(replies: Vec<Outgoing>, fx: &mut Vec<Effect>) {
             (ReplyTo::Rule, Reply::Error(t)) => fx.push(log(Level::Warning, format!("rule: {t}"))),
             (ReplyTo::Menu(c), reply) => fx.extend(crate::ui::menu_reply(&c, &reply)),
             (ReplyTo::Hook(c), Reply::Error(t)) => fx.push(log(Level::Warning, format!("hook {c}: {t}"))),
-            _ => {}
+            (
+                ReplyTo::Binding(_) | ReplyTo::Rule | ReplyTo::Hook(_),
+                Reply::Ok(_) | Reply::Stream(_) | Reply::Closed,
+            ) => {}
         }
     }
 }

@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::invariant::{InvariantViolation, ensure};
+use crate::timer::{Token, Tokens};
 use gary_wm_config::Swipe as ConfigSwipe;
 
 /// Inactivity window after which stale tracking/latched state resets to Idle
@@ -142,17 +143,43 @@ pub enum SwipeEvent {
     TapReset,
 }
 
+/// Single-arm inactivity timeout state owned by [`SwipeRecognizer`].
+///
+/// States:
+/// - `Disarmed` — no `TimerKind::SwipeTimeout` is armed.
+/// - `Armed { token, deadline_ms }` — one timer is armed for at least one active device;
+///   120 Hz frames leave it armed without cancelling/re-arming, and when it fires
+///   [`SwipeRecognizer::on_timer`] expires stale devices and re-arms for the remaining
+///   window of any still-active device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwipeTimer {
+    #[default]
+    Disarmed,
+    Armed {
+        token: Token,
+        deadline_ms: u64,
+    },
+}
+
+/// Timer effect emitted by [`SwipeRecognizer::sync_timer`] and [`SwipeRecognizer::on_timer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeTimerEffect {
+    Arm { token: Token, after: Duration },
+    Cancel(Token),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SwipeRecognizer {
     config: SwipeConfig,
     blocked: bool,
     devices: BTreeMap<SwipeDeviceId, SwipeState>,
+    timer: SwipeTimer,
 }
 
 impl SwipeRecognizer {
     #[must_use]
     pub fn new(config: SwipeConfig) -> Self {
-        Self { config, blocked: false, devices: BTreeMap::new() }
+        Self { config, blocked: false, devices: BTreeMap::new(), timer: SwipeTimer::Disarmed }
     }
 
     pub fn set_config(&mut self, config: SwipeConfig) {
@@ -179,6 +206,68 @@ impl SwipeRecognizer {
         self.devices.is_empty()
     }
 
+    #[must_use]
+    pub const fn timer(&self) -> SwipeTimer {
+        self.timer
+    }
+
+    /// Reconciles the single-arm inactivity timer with `self.devices`.
+    ///
+    /// - When idle: cancels any armed timer and transitions to [`SwipeTimer::Disarmed`].
+    /// - When active and already armed: does nothing (avoids cancelling & re-arming at 120 Hz).
+    /// - When active and disarmed: arms one timer for the earliest device expiry.
+    #[must_use]
+    pub fn sync_timer(&mut self, now_ms: u64, tokens: &mut Tokens) -> Option<SwipeTimerEffect> {
+        if self.devices.is_empty() {
+            match std::mem::replace(&mut self.timer, SwipeTimer::Disarmed) {
+                SwipeTimer::Armed { token, .. } => Some(SwipeTimerEffect::Cancel(token)),
+                SwipeTimer::Disarmed => None,
+            }
+        } else {
+            match self.timer {
+                SwipeTimer::Armed { .. } => None,
+                SwipeTimer::Disarmed => {
+                    let min_last = self.devices.values().map(last_frame_of).min().unwrap_or(now_ms);
+                    let remaining_ms = min_last
+                        .saturating_add(INACTIVITY_TIMEOUT_MS)
+                        .saturating_sub(now_ms)
+                        .clamp(1, INACTIVITY_TIMEOUT_MS);
+                    let token = tokens.issue();
+                    self.timer = SwipeTimer::Armed { token, deadline_ms: now_ms.saturating_add(remaining_ms) };
+                    Some(SwipeTimerEffect::Arm { token, after: Duration::from_millis(remaining_ms) })
+                }
+            }
+        }
+    }
+
+    /// Handles a fired `TimerKind::SwipeTimeout` if `token` matches the currently armed timer.
+    #[must_use]
+    pub fn on_timer(
+        &mut self,
+        now_ms: u64,
+        token: Token,
+        tokens: &mut Tokens,
+    ) -> (Option<SwipeAction>, Option<SwipeTimerEffect>) {
+        if !matches!(self.timer, SwipeTimer::Armed { token: armed, .. } if armed == token) {
+            return (None, None);
+        }
+        self.timer = SwipeTimer::Disarmed;
+        let action = self.step_action(SwipeEvent::Tick { now_ms });
+        let timer_fx = self.sync_timer(now_ms, tokens);
+        (action, timer_fx)
+    }
+
+    pub fn check_timer_invariants(&self, tokens: &Tokens) -> Result<(), InvariantViolation> {
+        const S: &str = "SwipeRecognizer";
+        match self.timer {
+            SwipeTimer::Disarmed => Ok(()),
+            SwipeTimer::Armed { token, .. } => {
+                ensure(!self.devices.is_empty(), S, || "swipe timer armed while idle".into())?;
+                ensure(tokens.issued(token), S, || "swipe timer token was not issued".into())
+            }
+        }
+    }
+
     pub fn check_invariants(&self) -> Result<(), InvariantViolation> {
         const S: &str = "SwipeRecognizer";
         ensure(
@@ -186,6 +275,9 @@ impl SwipeRecognizer {
             S,
             || "invalid swipe config".into(),
         )?;
+        if self.devices.is_empty() {
+            ensure(self.timer == SwipeTimer::Disarmed, S, || "swipe timer armed while idle".into())?;
+        }
         for (dev, state) in &self.devices {
             match state {
                 SwipeState::Tracking { touches, started_at_ms, last_frame_ms } => {

@@ -4,11 +4,12 @@ use crate::ports::{
 };
 use crate::time::{Instant, WallTime};
 use gary_wm_types::{Pid, Point, Rect, Size, SpaceId, WindowId};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 type SpaceWindowsCache = RefCell<BTreeMap<(SpaceId, bool), Result<Vec<WindowId>, ObserveError>>>;
+type FrameEntry = (WindowId, Result<Option<Rect>, ObserveError>);
 
 #[derive(Default)]
 struct ObserveSlots {
@@ -19,7 +20,6 @@ struct ObserveSlots {
     window_list_on_screen: OnceCell<Result<Vec<ListedWindow>, ObserveError>>,
     window_list_all: OnceCell<Result<Vec<ListedWindow>, ObserveError>>,
     space_window_ids: SpaceWindowsCache,
-    focused_window: OnceCell<Option<WindowId>>,
     desktop_role_windows: RefCell<BTreeMap<String, Vec<WindowId>>>,
     sticky_windows: RefCell<BTreeMap<WindowId, bool>>,
     displays: OnceCell<Result<Vec<DisplayInfo>, ObserveError>>,
@@ -27,7 +27,6 @@ struct ObserveSlots {
     screen_refresh_interval: OnceCell<Option<Duration>>,
     displays_asleep: OnceCell<bool>,
     cursor: OnceCell<Point>,
-    left_button_down: OnceCell<bool>,
     input_counters: OnceCell<InputCounters>,
     frontmost: OnceCell<Option<Pid>>,
     key_focus_pid: OnceCell<Option<Pid>>,
@@ -35,6 +34,7 @@ struct ObserveSlots {
     dock_pid: OnceCell<Option<Pid>>,
     running_apps: RefCell<BTreeMap<String, Vec<Pid>>>,
     own_pid: OnceCell<Pid>,
+    process_alive: RefCell<BTreeMap<Pid, bool>>,
     dock: OnceCell<DockSettings>,
     reduce_motion: OnceCell<bool>,
     boot_session_uuid: OnceCell<Option<String>>,
@@ -57,12 +57,23 @@ struct ObserveSlots {
 /// zero-IPC steps (such as 120 Hz `DisplayFrame` ticks) free of cache setup cost.
 pub(crate) struct CachedObserve<'a> {
     inner: &'a dyn Observe,
+    first_alpha: Cell<Option<(WindowId, Option<f64>)>>,
+    first_frame: Cell<Option<FrameEntry>>,
+    focused_window: Cell<Option<Option<WindowId>>>,
+    left_button_down: Cell<Option<bool>>,
     slots: OnceCell<Box<ObserveSlots>>,
 }
 
 impl<'a> CachedObserve<'a> {
     pub(crate) const fn new(inner: &'a dyn Observe) -> Self {
-        Self { inner, slots: OnceCell::new() }
+        Self {
+            inner,
+            first_alpha: Cell::new(None),
+            first_frame: Cell::new(None),
+            focused_window: Cell::new(None),
+            left_button_down: Cell::new(None),
+            slots: OnceCell::new(),
+        }
     }
     fn slots(&self) -> &ObserveSlots {
         self.slots.get_or_init(|| Box::new(ObserveSlots::default()))
@@ -137,17 +148,34 @@ impl WindowServer for CachedObserve<'_> {
         Ok(out)
     }
     fn window_frame(&self, id: WindowId) -> Result<Option<Rect>, ObserveError> {
-        let slots = self.slots();
-        if let Some(hit) = slots.windows.borrow().get(&id) {
+        if let Some(slots) = self.slots.get()
+            && let Some(hit) = slots.windows.borrow().get(&id)
+        {
             return match hit {
                 Ok(info) => Ok(info.as_ref().map(|i| i.frame)),
                 Err(err) => Err(*err),
             };
         }
-        cached_map(&slots.window_frames, id, || self.inner.window_frame(id))
+        if let Some((cached_id, val)) = self.first_frame.get() {
+            if cached_id == id {
+                return val;
+            }
+            return cached_map(&self.slots().window_frames, id, || self.inner.window_frame(id));
+        }
+        let val = self.inner.window_frame(id);
+        self.first_frame.set(Some((id, val)));
+        val
     }
     fn window_alpha(&self, id: WindowId) -> Option<f64> {
-        cached_map(&self.slots().window_alphas, id, || self.inner.window_alpha(id))
+        if let Some((cached_id, val)) = self.first_alpha.get() {
+            if cached_id == id {
+                return val;
+            }
+            return cached_map(&self.slots().window_alphas, id, || self.inner.window_alpha(id));
+        }
+        let val = self.inner.window_alpha(id);
+        self.first_alpha.set(Some((id, val)));
+        val
     }
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError> {
         let slots = self.slots();
@@ -163,7 +191,12 @@ impl WindowServer for CachedObserve<'_> {
         })
     }
     fn focused_window(&self) -> Option<WindowId> {
-        *self.slots().focused_window.get_or_init(|| self.inner.focused_window())
+        if let Some(hit) = self.focused_window.get() {
+            return hit;
+        }
+        let val = self.inner.focused_window();
+        self.focused_window.set(Some(val));
+        val
     }
     fn desktop_role_windows(&self, display_uuid: &str) -> Vec<WindowId> {
         cached_str_map(&self.slots().desktop_role_windows, display_uuid, || {
@@ -198,7 +231,12 @@ impl Pointer for CachedObserve<'_> {
         *self.slots().cursor.get_or_init(|| self.inner.cursor())
     }
     fn left_button_down(&self) -> bool {
-        *self.slots().left_button_down.get_or_init(|| self.inner.left_button_down())
+        if let Some(hit) = self.left_button_down.get() {
+            return hit;
+        }
+        let val = self.inner.left_button_down();
+        self.left_button_down.set(Some(val));
+        val
     }
     fn input_counters(&self) -> InputCounters {
         *self.slots().input_counters.get_or_init(|| self.inner.input_counters())
@@ -225,7 +263,7 @@ impl Apps for CachedObserve<'_> {
         *self.slots().own_pid.get_or_init(|| self.inner.own_pid())
     }
     fn is_process_alive(&self, pid: Pid) -> bool {
-        self.inner.is_process_alive(pid)
+        cached_map(&self.slots().process_alive, pid, || self.inner.is_process_alive(pid))
     }
 }
 
@@ -319,6 +357,7 @@ mod tests {
                 document: true,
                 visible: true,
                 minimized: false,
+                sticky: false,
                 parent: None,
                 corner_radius: 8.0,
             }))
@@ -339,6 +378,7 @@ mod tests {
                         document: true,
                         visible: true,
                         minimized: false,
+                        sticky: false,
                         parent: None,
                         corner_radius: 8.0,
                     },
@@ -438,6 +478,10 @@ mod tests {
             self.hit("own_pid");
             Pid::ONE
         }
+        fn is_process_alive(&self, _pid: Pid) -> bool {
+            self.hit("is_process_alive");
+            true
+        }
     }
     impl Settings for StubObserve {
         fn dock(&self) -> DockSettings {
@@ -503,6 +547,7 @@ mod tests {
             assert!(cache.window_frame(w1).is_ok());
             assert!(cache.window_frame(w3).is_ok());
             assert_eq!(cache.window_alpha(w1), Some(1.0));
+            assert_eq!(cache.window_alpha(w2), Some(1.0));
             assert!(cache.windows_batch(&[w1, w2]).is_ok());
             assert!(cache.window_list(ListScope::All).is_ok());
             assert!(cache.window_list(ListScope::OnScreen).is_ok());
@@ -523,6 +568,7 @@ mod tests {
             let _ = cache.dock_pid();
             let _ = cache.running_apps("com.example");
             let _ = cache.own_pid();
+            let _ = cache.is_process_alive(Pid::ONE);
             let _ = cache.dock();
             let _ = cache.reduce_motion();
             let _ = cache.boot_session_uuid();
@@ -537,7 +583,8 @@ mod tests {
         }
 
         for (&method, &count) in &*stub.calls.borrow() {
-            assert_eq!(count, 1, "method {method} should be called once, got {count}");
+            let expected = if method == "window_alpha" { 2 } else { 1 };
+            assert_eq!(count, expected, "method {method} should be called {expected} time(s), got {count}");
         }
         assert_eq!(stub.count("window"), 1);
         assert_eq!(stub.batch_calls.get(), 1);

@@ -139,7 +139,6 @@ pub enum Event {
     CloseHint(crate::close_watch::CloseHintKind),
     AppSwitcherCommitted,
     LeftMouseUp { at: Point },
-    TapDisabled,
     TapStarted { running: bool },
     SwipeFrame { device: crate::swipe::SwipeDeviceId, touches: Vec<crate::swipe::SwipeTouch> },
     SwipeTapDisabled,

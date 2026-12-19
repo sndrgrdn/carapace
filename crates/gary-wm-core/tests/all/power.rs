@@ -9,6 +9,7 @@ use gary_wm_core::power::{
     SleepWakePhase, SuspensionReason, TopologySignature,
 };
 use gary_wm_core::time::{Instant, WallTime};
+use gary_wm_core::timer::Tokens;
 use gary_wm_types::{Pid, Rect, SpaceId};
 
 fn pid(n: i32) -> Pid {
@@ -82,14 +83,18 @@ fn sleep_wake_overlapping_reasons_stay_suspended_until_all_cleared() {
     assert!(sw.is_layout_suspended());
 
     assert_eq!(sw.step_power(PowerEvent::ScreenUnlocked), vec![SleepWakeAction::ArmWakePoll]);
-    assert_eq!(sw.phase(), &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false });
+    assert_eq!(
+        sw.phase(),
+        &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false, poll_timer: None }
+    );
     assert!(sw.is_layout_suspended());
-    assert_eq!(sw.check_invariants(), Ok(()));
+    assert_eq!(sw.check_invariants(&Tokens::new()), Ok(()));
 }
 
 #[test]
 fn sleep_wake_settling_resets_on_empty_asleep_or_change_and_requires_ax_canary() {
     let mut sw = SleepWake::new();
+    let tokens = Tokens::new();
     assert_eq!(sw.step_power(PowerEvent::WillSleep), vec![SleepWakeAction::SuspendLayout]);
     assert_eq!(sw.step_power(PowerEvent::DidWake), vec![SleepWakeAction::ArmWakePoll]);
 
@@ -98,7 +103,10 @@ fn sleep_wake_settling_resets_on_empty_asleep_or_change_and_requires_ax_canary()
     let d2 = ext_display();
 
     assert_eq!(sw.step_wake_observation(t(2), &[], false, true), vec![SleepWakeAction::ArmWakePoll]);
-    assert_eq!(sw.phase(), &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false });
+    assert_eq!(
+        sw.phase(),
+        &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false, poll_timer: None }
+    );
 
     assert_eq!(
         sw.step_wake_observation(t(3), std::slice::from_ref(&d1), false, false),
@@ -106,14 +114,17 @@ fn sleep_wake_settling_resets_on_empty_asleep_or_change_and_requires_ax_canary()
     );
     assert!(matches!(
         sw.phase(),
-        SleepWakePhase::SettlingWake { last_match: Some((_, c)), ax_canary_passed: false } if c.get() == 1
+        SleepWakePhase::SettlingWake { last_match: Some((_, c)), ax_canary_passed: false, .. } if c.get() == 1
     ));
 
     assert_eq!(
         sw.step_wake_observation(t(4), std::slice::from_ref(&d1), true, true),
         vec![SleepWakeAction::ArmWakePoll]
     );
-    assert_eq!(sw.phase(), &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false });
+    assert_eq!(
+        sw.phase(),
+        &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false, poll_timer: None }
+    );
 
     assert_eq!(
         sw.step_wake_observation(t(5), std::slice::from_ref(&d1), false, false),
@@ -125,7 +136,7 @@ fn sleep_wake_settling_resets_on_empty_asleep_or_change_and_requires_ax_canary()
     );
     assert!(matches!(
         sw.phase(),
-        SleepWakePhase::SettlingWake { last_match: Some((_, c)), ax_canary_passed: false } if c.get() == 1
+        SleepWakePhase::SettlingWake { last_match: Some((_, c)), ax_canary_passed: false, .. } if c.get() == 1
     ));
 
     let dual = [d1_resized, d2];
@@ -133,10 +144,10 @@ fn sleep_wake_settling_resets_on_empty_asleep_or_change_and_requires_ax_canary()
     assert_eq!(sw.step_wake_observation(t(8), &dual, false, false), vec![SleepWakeAction::ArmWakePoll]);
     assert!(matches!(
         sw.phase(),
-        SleepWakePhase::SettlingWake { last_match: Some((_, c)), ax_canary_passed: false } if c.get() == 2
+        SleepWakePhase::SettlingWake { last_match: Some((_, c)), ax_canary_passed: false, .. } if c.get() == 2
     ));
     assert!(sw.is_layout_suspended());
-    assert_eq!(sw.check_invariants(), Ok(()));
+    assert_eq!(sw.check_invariants(&tokens), Ok(()));
 
     assert_eq!(sw.step_wake_observation(t(100), &dual, false, true), vec![SleepWakeAction::ResumeAndReassertParked]);
     assert_eq!(sw.phase(), &SleepWakePhase::Awake { grace_until: Some(t(100).saturating_add(INACCESSIBLE_GRACE)) });
@@ -144,7 +155,7 @@ fn sleep_wake_settling_resets_on_empty_asleep_or_change_and_requires_ax_canary()
     assert!(sw.retire_inaccessible_paused(t(100)));
     assert!(sw.retire_inaccessible_paused(t(100).saturating_add(INACCESSIBLE_GRACE - Duration::from_nanos(1))));
     assert!(!sw.retire_inaccessible_paused(t(100).saturating_add(INACCESSIBLE_GRACE)));
-    assert_eq!(sw.check_invariants(), Ok(()));
+    assert_eq!(sw.check_invariants(&tokens), Ok(()));
 }
 
 #[test]
@@ -159,8 +170,11 @@ fn sleep_wake_resuspend_during_settling_discards_partial_progress() {
     );
     assert_eq!(sw.step_power(PowerEvent::SessionResigned), vec![SleepWakeAction::SuspendLayout]);
     assert_eq!(sw.step_power(PowerEvent::SessionBecameActive), vec![SleepWakeAction::ArmWakePoll]);
-    assert_eq!(sw.phase(), &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false });
-    assert_eq!(sw.check_invariants(), Ok(()));
+    assert_eq!(
+        sw.phase(),
+        &SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false, poll_timer: None }
+    );
+    assert_eq!(sw.check_invariants(&Tokens::new()), Ok(()));
 }
 
 #[test]

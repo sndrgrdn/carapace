@@ -69,6 +69,7 @@ impl Wm {
         {
             cancel_timer(fx, TimerKind::TabRelease(id), d.release);
             self.coordinator.tracked.insert(id, Tracked::Tiling(Tile::Tiled { workspace, departing: None, tabs }));
+            self.check_release_fallback(fx);
         }
     }
     fn matching_tab_host(&self, w: &Window, key: WorkspaceNumber) -> Option<WindowId> {
@@ -101,7 +102,7 @@ impl Wm {
             return false;
         };
         if matches!(self.coordinator.tracked.get(&tab), Some(Tracked::Tiling(Tile::Tiled { departing: Some(_), .. }))) {
-            self.coord_replace_tab(tab, w.id, key, fx);
+            self.coord_replace_tab(tab, w.id, key, os, fx);
             return true;
         }
         let release = arm_timer(&mut self.tokens, fx, TimerKind::TabRelease(w.id), TAB_HANDOFF_SETTLE);
@@ -154,10 +155,17 @@ impl Wm {
             self.release_held_as_standalone(newcomer, os, fx);
             return false;
         }
-        self.coord_replace_tab(id, newcomer, key, fx);
+        self.coord_replace_tab(id, newcomer, key, os, fx);
         true
     }
-    fn coord_replace_tab(&mut self, id: WindowId, newcomer: WindowId, key: WorkspaceNumber, fx: &mut Vec<Effect>) {
+    fn coord_replace_tab(
+        &mut self,
+        id: WindowId,
+        newcomer: WindowId,
+        key: WorkspaceNumber,
+        os: &dyn Observe,
+        fx: &mut Vec<Effect>,
+    ) {
         self.coord_stop_departing(id, fx);
         self.coordinator.edit(key, |ws| ws.replace(id, newcomer));
         if matches!(self.coordinator.tracked.get(&id), Some(Tracked::Tiling(Tile::Tiled { .. }))) {
@@ -169,6 +177,7 @@ impl Wm {
                 Tracked::Tiling(Tile::Tiled { workspace: key, departing: None, tabs: TabEligibility::Eligible }),
             );
         }
+        self.coord_settle_tabs(id, os, fx);
     }
     pub(super) fn coord_tab_release(&mut self, id: WindowId, tok: Token, os: &dyn Observe, fx: &mut Vec<Effect>) {
         match self.coordinator.tracked.get(&id).cloned() {
@@ -189,6 +198,7 @@ impl Wm {
                 }
                 self.coordinator.edit(workspace, |ws| ws.remove(id));
                 self.coordinator.tracked.insert(id, Tracked::Tiling(Tile::Untiled { tabs }));
+                self.coord_settle_tabs(id, os, fx);
                 self.focus_tab_released(id, os, fx);
             }
             Some(Tracked::Tiling(Tile::Held { host, release, settle_cycles })) if release == tok => {

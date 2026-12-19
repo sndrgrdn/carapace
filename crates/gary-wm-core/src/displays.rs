@@ -273,19 +273,26 @@ pub fn apply_screen_insets(frame: Rect, area: Rect, insets: ScreenInsets) -> Rec
     if right > left + 1.0 && bottom > top + 1.0 { Rect::new(left, top, right - left, bottom - top) } else { area }
 }
 
-/// Unions `display.visible_area` with any live Gary shell insets whose owning PID (if declared)
-/// is still running.
-#[must_use]
-pub fn effective_visible_area(display: &DisplayInfo, insets: &GaryInsets, os: &dyn Observe) -> Rect {
+fn live_insets<'a>(insets: &'a GaryInsets, os: &dyn Observe) -> Option<&'a GaryInsets> {
     if insets.is_empty() {
-        return display.visible_area;
+        return None;
     }
     if let Some(raw_pid) = insets.pid {
         let alive = i32::try_from(raw_pid).ok().and_then(Pid::new).is_some_and(|pid| os.is_process_alive(pid));
         if !alive {
-            return display.visible_area;
+            return None;
         }
     }
+    Some(insets)
+}
+
+/// Unions `display.visible_area` with any live Gary shell insets whose owning PID (if declared)
+/// is still running.
+#[must_use]
+pub fn effective_visible_area(display: &DisplayInfo, insets: &GaryInsets, os: &dyn Observe) -> Rect {
+    let Some(insets) = live_insets(insets, os) else {
+        return display.visible_area;
+    };
     apply_screen_insets(display.frame, display.visible_area, insets.for_display(display.id, display.uuid.as_str()))
 }
 
@@ -294,15 +301,9 @@ pub fn effective_visible_area(display: &DisplayInfo, insets: &GaryInsets, os: &d
 #[must_use]
 pub fn area_of_with_insets(display: &DisplayInfo, dock_autohides: bool, insets: &GaryInsets, os: &dyn Observe) -> Rect {
     let base = area_of(display, dock_autohides);
-    if insets.is_empty() {
+    let Some(insets) = live_insets(insets, os) else {
         return base;
-    }
-    if let Some(raw_pid) = insets.pid {
-        let alive = i32::try_from(raw_pid).ok().and_then(Pid::new).is_some_and(|pid| os.is_process_alive(pid));
-        if !alive {
-            return base;
-        }
-    }
+    };
     apply_screen_insets(display.frame, base, insets.for_display(display.id, display.uuid.as_str()))
 }
 

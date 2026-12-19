@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gary_wm_core::model::{
@@ -11,6 +12,7 @@ use gary_wm_core::ports::{
     WindowServer,
 };
 use gary_wm_core::time::{Instant, WallTime};
+use gary_wm_frames::Time;
 use gary_wm_macos::MainThread;
 use gary_wm_macos::appkit::power as mac_power;
 use gary_wm_macos::appkit::workspace;
@@ -23,8 +25,10 @@ use gary_wm_macos::spi::{self as mac_spi, Connection, SpaceType};
 use gary_wm_macos::{cursor, display as cg_display, process, window_list};
 use gary_wm_types::{Pid, Point, Rect, Size, SpaceId, WindowId};
 
-use super::executors::ax_frames::{find_window, window_answer};
-use super::{stamp, uptime, wall, write_stderr};
+use super::executors::ax_frames::{
+    ElementCache, SharedResponsiveness, current_frame_time, record_ax_outcome, window_answer,
+};
+use super::{lock, mono_now, stamp, uptime, wall, write_stderr};
 
 pub const NSSCREEN_LAG_RETRY_DELAY: Duration = Duration::from_millis(20);
 
@@ -72,10 +76,16 @@ pub struct MacObserve {
     multi_space: Cell<Option<bool>>,
     single_space: Cell<Option<SpaceId>>,
     radii: RefCell<BTreeMap<(WindowId, Pid), i32>>,
+    cache: Arc<ElementCache>,
+    responsiveness: SharedResponsiveness,
 }
 
 impl MacObserve {
-    pub fn new(mtm: MainThread) -> Option<Self> {
+    pub fn new(
+        mtm: MainThread,
+        cache: Arc<ElementCache>,
+        responsiveness: SharedResponsiveness,
+    ) -> Option<Self> {
         Some(Self {
             mtm,
             conn: Connection::query(),
@@ -85,7 +95,27 @@ impl MacObserve {
             multi_space: Cell::new(None),
             single_space: Cell::new(None),
             radii: RefCell::default(),
+            cache,
+            responsiveness,
         })
+    }
+
+    fn timed_ax<T>(
+        &self,
+        pid: Pid,
+        call: impl FnOnce() -> Result<T, SysAxError>,
+    ) -> (Result<T, SysAxError>, Duration) {
+        let t0 = mono_now();
+        let res = call();
+        let elapsed = t0.elapsed();
+        let _ = record_ax_outcome(
+            &mut lock(&self.responsiveness),
+            pid,
+            current_frame_time(),
+            elapsed,
+            res.as_ref().err().copied(),
+        );
+        (res, elapsed)
     }
 
     fn to_window_info(&self, sys: mac_spi::WindowInfo, pid: Pid) -> WindowInfo {
@@ -100,19 +130,31 @@ impl MacObserve {
         } else {
             0
         };
+        let (space, sticky) = if let Some(single) = self.single_space.get() {
+            (Some(single), mac_spi::is_sticky_window(sys.tags, 0))
+        } else if self.multi_space.get() == Some(false) {
+            (
+                self.conn.window_space(sys.id),
+                mac_spi::is_sticky_window(sys.tags, 0),
+            )
+        } else {
+            let spaces = self.conn.window_spaces(sys.id);
+            (
+                spaces.first().copied(),
+                mac_spi::is_sticky_window(sys.tags, spaces.len()),
+            )
+        };
         WindowInfo {
             id: sys.id,
             pid,
             level: sys.level,
             frame: sys.frame,
-            space: self
-                .single_space
-                .get()
-                .or_else(|| self.conn.window_space(sys.id)),
+            space,
             ordered_in: sys.is_ordered_in,
             document: sys.is_document,
             visible: sys.is_visible,
             minimized: sys.is_minimized,
+            sticky,
             parent: sys.parent,
             corner_radius: f64::from(r),
         }
@@ -415,15 +457,31 @@ pub const fn canary_error_ok(err: SysAxError) -> bool {
     )
 }
 
+/// Runs a main-thread Accessibility query only when `pid` is neither `own_pid` nor currently in
+/// hang backoff under `responsiveness`.
+pub fn ax_query_if_responsive<T>(
+    pid: Pid,
+    own_pid: Pid,
+    responsiveness: &SharedResponsiveness,
+    now: Time,
+    fallback: T,
+    body: impl FnOnce() -> T,
+) -> T {
+    if pid == own_pid || lock(responsiveness).should_skip(pid, now) {
+        return fallback;
+    }
+    body()
+}
+
 impl AxQuery for MacObserve {
     fn trusted(&self) -> bool {
         mac_ax::is_process_trusted()
     }
     fn keyboard_window(&self, pid: Pid) -> AxAnswer<Option<WindowId>> {
-        window_answer(pid, Attribute::FocusedWindow)
+        window_answer(pid, Attribute::FocusedWindow, &self.responsiveness)
     }
     fn main_window(&self, pid: Pid) -> AxAnswer<Option<WindowId>> {
-        window_answer(pid, Attribute::MainWindow)
+        window_answer(pid, Attribute::MainWindow, &self.responsiveness)
     }
     fn is_desktop_focused(&self, pid: Pid) -> bool {
         mac_spi::is_desktop_focused(pid)
@@ -444,22 +502,61 @@ impl AxQuery for MacObserve {
         }
     }
     fn is_minimize_disabled(&self, pid: Pid, w: WindowId) -> bool {
-        if pid == self.own_pid {
-            return false;
-        }
-        find_window(pid, w, MessagingTimeout::QUICK).is_some_and(|el| el.is_minimize_disabled())
+        ax_query_if_responsive(
+            pid,
+            self.own_pid,
+            &self.responsiveness,
+            current_frame_time(),
+            false,
+            || {
+                self.cache
+                    .with_element_timeout(pid, w, MessagingTimeout::QUICK, |el| {
+                        let (btn_res, elapsed) =
+                            self.timed_ax(pid, || el.element(Attribute::MinimizeButton));
+                        let button = match btn_res {
+                            Ok(Some(b)) => b,
+                            Ok(None) => return (false, None),
+                            Err(e) => return (false, Some((e, elapsed))),
+                        };
+                        let _ok = button.set_messaging_timeout(MessagingTimeout::QUICK);
+                        let (enabled_res, _) =
+                            self.timed_ax(pid, || button.bool(Attribute::Enabled));
+                        (matches!(enabled_res, Ok(Some(false))), None)
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false)
+            },
+        )
     }
     fn is_rescuable_modal(&self, pid: Pid, w: WindowId) -> bool {
-        if pid == self.own_pid {
-            return false;
-        }
-        let Some(el) = find_window(pid, w, MessagingTimeout::QUICK) else {
-            return false;
-        };
-        if el.is_attribute_settable(Attribute::Position) != Ok(true) {
-            return false;
-        }
-        let subrole = el.string(Attribute::Subrole).ok().flatten();
-        is_rescuable_modal_subrole(subrole.as_deref())
+        ax_query_if_responsive(
+            pid,
+            self.own_pid,
+            &self.responsiveness,
+            current_frame_time(),
+            false,
+            || {
+                self.cache
+                    .with_element_timeout(pid, w, MessagingTimeout::QUICK, |el| {
+                        let (pos_res, elapsed) =
+                            self.timed_ax(pid, || el.is_attribute_settable(Attribute::Position));
+                        match pos_res {
+                            Ok(true) => {}
+                            Ok(false) => return (false, None),
+                            Err(e) => return (false, Some((e, elapsed))),
+                        }
+                        let (subrole_res, elapsed1) =
+                            self.timed_ax(pid, || el.string(Attribute::Subrole));
+                        match subrole_res {
+                            Ok(subrole) => (is_rescuable_modal_subrole(subrole.as_deref()), None),
+                            Err(e) => (false, Some((e, elapsed1))),
+                        }
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false)
+            },
+        )
     }
 }

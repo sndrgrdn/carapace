@@ -42,6 +42,7 @@ pub struct WindowInfo {
     pub document: bool,
     pub visible: bool,
     pub minimized: bool,
+    pub sticky: bool,
     pub parent: Option<WindowId>,
     pub corner_radius: f64,
 }

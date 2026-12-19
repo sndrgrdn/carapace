@@ -11,6 +11,8 @@ mod doctor;
 mod driver;
 mod socket;
 #[cfg(target_os = "macos")]
+mod sources;
+#[cfg(target_os = "macos")]
 #[allow(clippy::unwrap_used)]
 mod taps;
 mod ui;

@@ -18,12 +18,12 @@ use gary_wm_config::{Config, ConfigError, write_default_if_missing};
 use gary_wm_core::effect::{CoverPlacement, Level};
 use gary_wm_core::event::{Completion, ConfigLoad, Event};
 use gary_wm_core::ports::{
-    AxError, AxOp, FileError, FileOp, FileReply, FileRequest, FocusRequest, FramePass,
-    FrameRequest, Progress, Request, ScanRequest, SpawnError, SpawnRequest,
+    AxError, FileError, FileOp, FileReply, FileRequest, FocusRequest, FramePass, FrameRequest,
+    Progress, Request, ScanRequest, SpawnError, SpawnRequest,
 };
 use gary_wm_frames::driver::{DispatchPriority, FrameScheduler, SystemClock};
 use gary_wm_frames::scheduler::DEFAULT_SETTLE;
-use gary_wm_frames::write_plan::{Responsiveness, WritePlanOptions};
+use gary_wm_frames::write_plan::Responsiveness;
 use gary_wm_frames::{FrameResult, FrameWrites, LatestPasses};
 use gary_wm_macos::MainThread;
 use gary_wm_macos::appkit::workspace;
@@ -35,7 +35,7 @@ use gary_wm_types::{Pid, WindowId};
 pub use self::ax_frames::step_write_ops;
 use self::ax_frames::{
     AxWindowIo, ElementCache, SharedResponsiveness, SharedWrites, resolve_raise_targets,
-    run_ax_job, run_focus_job, run_raise_job, shrink_undershoot_policy,
+    run_ax_job, run_focus_job, run_raise_job,
 };
 use self::borders::BorderWorker;
 pub use self::borders::{cover_color, cover_specs};
@@ -175,6 +175,14 @@ impl Executors {
         }
     }
 
+    pub fn element_cache(&self) -> Arc<ElementCache> {
+        Arc::clone(&self.cache)
+    }
+
+    pub fn responsiveness(&self) -> SharedResponsiveness {
+        Arc::clone(&self.frame_io.responsiveness)
+    }
+
     fn submit_or(&self, lane: &Lanes, key: i32, job: Job, fallback: impl FnOnce() -> Completion) {
         if lane.submit(key, job).is_err() {
             done(&self.seam, fallback());
@@ -192,23 +200,17 @@ impl Executors {
         use {Completion as C, FocusRequest as F, FrameRequest as FR, Request as R};
         match req {
             R::Ax(r) => {
-                let (s, c, resp, eui, id, pid) = (
+                let (s, c, resp, id, pid) = (
                     self.seam.clone(),
                     Arc::clone(&self.cache),
                     Arc::clone(&self.frame_io.responsiveness),
-                    Arc::clone(&self.frame_io.enhanced_ui),
                     r.id,
                     r.pid,
                 );
-                let sup = matches!(r.op, AxOp::SuppressEnhancedUi);
                 if self
                     .ax
-                    .submit(
-                        pid.get(),
-                        Box::new(move || run_ax_job(&s, &c, &resp, &eui, r)),
-                    )
+                    .submit(pid.get(), Box::new(move || run_ax_job(&s, &c, &resp, r)))
                     .is_err()
-                    && !sup
                 {
                     done(
                         &self.seam,
@@ -327,17 +329,11 @@ impl Executors {
             mut jobs,
             progress,
             focus_first,
-            display_max_y,
         }: FramePass,
     ) {
-        let fallback_options =
-            WritePlanOptions::new().with_shrink_undershoot(shrink_undershoot_policy(display_max_y));
         for job in &mut jobs {
             if job.permit.is_none() {
                 job.permit = Some(permit);
-            }
-            if job.write_options == WritePlanOptions::new() && display_max_y.is_some() {
-                job.write_options = fallback_options;
             }
         }
         let priority = self.dispatch_priority(focus_first);

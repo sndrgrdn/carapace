@@ -1,4 +1,5 @@
 use super::Tiling;
+use super::parking_ops::UnparkResume;
 use super::tabs::{Departing, GHOSTTY, TAB_HANDOFF_SETTLE, TabEligibility, Tile, settle_cycles_for};
 use crate::displays::FocusLookup;
 use crate::effect::{Effect, Level, LogLine, Stamp, arm_timer, cancel_timer};
@@ -142,9 +143,8 @@ impl Wm {
                 }
                 self.frames_forget_window(w.id, fx);
                 self.virtual_ws.remove_window(w.id);
-                drop(self.park_table.step(self.now, ParkEvent::WindowClosed(w.id)));
-                self.cancel_park_restore_retry(w.id, fx);
-                self.park_displays.remove(&w.id);
+                let park_actions = self.park_table.step(self.now, ParkEvent::WindowClosed(w.id));
+                Self::park_cancel_emitted_timers(&park_actions, fx);
                 drop(self.modal_rescue.step(self.now, ModalRescueEvent::WindowClosed(w.id)));
                 self.pre_park_frames.remove(&w.id);
                 if let Some(prev) = self.coordinator.tracked.remove(&w.id) {
@@ -159,7 +159,7 @@ impl Wm {
             }
             Change::Added(w) | Change::Updated(w) => {
                 let fast_moved = matches!(event.change, Change::Updated(_))
-                    && matches!(event.cause, SkyKind::WindowMove | SkyKind::WindowResize)
+                    && matches!(event.cause, SkyKind::WindowMove | SkyKind::WindowResize | SkyKind::WindowReorder)
                     && self.is_fast_moved_placed(w);
                 if !fast_moved {
                     let w = w.clone();
@@ -171,25 +171,25 @@ impl Wm {
         self.borders_window(&event, fx);
         self.focus_on_window(&event, before, before_ws, os, fx);
         if matches!(event.cause, SkyKind::WindowMove | SkyKind::WindowResize)
-            && let Some(w) = event.window().cloned()
+            && let Some(w) = event.window()
         {
-            let park_state = self.park_table.state(w.id).copied();
-            if matches!(
-                park_state,
+            let (wid, frame) = (w.id, w.frame);
+            let observing_park = matches!(
+                self.park_table.state(wid),
                 Some(
                     ParkState::Settling { .. }
                         | ParkState::Parked { .. }
                         | ParkState::Restoring { .. }
                         | ParkState::RestoreStalled { .. }
                 )
-            ) && matches!(event.change, Change::Added(_) | Change::Updated(_))
-            {
-                self.park_observed_frame(w.id, w.frame, os, fx);
+            );
+            if observing_park && matches!(event.change, Change::Added(_) | Change::Updated(_)) {
+                self.park_observed_frame(wid, frame, os, fx);
             }
-            if !self.park_table.is_parked_or_settling(w.id) && self.virtual_ws.is_window_visible(w.id) {
-                self.drag_frame_changed(w.id, os, fx);
+            if !self.park_table.is_parked_or_settling(wid) && self.virtual_ws.is_window_visible(wid) {
+                self.drag_frame_changed(wid, os, fx);
                 if matches!(event.change, Change::Added(_) | Change::Updated(_)) {
-                    self.recover_frame(os, &w);
+                    self.recover_frame(os, wid);
                 }
             }
         }
@@ -207,19 +207,28 @@ impl Wm {
     fn is_fast_moved_placed(&self, w: &Window) -> bool {
         if !self.tiling().is_on()
             || !w.is_normal()
+            || w.minimized
+            || w.sticky
             || self.is_excluded_native_space(w.space)
-            || self.park_table.state(w.id).is_some()
+            || self.close_watch.is_closing(w.id)
         {
             return false;
         }
         let Some(ws) = self.virtual_ws.workspace_of(w.id) else {
             return false;
         };
-        if !self.virtual_ws.is_workspace_visible(ws) {
+        let visible = self.virtual_ws.is_workspace_visible(ws);
+        let park_ok =
+            if visible { self.park_table.state(w.id).is_none() } else { self.park_table.is_parked_or_settling(w.id) };
+        if !park_ok {
             return false;
         }
         match self.coordinator.tracked.get(&w.id) {
-            Some(Tracked::Tiling(Tile::Tiled { workspace, departing: None, .. })) => *workspace == ws,
+            Some(Tracked::Tiling(Tile::Tiled { workspace, departing: None, .. })) => {
+                *workspace == ws
+                    && self.config.default_tiling
+                    && !self.workspace_display(ws).is_none_or(|d| self.display_suspended(&d.uuid))
+            }
             Some(Tracked::Floating { .. }) => true,
             _ => false,
         }
@@ -353,7 +362,7 @@ impl Wm {
                     fx,
                 );
             }
-            let app = w.app_name.clone().unwrap_or_else(|| "?".into());
+            let app = w.app_name.as_deref().unwrap_or("?");
             fx.push(Effect::Log(LogLine {
                 level: Level::Info,
                 message: format!(
@@ -375,6 +384,9 @@ impl Wm {
             .tracked
             .insert(id, if floating { Tracked::Floating { tabs } } else { Tracked::Tiling(Tile::Untiled { tabs }) });
         self.coord_track_placed(&w, os, fx);
+        if !adopted {
+            self.rescue_stranded_windows(&[id], os, fx);
+        }
         self.borders_mark_window(id);
         if adopted {
             self.focus_id(id, os, fx);
@@ -458,27 +470,16 @@ impl Wm {
                 }
                 self.coord_settle_tabs(id, os, fx);
             }
-            let sticky_pending_target = match self.park_table.state(id) {
-                Some(ParkState::Restoring { target, .. }) if !self.park_restore_timers.contains_key(&id) => {
-                    Some((!target.is_null()).then_some(*target))
-                }
-                Some(ParkState::RestoreStalled { target }) => Some((!target.is_null()).then_some(*target)),
-                Some(ParkState::Settling { .. } | ParkState::Parked { .. }) => Some(None),
-                _ => None,
-            };
-            if let Some(pending_target) = sticky_pending_target {
+            if self.pending_unpark_resume(id, UnparkResume::ParkedOrPausedRestore).is_some() {
                 if self.tiling().is_on() && !self.layout_paused() {
                     let disp = self
                         .virtual_ws
                         .workspace_of(id)
                         .and_then(|ws| self.workspace_display(ws).cloned())
                         .or_else(|| self.displays.main_or_first().cloned());
-                    let saved = self.pre_park_frames.remove(&id).filter(|r| !r.is_null()).or(pending_target);
-                    let target = match disp {
-                        Some(d) => super::restore_frame_on_display(saved, w.frame, &d),
-                        None => saved.unwrap_or(w.frame),
-                    };
-                    if let Some(target) = self.begin_unpark(id, target, fx) {
+                    if let Some(target) =
+                        self.resume_unpark_target(id, w.frame, disp.as_ref(), UnparkResume::ParkedOrPausedRestore, fx)
+                    {
                         self.submit_park_jobs(vec![(id, target)], os, fx);
                     }
                 }
@@ -488,27 +489,17 @@ impl Wm {
             return false;
         }
         let Some(Tracked::Tiling(tile)) = self.coordinator.tracked.get(&id).cloned() else {
-            let resume_floating_target = match self.park_table.state(id) {
-                Some(ParkState::Restoring { target, .. }) if !self.park_restore_timers.contains_key(&id) => {
-                    Some((!target.is_null()).then_some(*target))
-                }
-                Some(ParkState::RestoreStalled { target }) => Some((!target.is_null()).then_some(*target)),
-                _ => None,
-            };
-            if let Some(pending_target) = resume_floating_target
-                && self.tiling().is_on()
+            if self.tiling().is_on()
                 && !self.layout_paused()
                 && w.is_normal()
                 && !self.is_excluded_native_space(w.space)
                 && self.virtual_ws.is_window_visible(id)
                 && let Some(disp) = self.virtual_ws.workspace_of(id).and_then(|ws| self.workspace_display(ws).cloned())
                 && !self.display_suspended(&disp.uuid)
+                && let Some(target) =
+                    self.resume_unpark_target(id, w.frame, Some(&disp), UnparkResume::PausedRestoreOnly, fx)
             {
-                let saved = self.pre_park_frames.remove(&id).filter(|r| !r.is_null()).or(pending_target);
-                let target = super::restore_frame_on_display(saved, w.frame, &disp);
-                if let Some(target) = self.begin_unpark(id, target, fx) {
-                    self.submit_park_jobs(vec![(id, target)], os, fx);
-                }
+                self.submit_park_jobs(vec![(id, target)], os, fx);
                 return false;
             }
             if park_hidden {
@@ -661,6 +652,7 @@ impl Wm {
                 }
             }
             self.coord_settle_tabs(id, os, fx);
+            self.check_release_fallback(fx);
         }
         self.coord_track_window(&w, os, fx);
         true

@@ -2,7 +2,7 @@ use crate::displays::{DisplayModel, FocusLookup, FocusedBy};
 use crate::effect::{Effect, arm_timer};
 use crate::event::CommandOrigin;
 use crate::model::DisplayUuid;
-use crate::notice::{Notice, WorkspaceItem, WorkspacesSnapshot};
+use crate::notice::{Notice, NoticeValue, WorkspaceItem, WorkspacesSnapshot};
 use crate::ports::Observe;
 use crate::root::{Line, ReplyTo, Wm};
 use crate::theme::{Reported, ThemeChange};
@@ -11,6 +11,7 @@ use gary_wm_commands::{EventName, Subscribed};
 use gary_wm_config::WorkspaceNumber;
 use gary_wm_config::triggers::{TriggerKey, TriggerName, Triggers};
 use gary_wm_types::swift::text;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -35,22 +36,20 @@ pub(crate) struct Started {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hooks(pub(crate) Option<Box<Started>>);
-fn env<const N: usize>(pairs: [(&str, String); N]) -> BTreeMap<String, String> {
-    pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
-}
-fn theme_look_vars(now: &Reported) -> BTreeMap<String, String> {
-    env([
-        ("GARY_WM_THEME", now.theme.as_ref().map_or_else(String::new, ToString::to_string)),
-        ("GARY_WM_APPEARANCE", now.appearance.to_owned()),
-        ("GARY_WM_ACCENT", now.accent.clone()),
-        ("GARY_WM_THEME_ACTIVE_COLOR", now.active_color.clone()),
-        ("GARY_WM_THEME_INACTIVE_COLOR", now.inactive_color.clone()),
-        ("GARY_WM_THEME_WIDTH", now.width.clone()),
-        ("GARY_WM_THEME_ACTIVE_WIDTH", now.active_width.clone()),
-    ])
+fn theme_look_pairs(now: &Reported) -> [(&'static str, &'static str, String); 7] {
+    [
+        ("GARY_WM_THEME", "theme", now.theme.as_ref().map_or_else(String::new, ToString::to_string)),
+        ("GARY_WM_APPEARANCE", "appearance", now.appearance.to_owned()),
+        ("GARY_WM_ACCENT", "accent", now.accent.clone()),
+        ("GARY_WM_THEME_ACTIVE_COLOR", "theme-active-color", now.active_color.clone()),
+        ("GARY_WM_THEME_INACTIVE_COLOR", "theme-inactive-color", now.inactive_color.clone()),
+        ("GARY_WM_THEME_WIDTH", "theme-width", now.width.clone()),
+        ("GARY_WM_THEME_ACTIVE_WIDTH", "theme-active-width", now.active_width.clone()),
+    ]
 }
 pub fn theme_variables(change: &ThemeChange) -> BTreeMap<String, String> {
-    let mut vars = theme_look_vars(&change.now);
+    let mut vars: BTreeMap<String, String> =
+        theme_look_pairs(&change.now).into_iter().map(|(var, _, val)| (var.to_owned(), val)).collect();
     vars.insert("GARY_WM_PREV_THEME".into(), change.prev.theme.as_ref().map_or_else(String::new, ToString::to_string));
     vars.insert("GARY_WM_THEME_REASON".into(), change.reason.name().to_owned());
     vars
@@ -83,33 +82,43 @@ impl Hooks {
             }
         }
         let ds = displays.displays();
-        let make = |e, vars| Notice::from_variables(e, &vars).initial();
         let mut out = Vec::new();
         for event in order {
             match event {
                 EventName::WorkspaceChanged => {
                     for (i, d) in ds.iter().enumerate() {
                         if let Some(ws) = s.workspaces.get(&d.uuid) {
-                            out.push(make(
-                                event,
-                                env([("GARY_WM_WORKSPACE", ws.clone()), ("GARY_WM_DISPLAY", (i + 1).to_string())]),
-                            ));
+                            out.push(
+                                Notice::from_static_fields(
+                                    event,
+                                    [("workspace", ws.clone()), ("display", (i + 1).to_string())],
+                                )
+                                .initial(),
+                            );
                         }
                     }
                 }
-                EventName::FocusChanged => out.push(make(event, BTreeMap::new())),
+                EventName::FocusChanged => out.push(Notice::from_static_fields(event, []).initial()),
                 EventName::FocusedDisplayChanged => {
                     if let Some(i) = s.focused.as_ref().and_then(|u| ds.iter().position(|d| d.uuid == *u)) {
-                        out.push(make(event, env([("GARY_WM_DISPLAY", (i + 1).to_string())])));
+                        out.push(Notice::from_static_fields(event, [("display", (i + 1).to_string())]).initial());
                     }
                 }
-                EventName::ModeChanged => out.push(make(event, env([("GARY_WM_MODE", mode.to_owned())]))),
+                EventName::ModeChanged => {
+                    out.push(Notice::from_static_fields(event, [("mode", mode.to_owned())]).initial());
+                }
                 EventName::DisplayChanged => {
-                    out.push(make(event, env([("GARY_WM_DISPLAYS", s.connected.len().to_string())])))
+                    out.push(Notice::from_static_fields(event, [("displays", s.connected.len().to_string())]).initial())
                 }
                 EventName::ThemeChanged => {
                     if let Some(now) = theme {
-                        out.push(make(event, theme_look_vars(now)));
+                        out.push(
+                            Notice::from_static_fields(
+                                event,
+                                theme_look_pairs(now).into_iter().map(|(_, field, val)| (field, val)),
+                            )
+                            .initial(),
+                        );
                     }
                 }
                 EventName::Workspaces => out.push(Notice::workspaces(&s.workspaces_snapshot).initial()),
@@ -139,9 +148,9 @@ impl Wm {
             self.run_lines(lines, os, fx);
         }
     }
-    fn emit_hook(&mut self, event: EventName, vars: BTreeMap<String, String>, os: &dyn Observe, fx: &mut Vec<Effect>) {
+    fn hook_commands(&self, event: EventName) -> &[String] {
         let h = &self.config.hooks;
-        let cmds = match event {
+        match event {
             EventName::Startup => &h.startup,
             EventName::DisplayChanged => &h.display_changed,
             EventName::WorkspaceChanging => &h.workspace_changing,
@@ -150,10 +159,47 @@ impl Wm {
             EventName::ThemeChanged => &h.theme_changed,
             EventName::FocusChanged => &h.focus_changed,
             EventName::FocusedDisplayChanged => &h.focused_display_changed,
-            EventName::Trigger | EventName::Workspaces => return,
+            EventName::Trigger | EventName::Workspaces => &[],
         }
-        .clone();
-        self.emit_hook_runs(vec![HookRun { event, commands: cmds, env: vars }], self.depth, os, fx);
+    }
+    fn emit_static_hook<const N: usize>(
+        &mut self,
+        event: EventName,
+        pairs: [(&'static str, &'static str, String); N],
+        os: &dyn Observe,
+        fx: &mut Vec<Effect>,
+    ) {
+        if matches!(event, EventName::Trigger | EventName::Workspaces) {
+            return;
+        }
+        let cmds = self.hook_commands(event);
+        if cmds.is_empty() {
+            fx.push(Effect::Notice(Notice::from_static_fields(
+                event,
+                pairs.into_iter().map(|(_, field, val)| (field, val)),
+            )));
+            return;
+        }
+        let mut fields = BTreeMap::new();
+        let mut vars = BTreeMap::new();
+        for (var, field, val) in pairs {
+            fields.insert(Cow::Borrowed(field), NoticeValue::Text(val.clone()));
+            vars.insert(var.to_owned(), val);
+        }
+        fx.push(Effect::Notice(Notice { event, fields }));
+        let cmds = cmds.to_vec();
+        let depth = self.depth;
+        let lines: Vec<Line> = cmds
+            .into_iter()
+            .map(|line| Line {
+                to: ReplyTo::Hook(line.clone()),
+                line,
+                origin: CommandOrigin::Hook,
+                env: vars.clone(),
+                depth,
+            })
+            .collect();
+        self.run_lines(lines, os, fx);
     }
     pub(crate) fn hooks_start(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
         if self.hooks.started() {
@@ -174,7 +220,7 @@ impl Wm {
             focus: None,
             display_focus: None,
         }));
-        self.emit_hook(EventName::Startup, BTreeMap::new(), os, fx);
+        self.emit_static_hook(EventName::Startup, [], os, fx);
         fx.push(Effect::Notice(initial_ws));
     }
     fn focused_display_uuid<'a>(&'a self, hooks_focused: Option<&'a DisplayUuid>) -> Option<&'a DisplayUuid> {
@@ -261,6 +307,12 @@ impl Wm {
         }
         WorkspacesSnapshot { mode: self.hotkeys.mode().to_owned(), workspaces }
     }
+    pub(crate) fn workspaces_snapshot_is_synced(&self) -> bool {
+        self.hooks
+            .0
+            .as_ref()
+            .is_none_or(|s| self.workspaces_snapshot_matches(&s.workspaces_snapshot, s.focused.as_ref()))
+    }
     pub(crate) fn hooks_sync_workspaces(&mut self, fx: &mut Vec<Effect>) {
         let Some(s) = self.hooks.0.as_ref() else { return };
         if self.workspaces_snapshot_matches(&s.workspaces_snapshot, s.focused.as_ref()) {
@@ -285,13 +337,13 @@ impl Wm {
             && let Some(i) = self.displays.displays().iter().position(|d| d.uuid == *display)
         {
             let prev = from.map_or_else(String::new, |n| n.to_string());
-            self.emit_hook(
+            self.emit_static_hook(
                 EventName::WorkspaceChanging,
-                env([
-                    ("GARY_WM_WORKSPACE", to.to_string()),
-                    ("GARY_WM_PREV_WORKSPACE", prev),
-                    ("GARY_WM_DISPLAY", (i + 1).to_string()),
-                ]),
+                [
+                    ("GARY_WM_WORKSPACE", "workspace", to.to_string()),
+                    ("GARY_WM_PREV_WORKSPACE", "prev-workspace", prev),
+                    ("GARY_WM_DISPLAY", "display", (i + 1).to_string()),
+                ],
                 os,
                 fx,
             );
@@ -310,13 +362,13 @@ impl Wm {
         let new = to.to_string();
         let prev = from.map_or_else(|| s.workspaces.get(display).cloned().unwrap_or_default(), |n| n.to_string());
         s.workspaces.insert(display.clone(), new.clone());
-        self.emit_hook(
+        self.emit_static_hook(
             EventName::WorkspaceChanged,
-            env([
-                ("GARY_WM_WORKSPACE", new),
-                ("GARY_WM_PREV_WORKSPACE", prev),
-                ("GARY_WM_DISPLAY", (i + 1).to_string()),
-            ]),
+            [
+                ("GARY_WM_WORKSPACE", "workspace", new),
+                ("GARY_WM_PREV_WORKSPACE", "prev-workspace", prev),
+                ("GARY_WM_DISPLAY", "display", (i + 1).to_string()),
+            ],
             os,
             fx,
         );
@@ -334,9 +386,9 @@ impl Wm {
     }
     pub(crate) fn hooks_mode_changed(&mut self, mode: &str, prev: &str, os: &dyn Observe, fx: &mut Vec<Effect>) {
         if self.hooks.started() {
-            self.emit_hook(
+            self.emit_static_hook(
                 EventName::ModeChanged,
-                env([("GARY_WM_MODE", mode.into()), ("GARY_WM_PREV_MODE", prev.into())]),
+                [("GARY_WM_MODE", "mode", mode.into()), ("GARY_WM_PREV_MODE", "prev-mode", prev.into())],
                 os,
                 fx,
             );
@@ -344,7 +396,27 @@ impl Wm {
     }
     pub(crate) fn hooks_theme_changed(&mut self, change: &ThemeChange, os: &dyn Observe, fx: &mut Vec<Effect>) {
         if self.hooks.started() {
-            self.emit_hook(EventName::ThemeChanged, theme_variables(change), os, fx);
+            let [p0, p1, p2, p3, p4, p5, p6] = theme_look_pairs(&change.now);
+            self.emit_static_hook(
+                EventName::ThemeChanged,
+                [
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    p4,
+                    p5,
+                    p6,
+                    (
+                        "GARY_WM_PREV_THEME",
+                        "prev-theme",
+                        change.prev.theme.as_ref().map_or_else(String::new, ToString::to_string),
+                    ),
+                    ("GARY_WM_THEME_REASON", "theme-reason", change.reason.name().to_owned()),
+                ],
+                os,
+                fx,
+            );
         }
     }
     pub(crate) fn hooks_timer(&mut self, id: TimerId, os: &dyn Observe, fx: &mut Vec<Effect>) {
@@ -359,7 +431,7 @@ impl Wm {
         }
         *slot = None;
         if id.kind == TimerKind::HookFocus {
-            return self.emit_hook(EventName::FocusChanged, BTreeMap::new(), os, fx);
+            return self.emit_static_hook(EventName::FocusChanged, [], os, fx);
         }
         let lookup = FocusLookup::Front { pending: self.focus.pending(self.now, &self.coordinator) };
         let Some(now) = self.displays.focused_display(os, &self.virtual_ws, lookup).map(|d| d.uuid.clone()) else {
@@ -370,9 +442,12 @@ impl Wm {
             let prev =
                 s.focused.replace(now.clone()).and_then(|p| self.displays.displays().iter().position(|d| d.uuid == p));
             if let (Some(prev), Some(cur)) = (prev, self.displays.displays().iter().position(|d| d.uuid == now)) {
-                self.emit_hook(
+                self.emit_static_hook(
                     EventName::FocusedDisplayChanged,
-                    env([("GARY_WM_DISPLAY", (cur + 1).to_string()), ("GARY_WM_PREV_DISPLAY", (prev + 1).to_string())]),
+                    [
+                        ("GARY_WM_DISPLAY", "display", (cur + 1).to_string()),
+                        ("GARY_WM_PREV_DISPLAY", "prev-display", (prev + 1).to_string()),
+                    ],
                     os,
                     fx,
                 );
@@ -387,7 +462,7 @@ impl Wm {
         let now: BTreeSet<_> = ds.iter().cloned().collect();
         let labels: Vec<_> = ds.iter().map(|u| self.workspace_label(u)).collect();
         let mut display_change = None;
-        let mut runs = Vec::new();
+        let mut ws_changes: Vec<(usize, String, String)> = Vec::new();
         if let Some(s) = &mut self.hooks.0 {
             if now != s.connected {
                 let (prev, count) = (s.connected.len(), now.len());
@@ -405,28 +480,45 @@ impl Wm {
                 };
                 if !text::equal(&old, &new) {
                     s.workspaces.insert(uuid, new.clone());
-                    runs.push(HookRun {
-                        event: EventName::WorkspaceChanged,
-                        commands: self.config.hooks.workspace_changed.clone(),
-                        env: env([
-                            ("GARY_WM_WORKSPACE", new),
-                            ("GARY_WM_PREV_WORKSPACE", old),
-                            ("GARY_WM_DISPLAY", (i + 1).to_string()),
-                        ]),
-                    });
+                    ws_changes.push((i, new, old));
                 }
             }
         }
         if let Some((count, prev)) = display_change {
-            self.emit_hook(
+            self.emit_static_hook(
                 EventName::DisplayChanged,
-                env([("GARY_WM_DISPLAYS", count.to_string()), ("GARY_WM_PREV_DISPLAYS", prev.to_string())]),
+                [
+                    ("GARY_WM_DISPLAYS", "displays", count.to_string()),
+                    ("GARY_WM_PREV_DISPLAYS", "prev-displays", prev.to_string()),
+                ],
                 os,
                 fx,
             );
         }
-        if !runs.is_empty() {
-            self.emit_hook_runs(runs, self.depth, os, fx);
+        if !ws_changes.is_empty() {
+            if self.config.hooks.workspace_changed.is_empty() {
+                for (i, new, old) in ws_changes {
+                    fx.push(Effect::Notice(Notice::from_static_fields(
+                        EventName::WorkspaceChanged,
+                        [("workspace", new), ("prev-workspace", old), ("display", (i + 1).to_string())],
+                    )));
+                }
+            } else {
+                let cmds = &self.config.hooks.workspace_changed;
+                let runs = ws_changes
+                    .into_iter()
+                    .map(|(i, new, old)| HookRun {
+                        event: EventName::WorkspaceChanged,
+                        commands: cmds.clone(),
+                        env: BTreeMap::from([
+                            ("GARY_WM_WORKSPACE".into(), new),
+                            ("GARY_WM_PREV_WORKSPACE".into(), old),
+                            ("GARY_WM_DISPLAY".into(), (i + 1).to_string()),
+                        ]),
+                    })
+                    .collect();
+                self.emit_hook_runs(runs, self.depth, os, fx);
+            }
         }
     }
 }

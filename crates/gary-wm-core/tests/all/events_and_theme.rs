@@ -415,3 +415,76 @@ fn subscribe_workspaces_snapshot_occupancy_mode_and_dedup() {
     let v: serde_json::Value = serde_json::from_str(&startup_ws[0].line()).unwrap();
     assert_eq!(v["workspaces"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn idle_ui_timers_are_gated_by_status_item_hotkeys_and_sleep_wake() {
+    use gary_wm_core::ports::{Request, ScanRequest};
+    use gary_wm_core::power::PowerEvent;
+    use gary_wm_core::timer::{TimerCommand, TimerKind};
+
+    let has_arm = |fx: &[Effect], kind: TimerKind| {
+        fx.iter().any(|e| matches!(e, Effect::Timer(TimerCommand::Arm { id, .. }) if id.kind == kind))
+    };
+    let has_cancel = |fx: &[Effect], kind: TimerKind| {
+        fx.iter().any(|e| matches!(e, Effect::Timer(TimerCommand::Cancel(id)) if id.kind == kind))
+    };
+    let has_tiler_scan_req =
+        |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::Request(Request::Scan(ScanRequest::OtherTilers(_)))));
+
+    // Default config (`status-item = false`, hotkeys active): StatusRefresh is NOT armed and
+    // OtherTilers scan is skipped, while TilerScan IS armed for drift/stall probes.
+    let mut d = launched("", WorldConfig::default());
+    assert!(!has_arm(&d.effects, TimerKind::StatusRefresh));
+    assert!(has_arm(&d.effects, TimerKind::TilerScan));
+    assert!(!has_tiler_scan_req(&d.effects));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    // Hotkey tap failure arms StatusRefresh so tap creation retries; recovery cancels it.
+    let fx = d.input(Event::TapStarted { running: false });
+    assert!(has_arm(&fx, TimerKind::StatusRefresh));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    let fx = d.input(Event::TapStarted { running: true });
+    assert!(has_cancel(&fx, TimerKind::StatusRefresh));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    // Enabling status-item arms StatusRefresh and triggers an OtherTilers scan.
+    let fx = d.input(Event::ConfigChanged(Box::new(gary_wm_config::Config::parse("status-item = true\n"))));
+    assert!(has_arm(&fx, TimerKind::StatusRefresh));
+    assert!(has_tiler_scan_req(&fx));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    // Sleep cancels both StatusRefresh and TilerScan; wake re-arms both once settled.
+    let fx = d.input(Event::Power(PowerEvent::WillSleep));
+    assert!(has_cancel(&fx, TimerKind::StatusRefresh));
+    assert!(has_cancel(&fx, TimerKind::TilerScan));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    let from = d.effects.len();
+    d.input(Event::Power(PowerEvent::DidWake));
+    settle(&mut d, Duration::from_secs(1));
+    assert!(has_arm(&d.effects[from..], TimerKind::StatusRefresh));
+    assert!(has_arm(&d.effects[from..], TimerKind::TilerScan));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    // Disabling status-item cancels StatusRefresh again.
+    let fx = d.input(Event::ConfigChanged(Box::new(gary_wm_config::Config::parse("status-item = false\n"))));
+    assert!(has_cancel(&fx, TimerKind::StatusRefresh));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+}
+
+#[test]
+fn static_notice_fields_match_variable_notice_json() {
+    let vars = std::collections::BTreeMap::from([
+        ("GARY_WM_WORKSPACE".into(), "2".into()),
+        ("GARY_WM_PREV_WORKSPACE".into(), "1".into()),
+        ("GARY_WM_DISPLAY".into(), "1".into()),
+    ]);
+    let from_vars = Notice::from_variables(EventName::WorkspaceChanged, &vars);
+    let from_static = Notice::from_static_fields(
+        EventName::WorkspaceChanged,
+        [("workspace", "2".into()), ("prev-workspace", "1".into()), ("display", "1".into())],
+    );
+    assert_eq!(from_static.line(), from_vars.line());
+    assert_eq!(from_static.text_field("workspace"), Some("2"));
+}

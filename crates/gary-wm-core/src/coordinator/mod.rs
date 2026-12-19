@@ -10,16 +10,16 @@ use crate::frames::PendingWrite;
 use crate::model::DisplayInfo;
 use crate::ports::{Observe, RequestId};
 use crate::root::Wm;
-use crate::time::{Instant, WallTime};
+use crate::time::Instant;
 use crate::timer::{TimerId, TimerKind, Token};
-use crate::virtual_ws::{DisplayWorkspaceState, ReconcileDelta};
+use crate::virtual_ws::ReconcileDelta;
 use crate::windows::{RetirePolicy, TableInput, TableStep, Window, WindowTable};
 pub use drag::Drag;
 pub(crate) use drag::DragState;
 use gary_wm_config::{AccordionOrientation, Config, LayoutKind, WorkspaceNumber};
 use gary_wm_layout::{Container, LayoutMode, Workspace, WorkspaceSpec};
 use gary_wm_types::{Orientation, Pid, WindowId};
-pub(crate) use parking_ops::{clamp_into_display, clamp_to_display, restore_frame_on_display};
+pub(crate) use parking_ops::{clamp_into_display, clamp_to_display};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 pub use tabs::{Departing, GHOSTTY_SETTLE_CYCLES, TAB_HANDOFF_SETTLE, TabEligibility, Tile};
@@ -60,10 +60,10 @@ impl OverviewState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tiling {
     Off,
-    On { since: WallTime },
+    On { since: Instant },
 }
 impl Tiling {
-    pub const ON_AT_LAUNCH: Self = Self::On { since: WallTime::from_micros(i64::MIN) };
+    pub const ON_AT_LAUNCH: Self = Self::On { since: Instant::from_nanos(0) };
     pub const fn is_on(self) -> bool {
         matches!(self, Self::On { .. })
     }
@@ -203,6 +203,7 @@ impl Wm {
         if subscribed {
             let step = self.table_step(TableInput::Seed, os);
             fx.extend(step.effects);
+            self.coord_update_overview(os, fx);
         }
     }
     pub(crate) fn coord_start_tiling(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
@@ -251,6 +252,7 @@ impl Wm {
         self.coord_configure_workspaces(fx);
         let step = self.table_step(TableInput::Reconcile, os);
         self.coord_take_in(step, os, fx);
+        self.coord_retrack_needed(None, os, fx);
         self.coord_fit_to_displays(os, fx);
         self.coordinator.workspaces.retain(|ws, tree| self.virtual_ws.display_of(*ws).is_some() || !tree.is_empty());
         self.coordinator.mark_all_flush(FlushMode::Animate);
@@ -279,8 +281,54 @@ impl Wm {
         os: &dyn Observe,
         fx: &mut Vec<Effect>,
     ) {
+        let retrack = only.clone();
         let step = self.table_step(only.map_or(TableInput::Reconcile, TableInput::ReconcileIds), os);
         self.coord_take_in(step, os, fx);
+        self.coord_retrack_needed(retrack.as_deref(), os, fx);
+    }
+    fn needs_reconcile_track(&self, w: &Window) -> bool {
+        if !w.is_normal() || self.is_excluded_native_space(w.space) || self.close_watch.is_closing(w.id) {
+            return false;
+        }
+        let Some(ws) = self.virtual_ws.workspace_of(w.id) else {
+            return true;
+        };
+        match self.coordinator.tracked.get(&w.id) {
+            None
+            | Some(
+                Tracked::Settling { .. }
+                | Tracked::Tiling(Tile::Untiled { .. } | Tile::Held { .. } | Tile::Tiled { departing: Some(_), .. }),
+            ) => true,
+            Some(Tracked::Tiling(Tile::Tiled { workspace, departing: None, .. })) => *workspace != ws || w.sticky,
+            Some(Tracked::Classifying { .. } | Tracked::Floating { .. }) => false,
+        }
+    }
+    fn coord_retrack_needed(&mut self, only: Option<&[WindowId]>, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        if !self.tiling().is_on() {
+            return;
+        }
+        let mut candidates = Vec::new();
+        match only {
+            Some(ids) => {
+                for &id in ids {
+                    if self.coordinator.table.get(id).is_some_and(|w| self.needs_reconcile_track(w)) {
+                        candidates.push(id);
+                    }
+                }
+            }
+            None => {
+                for w in self.coordinator.table.iter() {
+                    if self.needs_reconcile_track(w) {
+                        candidates.push(w.id);
+                    }
+                }
+            }
+        }
+        for id in candidates {
+            if let Some(w) = self.coordinator.table.get(id).cloned() {
+                self.coord_track_window(&w, os, fx);
+            }
+        }
     }
     #[expect(clippy::too_many_arguments, reason = "workspace migration context")]
     pub(crate) fn place_tiled_in_workspace(
@@ -301,7 +349,12 @@ impl Wm {
             }
             true
         } else {
+            if let Some(d) = departing {
+                cancel_timer(fx, TimerKind::TabRelease(wid), d.release);
+            }
             self.coordinator.tracked.insert(wid, Tracked::Tiling(Tile::Untiled { tabs }));
+            self.coord_settle_tabs(wid, os, fx);
+            self.check_release_fallback(fx);
             false
         }
     }
@@ -440,8 +493,9 @@ impl Wm {
         self.sync_focus(os, fx);
     }
     pub(crate) fn coord_update_config(&mut self, prev: &Config, os: &dyn Observe, fx: &mut Vec<Effect>) -> bool {
-        let upd = self.config.requires_window_update(prev);
-        if upd {
+        let retrack = self.config.requires_retrack(prev);
+        let refit = self.config.requires_refit(prev);
+        if retrack {
             self.coord_configure_workspaces(fx);
             let ids: Vec<WindowId> = self.coordinator.table.ids().collect();
             for id in ids {
@@ -449,10 +503,14 @@ impl Wm {
                     self.coord_track_window(&w, os, fx);
                 }
             }
+        }
+        if retrack || refit {
             self.coord_fit_to_displays(os, fx);
+        }
+        if retrack {
             self.coordinator.mark_all_flush(FlushMode::Animate);
         }
-        upd
+        retrack || refit
     }
     pub(crate) fn coord_tiling_changed(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
         if self.tiling().is_on() {
@@ -467,19 +525,12 @@ impl Wm {
         {
             return;
         }
-        let visible: BTreeSet<WorkspaceNumber> = self
-            .virtual_ws
-            .displays()
-            .values()
-            .filter(|s| !s.is_suspended())
-            .filter_map(DisplayWorkspaceState::active)
-            .collect();
         let mut ready = Vec::new();
         self.coordinator.pending_flush.retain(|&ws, &mut mode| {
             if !self.coordinator.workspaces.contains_key(&ws) {
                 return false;
             }
-            if visible.contains(&ws) {
+            if self.virtual_ws.is_workspace_visible(ws) {
                 ready.push((ws, mode));
                 return false;
             }
@@ -518,7 +569,7 @@ impl Wm {
         }
         let Some(ws) = self.coordinator.workspace(ws_num) else { return };
         let drag = self.drag.dragging();
-        let layout = ws.layout().into_excluding(drag);
+        let layout = ws.layout_arc_excluding(drag);
         let front = ws.focused().filter(|f| Some(*f) != drag);
         for (&wid, &target) in &layout.frames {
             if self.park_table.is_parked_or_settling(wid)
@@ -531,7 +582,11 @@ impl Wm {
         }
         let t = self.coordinator.windows();
         let pids = layout.order.iter().filter_map(|id| t.get(*id).map(|w| (*id, w.pid))).collect();
-        let starts = layout.order.iter().filter_map(|id| t.get(*id).map(|w| (*id, w.frame))).collect();
+        let starts = if mode == FlushMode::Snap || !self.config.animations.enabled {
+            BTreeMap::new()
+        } else {
+            layout.order.iter().filter_map(|id| t.get(*id).map(|w| (*id, w.frame))).collect()
+        };
         self.frames_apply(PendingWrite { workspace: ws_num, layout, pids, front }, starts, mode, os, fx);
     }
     pub(crate) fn ensure_workspace_tree(
@@ -587,29 +642,37 @@ impl Wm {
             }
         }
     }
+    pub(crate) fn coord_fit_workspace(
+        &mut self,
+        ws_num: WorkspaceNumber,
+        d: &DisplayInfo,
+        autohide: bool,
+        os: &dyn Observe,
+        fx: &mut Vec<Effect>,
+    ) {
+        let (bounds, gaps) =
+            (area_of_with_insets(d, autohide, &self.config.gary_insets, os), gaps_on(&self.config, &self.displays, d));
+        if self.coordinator.workspaces.get(&ws_num).is_none_or(|w| w.bounds() == bounds && w.gaps() == gaps) {
+            return;
+        }
+        let mut errs = Vec::new();
+        self.coordinator.edit(ws_num, |w| {
+            if let Err(e) = w.set_bounds(bounds) {
+                errs.push(e);
+            }
+            if let Err(e) = w.set_gaps(gaps) {
+                errs.push(e);
+            }
+        });
+        for e in errs {
+            refused(fx, "fit", ws_num, &e);
+        }
+    }
     pub(crate) fn coord_fit_to_displays(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
         let autohide = os.dock().autohide;
         for ws_num in self.coordinator.workspaces.keys().copied().collect::<Vec<_>>() {
             let Some(d) = self.workspace_display(ws_num).cloned() else { continue };
-            let (bounds, gaps) = (
-                area_of_with_insets(&d, autohide, &self.config.gary_insets, os),
-                gaps_on(&self.config, &self.displays, &d),
-            );
-            if self.coordinator.workspaces.get(&ws_num).is_none_or(|w| w.bounds() == bounds && w.gaps() == gaps) {
-                continue;
-            }
-            let mut errs = Vec::new();
-            self.coordinator.edit(ws_num, |w| {
-                if let Err(e) = w.set_bounds(bounds) {
-                    errs.push(e);
-                }
-                if let Err(e) = w.set_gaps(gaps) {
-                    errs.push(e);
-                }
-            });
-            for e in errs {
-                refused(fx, "fit", ws_num, &e);
-            }
+            self.coord_fit_workspace(ws_num, &d, autohide, os, fx);
         }
     }
     pub(super) fn coord_update_overview(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
@@ -664,26 +727,22 @@ impl Wm {
             self.coord_handle(event, os, fx);
         }
     }
-    pub(super) fn recover_frame(&mut self, os: &dyn Observe, w: &Window) {
-        if !self.enablement.is_enabled() || self.layout_paused() || self.park_table.state(w.id).is_some() {
+    pub(super) fn recover_frame(&mut self, os: &dyn Observe, id: WindowId) {
+        if !self.enablement.is_enabled() || self.layout_paused() || self.park_table.state(id).is_some() {
             return;
         }
-        let Some(ws) = self.coordinator.placement(w.id).filter(|p| !p.floating).and_then(|p| p.workspace) else {
+        let Some(ws) = self.coordinator.placement(id).filter(|p| !p.floating).and_then(|p| p.workspace) else {
             return;
         };
         if !self.virtual_ws.is_workspace_visible(ws) {
             return;
         }
-        let Some(tile) = self.coordinator.workspace(ws).and_then(|ws| ws.layout_arc().frames.get(&w.id).copied())
-        else {
+        let Some(tile) = self.coordinator.workspace(ws).and_then(|ws| ws.layout_arc().frames.get(&id).copied()) else {
             return;
         };
-        let frame = self
-            .coordinator
-            .windows()
-            .get(w.id)
-            .map_or_else(|| os.window_frame(w.id).ok().flatten(), |x| Some(x.frame));
-        if self.frames.recover_frame(ws, w.id, tile, frame, os.left_button_down() || self.drag.dragging().is_some()) {
+        let frame =
+            self.coordinator.windows().get(id).map_or_else(|| os.window_frame(id).ok().flatten(), |x| Some(x.frame));
+        if self.frames.recover_frame(ws, id, tile, frame, os.left_button_down() || self.drag.dragging().is_some()) {
             self.coordinator.mark_flush(ws, FlushMode::Snap);
         }
     }
@@ -812,6 +871,30 @@ mod tests {
         assert_eq!(d.wm.coordinator().overview_state(), OverviewState::Closed);
         assert!(matches!(d.wm.park_table().state(w2), Some(ParkState::Parked { .. })));
         assert!(!d.wm.coordinator().windows().get(w2).expect("w2").frame.is_close(on_screen, 2.0));
+        assert_eq!(d.wm.check_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn launch_while_mission_control_open_starts_in_overview() {
+        let mut d = Driver::new(WorldConfig::default());
+        d.world.apply(Op::WriteConfig("workspaces = 2\n[borders]\nwidth = 3\n[animations]\nenabled = false\n".into()));
+        d.world.apply(Op::LaunchApp(Some("com.test.app".into())));
+        d.world.apply(Op::OpenWindow(0, Rect::new(40.0, 60.0, 500.0, 400.0)));
+        d.world.apply(Op::MissionControl(true));
+        d.launch();
+        settle(&mut d, Duration::from_millis(500));
+
+        assert_eq!(d.wm.coordinator().overview_state(), OverviewState::Open);
+        assert!(d.world.borders.values().all(|(_, shown)| shown.is_none()));
+        let sw = d.command("workspace 2");
+        assert!(matches!(d.reply(sw), Some(crate::effect::Reply::Error(msg)) if msg.contains("Mission Control")));
+        assert_eq!(d.wm.check_invariants(), Ok(()));
+
+        d.world.apply(Op::MissionControl(false));
+        settle(&mut d, Duration::from_secs(2));
+        assert_eq!(d.wm.coordinator().overview_state(), OverviewState::Closed);
+        let sw2 = d.command("workspace 2");
+        assert!(d.reply(sw2).is_some_and(crate::effect::Reply::is_ok));
         assert_eq!(d.wm.check_invariants(), Ok(()));
     }
 }

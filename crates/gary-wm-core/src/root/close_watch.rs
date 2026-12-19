@@ -6,7 +6,6 @@ use crate::lifecycle::Lifecycle;
 use crate::ports::Observe;
 use crate::timer::TimerId;
 use gary_wm_types::{Point, Rect, WindowId};
-use std::collections::BTreeMap;
 
 /// Width of the macOS standard top-left traffic-light close button region in points.
 const CLOSE_ZONE_WIDTH: f64 = 84.0;
@@ -114,12 +113,18 @@ impl Wm {
     }
 
     pub(crate) fn close_watch_timer(&mut self, id: TimerId, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        let watched: Vec<WindowId> = self.close_watch.windows().collect();
-        let alphas: BTreeMap<WindowId, Option<f64>> =
-            watched.into_iter().map(|wid| (wid, os.window_alpha(wid))).collect();
-        let out =
-            self.close_watch.step(CloseWatchEvent::Tick { token: id.token, now: self.now, alphas }, &mut self.tokens);
-        self.apply_close_watch_output(out, os, fx);
+        let mut actions = Vec::new();
+        self.close_watch.step_tick_into(
+            id.token,
+            self.now,
+            &mut self.tokens,
+            |wid| os.window_alpha(wid),
+            fx,
+            &mut actions,
+        );
+        if !actions.is_empty() {
+            self.apply_close_watch_actions(actions, os, fx);
+        }
     }
 
     pub(crate) fn close_watch_window_removed(&mut self, id: WindowId, fx: &mut Vec<Effect>) {
@@ -134,7 +139,13 @@ impl Wm {
 
     fn apply_close_watch_output(&mut self, out: CloseWatchOutput, os: &dyn Observe, fx: &mut Vec<Effect>) {
         fx.extend(out.effects);
-        for action in out.actions {
+        if !out.actions.is_empty() {
+            self.apply_close_watch_actions(out.actions, os, fx);
+        }
+    }
+
+    fn apply_close_watch_actions(&mut self, actions: Vec<CloseWatchAction>, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        for action in actions {
             match action {
                 CloseWatchAction::HideBorder(wid) | CloseWatchAction::RestoreBorder(wid) => {
                     self.borders_mark_window(wid);
@@ -181,6 +192,7 @@ impl Wm {
                 }
             }
             self.coord_settle_tabs(id, os, fx);
+            self.check_release_fallback(fx);
         }
         if !had_focus
             || !self.tiling().is_on()

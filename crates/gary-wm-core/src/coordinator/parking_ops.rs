@@ -14,14 +14,32 @@ use gary_wm_config::WorkspaceNumber;
 use gary_wm_layout::Layout;
 use gary_wm_types::{Pid, Rect, Size, WindowId, swift, swift::text};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const PIP_AGENT: &str = "com.apple.pipagent";
 const FIREFOX: &str = "org.mozilla.firefox";
 const ZEN_BROWSER: &str = "app.zen-browser.zen";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnparkResume {
+    /// Resume any parked/settling/stalled/restoring window (or one with a saved pre-park frame).
+    Any,
+    /// Resume parked/settling/stalled windows, or restoring windows whose retry timer is paused.
+    ParkedOrPausedRestore,
+    /// Resume only stalled windows or restoring windows whose retry timer is paused.
+    PausedRestoreOnly,
+}
+
 impl Wm {
+    pub(crate) fn park_cancel_emitted_timers(actions: &[ParkAction], fx: &mut Vec<Effect>) {
+        for action in actions {
+            if let ParkAction::CancelRestoreTimer { window, token } = *action {
+                cancel_timer(fx, TimerKind::ParkRestoreRetry(window), token);
+            }
+        }
+    }
     pub(crate) fn is_sticky_or_pip(&self, w: &Window, os: &dyn Observe) -> bool {
-        if os.is_window_sticky(w.id) {
+        if w.sticky {
             return true;
         }
         let bundle = w.bundle_id.as_deref();
@@ -34,29 +52,70 @@ impl Wm {
     pub(crate) fn begin_unpark(&mut self, window: WindowId, target: Rect, fx: &mut Vec<Effect>) -> Option<Rect> {
         let mut restore_target = None;
         for action in self.park_table.step(self.now, ParkEvent::UnparkRequested { window, target }) {
-            if let ParkAction::WriteRestore { window, target } = action {
-                self.park_displays.remove(&window);
-                self.arm_park_restore_retry(window, fx);
-                drop(self.modal_rescue.step(self.now, ModalRescueEvent::NoteRestored(window)));
-                restore_target = Some(target);
+            match action {
+                ParkAction::CancelRestoreTimer { window, token } => {
+                    cancel_timer(fx, TimerKind::ParkRestoreRetry(window), token);
+                }
+                ParkAction::WriteRestore { window, target } => {
+                    self.arm_park_restore_retry(window, fx);
+                    drop(self.modal_rescue.step(self.now, ModalRescueEvent::NoteRestored(window)));
+                    restore_target = Some(target);
+                }
+                ParkAction::WritePark { .. }
+                | ParkAction::RetryRestore { .. }
+                | ParkAction::Abandoned { .. }
+                | ParkAction::RehomeToVisible(_) => {}
             }
         }
         restore_target
     }
-    pub(crate) fn arm_park_restore_retry(&mut self, window: WindowId, fx: &mut Vec<Effect>) {
-        self.cancel_park_restore_retry(window, fx);
-        if !self.layout_paused() && matches!(self.park_table.state(window), Some(ParkState::Restoring { .. })) {
-            let tok = arm_timer(&mut self.tokens, fx, TimerKind::ParkRestoreRetry(window), RESTORE_RETRY_INTERVAL);
-            self.park_restore_timers.insert(window, tok);
+    pub(crate) fn pending_unpark_resume(&self, wid: WindowId, mode: UnparkResume) -> Option<Option<Rect>> {
+        match self.park_table.state(wid) {
+            Some(ParkState::Settling { .. } | ParkState::Parked { .. })
+                if matches!(mode, UnparkResume::Any | UnparkResume::ParkedOrPausedRestore) =>
+            {
+                Some(None)
+            }
+            Some(ParkState::Restoring { target, retry_timer, .. }) => {
+                let eligible = match mode {
+                    UnparkResume::Any => true,
+                    UnparkResume::ParkedOrPausedRestore | UnparkResume::PausedRestoreOnly => retry_timer.is_none(),
+                };
+                eligible.then(|| (!target.is_null()).then_some(*target))
+            }
+            Some(ParkState::RestoreStalled { target }) => Some((!target.is_null()).then_some(*target)),
+            Some(ParkState::Settling { .. } | ParkState::Parked { .. } | ParkState::Exempt) | None => {
+                (mode == UnparkResume::Any && self.pre_park_frames.contains_key(&wid)).then_some(None)
+            }
         }
     }
-    pub(crate) fn cancel_park_restore_retry(&mut self, window: WindowId, fx: &mut Vec<Effect>) {
-        if let Some(tok) = self.park_restore_timers.remove(&window) {
+    pub(crate) fn resume_unpark_target(
+        &mut self,
+        wid: WindowId,
+        fallback_frame: Rect,
+        display: Option<&DisplayInfo>,
+        mode: UnparkResume,
+        fx: &mut Vec<Effect>,
+    ) -> Option<Rect> {
+        let pending_target = self.pending_unpark_resume(wid, mode)?;
+        let saved = self.pre_park_frames.remove(&wid).filter(|r| !r.is_null()).or(pending_target);
+        let target = match display {
+            Some(d) => restore_frame_on_display(saved, fallback_frame, d),
+            None => saved.unwrap_or(fallback_frame),
+        };
+        self.begin_unpark(wid, target, fx)
+    }
+    pub(crate) fn arm_park_restore_retry(&mut self, window: WindowId, fx: &mut Vec<Effect>) {
+        if let Some(tok) = self.park_table.clear_restore_timer(window) {
             cancel_timer(fx, TimerKind::ParkRestoreRetry(window), tok);
+        }
+        if !self.layout_paused() && matches!(self.park_table.state(window), Some(ParkState::Restoring { .. })) {
+            let tok = arm_timer(&mut self.tokens, fx, TimerKind::ParkRestoreRetry(window), RESTORE_RETRY_INTERVAL);
+            let _ = self.park_table.set_restore_timer(window, tok);
         }
     }
     pub(crate) fn cancel_all_park_restore_retries(&mut self, fx: &mut Vec<Effect>) {
-        for (window, tok) in std::mem::take(&mut self.park_restore_timers) {
+        for (window, tok) in self.park_table.take_all_restore_timers() {
             cancel_timer(fx, TimerKind::ParkRestoreRetry(window), tok);
         }
     }
@@ -67,17 +126,14 @@ impl Wm {
         os: &dyn Observe,
         fx: &mut Vec<Effect>,
     ) {
-        if self.park_restore_timers.get(&window) != Some(&tok) {
+        if self.park_table.restore_timer(window) != Some(tok) {
             return;
         }
-        self.park_restore_timers.remove(&window);
-        if !self.tiling().is_on() {
+        if !self.tiling().is_on() || self.layout_paused() {
+            let _ = self.park_table.clear_restore_timer(window);
             return;
         }
-        if self.layout_paused() {
-            return;
-        }
-        let actions = self.park_table.step(self.now, ParkEvent::RestoreTick(window));
+        let actions = self.park_table.step(self.now, ParkEvent::RestoreTick { window, token: tok });
         for action in actions {
             match action {
                 ParkAction::RetryRestore { window, target } => {
@@ -85,13 +141,15 @@ impl Wm {
                     self.submit_park_jobs(vec![(window, target)], os, fx);
                 }
                 ParkAction::Abandoned { window } => {
-                    self.park_displays.remove(&window);
                     fx.push(Effect::Log(LogLine::stamped(
                         Level::Warning,
                         format!(
                             "park: window {window} did not confirm restore after retries; abandoning Restoring state"
                         ),
                     )));
+                }
+                ParkAction::CancelRestoreTimer { window, token } => {
+                    cancel_timer(fx, TimerKind::ParkRestoreRetry(window), token);
                 }
                 ParkAction::WritePark { .. } | ParkAction::WriteRestore { .. } | ParkAction::RehomeToVisible(_) => {}
             }
@@ -144,8 +202,9 @@ impl Wm {
         if !self.tiling().is_on() || self.layout_paused() || self.display_suspended(&display.uuid) {
             return;
         }
-        self.coord_fit_to_displays(os, fx);
         if self.coordinator.workspaces.contains_key(&ws_num) {
+            let autohide = os.dock().autohide;
+            self.coord_fit_workspace(ws_num, display, autohide, os, fx);
             self.coordinator.mark_flush(ws_num, FlushMode::Snap);
             self.flush_workspace(ws_num, os, fx);
         }
@@ -154,27 +213,16 @@ impl Wm {
             if self.coordinator.workspace_of(wid) == Some(ws_num) {
                 continue;
             }
-            let pending_target = match self.park_table.state(wid) {
-                Some(ParkState::RestoreStalled { target } | ParkState::Restoring { target, .. })
-                    if !target.is_null() =>
-                {
-                    Some(*target)
-                }
-                _ => None,
+            let Some(frame) = self
+                .coordinator
+                .windows()
+                .get(wid)
+                .filter(|w| w.is_normal() && !self.is_excluded_native_space(w.space))
+                .map(|w| w.frame)
+            else {
+                continue;
             };
-            if !self.park_table.is_parked_or_settling(wid)
-                && pending_target.is_none()
-                && !self.pre_park_frames.contains_key(&wid)
-            {
-                continue;
-            }
-            let Some(w) = self.coordinator.windows().get(wid) else { continue };
-            if !w.is_normal() || self.is_excluded_native_space(w.space) {
-                continue;
-            }
-            let saved = self.pre_park_frames.remove(&wid).or(pending_target);
-            let target = restore_frame_on_display(saved, w.frame, display);
-            if let Some(target) = self.begin_unpark(wid, target, fx) {
+            if let Some(target) = self.resume_unpark_target(wid, frame, Some(display), UnparkResume::Any, fx) {
                 restore_jobs.push((wid, target));
             }
         }
@@ -195,51 +243,29 @@ impl Wm {
             .collect();
         for (ws, display) in visible {
             let wins = self.virtual_ws.windows_on(ws);
-            if wins.iter().any(|&id| {
-                self.park_table.is_parked_or_settling(id)
-                    || self.park_table.is_restore_stalled(id)
-                    || matches!(self.park_table.state(id), Some(ParkState::Restoring { .. }))
-                    || self.pre_park_frames.contains_key(&id)
-            }) {
+            if wins.iter().any(|&id| self.pending_unpark_resume(id, UnparkResume::Any).is_some()) {
                 self.show_workspace_windows(ws, &wins, &display, os, fx);
             }
         }
-        let sticky_windows: Vec<(WindowId, Option<Rect>)> = self
+        let sticky_windows: Vec<WindowId> = self
             .park_table
             .tracked_windows()
-            .filter_map(|wid| {
-                let pending_target = match self.park_table.state(wid) {
-                    Some(ParkState::Settling { .. } | ParkState::Parked { .. }) => None,
-                    Some(ParkState::Restoring { target, .. }) => {
-                        if self.park_restore_timers.contains_key(&wid) {
-                            return None;
-                        }
-                        (!target.is_null()).then_some(*target)
-                    }
-                    Some(ParkState::RestoreStalled { target }) => (!target.is_null()).then_some(*target),
-                    Some(ParkState::Exempt) | None => return None,
-                };
-                self.coordinator
-                    .windows()
-                    .get(wid)
-                    .is_some_and(|w| self.is_sticky_or_pip(w, os))
-                    .then_some((wid, pending_target))
+            .filter(|&wid| {
+                self.pending_unpark_resume(wid, UnparkResume::ParkedOrPausedRestore).is_some()
+                    && self.coordinator.windows().get(wid).is_some_and(|w| self.is_sticky_or_pip(w, os))
             })
             .collect();
         let mut sticky_jobs = Vec::new();
-        for (wid, pending_target) in sticky_windows {
-            let Some(w) = self.coordinator.windows().get(wid).cloned() else { continue };
+        for wid in sticky_windows {
+            let Some(frame) = self.coordinator.windows().get(wid).map(|w| w.frame) else { continue };
             let disp = self
                 .virtual_ws
                 .workspace_of(wid)
                 .and_then(|ws| self.workspace_display(ws).cloned())
                 .or_else(|| self.displays.main_or_first().cloned());
-            let saved = self.pre_park_frames.remove(&wid).filter(|r| !r.is_null()).or(pending_target);
-            let target = match disp {
-                Some(d) => restore_frame_on_display(saved, w.frame, &d),
-                None => saved.unwrap_or(w.frame),
-            };
-            if let Some(target) = self.begin_unpark(wid, target, fx) {
+            if let Some(target) =
+                self.resume_unpark_target(wid, frame, disp.as_ref(), UnparkResume::ParkedOrPausedRestore, fx)
+            {
                 sticky_jobs.push((wid, target));
             }
         }
@@ -417,16 +443,19 @@ impl Wm {
                         && !p.gone.contains(&wid)
                 });
                 let already_at_target = !reassert
-                    && self.park_displays.get(&wid) == Some(&display.uuid)
                     && match self.park_table.state(wid) {
-                        Some(ParkState::Settling { planned: cur, .. }) => {
-                            *cur == planned
+                        Some(ParkState::Settling { planned: cur, display: cur_disp, .. }) => {
+                            cur_disp == &display.uuid
+                                && *cur == planned
                                 && (parking::is_parked_at(live_frame, &planned, &display) || has_in_flight_park)
                         }
-                        Some(ParkState::Parked { planned: cur, .. }) => {
-                            *cur == planned && parking::is_parked_at(live_frame, &planned, &display)
+                        Some(ParkState::Parked { planned: cur, display: cur_disp, .. }) => {
+                            cur_disp == &display.uuid
+                                && *cur == planned
+                                && parking::is_parked_at(live_frame, &planned, &display)
                         }
-                        _ => false,
+                        Some(ParkState::Restoring { .. } | ParkState::RestoreStalled { .. } | ParkState::Exempt)
+                        | None => false,
                     };
                 if already_at_target {
                     continue;
@@ -445,13 +474,24 @@ impl Wm {
         for batch_items in planned_batches {
             let mut park_jobs = Vec::with_capacity(batch_items.len());
             for (wid, w_pid, disp_uuid, planned) in batch_items {
-                for action in self.park_table.step(self.now, ParkEvent::ParkRequested { window: wid, planned }) {
-                    if let ParkAction::WritePark { window, planned } = action {
-                        self.frames_stop_window_anim(window, fx);
-                        self.cancel_park_restore_retry(window, fx);
-                        self.park_displays.insert(window, disp_uuid.clone());
-                        self.follow_note_parked(w_pid);
-                        park_jobs.push((window, planned.frame));
+                for action in self
+                    .park_table
+                    .step(self.now, ParkEvent::ParkRequested { window: wid, planned, display: disp_uuid })
+                {
+                    match action {
+                        ParkAction::CancelRestoreTimer { window, token } => {
+                            cancel_timer(fx, TimerKind::ParkRestoreRetry(window), token);
+                        }
+                        ParkAction::WritePark { window, planned } => {
+                            self.frames_stop_window_anim(window, fx);
+                            self.follow_note_parked(w_pid);
+                            self.borders_mark_window(window);
+                            park_jobs.push((window, planned.frame));
+                        }
+                        ParkAction::WriteRestore { .. }
+                        | ParkAction::RetryRestore { .. }
+                        | ParkAction::Abandoned { .. }
+                        | ParkAction::RehomeToVisible(_) => {}
                     }
                 }
             }
@@ -473,14 +513,14 @@ impl Wm {
             }
         }
         if !order.is_empty() {
-            self.frames_submit(PassKind::Parking, Layout::new(frames, order), pids, None, fx);
+            self.frames_submit(PassKind::Parking, Arc::new(Layout::new(frames, order)), pids, None, fx);
         }
     }
     pub(crate) fn park_observed_frame(&mut self, id: WindowId, frame: Rect, os: &dyn Observe, fx: &mut Vec<Effect>) {
-        let Some(state) = self.park_table.state(id).copied() else { return };
+        let Some(state) = self.park_table.state(id).cloned() else { return };
         let display = self
-            .park_displays
-            .get(&id)
+            .park_table
+            .park_display(id)
             .and_then(|u| self.displays.display(u))
             .or_else(|| self.virtual_ws.workspace_of(id).and_then(|ws| self.workspace_display(ws)))
             .or_else(|| self.displays.display_containing(frame))
@@ -493,23 +533,18 @@ impl Wm {
             return;
         }
         let actions = self.park_table.step(self.now, ParkEvent::ObservedFrame { window: id, frame, display });
-        if !matches!(self.park_table.state(id), Some(ParkState::Restoring { .. })) {
-            self.cancel_park_restore_retry(id, fx);
-        }
-        if !self.park_table.is_parked_or_settling(id) {
-            self.park_displays.remove(&id);
-        }
         for action in actions {
             match action {
+                ParkAction::CancelRestoreTimer { window, token } => {
+                    cancel_timer(fx, TimerKind::ParkRestoreRetry(window), token);
+                }
                 ParkAction::WritePark { window, planned } => {
                     self.submit_park_jobs(vec![(window, planned.frame)], os, fx);
                 }
                 ParkAction::WriteRestore { window, target } | ParkAction::RetryRestore { window, target } => {
                     self.submit_park_jobs(vec![(window, target)], os, fx);
                 }
-                ParkAction::Abandoned { window } => {
-                    self.park_displays.remove(&window);
-                }
+                ParkAction::Abandoned { .. } => {}
                 ParkAction::RehomeToVisible(window) => self.rehome_resisting_window(window, os, fx),
             }
         }
@@ -523,7 +558,6 @@ impl Wm {
             .or_else(|| self.virtual_ws.focused_workspace().filter(|&ws| self.virtual_ws.is_workspace_visible(ws)));
         let Some(target) = target else { return };
         let saved = self.pre_park_frames.remove(&id);
-        self.park_displays.remove(&id);
         self.frames_stop_window_anim(id, fx);
         let moved = self.virtual_ws.workspace_of(id) != Some(target);
         if moved {
@@ -580,8 +614,8 @@ impl Wm {
             let mut pairs: Vec<(&DisplayInfo, &parking::ParkedPlacement)> = Vec::new();
             for (wid, placement) in self.park_table.active_placements() {
                 let disp = self
-                    .park_displays
-                    .get(&wid)
+                    .park_table
+                    .park_display(wid)
                     .and_then(|u| self.displays.display(u))
                     .or_else(|| self.virtual_ws.workspace_of(wid).and_then(|ws| self.workspace_display(ws)))
                     .or_else(|| self.displays.main_or_first());
@@ -872,11 +906,11 @@ mod tests {
         d.world.apply(Op::Inject(crate::sim::Fault::AppAx(0, crate::sim::AxMode::Hangs)));
         let _ = d.command("workspace 1");
         settle_for(&mut d, 200);
-        assert!(!d.wm.park_restore_timers.is_empty());
+        assert!(d.wm.park_table.has_any_restore_timers());
 
         d.world.apply(Op::MissionControl(true));
         settle_for(&mut d, 200);
-        assert!(d.wm.park_restore_timers.is_empty(), "pause must cancel all ParkRestoreRetry timers");
+        assert!(!d.wm.park_table.has_any_restore_timers(), "pause must cancel all ParkRestoreRetry timers");
         assert_eq!(d.wm.check_invariants(), Ok(()));
 
         d.world.apply(Op::Inject(crate::sim::Fault::AppAx(0, crate::sim::AxMode::Responsive)));
@@ -950,7 +984,7 @@ mod tests {
         // Mission Control opens -> cancels restore retry timer.
         d.world.apply(Op::MissionControl(true));
         settle_for(&mut d, 200);
-        assert!(d.wm.park_restore_timers.is_empty());
+        assert!(!d.wm.park_table.has_any_restore_timers());
 
         // App recovers and Mission Control closes -> sticky window on hidden WS 1 must unpark cleanly.
         d.world.apply(Op::Inject(crate::sim::Fault::AppAx(0, crate::sim::AxMode::Responsive)));

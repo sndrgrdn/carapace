@@ -1,6 +1,7 @@
 use crate::hooks::HookRun;
 use crate::recovery::push_json_str;
 pub use gary_wm_commands::EventName;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 pub const VARIABLE_PREFIX: &str = "GARY_WM_";
 pub const INITIAL_FIELD: &str = "_initial";
@@ -44,7 +45,7 @@ impl NoticeValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub event: EventName,
-    pub fields: BTreeMap<String, NoticeValue>,
+    pub fields: BTreeMap<Cow<'static, str>, NoticeValue>,
 }
 impl Notice {
     pub fn of(run: &HookRun) -> Self {
@@ -56,21 +57,26 @@ impl Notice {
             fields: variables
                 .iter()
                 .filter_map(|(variable, value)| {
-                    field_name(variable).map(|field| (field, NoticeValue::Text(value.clone())))
+                    field_name(variable).map(|field| (Cow::Owned(field), NoticeValue::Text(value.clone())))
                 })
                 .collect(),
         }
+    }
+    /// Builds a notice directly from static field names without allocating field-name strings.
+    #[must_use]
+    pub fn from_static_fields(event: EventName, pairs: impl IntoIterator<Item = (&'static str, String)>) -> Self {
+        Self { event, fields: pairs.into_iter().map(|(k, v)| (Cow::Borrowed(k), NoticeValue::Text(v))).collect() }
     }
     /// Builds a structured `workspaces` subscribe notice from `snapshot`.
     #[must_use]
     pub fn workspaces(snapshot: &WorkspacesSnapshot) -> Self {
         let mut fields = BTreeMap::new();
-        fields.insert("mode".to_owned(), NoticeValue::Text(snapshot.mode.clone()));
-        fields.insert("workspaces".to_owned(), NoticeValue::Workspaces(snapshot.workspaces.clone()));
+        fields.insert(Cow::Borrowed("mode"), NoticeValue::Text(snapshot.mode.clone()));
+        fields.insert(Cow::Borrowed("workspaces"), NoticeValue::Workspaces(snapshot.workspaces.clone()));
         Self { event: EventName::Workspaces, fields }
     }
     pub fn initial(mut self) -> Self {
-        self.fields.insert(INITIAL_FIELD.to_owned(), NoticeValue::Text("true".to_owned()));
+        self.fields.insert(Cow::Borrowed(INITIAL_FIELD), NoticeValue::Text("true".to_owned()));
         self
     }
     /// Returns the text value of a string field, if present.
@@ -118,5 +124,9 @@ fn push_workspace_items(out: &mut String, items: &[WorkspaceItem]) {
 
 pub fn field_name(variable: &str) -> Option<String> {
     let rest = variable.strip_prefix(VARIABLE_PREFIX)?;
-    Some(rest.to_ascii_lowercase().replace('_', "-"))
+    let mut out = String::with_capacity(rest.len());
+    for ch in rest.chars() {
+        out.push(if ch == '_' { '-' } else { ch.to_ascii_lowercase() });
+    }
+    Some(out)
 }

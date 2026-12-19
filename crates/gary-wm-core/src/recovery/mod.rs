@@ -28,7 +28,7 @@ pub const PAUSE_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const QUIT_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn win_id(w: &Window) -> (u32, i32, JournalDate) {
-    (w.id.get(), w.pid.get(), JournalDate::from_wall(w.first_seen))
+    (w.id.get(), w.pid.get(), JournalDate::from_wall(w.first_seen_wall))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,8 +179,8 @@ impl Recovery {
                 slot.insert(Entry {
                     id: w.id.get(),
                     pid: w.pid.get(),
-                    bundle_id: w.bundle_id.clone(),
-                    first_seen: JournalDate::from_wall(w.first_seen),
+                    bundle_id: w.bundle_id.as_deref().map(str::to_owned),
+                    first_seen: JournalDate::from_wall(w.first_seen_wall),
                     frame: w.frame,
                     workspace: None,
                 });
@@ -438,7 +438,7 @@ impl Wm {
                                 .and_then(|a| a.launched)
                                 .map_or(JournalDate::DISTANT_PAST, JournalDate::from_wall);
                             if w.pid.get() != e.pid
-                                || w.bundle_id != e.bundle_id
+                                || w.bundle_id.as_deref() != e.bundle_id.as_deref()
                                 || launched > e.first_seen
                                 || launched.partial_cmp(&e.first_seen).is_none()
                             {
@@ -448,7 +448,7 @@ impl Wm {
                                 ));
                                 continue;
                             }
-                            e.first_seen = JournalDate::from_wall(w.first_seen);
+                            e.first_seen = JournalDate::from_wall(w.first_seen_wall);
                             if let Some(saved_ws) =
                                 e.workspace.filter(|ws| ws.get() <= max_ws && self.virtual_ws.display_of(*ws).is_some())
                             {
@@ -473,6 +473,7 @@ impl Wm {
                                     self.coordinator.mark_flush(old, FlushMode::Animate);
                                 }
                             }
+                            self.borders_mark_window(wid);
                         }
                         for wid in loaded_ids {
                             if self.virtual_ws.is_window_visible(wid) && !self.park_table.is_parked_or_settling(wid) {

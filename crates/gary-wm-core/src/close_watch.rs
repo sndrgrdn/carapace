@@ -185,8 +185,55 @@ impl CloseWatch {
         slice.into_iter().flat_map(|w| w.keys().copied())
     }
 
+    /// Evaluates one poll tick in place without allocating when watched windows remain active.
+    pub fn step_tick(
+        &mut self,
+        token: Token,
+        now: Instant,
+        tokens: &mut Tokens,
+        sample: impl FnMut(WindowId) -> Option<f64>,
+    ) -> CloseWatchOutput {
+        let mut out = CloseWatchOutput::default();
+        self.step_tick_into(token, now, tokens, sample, &mut out.effects, &mut out.actions);
+        out
+    }
+
+    pub(crate) fn step_tick_into(
+        &mut self,
+        token: Token,
+        now: Instant,
+        tokens: &mut Tokens,
+        mut sample: impl FnMut(WindowId) -> Option<f64>,
+        effects: &mut Vec<Effect>,
+        actions: &mut Vec<CloseWatchAction>,
+    ) {
+        if let CloseWatchState::Active { windows, poll_token } = &mut self.state
+            && *poll_token == token
+        {
+            windows.retain(|&wid, entry| {
+                let s = sample(wid).and_then(sanitize_alpha);
+                match step_window(wid, *entry, s, now, actions) {
+                    Some(updated) => {
+                        *entry = updated;
+                        true
+                    }
+                    None => false,
+                }
+            });
+            if windows.is_empty() {
+                self.state = CloseWatchState::Idle;
+            } else {
+                *poll_token = arm_timer(tokens, effects, TimerKind::CloseWatch, WATCH_INTERVAL);
+            }
+        }
+        debug_assert_eq!(self.check_invariants(tokens), Ok(()));
+    }
+
     /// Total transition function: handles every `(state, event)` pair cleanly.
     pub fn step(&mut self, event: CloseWatchEvent, tokens: &mut Tokens) -> CloseWatchOutput {
+        if let CloseWatchEvent::Tick { token, now, alphas } = event {
+            return self.step_tick(token, now, tokens, |wid| alphas.get(&wid).copied().flatten());
+        }
         let mut out = CloseWatchOutput::default();
         let current = std::mem::take(&mut self.state);
         self.state = match (current, event) {
@@ -237,24 +284,8 @@ impl CloseWatch {
                 }
                 CloseWatchState::Active { windows, poll_token }
             }
-            (CloseWatchState::Active { windows, poll_token }, CloseWatchEvent::Tick { token, now, alphas }) => {
-                if token != poll_token {
-                    CloseWatchState::Active { windows, poll_token }
-                } else {
-                    let mut next = BTreeMap::new();
-                    for (wid, entry) in windows {
-                        let sample = alphas.get(&wid).copied().flatten().and_then(sanitize_alpha);
-                        if let Some(updated) = step_window(wid, entry, sample, now, &mut out.actions) {
-                            next.insert(wid, updated);
-                        }
-                    }
-                    if next.is_empty() {
-                        CloseWatchState::Idle
-                    } else {
-                        let next_token = arm_timer(tokens, &mut out.effects, TimerKind::CloseWatch, WATCH_INTERVAL);
-                        CloseWatchState::Active { windows: next, poll_token: next_token }
-                    }
-                }
+            (CloseWatchState::Active { windows, poll_token }, CloseWatchEvent::Tick { .. }) => {
+                CloseWatchState::Active { windows, poll_token }
             }
             (CloseWatchState::Active { mut windows, poll_token }, CloseWatchEvent::WindowRemoved(window)) => {
                 windows.remove(&window);
@@ -610,6 +641,44 @@ mod tests {
         let out = cw.step(CloseWatchEvent::Reset, &mut tokens);
         assert_eq!(cancelled_token(&out), Some(tok));
         assert_eq!(out.actions, vec![CloseWatchAction::AbortClose(w1), CloseWatchAction::RestoreBorder(w2)]);
+        assert!(cw.is_idle());
+    }
+
+    #[test]
+    fn step_tick_in_place_handles_watching_fading_closing_and_stale_tokens() {
+        let mut cw = CloseWatch::new();
+        let mut tokens = Tokens::new();
+        let w = wid(30);
+
+        let out = cw.step(CloseWatchEvent::Arm { window: w, baseline: 1.0, now: ms(0) }, &mut tokens);
+        let tok = armed_token(&out).expect("armed");
+
+        // Stale token is ignored without calling sampler.
+        let stale = tokens.issue();
+        let mut calls = 0usize;
+        let out = cw.step_tick(stale, ms(16), &mut tokens, |_| {
+            calls += 1;
+            Some(0.0)
+        });
+        assert_eq!(calls, 0);
+        assert!(out.actions.is_empty());
+        assert!(out.effects.is_empty());
+
+        // Steady watching tick updates in place and re-arms.
+        let out = cw.step_tick(tok, ms(16), &mut tokens, |_| Some(1.0));
+        let tok = armed_token(&out).expect("re-armed");
+        assert!(out.actions.is_empty());
+
+        // Drop below close threshold emits HideBorder + EarlyClose and transitions to Closing.
+        let out = cw.step_tick(tok, ms(32), &mut tokens, |_| Some(0.45));
+        let tok = armed_token(&out).expect("closing");
+        assert_eq!(out.actions, vec![CloseWatchAction::HideBorder(w), CloseWatchAction::EarlyClose(w)]);
+        assert!(cw.is_closing(w));
+
+        // Timeout returns to Idle without re-arming.
+        let out = cw.step_tick(tok, ms(900), &mut tokens, |_| Some(0.45));
+        assert_eq!(out.actions, vec![CloseWatchAction::CloseTimedOut(w)]);
+        assert!(armed_token(&out).is_none());
         assert!(cw.is_idle());
     }
 }

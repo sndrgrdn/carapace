@@ -114,6 +114,9 @@ impl Wm {
                     fx.push(Effect::LoginItem(self.config.start_at_login));
                 }
                 if started {
+                    if !previous.status_item && self.config.status_item {
+                        self.ui_status_item_enabled(fx);
+                    }
                     self.ui_refresh(os, fx);
                 }
             }
@@ -190,6 +193,7 @@ impl Wm {
             base: self.config.border_specs,
             themes: self.config.themes.clone(),
             selection: self.config.theme.clone(),
+            gary_palette: self.config.gary_palette.clone(),
         }))
     }
     pub(crate) fn theme_command(&mut self, cmd: ThemeCommand, to: ReplyTo, os: &dyn Observe, fx: &mut Vec<Effect>) {

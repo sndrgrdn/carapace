@@ -56,9 +56,15 @@ fn window_list_opts(
             let app = if !need_names {
                 String::new()
             } else {
-                known.and_then(|t| t.get(w.id)).and_then(|win| win.app_name.clone()).unwrap_or_else(|| {
-                    names.entry(w.pid).or_insert_with(|| os.app(w.pid).and_then(|a| a.name).unwrap_or_default()).clone()
-                })
+                known
+                    .and_then(|t| t.get(w.id))
+                    .and_then(|win| win.app_name.as_deref().map(str::to_owned))
+                    .unwrap_or_else(|| {
+                        names
+                            .entry(w.pid)
+                            .or_insert_with(|| os.app(w.pid).and_then(|a| a.name).unwrap_or_default())
+                            .clone()
+                    })
             };
             WindowEntry { id: w.id, pid: w.pid, app, frame: w.frame }
         })

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Duration;
 
+use gary_wm_core::close_watch::CloseHintKind;
 use gary_wm_core::event::{CommandId, CommandOrigin, Event, Input, SkyEvent, SkyKind};
 use gary_wm_core::model::{AppInfo, DisplayInfo, DockSettings, InputCounters, ListedWindow, WindowInfo};
 use gary_wm_core::ports::{
@@ -115,6 +116,10 @@ impl<O: WindowServer> WindowServer for CountingObserve<'_, O> {
     fn window_frame(&self, id: WindowId) -> Result<Option<Rect>, ObserveError> {
         self.bump(&self.window_frame);
         self.inner.window_frame(id)
+    }
+    fn window_alpha(&self, id: WindowId) -> Option<f64> {
+        self.bump(&self.other);
+        self.inner.window_alpha(id)
     }
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError> {
         self.bump(&self.window_list);
@@ -256,9 +261,20 @@ impl<O: AxQuery> AxQuery for CountingObserve<'_, O> {
 }
 
 struct Stats {
-    median_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
     p99_ns: u64,
     ipc: IpcCounts,
+}
+
+fn percentiles(times: &mut [u64]) -> (u64, u64, u64) {
+    times.sort_unstable();
+    let n = times.len();
+    let at = |pct: usize| -> u64 {
+        let idx = ((n.saturating_mul(pct)) / 100).min(n.saturating_sub(1));
+        times.get(idx).copied().unwrap_or(0)
+    };
+    (at(50), at(95), at(99))
 }
 
 fn measure_with_setup<S>(
@@ -279,17 +295,15 @@ fn measure_with_setup<S>(
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         times.push(ns);
     }
-    times.sort_unstable();
-    let median_ns = times.get(samples / 2).copied().unwrap_or(0);
-    let p99_idx = ((samples.saturating_mul(99)) / 100).min(samples.saturating_sub(1));
-    let p99_ns = times.get(p99_idx).copied().unwrap_or(0);
-    Stats { median_ns, p99_ns, ipc }
+    let (p50_ns, p95_ns, p99_ns) = percentiles(&mut times);
+    Stats { p50_ns, p95_ns, p99_ns, ipc }
 }
 
 fn print_row(name: &str, s: &Stats) {
     println!(
-        "{name:<34} median={:>9} ns  p99={:>9} ns | IPC total={:>3} (win={} wbat={} wfrm={} wids={} wlist={} disp={} foc={} dock={} app={} oth={})",
-        s.median_ns,
+        "{name:<36} p50={:>9} ns  p95={:>9} ns  p99={:>9} ns | IPC total={:>3} (win={} wbat={} wfrm={} wids={} wlist={} disp={} foc={} dock={} app={} oth={})",
+        s.p50_ns,
+        s.p95_ns,
         s.p99_ns,
         s.ipc.total,
         s.ipc.window,
@@ -381,11 +395,8 @@ fn bench_display_frame_idle(base: &Driver) -> Stats {
         let ns = u64::try_from(start.elapsed().as_nanos() / u128::from(iters)).unwrap_or(u64::MAX);
         times.push(ns);
     }
-    times.sort_unstable();
-    let median_ns = times.get(samples / 2).copied().unwrap_or(0);
-    let p99_idx = ((samples * 99) / 100).min(samples - 1);
-    let p99_ns = times.get(p99_idx).copied().unwrap_or(0);
-    Stats { median_ns, p99_ns, ipc }
+    let (p50_ns, p95_ns, p99_ns) = percentiles(&mut times);
+    Stats { p50_ns, p95_ns, p99_ns, ipc }
 }
 
 fn bench_display_frame_active() -> Stats {
@@ -581,11 +592,131 @@ fn bench_check_invariants_40(base40: &Driver) -> Stats {
         let ns = u64::try_from(start.elapsed().as_nanos() / u128::from(iters)).unwrap_or(u64::MAX);
         times.push(ns);
     }
-    times.sort_unstable();
-    let median_ns = times.get(samples / 2).copied().unwrap_or(0);
-    let p99_idx = ((samples * 99) / 100).min(samples - 1);
-    let p99_ns = times.get(p99_idx).copied().unwrap_or(0);
-    Stats { median_ns, p99_ns, ipc: IpcCounts::default() }
+    let (p50_ns, p95_ns, p99_ns) = percentiles(&mut times);
+    Stats { p50_ns, p95_ns, p99_ns, ipc: IpcCounts::default() }
+}
+
+#[expect(clippy::expect_used, reason = "benchmark setup")]
+fn bench_close_watch_tick(base: &Driver) -> Stats {
+    let mut armed = base.wm.clone();
+    let fx = armed.step(
+        Input { now: base.world.now, wall: base.world.wall, event: Event::CloseHint(CloseHintKind::Window) },
+        &base.world,
+    );
+    let timer_id = fx
+        .into_iter()
+        .find_map(|e| match e {
+            gary_wm_core::effect::Effect::Timer(gary_wm_core::timer::TimerCommand::Arm { id, .. })
+                if id.kind == gary_wm_core::timer::TimerKind::CloseWatch =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+        .expect("CloseWatch timer armed");
+    let tick_at = base.world.now.saturating_add(Duration::from_millis(16));
+    let input = Input { now: tick_at, wall: base.world.wall, event: Event::Timer(timer_id) };
+
+    let counting = CountingObserve::new(&base.world);
+    let mut probe = armed.clone();
+    black_box(probe.step(input.clone(), &counting));
+    let ipc = counting.snapshot();
+
+    measure_with_setup(
+        35,
+        || armed.clone(),
+        |wm| {
+            black_box(wm.step(input.clone(), &base.world));
+        },
+        ipc,
+    )
+}
+
+#[expect(clippy::expect_used, reason = "benchmark setup")]
+fn bench_close_watch_early_retile(base: &Driver) -> Stats {
+    let mut world = base.world.clone();
+    let focused = WindowServer::focused_window(&world).expect("focused window");
+    let mut armed = base.wm.clone();
+    let fx =
+        armed.step(Input { now: world.now, wall: world.wall, event: Event::CloseHint(CloseHintKind::Window) }, &world);
+    let timer_id = fx
+        .into_iter()
+        .find_map(|e| match e {
+            gary_wm_core::effect::Effect::Timer(gary_wm_core::timer::TimerCommand::Arm { id, .. })
+                if id.kind == gary_wm_core::timer::TimerKind::CloseWatch =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+        .expect("CloseWatch timer armed");
+    world.set_window_alpha(focused, 0.45);
+    let tick_at = world.now.saturating_add(Duration::from_millis(16));
+    let input = Input { now: tick_at, wall: world.wall, event: Event::Timer(timer_id) };
+
+    let counting = CountingObserve::new(&world);
+    let mut probe = armed.clone();
+    black_box(probe.step(input.clone(), &counting));
+    let ipc = counting.snapshot();
+
+    measure_with_setup(
+        30,
+        || armed.clone(),
+        |wm| {
+            black_box(wm.step(input.clone(), &world));
+        },
+        ipc,
+    )
+}
+
+fn bench_insets_reload(base: &Driver, changed: bool) -> Stats {
+    let mut cfg = base.wm.config().clone();
+    if changed {
+        cfg.gary_insets
+            .displays
+            .insert("1".into(), gary_wm_config::ScreenInsets { top: 36, bottom: 0, left: 0, right: 0 });
+    }
+    let input = Input { now: base.world.now, wall: base.world.wall, event: Event::ConfigChanged(Box::new(Ok(cfg))) };
+
+    let counting = CountingObserve::new(&base.world);
+    let mut probe = base.wm.clone();
+    black_box(probe.step(input.clone(), &counting));
+    let ipc = counting.snapshot();
+
+    measure_with_setup(
+        30,
+        || base.wm.clone(),
+        |wm| {
+            black_box(wm.step(input.clone(), &base.world));
+        },
+        ipc,
+    )
+}
+
+fn bench_command_list_workspaces_json(base: &Driver) -> Stats {
+    let mut toks = Tokens::new();
+    let input = Input {
+        now: base.world.now,
+        wall: base.world.wall,
+        event: Event::Command {
+            id: CommandId(toks.issue()),
+            origin: CommandOrigin::Socket,
+            line: "list-workspaces --all --json".into(),
+        },
+    };
+    let counting = CountingObserve::new(&base.world);
+    let mut probe = base.wm.clone();
+    black_box(probe.step(input.clone(), &counting));
+    let ipc = counting.snapshot();
+
+    measure_with_setup(
+        35,
+        || base.wm.clone(),
+        |wm| {
+            black_box(wm.step(input.clone(), &base.world));
+        },
+        ipc,
+    )
 }
 
 fn main() {
@@ -601,5 +732,10 @@ fn main() {
     print_row("window_create_parked_same_pid", &bench_window_create_with_parked(&base20, true));
     print_row("reconcile_40w", &bench_reconcile_40(&base40));
     print_row("workspace_switch_20w", &bench_workspace_switch(&base20));
+    print_row("close_watch_tick_watching_20w", &bench_close_watch_tick(&base20));
+    print_row("close_watch_early_retile_20w", &bench_close_watch_early_retile(&base20));
+    print_row("insets_reload_unchanged_20w", &bench_insets_reload(&base20, false));
+    print_row("insets_reload_changed_20w", &bench_insets_reload(&base20, true));
+    print_row("cmd_list_workspaces_json_20w", &bench_command_list_workspaces_json(&base20));
     print_row("wm_check_invariants_40w", &bench_check_invariants_40(&base40));
 }

@@ -30,7 +30,7 @@ use gary_wm_types::{Pid, Rect, SpaceId, WindowId, swift};
 
 use self::recover::run_recover_parked;
 
-use crate::platform::executors::ax_frames::find_window;
+use crate::platform::executors::ax_frames::{ElementCache, SharedResponsiveness, find_window};
 use crate::platform::observe::MacObserve;
 use crate::platform::sources::{Timers, start_skylight};
 use crate::platform::{Item, Queue, stamp};
@@ -388,9 +388,16 @@ fn run_debug(args: &[String], host: &mut dyn Host) -> ExitStatus {
     };
     let _ = application::set_activation_policy(mtm, ActivationPolicy::Prohibited);
     let queue = Queue::new(|| {}, false);
+    let responsiveness: SharedResponsiveness = std::sync::Arc::new(std::sync::Mutex::new(
+        gary_wm_frames::write_plan::Responsiveness::new(),
+    ));
+    let cache = std::sync::Arc::new(ElementCache::new(
+        queue.clone(),
+        std::sync::Arc::clone(&responsiveness),
+    ));
     let (Ok(_sky), Some(obs), Ok(rl)) = (
         start_skylight(mtm, queue.clone()),
-        MacObserve::new(mtm),
+        MacObserve::new(mtm, cache, responsiveness),
         RunLoop::main(mtm),
     ) else {
         return fail(host, NOT_REGISTERED);

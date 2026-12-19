@@ -29,7 +29,7 @@ pub use super::focus::{
 pub type SharedWrites = Arc<Mutex<FrameWrites>>;
 pub type SharedResponsiveness = Arc<Mutex<Responsiveness>>;
 
-fn current_frame_time() -> Time {
+pub(crate) fn current_frame_time() -> Time {
     Time::from_duration(Duration::from_nanos(gary_wm_macos::time::uptime_nanos()))
 }
 
@@ -188,17 +188,42 @@ pub fn find_window(pid: Pid, window: WindowId, timeout: MessagingTimeout) -> Opt
     find_window_timed(pid, window, timeout).ok().flatten()
 }
 
-pub fn window_answer(pid: Pid, attr: Attribute) -> AxAnswer<Option<WindowId>> {
-    let app = AxElement::application(pid);
-    let _ok = app.set_messaging_timeout(MessagingTimeout::QUICK);
-    match app.attribute(attr) {
-        Err(SysAxError::NoValue) => AxAnswer::Known(None),
-        Ok(v) => v
-            .as_element()
-            .and_then(window_number)
-            .map_or(AxAnswer::Unknown, |raw| AxAnswer::Known(WindowId::new(raw))),
-        Err(_) => AxAnswer::Unknown,
+/// Executes an application-level AX window query while honoring and updating [`Responsiveness`].
+pub fn window_answer_with(
+    pid: Pid,
+    responsiveness: &SharedResponsiveness,
+    now: Time,
+    query: impl FnOnce() -> (Result<Option<WindowId>, SysAxError>, Duration),
+) -> AxAnswer<Option<WindowId>> {
+    if lock(responsiveness).should_skip(pid, now) {
+        return AxAnswer::Unknown;
     }
+    let (res, elapsed) = query();
+    let err = res.as_ref().err().copied();
+    let _ = record_ax_outcome(&mut lock(responsiveness), pid, now, elapsed, err);
+    match res {
+        Ok(Some(wid)) => AxAnswer::Known(Some(wid)),
+        Err(SysAxError::NoValue) => AxAnswer::Known(None),
+        Ok(None) | Err(_) => AxAnswer::Unknown,
+    }
+}
+
+pub fn window_answer(
+    pid: Pid,
+    attr: Attribute,
+    responsiveness: &SharedResponsiveness,
+) -> AxAnswer<Option<WindowId>> {
+    window_answer_with(pid, responsiveness, current_frame_time(), || {
+        let app = AxElement::application(pid);
+        let _ok = app.set_messaging_timeout(MessagingTimeout::QUICK);
+        let t0 = mono_now();
+        let res = app.attribute(attr).map(|v| {
+            v.as_element()
+                .and_then(window_number)
+                .and_then(WindowId::new)
+        });
+        (res, t0.elapsed())
+    })
 }
 
 pub(super) fn ax_err(pid: Pid, err: Option<SysAxError>) -> AxError {
@@ -265,9 +290,14 @@ impl ElementCache {
         lock(&self.entries).manual_ax_enabled.contains(&pid)
     }
 
-    fn look_up(&self, pid: Pid, w: WindowId) -> Result<Option<AxElement>, SysAxError> {
+    fn look_up_with_timeout(
+        &self,
+        pid: Pid,
+        w: WindowId,
+        app_timeout: MessagingTimeout,
+    ) -> Result<Option<AxElement>, SysAxError> {
         let started = lock(&self.entries).generation;
-        let lookup = find_window_timed_with(pid, w, MessagingTimeout::FRAME, |app| {
+        let lookup = find_window_timed_with(pid, w, app_timeout, |app| {
             self.try_enable_manual_ax_with(
                 pid,
                 || {
@@ -287,6 +317,11 @@ impl ElementCache {
             pid,
             current_frame_time(),
         )?;
+        if let Some(f) = &el
+            && app_timeout != MessagingTimeout::FRAME
+        {
+            let _ok = f.set_messaging_timeout(MessagingTimeout::FRAME);
+        }
         let mut s = lock(&self.entries);
         match &el {
             Some(f) if s.generation == started => {
@@ -303,13 +338,23 @@ impl ElementCache {
         &self,
         pid: Pid,
         w: WindowId,
+        body: impl FnMut(&AxElement) -> (T, Option<(SysAxError, Duration)>),
+    ) -> Result<Option<T>, SysAxError> {
+        self.with_element_timeout(pid, w, MessagingTimeout::FRAME, body)
+    }
+
+    pub fn with_element_timeout<T>(
+        &self,
+        pid: Pid,
+        w: WindowId,
+        lookup_timeout: MessagingTimeout,
         mut body: impl FnMut(&AxElement) -> (T, Option<(SysAxError, Duration)>),
     ) -> Result<Option<T>, SysAxError> {
         let cached = lock(&self.entries).elements.get(&(pid, w)).cloned();
         let was_cached = cached.is_some();
         let Some(el) = (match cached {
             Some(el) => Some(el),
-            None => self.look_up(pid, w)?,
+            None => self.look_up_with_timeout(pid, w, lookup_timeout)?,
         }) else {
             return Ok(None);
         };
@@ -317,7 +362,7 @@ impl ElementCache {
         if !(was_cached && err.is_some_and(|(e, elapsed)| should_evict_handle(e, elapsed))) {
             return Ok(Some(val));
         }
-        let Some(fresh) = self.look_up(pid, w)? else {
+        let Some(fresh) = self.look_up_with_timeout(pid, w, lookup_timeout)? else {
             self.seam.log(
                 Level::Info,
                 format!("frames: window {w} of pid {pid} no longer has an Accessibility element"),
@@ -345,18 +390,11 @@ pub fn run_ax_job(
     seam: &Seam,
     cache: &ElementCache,
     responsiveness: &SharedResponsiveness,
-    enhanced_ui: &EnhancedUiController,
     req: AxRequest,
 ) {
     let (id, pid, w) = (req.id, req.pid, req.window);
     let skip = lock(responsiveness).should_skip(pid, current_frame_time());
     let result = match req.op {
-        AxOp::SuppressEnhancedUi => {
-            if !skip {
-                enhanced_ui.begin_burst(pid);
-            }
-            return;
-        }
         _ if skip => Err(AxError::Timeout),
         AxOp::Classify => read_ax(cache, responsiveness, pid, w, classify).map(AxReply::Snapshot),
         AxOp::ReadTitle => read_ax(cache, responsiveness, pid, w, |el| {

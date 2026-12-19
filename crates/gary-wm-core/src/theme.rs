@@ -2,7 +2,8 @@ use crate::chk;
 use crate::effect::Reply;
 use crate::invariant::InvariantViolation;
 pub use gary_wm_commands::ThemeCommand;
-use gary_wm_config::theme::{ThemeKey, ThemeName, ThemeSelection, ThemeSetting, ThemeTable, Themes, hex};
+use gary_wm_config::gary::GaryPalette;
+use gary_wm_config::theme::{ColorSpec, ThemeKey, ThemeName, ThemeSelection, ThemeSetting, ThemeTable, Themes, hex};
 use gary_wm_config::{BorderWidth, Borders, Color, NonNegativeWidth};
 use gary_wm_types::swift::text;
 use std::fmt;
@@ -22,6 +23,7 @@ pub struct ThemeConfig {
     pub base: ThemeTable,
     pub themes: Themes,
     pub selection: ThemeSelection,
+    pub gary_palette: GaryPalette,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThemeEvent {
@@ -139,12 +141,28 @@ impl Reported {
         }
     }
 }
-pub fn resolve(
+fn resolve_color(
+    key: ThemeKey,
+    spec: ColorSpec,
+    accent: Color,
+    palette: &GaryPalette,
+    warnings: &mut Vec<String>,
+) -> Color {
+    if let Some(color) = spec.resolve_with(accent, palette) {
+        return color;
+    }
+    if let ColorSpec::Gary { key: gary_key, .. } = spec {
+        warnings.push(format!("theme: Gary palette has no '{gary_key}' for {}; using system accent", key.name()));
+    }
+    accent
+}
+
+fn resolve_with_warnings(
     cfg: &ThemeConfig,
     a: &AppearanceSample,
     pinned: Option<&ThemeName>,
     overrides: &ThemeTable,
-) -> Resolved {
+) -> (Resolved, Vec<String>) {
     let pick = |n: Option<&ThemeName>| n.and_then(|n| Some((n.clone(), *cfg.themes.get(n)?)));
     let (pinned, selected) = (pick(pinned), pick(cfg.selection.for_appearance(a.dark, a.increase_contrast)));
     let layers = [
@@ -154,6 +172,7 @@ pub fn resolve(
         Some((Source::Borders, cfg.base)),
     ];
     let mut r = Resolved::plain(&cfg.borders);
+    let mut warnings = Vec::new();
     r.name = pinned.or(selected).map(|(n, _)| n);
     for key in ThemeKey::ALL {
         let Some((src, set)) = layers.iter().flatten().find_map(|(s, t)| Some((s.clone(), t.get(key)?))) else {
@@ -161,13 +180,26 @@ pub fn resolve(
         };
         r.sources.0[Sources::idx(key)] = src;
         match set {
-            ThemeSetting::ActiveColor(c) => r.active_color = c.resolve(a.accent),
-            ThemeSetting::InactiveColor(c) => r.inactive_color = c.resolve(a.accent),
+            ThemeSetting::ActiveColor(c) => {
+                r.active_color = resolve_color(key, c, a.accent, &cfg.gary_palette, &mut warnings);
+            }
+            ThemeSetting::InactiveColor(c) => {
+                r.inactive_color = resolve_color(key, c, a.accent, &cfg.gary_palette, &mut warnings);
+            }
             ThemeSetting::Width(v) => r.width = BorderWidth::new(v.get()).unwrap_or(r.width),
             ThemeSetting::ActiveWidth(v) => r.active_width = Some(v),
         }
     }
-    r
+    (r, warnings)
+}
+
+pub fn resolve(
+    cfg: &ThemeConfig,
+    a: &AppearanceSample,
+    pinned: Option<&ThemeName>,
+    overrides: &ThemeTable,
+) -> Resolved {
+    resolve_with_warnings(cfg, a, pinned, overrides).0
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeChange {
@@ -207,7 +239,7 @@ impl Theme {
     fn theming(&self) -> Option<&Theming> {
         match self {
             Self::Running(t) => Some(t),
-            _ => None,
+            Self::Unstarted(..) | Self::ShutDown => None,
         }
     }
     pub fn resolved(&self) -> Option<&Resolved> {
@@ -234,33 +266,18 @@ impl Theme {
                     *self = Self::Unstarted(cfg, app);
                     out.reply = Some(Reply::Error("theme: starting; try again in a moment".into()));
                 }
-                ev => {
-                    match ev {
-                        ThemeEvent::Config(c) => cfg = Some(c),
-                        ThemeEvent::Launched(s) | ThemeEvent::Appearance(s) => app = Some(s),
-                        _ => {}
-                    }
-                    match (cfg, app) {
-                        (Some(config), Some(appearance)) => {
-                            let plain = Reported::new(&Resolved::plain(&config.borders), &appearance);
-                            let resolved = resolve(&config, &appearance, None, &ThemeTable::default());
-                            let now = Reported::new(&resolved, &appearance);
-                            out.change =
-                                (plain != now).then_some(ThemeChange { prev: plain, now, reason: Reason::Config });
-                            *self = Self::Running(Box::new(Theming {
-                                config,
-                                appearance,
-                                overrides: ThemeTable::default(),
-                                resolved,
-                                pinned: None,
-                            }));
-                        }
-                        (cfg, app) => *self = Self::Unstarted(cfg, app),
-                    }
+                ThemeEvent::Config(c) => {
+                    cfg = Some(c);
+                    *self = start_or_wait(cfg, app, &mut out);
+                }
+                ThemeEvent::Launched(s) | ThemeEvent::Appearance(s) => {
+                    app = Some(s);
+                    *self = start_or_wait(cfg, app, &mut out);
                 }
             },
             Self::Running(mut t) => {
                 let reported = Reported::new(&t.resolved, &t.appearance);
+                let mut warn_palette = false;
                 let reason = match event {
                     ThemeEvent::Shutdown => return out,
                     ThemeEvent::Launched(s) | ThemeEvent::Appearance(s) => {
@@ -285,9 +302,12 @@ impl Theme {
                             kept
                         });
                         t.config = c;
+                        warn_palette = true;
                         Reason::Config
                     }
                     ThemeEvent::Command(cmd) => {
+                        let is_query = matches!(cmd, ThemeCommand::Query);
+                        warn_palette = !is_query;
                         out.reply = Some(match cmd {
                             ThemeCommand::Pin(n) => match known(&t.config.themes, &n) {
                                 Some(k) => {
@@ -321,7 +341,12 @@ impl Theme {
                         Reason::Command
                     }
                 };
-                t.resolved = resolve(&t.config, &t.appearance, t.pinned.as_ref(), &t.overrides);
+                let (resolved, palette_warnings) =
+                    resolve_with_warnings(&t.config, &t.appearance, t.pinned.as_ref(), &t.overrides);
+                if warn_palette {
+                    out.warnings.extend(palette_warnings);
+                }
+                t.resolved = resolved;
                 let now = Reported::new(&t.resolved, &t.appearance);
                 out.change = (reported != now).then_some(ThemeChange { prev: reported, now, reason });
                 *self = Self::Running(t);
@@ -339,6 +364,25 @@ impl Theme {
             "invariant"
         );
         Ok(())
+    }
+}
+fn start_or_wait(cfg: Option<Arc<ThemeConfig>>, app: Option<AppearanceSample>, out: &mut ThemeOutput) -> Theme {
+    match (cfg, app) {
+        (Some(config), Some(appearance)) => {
+            let plain = Reported::new(&Resolved::plain(&config.borders), &appearance);
+            let (resolved, warnings) = resolve_with_warnings(&config, &appearance, None, &ThemeTable::default());
+            out.warnings.extend(warnings);
+            let now = Reported::new(&resolved, &appearance);
+            out.change = (plain != now).then_some(ThemeChange { prev: plain, now, reason: Reason::Config });
+            Theme::Running(Box::new(Theming {
+                config,
+                appearance,
+                overrides: ThemeTable::default(),
+                resolved,
+                pinned: None,
+            }))
+        }
+        (cfg, app) => Theme::Unstarted(cfg, app),
     }
 }
 fn known(themes: &Themes, name: &ThemeName) -> Option<ThemeName> {

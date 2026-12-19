@@ -22,6 +22,7 @@ use gary_wm_frames::{
 use gary_wm_layout::Layout;
 use gary_wm_types::{Pid, Rect, Size, WindowId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MINIMUMS_FILE: &str = "learned-minimum-sizes.json";
@@ -38,7 +39,7 @@ pub(crate) enum PassKind {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingWrite {
     pub(crate) workspace: WorkspaceNumber,
-    pub(crate) layout: Layout,
+    pub(crate) layout: Arc<Layout>,
     pub(crate) pids: BTreeMap<WindowId, Pid>,
     pub(crate) front: Option<WindowId>,
 }
@@ -93,7 +94,7 @@ impl Running {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InFlight {
     pub(crate) kind: PassKind,
-    pub(crate) layout: Layout,
+    pub(crate) layout: Arc<Layout>,
     pub(crate) pids: BTreeMap<WindowId, Pid>,
     pub(crate) front: Option<WindowId>,
     pub(crate) permit: Permit,
@@ -421,8 +422,9 @@ impl Wm {
         if let Some(mut r) = self.frames.running.take() {
             r.entries.remove(&id);
             for f in r.finishes.values_mut() {
-                f.layout.order.retain(|w| *w != id);
-                f.layout.frames.remove(&id);
+                let layout = Arc::make_mut(&mut f.layout);
+                layout.order.retain(|w| *w != id);
+                layout.frames.remove(&id);
                 f.pids.remove(&id);
                 if f.front == Some(id) {
                     f.front = None;
@@ -448,8 +450,9 @@ impl Wm {
         if let Some(r) = &mut self.frames.running {
             r.entries.remove(&id);
             for f in r.finishes.values_mut() {
-                f.layout.order.retain(|w| *w != id);
-                f.layout.frames.remove(&id);
+                let layout = Arc::make_mut(&mut f.layout);
+                layout.order.retain(|w| *w != id);
+                layout.frames.remove(&id);
                 f.pids.remove(&id);
                 if f.front == Some(id) {
                     f.front = None;
@@ -485,7 +488,7 @@ impl Wm {
     pub(crate) fn frames_submit(
         &mut self,
         kind: PassKind,
-        layout: Layout,
+        layout: Arc<Layout>,
         pids: BTreeMap<WindowId, Pid>,
         front: Option<WindowId>,
         fx: &mut Vec<Effect>,
@@ -523,7 +526,7 @@ impl Wm {
         );
         self.req(
             Owner::Frames,
-            Request::Frames(FrameRequest::Apply(FramePass { id, permit, jobs, progress, focus_first, display_max_y })),
+            Request::Frames(FrameRequest::Apply(FramePass { id, permit, jobs, progress, focus_first })),
             fx,
         );
         Some(id)

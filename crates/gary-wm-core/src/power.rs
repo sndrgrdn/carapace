@@ -1,7 +1,13 @@
 use crate::chk;
+use crate::coordinator::FlushMode;
+use crate::effect::{Effect, arm_timer, cancel_timer};
 use crate::invariant::InvariantViolation;
 use crate::model::{DisplayInfo, DisplayUuid};
+use crate::parking::ParkEvent;
+use crate::ports::Observe;
+use crate::root::Wm;
 use crate::time::{Instant, WallTime};
+use crate::timer::{TimerKind, Token, Tokens};
 use gary_wm_types::{Pid, Rect};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -208,6 +214,8 @@ pub enum SleepWakePhase {
         last_match: Option<(TopologySignature, NonZeroU8)>,
         /// Whether the Accessibility canary has passed during this settle cycle.
         ax_canary_passed: bool,
+        /// Armed `TimerKind::WakeSettle` token while waiting for the next wake poll.
+        poll_timer: Option<Token>,
     },
 }
 
@@ -218,6 +226,8 @@ pub enum SleepWakeAction {
     SuspendLayout,
     /// Entered `SettlingWake` or need another topology/AX readiness poll.
     ArmWakePoll,
+    /// Cancel an active `TimerKind::WakeSettle` poll timer.
+    CancelWakePoll(Token),
     /// Wake settled: re-enable layout writes and reassert parked windows.
     ResumeAndReassertParked,
 }
@@ -270,14 +280,55 @@ impl SleepWake {
         &self.phase
     }
 
+    /// Returns the armed `TimerKind::WakeSettle` poll timer token, if any.
+    #[must_use]
+    pub const fn poll_timer(&self) -> Option<Token> {
+        match self.phase {
+            SleepWakePhase::SettlingWake { poll_timer, .. } => poll_timer,
+            SleepWakePhase::Awake { .. } | SleepWakePhase::Suspended { .. } => None,
+        }
+    }
+
+    /// Returns whether `token` matches the currently armed wake-settle poll timer.
+    #[must_use]
+    pub fn matches_poll_timer(&self, token: Token) -> bool {
+        self.poll_timer() == Some(token)
+    }
+
+    /// Records `token` as the active wake-settle poll timer when in `SettlingWake`,
+    /// returning any previously armed token that must be cancelled.
+    pub fn set_poll_timer(&mut self, token: Token) -> Option<Token> {
+        match &mut self.phase {
+            SleepWakePhase::SettlingWake { poll_timer, .. } => poll_timer.replace(token),
+            SleepWakePhase::Awake { .. } | SleepWakePhase::Suspended { .. } => None,
+        }
+    }
+
+    /// Clears and returns the armed wake-settle poll timer, if any.
+    pub fn take_poll_timer(&mut self) -> Option<Token> {
+        match &mut self.phase {
+            SleepWakePhase::SettlingWake { poll_timer, .. } => poll_timer.take(),
+            SleepWakePhase::Awake { .. } | SleepWakePhase::Suspended { .. } => None,
+        }
+    }
+
     /// Processes a system power, display, session, or lock notification.
     #[must_use]
     pub fn step_power(&mut self, event: PowerEvent) -> Vec<SleepWakeAction> {
         let signal = event.signal();
         match (&mut self.phase, signal) {
-            (SleepWakePhase::Awake { .. } | SleepWakePhase::SettlingWake { .. }, PowerSignal::Suspend(reason)) => {
+            (SleepWakePhase::Awake { .. }, PowerSignal::Suspend(reason)) => {
                 self.phase = SleepWakePhase::Suspended { reasons: BTreeSet::from([reason]) };
                 vec![SleepWakeAction::SuspendLayout]
+            }
+            (SleepWakePhase::SettlingWake { poll_timer, .. }, PowerSignal::Suspend(reason)) => {
+                let mut actions = Vec::with_capacity(2);
+                if let Some(tok) = poll_timer.take() {
+                    actions.push(SleepWakeAction::CancelWakePoll(tok));
+                }
+                self.phase = SleepWakePhase::Suspended { reasons: BTreeSet::from([reason]) };
+                actions.push(SleepWakeAction::SuspendLayout);
+                actions
             }
             (SleepWakePhase::Suspended { reasons }, PowerSignal::Suspend(reason)) => {
                 reasons.insert(reason);
@@ -286,7 +337,8 @@ impl SleepWake {
             (SleepWakePhase::Suspended { reasons }, PowerSignal::Resume(reason)) => {
                 reasons.remove(&reason);
                 if reasons.is_empty() {
-                    self.phase = SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false };
+                    self.phase =
+                        SleepWakePhase::SettlingWake { last_match: None, ax_canary_passed: false, poll_timer: None };
                     vec![SleepWakeAction::ArmWakePoll]
                 } else {
                     Vec::new()
@@ -308,7 +360,7 @@ impl SleepWake {
     ) -> Vec<SleepWakeAction> {
         match &mut self.phase {
             SleepWakePhase::Awake { .. } | SleepWakePhase::Suspended { .. } => Vec::new(),
-            SleepWakePhase::SettlingWake { last_match, ax_canary_passed } => {
+            SleepWakePhase::SettlingWake { last_match, ax_canary_passed, poll_timer } => {
                 if displays.is_empty() || displays_asleep {
                     *last_match = None;
                     return vec![SleepWakeAction::ArmWakePoll];
@@ -328,8 +380,13 @@ impl SleepWake {
                 *ax_canary_passed |= ax_canary_ok;
 
                 if matches >= WAKE_TOPOLOGY_REQUIRED_MATCHES && *ax_canary_passed {
+                    let mut actions = Vec::with_capacity(2);
+                    if let Some(tok) = poll_timer.take() {
+                        actions.push(SleepWakeAction::CancelWakePoll(tok));
+                    }
                     self.phase = SleepWakePhase::Awake { grace_until: Some(now.saturating_add(INACCESSIBLE_GRACE)) };
-                    vec![SleepWakeAction::ResumeAndReassertParked]
+                    actions.push(SleepWakeAction::ResumeAndReassertParked);
+                    actions
                 } else {
                     vec![SleepWakeAction::ArmWakePoll]
                 }
@@ -375,14 +432,14 @@ impl SleepWake {
     }
 
     /// Verifies all structural and state invariants of [`SleepWake`].
-    pub fn check_invariants(&self) -> Result<(), InvariantViolation> {
+    pub fn check_invariants(&self, tokens: &Tokens) -> Result<(), InvariantViolation> {
         match &self.phase {
             SleepWakePhase::Awake { .. } => Ok(()),
             SleepWakePhase::Suspended { reasons } => {
                 chk!(!reasons.is_empty(), "SleepWake", "Suspended phase has empty reasons");
                 Ok(())
             }
-            SleepWakePhase::SettlingWake { last_match, ax_canary_passed } => {
+            SleepWakePhase::SettlingWake { last_match, ax_canary_passed, poll_timer } => {
                 if let Some((sig, count)) = last_match {
                     chk!(!sig.is_empty(), "SleepWake", "SettlingWake stored an empty TopologySignature");
                     chk!(
@@ -390,6 +447,9 @@ impl SleepWake {
                         "SleepWake",
                         "SettlingWake reached {count} matches with ax_canary_passed=true"
                     );
+                }
+                if let Some(tok) = poll_timer {
+                    chk!(tokens.issued(*tok), "SleepWake", "SettlingWake has unissued poll_timer {tok:?}");
                 }
                 Ok(())
             }
@@ -519,5 +579,66 @@ impl LogoutGuard {
             }
         }
         Ok(())
+    }
+}
+
+impl Wm {
+    pub(crate) fn handle_power(&mut self, event: PowerEvent, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        self.swipe_reset(crate::swipe::SwipeEvent::PowerReset, fx);
+        let actions = self.sleep_wake.step_power(event);
+        self.apply_sleep_wake_actions(actions, os, fx);
+    }
+    pub(crate) fn wake_settle_tick(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        let displays = os.displays().unwrap_or_default();
+        let displays_asleep = os.displays_asleep();
+        let ax_canary_ok = os.ax_canary();
+        let actions = self.sleep_wake.step_wake_observation(self.now, &displays, displays_asleep, ax_canary_ok);
+        self.apply_sleep_wake_actions(actions, os, fx);
+    }
+    fn apply_sleep_wake_actions(&mut self, actions: Vec<SleepWakeAction>, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        for action in actions {
+            match action {
+                SleepWakeAction::CancelWakePoll(tok) => cancel_timer(fx, TimerKind::WakeSettle, tok),
+                SleepWakeAction::SuspendLayout => self.power_suspend_layout(os, fx),
+                SleepWakeAction::ArmWakePoll => self.arm_wake_poll(fx),
+                SleepWakeAction::ResumeAndReassertParked => self.power_resume_and_reassert(os, fx),
+            }
+        }
+        self.ui_sync_timers(fx);
+    }
+    fn arm_wake_poll(&mut self, fx: &mut Vec<Effect>) {
+        if let Some(prev) = self.sleep_wake.take_poll_timer() {
+            cancel_timer(fx, TimerKind::WakeSettle, prev);
+        }
+        let tok = arm_timer(&mut self.tokens, fx, TimerKind::WakeSettle, WAKE_TOPOLOGY_SETTLE_POLL);
+        let _ = self.sleep_wake.set_poll_timer(tok);
+    }
+    fn power_suspend_layout(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        self.close_watch_reset(os, fx);
+        self.coordinator.mark_all_flush(FlushMode::Animate);
+        self.frames_sync_gate(true, fx);
+        self.cancel_all_park_restore_retries(fx);
+        self.drag_cancel(fx);
+        self.follow_clear_pending(fx);
+    }
+    fn power_resume_and_reassert(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        self.frames_sync_gate(false, fx);
+        self.coord_reconcile_windows(None, os, fx);
+        let parked_all = self.reconcile_displays_returning_parked(os, fx);
+        if !parked_all {
+            drop(self.park_table.step(self.now, ParkEvent::TopologyChanged));
+            self.park_hidden_workspaces_reassert(os, fx);
+        }
+        self.show_parked_visible_workspaces(os, fx);
+        self.coordinator.mark_all_flush(FlushMode::Snap);
+        self.flush(os, fx);
+        self.sync_covers(fx);
+    }
+    pub(crate) fn reset_logout_guard(&mut self, fx: &mut Vec<Effect>) {
+        let was_burst = self.logout_guard.state() != LogoutState::Normal;
+        self.logout_guard.reset();
+        if was_burst {
+            self.recovery_resume_after_logout_burst(fx);
+        }
     }
 }
