@@ -3,9 +3,11 @@ macro_rules! cx {
         $crate::cx::Cx { now: $wm.now, wall: $wm.wall, os: $os, config: &$wm.config, tokens: &mut $wm.tokens }
     };
 }
+mod close_watch;
 mod config;
 mod invariants;
 use crate::borders::Borders;
+use crate::close_watch::CloseWatch;
 pub use crate::commands::{Commands, Line, TitleQuery};
 use crate::coordinator::{Classifier, Coordinator, Drag, FlushMode, Tiling};
 use crate::displays::DisplayModel;
@@ -148,6 +150,7 @@ pub struct Wm {
     pub(crate) covers_displays_rev: u64,
     pub(crate) covers_key: Option<CoversKey>,
     pub(crate) modal_rescue: ModalRescue,
+    pub(crate) close_watch: CloseWatch,
     pub(crate) hotkeys: Hotkeys,
     pub(crate) swipe: crate::swipe::SwipeRecognizer,
     pub(crate) swipe_timeout: Option<Token>,
@@ -350,6 +353,7 @@ impl Wm {
                 self.reset_logout_guard(fx);
                 self.run_binding(commands, mode_after, os, fx, work);
             }
+            Event::CloseHint(kind) if started => self.close_watch_hint(kind, os, fx),
             Event::Onboarding(a) if !matches!(self.lifecycle, Lifecycle::Launching) => {
                 self.onboarding.on_action(a, fx);
             }
@@ -426,7 +430,10 @@ impl Wm {
             Event::SwipeTapDisabled if started => self.swipe_reset(crate::swipe::SwipeEvent::TapReset, fx),
             Event::WorkspaceCaptured { id, ok } if started => self.swipe_transition_captured(id, ok, os, fx),
             Event::AppSwitcherCommitted if started => self.gate_switcher(),
-            Event::LeftMouseUp { at } if started => self.gate_mouse_up(at, os),
+            Event::LeftMouseUp { at } if started => {
+                self.gate_mouse_up(at, os);
+                self.close_watch_mouse_up(at, os, fx);
+            }
             Event::MenuOpened if started => self.ui_menu_opened(os, fx),
             Event::MenuChosen(id) if started => {
                 self.reset_logout_guard(fx);
@@ -487,6 +494,7 @@ impl Wm {
             TimerKind::WakeSettle => {}
             TimerKind::SwipeTimeout => self.swipe_timer(id, os, fx),
             TimerKind::SwipeTransitionTimeout => self.swipe_transition_timeout(id, os, fx),
+            TimerKind::CloseWatch => self.close_watch_timer(id, os, fx),
             TimerKind::Later => {
                 if self.classifier.owns_later(id.token) {
                     self.run_rule(id.token, os, fx);
@@ -586,6 +594,7 @@ impl Wm {
             return;
         }
         if !on {
+            self.close_watch_reset(os, fx);
             self.swipe_transition_abort(fx);
             self.drag_cancel(fx);
             self.cancel_refocus(os, fx);
@@ -657,7 +666,7 @@ impl Wm {
     fn apply_sleep_wake_actions(&mut self, actions: Vec<SleepWakeAction>, os: &dyn Observe, fx: &mut Vec<Effect>) {
         for action in actions {
             match action {
-                SleepWakeAction::SuspendLayout => self.power_suspend_layout(fx),
+                SleepWakeAction::SuspendLayout => self.power_suspend_layout(os, fx),
                 SleepWakeAction::ArmWakePoll => self.arm_wake_poll(fx),
                 SleepWakeAction::ResumeAndReassertParked => self.power_resume_and_reassert(os, fx),
             }
@@ -669,10 +678,11 @@ impl Wm {
         }
         self.wake_poll = Some(arm_timer(&mut self.tokens, fx, TimerKind::WakeSettle, WAKE_TOPOLOGY_SETTLE_POLL));
     }
-    fn power_suspend_layout(&mut self, fx: &mut Vec<Effect>) {
+    fn power_suspend_layout(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
         if let Some(prev) = self.wake_poll.take() {
             cancel_timer(fx, TimerKind::WakeSettle, prev);
         }
+        self.close_watch_reset(os, fx);
         self.coordinator.mark_all_flush(FlushMode::Animate);
         self.frames_sync_gate(true, fx);
         self.cancel_all_park_restore_retries(fx);

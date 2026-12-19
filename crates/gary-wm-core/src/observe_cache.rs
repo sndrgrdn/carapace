@@ -15,6 +15,7 @@ struct ObserveSlots {
     window_ids: OnceCell<Result<Vec<WindowId>, ObserveError>>,
     windows: RefCell<BTreeMap<WindowId, Result<Option<WindowInfo>, ObserveError>>>,
     window_frames: RefCell<BTreeMap<WindowId, Result<Option<Rect>, ObserveError>>>,
+    window_alphas: RefCell<BTreeMap<WindowId, Option<f64>>>,
     window_list_on_screen: OnceCell<Result<Vec<ListedWindow>, ObserveError>>,
     window_list_all: OnceCell<Result<Vec<ListedWindow>, ObserveError>>,
     space_window_ids: SpaceWindowsCache,
@@ -144,6 +145,9 @@ impl WindowServer for CachedObserve<'_> {
             };
         }
         cached_map(&slots.window_frames, id, || self.inner.window_frame(id))
+    }
+    fn window_alpha(&self, id: WindowId) -> Option<f64> {
+        cached_map(&self.slots().window_alphas, id, || self.inner.window_alpha(id))
     }
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError> {
         let slots = self.slots();
@@ -346,6 +350,10 @@ mod tests {
             self.frame_calls.set(self.frame_calls.get() + 1);
             Ok(Some(Rect::new(10.0, 20.0, 300.0, 200.0)))
         }
+        fn window_alpha(&self, _id: WindowId) -> Option<f64> {
+            self.hit("window_alpha");
+            Some(1.0)
+        }
         fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError> {
             self.hit(match scope {
                 ListScope::All => "window_list_all",
@@ -494,6 +502,7 @@ mod tests {
             assert!(cache.window(w1).is_ok());
             assert!(cache.window_frame(w1).is_ok());
             assert!(cache.window_frame(w3).is_ok());
+            assert_eq!(cache.window_alpha(w1), Some(1.0));
             assert!(cache.windows_batch(&[w1, w2]).is_ok());
             assert!(cache.window_list(ListScope::All).is_ok());
             assert!(cache.window_list(ListScope::OnScreen).is_ok());

@@ -320,6 +320,16 @@ fn probe_spi_symbols_and_desktop_role_windows_on_macos_host() {
             query.window_frame(desktop_wid),
             conn.window_frame(desktop_wid)
         );
+        assert_eq!(
+            query.window_alpha(desktop_wid),
+            conn.window_alpha(desktop_wid)
+        );
+        if let Some(alpha) = query.window_alpha(desktop_wid) {
+            assert!(
+                (0.0..=1.0).contains(&alpha),
+                "unexpected desktop window alpha {alpha}"
+            );
+        }
         assert_eq!(query.window_pid(desktop_wid), conn.window_pid(desktop_wid));
         let info = query.window_info(desktop_wid).expect("desktop window info");
         assert_eq!(

@@ -210,11 +210,12 @@ impl Wm {
     fn workspace_is_occupied(&self, ws: WorkspaceNumber) -> bool {
         self.virtual_ws.managed_windows().any(|wid| {
             self.virtual_ws.workspace_of(wid) == Some(ws)
-                && self
-                    .coordinator
-                    .windows()
-                    .get(wid)
-                    .is_some_and(|w| w.is_normal() && !w.minimized && !self.is_excluded_native_space(w.space))
+                && self.coordinator.windows().get(wid).is_some_and(|w| {
+                    w.is_normal()
+                        && !w.minimized
+                        && !self.is_excluded_native_space(w.space)
+                        && !self.close_watch.is_closing(wid)
+                })
         })
     }
     fn workspaces_snapshot_matches(&self, snap: &WorkspacesSnapshot, hooks_focused: Option<&DisplayUuid>) -> bool {

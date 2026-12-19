@@ -52,6 +52,7 @@ pub enum Op {
     CloseWindow(usize),
     Minimize(usize, bool),
     MoveWindow(usize, Rect),
+    SetWindowAlpha(usize, f64),
     Fullscreen(usize, bool),
     Advance(Duration),
     GrantAccessibility,
@@ -112,6 +113,7 @@ struct SimWindow {
     space: Option<SpaceId>,
     visible: bool,
     minimized: bool,
+    alpha: f64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SimIds {
@@ -431,6 +433,7 @@ impl World {
                         space,
                         visible: true,
                         minimized: false,
+                        alpha: 1.0,
                     },
                 );
                 self.stack.insert(0, id);
@@ -445,6 +448,11 @@ impl World {
             }
             Op::MoveWindow(i, f) => {
                 let _ = self.nth_win(i).and_then(|id| self.set_frame(id, f));
+            }
+            Op::SetWindowAlpha(i, alpha) => {
+                if let Some(id) = self.nth_win(i) {
+                    self.set_window_alpha(id, alpha);
+                }
             }
             Op::Fullscreen(i, enter) => {
                 let Some(id) = self.nth_win(i) else { return };

@@ -164,6 +164,10 @@ impl WindowServer for MacObserve {
         Ok(self.conn.window_frame(id))
     }
 
+    fn window_alpha(&self, id: WindowId) -> Option<f64> {
+        self.conn.window_alpha(id)
+    }
+
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError> {
         use window_list::ListOptions as O;
         let opts = match scope {

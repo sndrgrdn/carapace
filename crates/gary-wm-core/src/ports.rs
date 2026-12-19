@@ -99,6 +99,9 @@ pub trait WindowServer {
     fn window_frame(&self, id: WindowId) -> Result<Option<Rect>, ObserveError> {
         Ok(self.window(id)?.map(|info| info.frame))
     }
+    fn window_alpha(&self, _id: WindowId) -> Option<f64> {
+        None
+    }
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError>;
     fn space_window_ids(&self, space: SpaceId, include_minimized: bool) -> Result<Vec<WindowId>, ObserveError>;
     fn focused_window(&self) -> Option<WindowId>;

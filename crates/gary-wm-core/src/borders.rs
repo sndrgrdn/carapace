@@ -80,6 +80,7 @@ struct BorderSync<'a> {
     frames: &'a crate::frames::Frames,
     virtual_ws: &'a VirtualWorkspaces,
     park_table: &'a crate::parking::ParkTable,
+    close_watch: &'a crate::close_watch::CloseWatch,
     displays: &'a [DisplayInfo],
 }
 
@@ -97,6 +98,7 @@ macro_rules! sync_border {
             frames: &$wm.frames,
             virtual_ws: &$wm.virtual_ws,
             park_table: &$wm.park_table,
+            close_watch: &$wm.close_watch,
             displays: $wm.displays.displays(),
         }
         .sync($os, $fx, $w, $reorder)
@@ -287,7 +289,9 @@ impl Wm {
         }
         for &wid in work.moved.difference(&work.ids) {
             let Some(w) = self.coordinator.windows().get(wid) else { continue };
-            let visible = self.virtual_ws.is_window_visible(wid) && !self.park_table.is_parked_or_settling(wid);
+            let visible = self.virtual_ws.is_window_visible(wid)
+                && !self.park_table.is_parked_or_settling(wid)
+                && !self.close_watch.is_border_suppressed(wid);
             if !visible {
                 sync_border!(self, os, fx, w);
                 continue;
@@ -356,6 +360,7 @@ impl BorderSync<'_> {
             .workspace_of(w.id)
             .is_some_and(|ws| self.borders.active.as_ref().is_some_and(|a| a.visible.contains(&ws)));
         let parked = self.park_table.is_parked_or_settling(w.id);
+        let suppressed = self.close_watch.is_border_suppressed(w.id);
         let Some(a) = &mut self.borders.active else { return };
         let Some(style) = (a.config.enabled && w.document).then(|| a.config.style(w.bundle_id.as_deref())).flatten()
         else {
@@ -363,7 +368,15 @@ impl BorderSync<'_> {
         };
         let focused = Some(w.id) == a.focused;
         let width = style.width(if focused { Focus::Focused } else { Focus::Unfocused });
-        if !(width > 0.0 && w.ordered_in && w.visible && !w.minimized && ws_visible && !parked && !self.overview) {
+        if !(width > 0.0
+            && w.ordered_in
+            && w.visible
+            && !w.minimized
+            && ws_visible
+            && !parked
+            && !self.overview
+            && !suppressed)
+        {
             if let Some(b) = a.borders.get_mut(&w.id) {
                 b.hide(fx);
             }

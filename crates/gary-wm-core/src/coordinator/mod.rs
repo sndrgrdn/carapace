@@ -567,7 +567,7 @@ impl Wm {
         os: &dyn Observe,
         fx: &mut Vec<Effect>,
     ) -> Option<WorkspaceNumber> {
-        if self.is_excluded_native_space(w.space) {
+        if self.is_excluded_native_space(w.space) || self.close_watch.is_closing(w.id) {
             return None;
         }
         let ws = self.virtual_ws.workspace_of(w.id)?;
@@ -625,6 +625,7 @@ impl Wm {
         match (self.coordinator.overview, showing) {
             (OverviewState::Closed, true) => {
                 self.coordinator.overview = OverviewState::Open;
+                self.close_watch_reset(os, fx);
                 self.coordinator.mark_all_flush(FlushMode::Animate);
                 self.frames_sync_gate(true, fx);
                 self.cancel_all_park_restore_retries(fx);

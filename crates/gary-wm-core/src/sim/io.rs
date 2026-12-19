@@ -70,6 +70,7 @@ impl World {
                         space: None,
                         visible: true,
                         minimized: false,
+                        alpha: 1.0,
                     },
                 );
                 self.sky(SkyKind::WindowCreate, Some(id), Some(WM_PID), None);
@@ -105,6 +106,7 @@ impl World {
                         space: None,
                         visible: true,
                         minimized: false,
+                        alpha: 1.0,
                     },
                 );
                 self.sky(SkyKind::WindowCreate, Some(id), Some(WM_PID), None);
@@ -138,6 +140,11 @@ impl World {
     pub fn set_window_frame_raw(&mut self, id: WindowId, frame: Rect) {
         if let Some(w) = self.windows.get_mut(&id) {
             w.frame = frame;
+        }
+    }
+    pub fn set_window_alpha(&mut self, id: WindowId, alpha: f64) {
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.alpha = alpha;
         }
     }
     pub fn add_desktop_role_window(&mut self, display: &DisplayUuid) -> WindowId {
@@ -446,6 +453,7 @@ impl World {
                 space,
                 visible: true,
                 minimized: false,
+                alpha: 1.0,
             },
         );
         self.stack.insert(0, id);
@@ -476,6 +484,7 @@ impl World {
                 space,
                 visible: true,
                 minimized: false,
+                alpha: 1.0,
             },
         );
         self.stack.retain(|&w| w != id);
@@ -554,6 +563,12 @@ impl WindowServer for World {
             }
         }))
     }
+    fn window_alpha(&self, id: WindowId) -> Option<f64> {
+        if self.inaccessible_windows.contains(&id) {
+            return None;
+        }
+        self.windows.get(&id).map(|w| w.alpha)
+    }
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError> {
         Ok(self
             .stack
@@ -561,7 +576,7 @@ impl WindowServer for World {
             .filter_map(|&id| {
                 let w = self.windows.get(&id)?;
                 (scope == ListScope::All || (self.ordered(w) && w.space.is_some_and(|s| self.visible(s))))
-                    .then_some(ListedWindow { id, pid: w.pid, level: w.level, frame: w.frame, alpha: 1.0 })
+                    .then_some(ListedWindow { id, pid: w.pid, level: w.level, frame: w.frame, alpha: w.alpha })
             })
             .collect())
     }

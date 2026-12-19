@@ -100,6 +100,7 @@ impl Wm {
         self.virtual_ws.check_invariants()?;
         self.park_table.check_invariants()?;
         self.modal_rescue.check_invariants()?;
+        self.close_watch.check_invariants(&self.tokens)?;
         self.sleep_wake.check_invariants()?;
         self.logout_guard.check_invariants()?;
         self.frames.gate.check_invariants().map_err(|e| InvariantViolation::new(S, e.to_string()))?;
@@ -218,6 +219,7 @@ impl Wm {
                                                 .is_some_and(|ws| a.visible.contains(&ws))
                                             && !self.park_table.is_parked_or_settling(id)
                                             && !self.coordinator.overview_active()
+                                            && !self.close_watch.is_border_suppressed(id)
                                     })
                             }
                             BorderWindow::Hidden { scale, border, .. } => {
@@ -318,6 +320,15 @@ impl Wm {
         chk!(!self.in_command, S, "root: not_in_command");
         chk!(self.lines.is_empty() || self.phase.is_busy() || !self.lifecycle.takes_commands(), S, "root: lines");
         chk!(self.focus.minimized.iter().all(|id| table.contains(*id)), S, "root: focus_minimized");
+        chk!(self.close_watch.windows().all(|id| table.contains(id)), S, "root: close_watch_known");
+        chk!(
+            self.close_watch.is_idle()
+                || (matches!(self.lifecycle, Lifecycle::Running)
+                    && self.enablement.is_enabled()
+                    && !self.layout_paused()),
+            S,
+            "root: close_watch_running"
+        );
         chk!(
             r.mode() != Some(Mode::Recording)
                 || self.logout_guard.is_burst_active(self.now)

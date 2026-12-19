@@ -9,6 +9,7 @@
 
 #[cfg(target_os = "macos")]
 mod border_panel_os;
+mod close_watch_sim;
 mod core_machines;
 mod frame_scheduler_race;
 mod frames_policy;
@@ -707,6 +708,7 @@ fn main() {
         Box::new(wm_tiling_chaos::WmTilingChaosTest),
         Box::new(types_config_cmds::TypesConfigCommandsTest),
         Box::new(core_machines::CoreMachinesDirectTest),
+        Box::new(close_watch_sim::CloseWatchSimTest),
         Box::new(swipe::SwipeCgEventTest),
         Box::new(swipe::SwipeMultitouchTest),
         Box::new(swipe::SwipeTransitionTest),

@@ -536,6 +536,14 @@ impl Connection {
         let ok = unsafe { SLSGetWindowBounds(self.cid, window.get(), &raw mut f) } == SUCCESS;
         ok.then(|| Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height))
     }
+    /// Reads the SkyLight window alpha (`0.0..=1.0`) via `SLSGetWindowAlpha`.
+    #[must_use]
+    pub fn window_alpha(self, window: WindowId) -> Option<f64> {
+        let mut alpha = 0.0f32;
+        // SAFETY: `alpha` is a live local out-pointer for `SLSGetWindowAlpha`.
+        let ok = unsafe { SLSGetWindowAlpha(self.cid, window.get(), &raw mut alpha) } == SUCCESS;
+        (ok && alpha.is_finite()).then(|| f64::from(alpha))
+    }
     pub fn window_info(self, window: WindowId) -> Option<WindowInfo> {
         let arr = num_array([i64::from(window.get())]);
         let iter = self.query_iter(as_ref(&*arr), 1)?;

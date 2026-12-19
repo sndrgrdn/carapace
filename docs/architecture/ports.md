@@ -99,6 +99,8 @@ pub trait WindowServer {
     fn window(&self, id: WindowId) -> Result<Option<WindowInfo>, ObserveError>;
     fn windows_batch(&self, ids: &[WindowId]) -> Result<BTreeMap<WindowId, WindowInfo>, ObserveError>;
     fn window_frame(&self, id: WindowId) -> Result<Option<Rect>, ObserveError>;
+    /// Current SkyLight window alpha (`0.0..=1.0`) via `SLSGetWindowAlpha`, used by `CloseWatch`.
+    fn window_alpha(&self, id: WindowId) -> Option<f64>;
     /// Windows front to back: `OnScreen` or `All` Spaces/ordered-out windows.
     fn window_list(&self, scope: ListScope) -> Result<Vec<ListedWindow>, ObserveError>;
     fn space_window_ids(&self, space: SpaceId, include_minimized: bool) -> Result<Vec<WindowId>, ObserveError>;

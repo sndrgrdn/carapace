@@ -8,7 +8,7 @@ pub struct Input { pub now: Instant, pub wall: WallTime, pub event: Event }
 pub fn step(&mut self, input: Input, os: &dyn Observe) -> Vec<Effect>   // root::Wm
 ```
 
-## Event (29 variants)
+## Event (30 variants)
 
 | # | Variant | Source | Thread |
 |---|---|---|---|
@@ -24,6 +24,7 @@ pub fn step(&mut self, input: Input, os: &dyn Observe) -> Vec<Effect>   // root:
 | 10 | `ScreenParametersChanged` | `didChangeScreenParametersNotification` | main |
 | 11 | `Power(PowerEvent)` | `PowerObserver` (`NSWorkspace` sleep/wake/screens/session + `NSDistributedNotificationCenter` screen lock/unlock) | main |
 | 12 | `HotkeyMatched { commands: Vec<String>, mode_after: Option<String> }` | Hotkey tap matched binding; commands parsed at run time and followed by `BatchRan` | tap -> main |
+| 13 | `CloseHint(CloseHintKind)` | Non-swallowed close-capable key (`Cmd+W`, `Cmd+Q`, `Ctrl+D`, `Return`) arms `CloseWatch` (`Window` or `App` scope) | tap -> main |
 | 13 | `AppSwitcherCommitted` | Cmd-Tab committed in hotkey tap | tap -> main |
 | 14 | `LeftMouseUp { at }` | Left mouse up in event tap | tap -> main |
 | 15 | `TapDisabled` | `tapDisabledByTimeout` / `tapDisabledByUserInput` | tap -> main |
@@ -149,10 +150,10 @@ pub enum Effect {
 `MenuChosen(id)` whose id is not in the latest `MenuModel` is ignored. The shell starts its frame
 driver with `FrameWrites::new()` (Layout).
 
-## TimerKind (22 kinds)
+## TimerKind (24 kinds)
 
 `Later`, `TrustPoll`, `MoveSettle(WindowId)`, `ClassifyRetry(WindowId)`, `TabRelease(WindowId)`,
 `DragPoll`, `FocusSync`, `RefocusCheck`, `FollowGrace`, `FollowPoll`, `AnimatorWatchdog`,
 `BorderRefocus`, `HookFocus`, `HookDisplayFocus`, `JournalSave`, `RestorePoll`,
 `StatusRefresh`, `TilerScan`, `WakeSettle`, `OverviewSettle`, `ParkRestoreRetry(WindowId)`,
-`SwipeTimeout`.
+`SwipeTimeout`, `SwipeTransitionTimeout`, `CloseWatch`.

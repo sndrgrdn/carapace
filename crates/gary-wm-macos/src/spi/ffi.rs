@@ -69,6 +69,7 @@ unsafe extern "C" {
     pub fn SLSRemoveNotifyProc(h: NotifyProc, k: u32, ctx: *mut V) -> CgError;
     pub fn SLSRequestNotificationsForWindows(c: I, w: *const u32, n: I) -> CgError;
     pub fn SLSGetWindowBounds(c: I, w: u32, r: *mut CGRect) -> CgError;
+    pub fn SLSGetWindowAlpha(c: I, w: u32, alpha: *mut f32) -> CgError;
     pub fn SLSWindowIsOrderedIn(c: I, w: u32, o: *mut u8) -> CgError;
     pub fn SLSGetWindowTags(c: I, w: u32, t: *mut u64, n: I) -> CgError;
     pub fn SLSTransactionCreate(c: I) -> CfRef;

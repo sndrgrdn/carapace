@@ -67,6 +67,7 @@ pub enum TimerKind {
     ParkRestoreRetry(WindowId),
     SwipeTimeout,
     SwipeTransitionTimeout,
+    CloseWatch,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerId {

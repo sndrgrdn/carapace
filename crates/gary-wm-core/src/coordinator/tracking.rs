@@ -136,6 +136,7 @@ impl Wm {
         let mut defer_park = false;
         match &event.change {
             Change::Removed(w) => {
+                self.close_watch_window_removed(w.id, fx);
                 if self.drag.dragging() == Some(w.id) {
                     self.drag_cancel(fx);
                 }
@@ -223,7 +224,7 @@ impl Wm {
             _ => false,
         }
     }
-    pub(super) fn coord_track_window(&mut self, w: &Window, os: &dyn Observe, fx: &mut Vec<Effect>) {
+    pub(crate) fn coord_track_window(&mut self, w: &Window, os: &dyn Observe, fx: &mut Vec<Effect>) {
         let _ = self.coord_track_window_with(w, true, TabEligibility::Eligible, os, fx);
     }
     pub(super) fn coord_track_window_with(

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod borders;
+pub mod close_watch;
 pub mod commands;
 pub mod coordinator;
 pub mod cx;

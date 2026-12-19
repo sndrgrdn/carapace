@@ -1,4 +1,5 @@
 use crate::chk;
+use crate::close_watch::CloseHintKind;
 use crate::cx::Cx;
 use crate::effect::{Effect, Level, LogLine, Verdict};
 use crate::event::Event;
@@ -20,6 +21,10 @@ impl KeyCode {
     pub const ESCAPE: Self = Self::of(Key::Esc);
     pub const Q: Self = Self::of(Key::Q);
     pub const H: Self = Self::of(Key::H);
+    pub const W: Self = Self::of(Key::W);
+    pub const D: Self = Self::of(Key::D);
+    pub const RETURN: Self = Self::of(Key::Enter);
+    pub const KEYPAD_ENTER: Self = Self::of(Key::KeypadEnter);
     pub const fn of(key: Key) -> Self {
         Self(key.code() as i64)
     }
@@ -135,6 +140,7 @@ pub struct Matched {
 pub enum Decision {
     Pass,
     Swallow(Matched),
+    CloseHint(CloseHintKind),
     AppSwitcherCommitted,
     LeftMouseUp { at: Point },
     Reenable,
@@ -148,6 +154,7 @@ impl Decision {
             Self::Swallow(m) => {
                 Some(Event::HotkeyMatched { commands: m.commands.into_vec(), mode_after: m.mode_after })
             }
+            Self::CloseHint(kind) => Some(Event::CloseHint(kind)),
             Self::AppSwitcherCommitted => Some(Event::AppSwitcherCommitted),
             Self::LeftMouseUp { at } => Some(Event::LeftMouseUp { at }),
             Self::Pass | Self::Reenable => None,
@@ -220,7 +227,7 @@ impl Keymap {
                 Decision::LeftMouseUp { at }
             }
             KeyInput::KeyUp { .. } => Decision::Pass,
-            KeyInput::KeyDown { code, flags, .. } => match self.match_event(code, flags) {
+            KeyInput::KeyDown { code, flags, autorepeat } => match self.match_event(code, flags) {
                 Some(m) => Decision::Swallow(m),
                 None => {
                     if code == KeyCode::TAB
@@ -229,12 +236,17 @@ impl Keymap {
                         && !flags.contains(EventFlags::ALTERNATE)
                     {
                         self.switcher = AppSwitcher::Showing;
+                        Decision::Pass
                     } else if self.switcher == AppSwitcher::Showing
                         && matches!(code, KeyCode::ESCAPE | KeyCode::Q | KeyCode::H)
                     {
                         self.switcher = AppSwitcher::Idle;
+                        Decision::Pass
+                    } else if self.enabled == Enabled::On && !autorepeat {
+                        close_hint_for(code, flags).map_or(Decision::Pass, Decision::CloseHint)
+                    } else {
+                        Decision::Pass
                     }
-                    Decision::Pass
                 }
             },
         };
@@ -403,5 +415,100 @@ impl Hotkeys {
             "mode"
         );
         Ok(())
+    }
+}
+
+const fn close_hint_for(code: KeyCode, flags: EventFlags) -> Option<CloseHintKind> {
+    let cmd = flags.contains(EventFlags::COMMAND);
+    let ctrl = flags.contains(EventFlags::CONTROL);
+    let alt = flags.contains(EventFlags::ALTERNATE);
+    let shift = flags.contains(EventFlags::SHIFT);
+    if code.0 == KeyCode::Q.0 && cmd && !ctrl && !alt && !shift {
+        Some(CloseHintKind::App)
+    } else if (code.0 == KeyCode::W.0 && cmd && !ctrl && !alt)
+        || (code.0 == KeyCode::D.0 && ctrl && !cmd && !alt && !shift)
+        || ((code.0 == KeyCode::RETURN.0 || code.0 == KeyCode::KEYPAD_ENTER.0) && !cmd && !ctrl && !alt && !shift)
+    {
+        Some(CloseHintKind::Window)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_hint_triggers_on_expected_non_swallowed_keys_only() {
+        let mut km = Keymap::default();
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::W,
+                flags: EventFlags(EventFlags::COMMAND),
+                autorepeat: false
+            }),
+            Decision::CloseHint(CloseHintKind::Window)
+        );
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::W,
+                flags: EventFlags(EventFlags::COMMAND | EventFlags::SHIFT),
+                autorepeat: false,
+            }),
+            Decision::CloseHint(CloseHintKind::Window)
+        );
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::Q,
+                flags: EventFlags(EventFlags::COMMAND),
+                autorepeat: false
+            }),
+            Decision::CloseHint(CloseHintKind::App)
+        );
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::D,
+                flags: EventFlags(EventFlags::CONTROL),
+                autorepeat: false
+            }),
+            Decision::CloseHint(CloseHintKind::Window)
+        );
+        assert_eq!(
+            km.decide(KeyInput::KeyDown { code: KeyCode::RETURN, flags: EventFlags::default(), autorepeat: false }),
+            Decision::CloseHint(CloseHintKind::Window)
+        );
+        // Autorepeat does not emit close hints.
+        assert_eq!(
+            km.decide(KeyInput::KeyDown { code: KeyCode::W, flags: EventFlags(EventFlags::COMMAND), autorepeat: true }),
+            Decision::Pass
+        );
+        // App switcher Cmd+Tab then Q dismisses switcher without CloseHint.
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::TAB,
+                flags: EventFlags(EventFlags::COMMAND),
+                autorepeat: false,
+            }),
+            Decision::Pass
+        );
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::Q,
+                flags: EventFlags(EventFlags::COMMAND),
+                autorepeat: false
+            }),
+            Decision::Pass
+        );
+        // Disabled keymap never emits CloseHint.
+        let _ = km.apply(KeymapCommand::SetEnabled(Enabled::Off));
+        assert_eq!(
+            km.decide(KeyInput::KeyDown {
+                code: KeyCode::W,
+                flags: EventFlags(EventFlags::COMMAND),
+                autorepeat: false
+            }),
+            Decision::Pass
+        );
     }
 }

@@ -14,12 +14,13 @@
 | `cx.rs` | Step context `Cx` (time, `&dyn Observe`, `&Config`, `&mut Tokens`) | - | `event`, `effect` |
 | `observe_cache.rs` | Ephemeral per-step memoizing wrapper `CachedObserve` over `&dyn Observe` | - | `ports`, `model` |
 | `sim/` | Deterministic simulated macOS (`mod.rs`, `io.rs`) behind feature `sim` | `SimLink` | core modules |
-| `root/` | `Wm`, `Wm::step`, `settle`, dispatch, request routing (`mod.rs`), config/commands/theme handlers (`config.rs`), cross-machine checks (`invariants.rs`) | M0 (`Phase`, `Blocker`), M24b (`Reload`) | everything below (`wiring.md`) |
+| `root/` | `Wm`, `Wm::step`, `settle`, dispatch, request routing (`mod.rs`), config/commands/theme handlers (`config.rs`), close-fade orchestration (`close_watch.rs`), cross-machine checks (`invariants.rs`) | M0 (`Phase`, `Blocker`), M24b (`Reload`) | everything below (`wiring.md`) |
 | `lifecycle.rs` | App lifecycle, onboarding flow, tiling enablement | M1-M3 | `cx`, `effect`, `event` |
 | `displays.rs` | Display model, focus override, geometry fitting, `main_or_first_display` | M6 | `model`, `virtual_ws` |
 | `virtual_ws/` | Virtual workspace assignment, switching, display reconcile, orphan preservation, borrowing window iterators (`mod.rs`, `invariants.rs`) | M25 | `model`, `gary-wm-config` |
 | `parking.rs` | Off-screen corner/edge parking planner, back-to-front ordering, fight-back tracker (`ParkTable`), cover rects | M26 | `model` |
 | `modal_rescue.rs` | Off-screen modal dialog rescue state machine (`ModalRescue`) | M27 | `model` |
+| `close_watch.rs` | Close-fade early detection state machine (`CloseWatch`) | M34 | `timer`, `time` |
 | `power.rs` | Sleep/wake/lock layout suspension, topology/AX-canary settling (`SleepWake`), and logout departure-burst guard (`LogoutGuard`) | M28 | `model`, `time` |
 | `windows.rs` | Window table, move settle tracking | M7 | `model` |
 | `coordinator/` | Workspaces, `FlushMode` dirty queue, tracking, native tab holds (`TabEligibility`), synchronous adoption, overview, classification, drag, parking glue (`mod.rs`, `drag.rs`, `tabs.rs`, `tracking.rs`, `parking_ops.rs`) | M5, M8, M9, M11 | `windows`, `displays`, `virtual_ws`, `parking`, `gary-wm-layout`, `gary-wm-config` |

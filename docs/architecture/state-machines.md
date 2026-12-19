@@ -547,6 +547,17 @@ daemon exits without signalling clean shutdown.
 - **M33 Command runs** (`crates/gary-wm-core/src/commands/`): `Commands` handles asynchronous
   `list-windows` title reads inside `BusyOwner::CommandRun`. Workspace switches and window moves run
   synchronously via `VirtualWorkspaces` and `ParkTable`.
+- **M34 Close-fade watch (`CloseWatch`)** (`crates/gary-wm-core/src/close_watch.rs`,
+  `crates/gary-wm-core/src/root/close_watch.rs`): `CloseWatchState::{Idle, Active { windows,
+  poll_token }}` with per-window `WindowCloseState::{Watching, Fading, Closing}`. Armed only on
+  close-capable inputs (`Event::CloseHint(Window | App)` for `Cmd+W`, `Cmd+Q`, `Ctrl+D`, `Return`,
+  or `Event::LeftMouseUp` in a visible window's top-left `84 x 42` pt titlebar zone) with zero idle
+  CPU when `Idle`. Polls `WindowServer::window_alpha` (`SLSGetWindowAlpha`) every 16 ms up to
+  400 ms: hides the border immediately when alpha drops below `0.98 * baseline` (`Fading`), commits
+  early untile, sibling retile, and focus repair when alpha drops monotonically to `<= 0.60 *
+  baseline` or `<= 0.05` (`Closing`), recovers cleanly (`RestoreBorder` / `AbortClose`) if alpha
+  returns `>= 0.95 * baseline`, reconciles on 800 ms `CloseTimedOut`, and resets on disable,
+  sleep/lock, or Mission Control.
 - **M35 Termination by signal** (`crates/gary-wm`): `SIGTERM`/`SIGINT` maps into
   `Event::TerminateRequested(TerminateCause::Signal)` for clean journal restore.
 
@@ -580,4 +591,5 @@ daemon exits without signalling clean shutdown.
 | M30-M31 | Journal / restore | `recovery/` |
 | M32 | Dock pid, event subscription, platform lanes | `crates/gary-wm/src/platform/` |
 | M33 | Command runs | `commands/` |
+| M34 | Close-fade watch (`CloseWatch`) | `close_watch.rs`, `root/close_watch.rs` |
 | M35 | Signals | `crates/gary-wm` -> M1 |
