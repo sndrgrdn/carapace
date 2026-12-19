@@ -200,6 +200,9 @@ impl<O: Apps> Apps for CountingObserve<'_, O> {
     fn own_pid(&self) -> Pid {
         self.inner.own_pid()
     }
+    fn is_process_alive(&self, pid: Pid) -> bool {
+        self.inner.is_process_alive(pid)
+    }
 }
 
 impl<O: Settings> Settings for CountingObserve<'_, O> {

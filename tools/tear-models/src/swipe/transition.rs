@@ -441,7 +441,10 @@ impl Test for SwipeTransitionTest {
     fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
         let app = w.app::<TransitionApp>("tr");
         if let Some(err) = &app.violation {
-            return Err(Failure::assert("swipe-transition-effect-protocol", err.clone()));
+            return Err(Failure::assert(
+                "swipe-transition-effect-protocol",
+                err.clone(),
+            ));
         }
         if let Err(v) = app.tr.check_invariants() {
             return Err(Failure::assert(

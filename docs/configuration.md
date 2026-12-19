@@ -54,7 +54,7 @@ macOS Dock preferences.
 | Key | Default | |
 |---|---|---|
 | `inner` | `8` | Points between windows, 0 or more; a negative value gives a warning but is still used as written. Or `{ horizontal = 8, vertical = 6 }`. |
-| `outer` | `8` | Points to the screen edge, 0 or more; a negative value gives a warning but is still used as written. Or `{ top = 44, bottom = 8, left = 8, right = 8 }`, or `outer.top = 44`. `outer.top` also accepts `'gary-bar'`, `'gary-bar+<n>'` or `'gary-bar-<n>'` to follow `bar.height` in `~/.config/gary/theme.json` (default `32`), reloading when `theme.json` changes. |
+| `outer` | `8` | Points to the screen edge, 0 or more; a negative value gives a warning but is still used as written. Or `{ top = 44, bottom = 8, left = 8, right = 8 }`, or `outer.top = 44`. Applied on top of each display's usable area, which automatically takes the per-edge maximum of macOS's `visibleFrame` and Gary's live `~/.config/gary/insets.json` (watched for changes and ignored if its `pid` is no longer running). `outer.top` also accepts `'gary-bar'`, `'gary-bar+<n>'` or `'gary-bar-<n>'` to follow `bar.height` in `~/.config/gary/theme.json` (default `32`), reloading when `theme.json` changes. |
 
 ## `[workspace-to-display]`
 

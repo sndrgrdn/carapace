@@ -446,7 +446,7 @@ reported mode after each dispatched batch.
   trigger execution bounded at `TRIGGER_CHAIN_LIMIT` (8) depth and `TRIGGER_STEP_LIMIT` (64) per
   step, emitting `Effect::Notice` for socket subscribers alongside `Spawn` hook commands.
 - **M24b Config reload:** Reads config at launch (`Launched`), via filesystem watcher (`ConfigChanged`
-  including `palette.toml` and `theme.json`), or via `reload-config` (`BusyOwner::Reload`). Errors
+  including `palette.toml`, `theme.json`, and `insets.json`), or via `reload-config` (`BusyOwner::Reload`). Errors
   preserve the active config and report diagnostics in status/menu/CLI replies.
 
 ---

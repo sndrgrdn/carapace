@@ -4,9 +4,9 @@ use crate::parking::ParkEvent;
 use crate::ports::{AxAnswer, Observe};
 use crate::root::Wm;
 use crate::virtual_ws::{DisplaySuspension, DisplayWorkspaceState, SwitchError, VirtualWorkspaces};
-use gary_wm_config::{Config, Monitor, WorkspaceNumber};
+use gary_wm_config::{Config, GaryInsets, Monitor, ScreenInsets, WorkspaceNumber};
 use gary_wm_layout::{Gaps, tiling_area};
-use gary_wm_types::{Point, Rect, SpaceId, WindowId};
+use gary_wm_types::{Pid, Point, Rect, SpaceId, WindowId};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -257,4 +257,114 @@ pub fn gaps_on(config: &Config, displays: &DisplayModel, display: &DisplayInfo) 
 }
 pub fn area_of(display: &DisplayInfo, dock_autohides: bool) -> Rect {
     tiling_area(display.frame, display.visible_area, dock_autohides)
+}
+
+/// Unions per-edge reserved shell insets with a display's usable area by taking the per-edge
+/// maximum against `frame`, so overlapping macOS menu-bar/notch and Gary bar bands never double-pad.
+#[must_use]
+pub fn apply_screen_insets(frame: Rect, area: Rect, insets: ScreenInsets) -> Rect {
+    if insets.is_empty() {
+        return area;
+    }
+    let left = area.min_x().max(frame.min_x() + insets.left.max(0) as f64);
+    let top = area.min_y().max(frame.min_y() + insets.top.max(0) as f64);
+    let right = area.max_x().min(frame.max_x() - insets.right.max(0) as f64);
+    let bottom = area.max_y().min(frame.max_y() - insets.bottom.max(0) as f64);
+    if right > left + 1.0 && bottom > top + 1.0 { Rect::new(left, top, right - left, bottom - top) } else { area }
+}
+
+/// Unions `display.visible_area` with any live Gary shell insets whose owning PID (if declared)
+/// is still running.
+#[must_use]
+pub fn effective_visible_area(display: &DisplayInfo, insets: &GaryInsets, os: &dyn Observe) -> Rect {
+    if insets.is_empty() {
+        return display.visible_area;
+    }
+    if let Some(raw_pid) = insets.pid {
+        let alive = i32::try_from(raw_pid).ok().and_then(Pid::new).is_some_and(|pid| os.is_process_alive(pid));
+        if !alive {
+            return display.visible_area;
+        }
+    }
+    apply_screen_insets(display.frame, display.visible_area, insets.for_display(display.id, display.uuid.as_str()))
+}
+
+/// Computes the usable tiling area for `display`, unioning macOS `visible_area` with any live
+/// Gary shell insets whose owning PID (if declared) is still running.
+#[must_use]
+pub fn area_of_with_insets(display: &DisplayInfo, dock_autohides: bool, insets: &GaryInsets, os: &dyn Observe) -> Rect {
+    let base = area_of(display, dock_autohides);
+    if insets.is_empty() {
+        return base;
+    }
+    if let Some(raw_pid) = insets.pid {
+        let alive = i32::try_from(raw_pid).ok().and_then(Pid::new).is_some_and(|pid| os.is_process_alive(pid));
+        if !alive {
+            return base;
+        }
+    }
+    apply_screen_insets(display.frame, base, insets.for_display(display.id, display.uuid.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_screen_insets, area_of_with_insets};
+    use gary_wm_config::{GaryInsets, ScreenInsets};
+    use gary_wm_types::Rect;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn screen_insets_union_without_double_counting_and_reject_hostile_collapse() {
+        let notched_frame = Rect::new(0.0, 0.0, 1728.0, 1117.0);
+        let notched_vis = Rect::new(0.0, 32.0, 1728.0, 1085.0);
+        let same_bar = ScreenInsets { top: 32, bottom: 0, left: 0, right: 0 };
+        assert_eq!(apply_screen_insets(notched_frame, notched_vis, same_bar), notched_vis);
+
+        let taller_bar = ScreenInsets { top: 40, bottom: 0, left: 0, right: 0 };
+        assert_eq!(apply_screen_insets(notched_frame, notched_vis, taller_bar), Rect::new(0.0, 40.0, 1728.0, 1077.0));
+
+        let ext_frame = Rect::new(1728.0, 0.0, 2560.0, 1440.0);
+        let ext_autohide = Rect::new(1728.0, 0.0, 2560.0, 1440.0);
+        assert_eq!(apply_screen_insets(ext_frame, ext_autohide, same_bar), Rect::new(1728.0, 32.0, 2560.0, 1408.0));
+
+        let ext_visible_mb = Rect::new(1728.0, 25.0, 2560.0, 1415.0);
+        assert_eq!(apply_screen_insets(ext_frame, ext_visible_mb, same_bar), Rect::new(1728.0, 32.0, 2560.0, 1408.0));
+
+        let all_edges = ScreenInsets { top: 42, bottom: 52, left: 48, right: 16 };
+        assert_eq!(apply_screen_insets(ext_frame, ext_autohide, all_edges), Rect::new(1776.0, 42.0, 2496.0, 1346.0));
+
+        let hostile = ScreenInsets { top: 9000, bottom: 0, left: 0, right: 0 };
+        assert_eq!(apply_screen_insets(notched_frame, notched_vis, hostile), notched_vis);
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn dead_gary_pid_insets_are_ignored_and_live_pid_applies() {
+        use crate::model::{DisplayInfo, DisplayUuid};
+        use crate::ports::Apps;
+        use crate::sim::{Op, World, WorldConfig};
+
+        let mut w = World::new(WorldConfig::default());
+        w.apply(Op::LaunchApp(Some("com.sndrgrdn.gary".into())));
+        let live_pid = w.running_apps("com.sndrgrdn.gary")[0].get().cast_unsigned();
+        let display = DisplayInfo {
+            uuid: DisplayUuid::new("EXT-UUID"),
+            id: 2,
+            frame: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+            visible_area: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+            main: false,
+            spaces: Vec::new(),
+            current: None,
+            name: "Studio Display XDR".into(),
+            backing_scale: 2.0,
+        };
+        let mut displays = BTreeMap::new();
+        displays.insert("cg-2".into(), ScreenInsets { top: 32, bottom: 0, left: 0, right: 0 });
+
+        let live_insets = GaryInsets { pid: Some(live_pid), displays: displays.clone() };
+        assert_eq!(area_of_with_insets(&display, true, &live_insets, &w), Rect::new(0.0, 32.0, 2560.0, 1408.0));
+
+        let dead_insets = GaryInsets { pid: Some(999_999), displays };
+        assert_eq!(area_of_with_insets(&display, true, &dead_insets, &w), display.visible_area);
+    }
 }

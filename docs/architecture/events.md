@@ -36,7 +36,7 @@ pub fn step(&mut self, input: Input, os: &dyn Observe) -> Vec<Effect>   // root:
 | 21 | `MenuOpened` | `menuNeedsUpdate`; answered in the same step by `Effect::Menu(MenuModel)` | main |
 | 22 | `MenuChosen(MenuItemId)` | Menu item selected | main |
 | 23 | `Onboarding(OnboardingAction)` | Onboarding controls (`OpenAccessibilitySettings`, `WindowClosed`) | main |
-| 24 | `ConfigChanged(Box<ConfigLoad>)` | File watcher on config, `palette.toml`, or `theme.json` reload | watcher -> main |
+| 24 | `ConfigChanged(Box<ConfigLoad>)` | File watcher on config, `palette.toml`, `theme.json`, or `insets.json` reload | watcher -> main |
 | 25 | `Appearance(AppearanceSample)` | System appearance, accent colour, or Increase Contrast change | main |
 | 26 | `SocketFailed(String)` | Socket bind/listen error | main |
 | 27 | `NotificationsDropped { dropped }` | `gary-wm-macos::spi` event queue overflow; core re-reads displays and window state | main |

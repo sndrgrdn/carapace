@@ -365,6 +365,9 @@ impl Apps for MacObserve {
     fn own_pid(&self) -> Pid {
         self.own_pid
     }
+    fn is_process_alive(&self, pid: Pid) -> bool {
+        process::is_alive(pid)
+    }
 }
 
 impl Settings for MacObserve {

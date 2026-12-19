@@ -123,7 +123,8 @@ impl Wm {
             return;
         }
         for display in self.displays.displays() {
-            let viewport = swipe_viewport(display.frame, display.visible_area);
+            let visible = crate::displays::effective_visible_area(display, &self.config.gary_insets, os);
+            let viewport = swipe_viewport(display.frame, visible);
             if viewport.width() > 0.0 && viewport.height() > 0.0 {
                 fx.push(Effect::CaptureWallpaper {
                     display: display.uuid.clone(),
@@ -234,7 +235,8 @@ impl Wm {
             self.config.swipe.skip_empty,
             |ws| self.workspace_has_windows(ws),
         );
-        let viewport = swipe_viewport(display.frame, display.visible_area);
+        let visible = crate::displays::effective_visible_area(&display, &self.config.gary_insets, os);
+        let viewport = swipe_viewport(display.frame, visible);
         if viewport.width() <= 0.0 || viewport.height() <= 0.0 {
             return None;
         }

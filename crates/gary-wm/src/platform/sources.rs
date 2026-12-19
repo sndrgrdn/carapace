@@ -8,7 +8,7 @@ use std::time::Duration;
 use std::{fs, io, thread};
 
 use gary_wm_config::Config;
-use gary_wm_config::gary::{PALETTE_FILE, THEME_FILE};
+use gary_wm_config::gary::{INSETS_FILE, PALETTE_FILE, THEME_FILE};
 use gary_wm_config::watcher::{
     ConfigWatcher, Effect as WatchEffect, FileIdentity, Namespace, NodeInfo, NodeKind,
     TimerId as WatchTimerId, WatchId, WatcherEvent,
@@ -379,7 +379,7 @@ impl MultiWatchState {
         let (primary, mut reloaded) = WatchSlot::start(cfg, fs);
         let mut siblings = Vec::new();
         if let Some(dir) = cfg.parent() {
-            for name in [PALETTE_FILE, THEME_FILE] {
+            for name in [PALETTE_FILE, THEME_FILE, INSETS_FILE] {
                 let path = dir.join(name);
                 if path == cfg {
                     continue;

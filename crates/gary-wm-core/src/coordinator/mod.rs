@@ -3,7 +3,7 @@ mod parking_ops;
 mod tabs;
 mod tracking;
 use crate::cx::Cx;
-use crate::displays::{area_of, gaps_on};
+use crate::displays::{area_of_with_insets, gaps_on};
 use crate::effect::{Effect, Level, LogLine, Stamp, arm_timer, cancel_timer};
 use crate::event::{Completion, SkyEvent, SkyKind};
 use crate::frames::PendingWrite;
@@ -546,7 +546,7 @@ impl Wm {
         }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.coordinator.workspaces.entry(ws_num) {
             let cfg = &self.config;
-            let spec = WorkspaceSpec::new(area_of(&d, os.dock().autohide))
+            let spec = WorkspaceSpec::new(area_of_with_insets(&d, os.dock().autohide, &cfg.gary_insets, os))
                 .gaps(gaps_on(cfg, &self.displays, &d))
                 .accordion_padding(cfg.accordion.padding as f64)
                 .auto_orient_accordions(cfg.accordion.orientation == AccordionOrientation::Auto)
@@ -591,7 +591,10 @@ impl Wm {
         let autohide = os.dock().autohide;
         for ws_num in self.coordinator.workspaces.keys().copied().collect::<Vec<_>>() {
             let Some(d) = self.workspace_display(ws_num).cloned() else { continue };
-            let (bounds, gaps) = (area_of(&d, autohide), gaps_on(&self.config, &self.displays, &d));
+            let (bounds, gaps) = (
+                area_of_with_insets(&d, autohide, &self.config.gary_insets, os),
+                gaps_on(&self.config, &self.displays, &d),
+            );
             if self.coordinator.workspaces.get(&ws_num).is_none_or(|w| w.bounds() == bounds && w.gaps() == gaps) {
                 continue;
             }

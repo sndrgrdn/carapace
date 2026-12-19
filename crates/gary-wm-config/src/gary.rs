@@ -7,6 +7,51 @@ pub const DEFAULT_BAR_HEIGHT: i64 = 32;
 pub const MAX_BAR_HEIGHT: u16 = 10_000;
 pub const PALETTE_FILE: &str = "palette.toml";
 pub const THEME_FILE: &str = "theme.json";
+pub const INSETS_FILE: &str = "insets.json";
+
+/// Reserved edge insets in points published by Gary for a single display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenInsets {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
+}
+
+impl ScreenInsets {
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.top <= 0 && self.bottom <= 0 && self.left <= 0 && self.right <= 0
+    }
+}
+
+/// Live per-display reserved edge insets loaded from `~/.config/gary/insets.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GaryInsets {
+    pub pid: Option<u32>,
+    pub displays: BTreeMap<String, ScreenInsets>,
+}
+
+impl GaryInsets {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.displays.is_empty()
+    }
+
+    /// Resolves reserved insets for a display by `cg-<id>`, then `uuid`, then wildcard `"*"`.
+    #[must_use]
+    pub fn for_display(&self, cg_id: u32, uuid: &str) -> ScreenInsets {
+        if let Some(&v) = self.displays.get(&format!("cg-{cg_id}")) {
+            return v;
+        }
+        if !uuid.is_empty()
+            && let Some(&v) = self.displays.get(uuid)
+        {
+            return v;
+        }
+        self.displays.get("*").copied().unwrap_or_default()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GaryMode {
@@ -25,6 +70,7 @@ pub struct GaryPalette {
 pub struct GaryEnv {
     pub palette: GaryPalette,
     pub bar_height: i64,
+    pub insets: GaryInsets,
 }
 
 impl Default for GaryEnv {
@@ -32,6 +78,7 @@ impl Default for GaryEnv {
         Self {
             palette: GaryPalette::default(),
             bar_height: DEFAULT_BAR_HEIGHT,
+            insets: GaryInsets::default(),
         }
     }
 }
@@ -47,9 +94,14 @@ impl GaryEnv {
             .ok()
             .and_then(|s| parse_bar_height(&s))
             .unwrap_or(DEFAULT_BAR_HEIGHT);
+        let insets = std::fs::read_to_string(dir.join(INSETS_FILE))
+            .ok()
+            .and_then(|s| parse_insets(&s))
+            .unwrap_or_default();
         Self {
             palette,
             bar_height,
+            insets,
         }
     }
 }
@@ -193,6 +245,57 @@ pub fn parse_bar_height(json: &str) -> Option<i64> {
         reason = "bounded to 0..=MAX_BAR_HEIGHT"
     )]
     Some(height.round() as i64)
+}
+
+fn parse_inset_edge(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> i64 {
+    let Some(val) = obj.get(key).and_then(serde_json::Value::as_f64) else {
+        return 0;
+    };
+    if !val.is_finite() || val <= 0.0 || val > f64::from(MAX_BAR_HEIGHT) {
+        return 0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded to 0..=MAX_BAR_HEIGHT"
+    )]
+    {
+        val.round() as i64
+    }
+}
+
+/// Parses `~/.config/gary/insets.json` into live per-display reserved edge insets.
+#[must_use]
+pub fn parse_insets(json: &str) -> Option<GaryInsets> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let root = value.as_object()?;
+    let pid = match root.get("pid") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let n = v.as_u64()?;
+            let p = u32::try_from(n).ok().filter(|&p| p > 0)?;
+            Some(p)
+        }
+    };
+    let raw_displays = root.get("displays")?.as_object()?;
+    let mut displays = BTreeMap::new();
+    for (id, entry) in raw_displays {
+        if id.is_empty() {
+            continue;
+        }
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let insets = ScreenInsets {
+            top: parse_inset_edge(obj, "top"),
+            bottom: parse_inset_edge(obj, "bottom"),
+            left: parse_inset_edge(obj, "left"),
+            right: parse_inset_edge(obj, "right"),
+        };
+        if !insets.is_empty() {
+            displays.insert(id.clone(), insets);
+        }
+    }
+    Some(GaryInsets { pid, displays })
 }
 
 fn parse_entry(line: &str) -> Option<(&str, &str)> {

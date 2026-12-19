@@ -3,6 +3,8 @@
 //! `GaryPalette`, `ConfigWatcher` + `FakeFilesystem` state machine), and `gary-wm-commands`
 //! (`Command::parse`, `Format`, `words`/`line`, `check_config`, `next_layout`).
 
+mod insets;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -135,6 +137,7 @@ pub enum TccAction {
     WatchStopAndRestart {
         init_kind: u8,
     },
+    CheckGaryInsets(insets::InsetsCase),
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -628,6 +631,7 @@ impl TccApp {
                 }
                 self.watcher = make_watcher(init_kind % 3);
             }
+            TccAction::CheckGaryInsets(case) => insets::check_gary_insets(case)?,
         }
         Ok(self.snap())
     }
@@ -769,6 +773,7 @@ impl Test for TypesConfigCommandsTest {
         c.push(Choice::exact(TccAction::WatchStopAndRestart {
             init_kind: 2,
         }));
+        insets::push_inset_choices(&mut c);
         c
     }
 

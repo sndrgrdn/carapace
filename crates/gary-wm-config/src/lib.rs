@@ -15,7 +15,7 @@ pub use config::{
     Focus, Hooks, InvariantViolation, LayoutKind, MAX_WORKSPACES, Mode, Swipe, WindowRule,
     default_config_path, write_default_if_missing,
 };
-pub use gary::{GaryEnv, GaryMode, GaryPalette};
+pub use gary::{GaryEnv, GaryInsets, GaryMode, GaryPalette, ScreenInsets};
 pub use key_combo::{Key, KeyCombo, Modifiers};
 pub use plan::{
     DisplayOverride, Gaps, GapsPatch, Inner, Monitor, MonitorPattern, PlanDisplay, Sides,

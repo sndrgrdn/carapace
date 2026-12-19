@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use gary_wm_types::swift::text;
 
-use crate::gary::GaryEnv;
+use crate::gary::{GaryEnv, GaryInsets};
 use crate::plan::{DisplayOverride, Gaps, GapsPatch};
 use crate::reader::{self, Table};
 use crate::theme::{ThemeSelection, ThemeTable, Themes, border_color};
@@ -307,6 +307,7 @@ def_struct!(
         lone_window_width: Option<WindowWidth> = None,
         accordion: Accordion = Accordion::default(),
         gaps: Gaps = Gaps::default(),
+        gary_insets: GaryInsets = GaryInsets::default(),
         displays: Vec<DisplayOverride> = Vec::new(),
         borders: Borders = Borders::default(),
         border_specs: ThemeTable = ThemeTable::default(),
@@ -396,7 +397,10 @@ impl Config {
                 }
             };
         }
-        let mut c = Config::default();
+        let mut c = Config {
+            gary_insets: env.insets.clone(),
+            ..Config::default()
+        };
         opt!("start-at-login", bool, c.start_at_login);
         opt!("status-item", bool, c.status_item);
         if let Some(w) = t.int("workspaces")? {

@@ -191,6 +191,7 @@ workspaces = [||0|(Line 1) Syntax error:";
         &GaryEnv {
             palette: GaryPalette::parse("accent = \"#112233\"\n"),
             bar_height: 32,
+            insets: GaryInsets::default(),
         },
     )
     .expect("b1");
@@ -199,10 +200,52 @@ workspaces = [||0|(Line 1) Syntax error:";
         &GaryEnv {
             palette: GaryPalette::parse("accent = \"#445566\"\n"),
             bar_height: 32,
+            insets: GaryInsets::default(),
         },
     )
     .expect("b2");
     assert!(!b2.requires_window_update(&b1));
+    std::fs::write(
+        gary_dir.join("insets.json"),
+        r#"{"pid": 1234, "displays": {"cg-1": {"top": 32, "bottom": 0, "left": 0, "right": 0}, "cg-2": {"top": 40, "bottom": 52}}}"#,
+    )
+    .expect("insets");
+    let with_insets = Config::load(&path).expect("load with insets");
+    assert_eq!(with_insets.gary_insets.pid, Some(1234));
+    assert_eq!(
+        with_insets.gary_insets.for_display(1, "UUID-1"),
+        ScreenInsets {
+            top: 32,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        }
+    );
+    assert_eq!(
+        with_insets.gary_insets.for_display(2, "UUID-2"),
+        ScreenInsets {
+            top: 40,
+            bottom: 52,
+            left: 0,
+            right: 0,
+        }
+    );
+    assert!(with_insets.requires_window_update(&recolored));
+    assert!(gary_wm_config::gary::parse_insets("not json").is_none());
+    assert!(gary_wm_config::gary::parse_insets(r#"{"pid":0,"displays":{}}"#).is_none());
+    let sanitized = gary_wm_config::gary::parse_insets(
+        r#"{"displays":{"cg-1":{"top":-5,"bottom":999999,"left":12.4,"right":"bad"}}}"#,
+    )
+    .expect("sanitized");
+    assert_eq!(
+        sanitized.for_display(1, ""),
+        ScreenInsets {
+            top: 0,
+            bottom: 0,
+            left: 12,
+            right: 0,
+        }
+    );
     assert!(
         ok("[borders]\nactive-color = 'gary:unknown_key'\n")
             .warnings

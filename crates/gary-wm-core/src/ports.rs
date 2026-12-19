@@ -128,6 +128,9 @@ pub trait Apps {
     fn dock_pid(&self) -> Option<Pid>;
     fn running_apps(&self, bundle_id: &str) -> Vec<Pid>;
     fn own_pid(&self) -> Pid;
+    fn is_process_alive(&self, pid: Pid) -> bool {
+        self.app(pid).is_some_and(|a| !a.terminated)
+    }
 }
 pub trait Settings {
     fn dock(&self) -> DockSettings;
