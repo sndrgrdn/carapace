@@ -4,23 +4,21 @@ use std::collections::BTreeMap;
 
 use gary_wm_types::{Rect, WindowId};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSPanel, NSView, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSPanel, NSResponder, NSScreen, NSView, NSWindow,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, ns_string};
 
 use super::ui::appkit_frame;
 use super::workspace::primary_screen_height;
 use crate::spi::Connection;
-use crate::spi::borders::{
-    BorderColor, BorderOrder, fitted_radius, hide_overlay_window, move_overlay_window,
-    order_overlay_window,
-};
+use crate::spi::borders::{BorderColor, BorderOrder, fitted_radius, move_overlay_window};
 use crate::spi::covers::{
     COVER_WINDOW_LEVEL, CoverColor, CoverKey, CoverSpec, sanitize_cover_frame,
 };
@@ -45,34 +43,70 @@ fn ca_transaction_no_actions(body: impl FnOnce()) {
     }
 }
 
+define_class!(
+    // SAFETY: `NSPanel` may be subclassed on the main thread; overriding `constrainFrameRect:toScreen:`
+    // returns the requested frame verbatim so AppKit never clamps border/cover overlays below the menu bar.
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GaryWmOverlayPanel"]
+    struct OverlayPanel;
+
+    // SAFETY: `NSObjectProtocol` has no additional requirements.
+    unsafe impl NSObjectProtocol for OverlayPanel {}
+
+    impl OverlayPanel {
+        // SAFETY: signature matches `-[NSWindow constrainFrameRect:toScreen:]`.
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame_rect: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+            frame_rect
+        }
+    }
+);
+
+impl OverlayPanel {
+    fn new(mtm: MainThreadMarker, rect: NSRect) -> Retained<Self> {
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        // SAFETY: standard `NSWindow` designated initializer on an allocated `OverlayPanel`.
+        unsafe {
+            msg_send![
+                Self::alloc(mtm),
+                initWithContentRect: rect,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        }
+    }
+}
+
 /// GPU-composited border overlay backed by a single transparent, non-activating `NSPanel`
 /// whose `CALayer` draws the continuous rounded border directly in WindowServer's Metal pipeline.
 ///
 /// Running on the main thread eliminates software `CGContext` rasterization, `SLSDeviceLock`,
-/// and cross-thread `SLSConnectionSetLastSLSCATransaction` contention; Z-order, follow moves,
-/// and hides use async `SLSTransaction` commits to avoid synchronous `SLSCopyWindowGroup` IPCs.
+/// and cross-thread `SLSConnectionSetLastSLSCATransaction` contention. Z-order and visibility
+/// go through AppKit (`orderWindow:relativeTo:` / `orderOut:`) so macOS 27's window coordinator
+/// honors both `Above` and `Below`, while 120 Hz follow moves use async `SLSTransaction` commits.
 pub struct BorderPanel {
-    panel: Retained<NSPanel>,
+    panel: Retained<OverlayPanel>,
     layer: Retained<AnyObject>,
     window: WindowId,
     cid: i32,
     visible: bool,
     last_outer: Option<Rect>,
+    appkit_outer: Option<Rect>,
     last_width: Option<f64>,
     last_radius: Option<f64>,
     last_color: Option<BorderColor>,
+    last_level: Option<i32>,
 }
 
 impl BorderPanel {
     /// Creates an initially hidden border panel on the main thread.
     #[must_use]
     pub fn create(mtm: MainThreadMarker) -> Option<Self> {
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
+        let panel = OverlayPanel::new(
+            mtm,
             NSRect::new(NSPoint::new(-9999.0, -9999.0), NSSize::new(1.0, 1.0)),
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
         );
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -115,9 +149,11 @@ impl BorderPanel {
             cid,
             visible: false,
             last_outer: None,
+            appkit_outer: None,
             last_width: None,
             last_radius: None,
             last_color: None,
+            last_level: None,
         })
     }
 
@@ -144,9 +180,10 @@ impl BorderPanel {
         let outer_r = fitted_radius(bounds, f64::from(corner_radius) + width);
 
         ca_transaction_no_actions(|| {
-            if self.last_outer != Some(outer) {
+            if self.appkit_outer != Some(outer) || self.last_outer != Some(outer) {
                 let appkit = appkit_frame(outer, primary_screen_height(mtm));
                 self.panel.setFrame_display(ns_rect(appkit), false);
+                self.appkit_outer = Some(outer);
                 self.last_outer = Some(outer);
             }
             if self.last_width != Some(width) {
@@ -188,15 +225,12 @@ impl BorderPanel {
         order: BorderOrder,
     ) {
         let outer = frame.inset_by(-width, -width);
-        if self.last_outer != Some(outer) {
-            if self.visible && self.last_outer.is_some_and(|prev| prev.size == outer.size) {
-                move_overlay_window(self.cid, self.window, outer.origin);
-            } else {
-                let appkit = appkit_frame(outer, primary_screen_height(mtm));
-                ca_transaction_no_actions(|| {
-                    self.panel.setFrame_display(ns_rect(appkit), false);
-                });
-            }
+        if self.appkit_outer != Some(outer) || self.last_outer != Some(outer) {
+            let appkit = appkit_frame(outer, primary_screen_height(mtm));
+            ca_transaction_no_actions(|| {
+                self.panel.setFrame_display(ns_rect(appkit), false);
+            });
+            self.appkit_outer = Some(outer);
             self.last_outer = Some(outer);
         }
         self.show_relative(target, order);
@@ -216,38 +250,44 @@ impl BorderPanel {
             ca_transaction_no_actions(|| {
                 self.panel.setFrame_display(ns_rect(appkit), false);
             });
+            self.appkit_outer = Some(outer);
         }
         self.last_outer = Some(outer);
     }
 
-    /// Orders the border panel off-screen in both AppKit and SkyLight.
+    /// Orders the border panel off-screen.
     pub fn hide(&mut self) {
         if self.visible {
             self.panel.orderOut(None);
-            hide_overlay_window(self.cid, self.window);
             self.visible = false;
         }
     }
 
     fn show_relative(&mut self, target: WindowId, order: BorderOrder) {
-        if !self.visible {
-            self.panel.orderFrontRegardless();
-            self.visible = true;
+        let level = Connection::main().window_level(target).unwrap_or(0);
+        if self.last_level != Some(level) {
+            self.panel.setLevel(isize::try_from(level).unwrap_or(0));
+            self.last_level = Some(level);
         }
-        order_overlay_window(self.cid, self.window, target, order);
+        let mode = match order {
+            BorderOrder::Below => NSWindowOrderingMode::Below,
+            BorderOrder::Above => NSWindowOrderingMode::Above,
+        };
+        let target_num = isize::try_from(target.get()).unwrap_or(0);
+        self.panel.orderWindow_relativeTo(mode, target_num);
+        self.visible = true;
     }
 }
 
 impl Drop for BorderPanel {
     fn drop(&mut self) {
-        hide_overlay_window(self.cid, self.window);
         self.panel.orderOut(None);
         self.panel.close();
     }
 }
 
 struct CoverPanel {
-    panel: Retained<NSPanel>,
+    panel: Retained<OverlayPanel>,
     frame: Rect,
     color: CoverColor,
 }
@@ -255,13 +295,7 @@ struct CoverPanel {
 impl CoverPanel {
     fn create(mtm: MainThreadMarker, frame: Rect, color: CoverColor) -> Self {
         let appkit = appkit_frame(frame, primary_screen_height(mtm));
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
-            ns_rect(appkit),
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
-        );
+        let panel = OverlayPanel::new(mtm, ns_rect(appkit));
         panel.setOpaque(true);
         panel.setHasShadow(false);
         panel.setIgnoresMouseEvents(true);

@@ -49,48 +49,6 @@ pub fn layout_edges(s: Size, outer_r: f64, w: f64) -> [Rect; EDGES] {
     ]
 }
 
-pub(crate) fn order_overlay_window(
-    cid: c_int,
-    window: WindowId,
-    target: WindowId,
-    order: BorderOrder,
-) {
-    let mut level = 0i32;
-    // SAFETY: local out-pointer.
-    unsafe { SLSGetWindowLevel(cid, target.get(), &raw mut level) };
-    let set_sub = symbols::transaction_set_sub_level().ok();
-    let sub = symbols::window_sub_level()
-        .ok()
-        .filter(|_| set_sub.is_some())
-        .map(|g| {
-            // SAFETY: resolved SkyLight symbol; plain values in.
-            unsafe { g(cid, target.get()) }
-        });
-    let ord = match order {
-        BorderOrder::Below => -1,
-        BorderOrder::Above => 1,
-    };
-    commit_transaction(cid, |tx| {
-        // SAFETY: live transaction, owned overlay window, and target window ID.
-        unsafe {
-            SLSTransactionSetWindowLevel(tx, window.get(), level);
-            if let Some((set, s)) = set_sub.zip(sub) {
-                set(tx, window.get(), s);
-            }
-            SLSTransactionOrderWindow(tx, window.get(), ord, target.get());
-        }
-    });
-}
-
-pub(crate) fn hide_overlay_window(cid: c_int, window: WindowId) {
-    commit_transaction(cid, |tx| {
-        // SAFETY: live transaction and owned overlay window.
-        unsafe {
-            SLSTransactionOrderWindow(tx, window.get(), 0, 0);
-        }
-    });
-}
-
 pub(crate) fn move_overlay_window(cid: c_int, window: WindowId, origin: Point) {
     commit_transaction(cid, |tx| {
         // SAFETY: live transaction and owned overlay window.
