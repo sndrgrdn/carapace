@@ -13,7 +13,7 @@ cask "gary-wm" do
   end
 
   depends_on arch: :arm64
-  depends_on :macos
+  depends_on macos: ">= :golden_gate"
 
   app "GaryWM.app"
   binary "#{appdir}/GaryWM.app/Contents/MacOS/gary-wm"
