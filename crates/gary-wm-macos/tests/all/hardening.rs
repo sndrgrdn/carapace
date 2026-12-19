@@ -245,17 +245,39 @@ fn probe_spi_symbols_and_desktop_role_windows_on_macos_host() {
     }
 
     let conn = Connection::main();
-    let all_desktops = conn.all_desktop_role_windows();
+    let query = Connection::query();
+    assert_ne!(
+        query.id(),
+        0,
+        "Connection::query() must return a valid SkyLight connection"
+    );
+    assert_eq!(query.displays(), conn.displays());
+    assert_eq!(query.current_space_ids(), conn.current_space_ids());
+    assert_eq!(query.all_space_ids(), conn.all_space_ids());
+    let all_desktops = query.all_desktop_role_windows();
+    assert_eq!(all_desktops, conn.all_desktop_role_windows());
     if let Some(&desktop_wid) = all_desktops.first() {
-        let _sticky = conn.is_window_sticky(desktop_wid);
+        assert_eq!(
+            query.is_window_sticky(desktop_wid),
+            conn.is_window_sticky(desktop_wid)
+        );
+        assert_eq!(
+            query.window_level(desktop_wid),
+            conn.window_level(desktop_wid)
+        );
+        assert_eq!(
+            query.window_frame(desktop_wid),
+            conn.window_frame(desktop_wid)
+        );
+        assert_eq!(query.window_pid(desktop_wid), conn.window_pid(desktop_wid));
     }
-    if let Some(first) = conn.displays().first() {
-        let per_display = conn.desktop_role_windows(&first.uuid);
+    if let Some(first) = query.displays().first() {
+        let per_display = query.desktop_role_windows(&first.uuid);
         for wid in &per_display {
             assert!(all_desktops.contains(wid));
         }
     }
-    let _unknown = conn.desktop_role_windows("00000000-0000-0000-0000-000000000000");
+    let _unknown = query.desktop_role_windows("00000000-0000-0000-0000-000000000000");
 }
 
 #[test]

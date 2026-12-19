@@ -271,8 +271,8 @@ impl ElementCache {
             self.try_enable_manual_ax_with(
                 pid,
                 || {
-                    Connection::worker().window_pid(w) == Some(pid)
-                        && Connection::worker()
+                    Connection::query().window_pid(w) == Some(pid)
+                        && Connection::query()
                             .window_level(w)
                             .is_some_and(|level| level == 0)
                 },
@@ -427,9 +427,8 @@ fn classify(el: &AxElement) -> Result<AxSnapshot, SysAxError> {
     })
 }
 
-/// Resolves which windows in `plan` need `AXRaise` on the main thread so the background raise
-/// worker never calls `SLSCopyWindowsWithOptionsAndTags` / `SLSWindowQueryWindows` concurrently
-/// with AppKit's `CA::Transaction::commit()`.
+/// Resolves which windows in `plan` need `AXRaise` on the main thread using `Connection::query()`
+/// so SkyLight window queries never stall on AppKit's `SLSCATransaction` on `Connection::main()`.
 #[must_use]
 pub fn resolve_raise_targets(
     plan: &RaisePlan,
@@ -438,7 +437,7 @@ pub fn resolve_raise_targets(
 ) -> Vec<(Pid, WindowId)> {
     let (gate, latest) = (lock(writes).clone(), lock(passes).clone());
     raise_at_turn(plan, &gate, &latest, || {
-        let conn = Connection::main();
+        let conn = Connection::query();
         let focused = conn.focused_window();
         let owner = focused.and_then(|w| conn.window_pid(w));
         Turn {
@@ -672,7 +671,7 @@ impl WindowIo for AxWindowIo {
         process::is_alive(pid)
     }
     fn read(&self, job: &FrameJob) -> Option<Rect> {
-        Connection::worker().window_frame(job.id)
+        Connection::query().window_frame(job.id)
     }
     fn write(&self, job: &FrameJob, prev: Option<Rect>) -> WriteOutcome {
         let Some(permit) = job.permit else {

@@ -77,7 +77,7 @@ impl MacObserve {
     pub fn new(mtm: MainThread) -> Option<Self> {
         Some(Self {
             mtm,
-            conn: Connection::main(),
+            conn: Connection::query(),
             own_pid: process::own_pid()?,
             boot_session_uuid: process::boot_session_uuid(),
             dock_pid: Cell::new(None),

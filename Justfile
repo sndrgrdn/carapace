@@ -68,7 +68,13 @@ install: bundle
     #!/usr/bin/env bash
     set -euo pipefail
     running=false
-    if pkill -f "$HOME/Applications/GaryWM.app/Contents/MacOS/gary-wm-daemon"; then running=true; fi
+    if pkill -f "$HOME/Applications/GaryWM.app/Contents/MacOS/gary-wm-daemon"; then
+        running=true
+        for _ in $(seq 1 50); do
+            pgrep -f "$HOME/Applications/GaryWM.app/Contents/MacOS/gary-wm-daemon" >/dev/null || break
+            sleep 0.1
+        done
+    fi
     rm -rf ~/Applications/GaryWM.app
     mkdir -p ~/Applications ~/.local/bin
     cp -R build/GaryWM.app ~/Applications/GaryWM.app

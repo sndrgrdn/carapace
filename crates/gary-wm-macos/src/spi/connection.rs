@@ -208,10 +208,11 @@ impl Connection {
         });
         Self { cid }
     }
-    /// Returns a per-thread dedicated SkyLight connection for background worker threads so
-    /// worker queries never contend on `Connection::main()`'s `SLSCATransaction` unfair lock
-    /// or shape-bounds mutex with AppKit on the main thread.
-    pub fn worker() -> Self {
+    /// Returns a per-thread dedicated SkyLight connection (`SLSNewConnection`) that owns no
+    /// AppKit windows or `SLSCATransaction`s, so read-only queries on both the main thread and
+    /// worker threads never stall in `SLSConnectionSynchronizeSLSCATransaction` or contend on
+    /// `Connection::main()`'s shape-bounds mutex.
+    pub fn query() -> Self {
         thread_local! {
             static CONN: ThreadConnection = {
                 let main = Connection::main().id();

@@ -171,7 +171,7 @@ impl BorderPanel {
         width: f64,
         order: BorderOrder,
     ) {
-        let target_level = Connection::main().window_level(target).unwrap_or(0);
+        let target_level = Connection::query().window_level(target).unwrap_or(0);
         let fx = self.machine.step(BorderPanelEvent::Update {
             target,
             target_level,
@@ -194,7 +194,7 @@ impl BorderPanel {
         width: f64,
         order: BorderOrder,
     ) {
-        let target_level = Connection::main().window_level(target).unwrap_or(0);
+        let target_level = Connection::query().window_level(target).unwrap_or(0);
         let fx = self.machine.step(BorderPanelEvent::Place {
             target,
             target_level,
