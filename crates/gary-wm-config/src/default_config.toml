@@ -1,0 +1,128 @@
+# ~/.config/gary/wm.toml. Saved changes take effect at once.
+# A key you leave out keeps the value shown here.
+
+start-at-login = true
+status-item = false             # show the native macOS menu bar icon (off by default for Gary)
+workspaces = 5                  # virtual workspaces across all displays
+default-layout = 'tiles'        # tiles (dwindle) | dwindle | accordion
+default-tiling = true           # false leaves workspaces untiled
+follow-app-activation = true    # Cmd-Tab and Dock clicks switch directly to the app's workspace
+float-windows-without-fullscreen = true   # progress windows, About, Calculator and the like float
+fullscreen-width = 1.0          # share of the width a fullscreen window, or a window alone, takes, centred
+# lone-window-width = 0.75      # lone windows only; omitted uses fullscreen-width
+
+[accordion]
+padding = 30                    # maximum points the neighbours peek out by
+orientation = 'auto'            # auto: run along the container's longer side | keep
+
+[gaps]
+inner = 8                       # or { horizontal = 8, vertical = 8 }
+outer = 8                       # or { top = 8, bottom = 8, left = 8, right = 8 }
+
+# Display patterns: main, secondary, or part of a name as `gary-wm list-displays` prints it.
+# A workspace lives on the first display its patterns match, else on the main display.
+# [workspace-to-display]
+# 5 = 'secondary'
+
+# Gaps for one display.
+# [display.main]
+# gaps.outer.top = 44
+
+[borders]
+enabled = true
+width = 4
+# active-width = 4              # focused window only; omitted uses width
+active-color = '#e1e3e4'        # '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'
+inactive-color = '#494d64'
+order = 'below'                 # below | above (a click-through ring over the window)
+exclude-apps = []               # bundle IDs whose windows get no border
+
+# Themes: named looks over [borders], picked per appearance; `gary-wm theme <name>` switches by hand.
+# A key a theme leaves out keeps its [borders] value. Colours may also be 'accent' or 'accent/<opacity>'.
+# [theme]
+# light = 'paper'
+# dark = 'night'
+#
+# [themes.paper]
+# active-color = 'accent'
+# inactive-color = '#c0c0c080'
+#
+# [themes.night]
+# active-color = 'accent/0.8'
+# inactive-color = '#494d6480'
+# width = 3
+
+[animations]
+enabled = true                  # windows glide to their tiles; off while Reduce Motion is on
+duration-ms = 150               # roughly how long a window takes to arrive
+
+[drag]
+placeholders = true             # outline where a dragged tile came from and the tile it will swap with
+
+# gary-wm commands run on events. exec-and-forget gets $GARY_WM_WORKSPACE, $GARY_WM_PREV_WORKSPACE and $GARY_WM_DISPLAY
+# in the workspace hooks, $GARY_WM_MODE, $GARY_WM_PREV_MODE in mode-changed, $GARY_WM_DISPLAY, $GARY_WM_PREV_DISPLAY in
+# focused-display-changed, and $GARY_WM_DISPLAYS, $GARY_WM_PREV_DISPLAYS (how many displays) in display-changed.
+# [hooks]
+# startup = ['exec-and-forget brew services restart sketchybar']
+# workspace-changed = ['exec-and-forget sketchybar --trigger workspace_change']
+# focus-changed = []
+# focused-display-changed = []
+# mode-changed = []
+# display-changed = []
+# theme-changed = []            # $GARY_WM_THEME, $GARY_WM_PREV_THEME, $GARY_WM_APPEARANCE, $GARY_WM_THEME_REASON
+
+# Commands `gary-wm trigger <name> [KEY=VALUE...]` runs; each pair reaches exec-and-forget as $GARY_WM_TRIGGER_<KEY>.
+# [triggers]
+# focus-time = ['theme night', 'mode main']
+
+# Every rule whose app-id matches a new window's app runs, in order; a rule without one runs for every window.
+[[rules]]
+app-id = 'com.apple.systempreferences'
+run = 'layout floating'
+
+[mode.main]
+ctrl-left = 'workspace prev'
+ctrl-right = 'workspace next'
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-3 = 'workspace 3'
+alt-4 = 'workspace 4'
+alt-5 = 'workspace 5'
+alt-6 = 'workspace 6'
+alt-7 = 'workspace 7'
+alt-8 = 'workspace 8'
+alt-9 = 'workspace 9'
+alt-shift-1 = 'move-window-to-workspace 1'
+alt-shift-2 = 'move-window-to-workspace 2'
+alt-shift-3 = 'move-window-to-workspace 3'
+alt-shift-4 = 'move-window-to-workspace 4'
+alt-shift-5 = 'move-window-to-workspace 5'
+alt-shift-6 = 'move-window-to-workspace 6'
+alt-shift-7 = 'move-window-to-workspace 7'
+alt-shift-8 = 'move-window-to-workspace 8'
+alt-shift-9 = 'move-window-to-workspace 9'
+alt-tab = 'workspace-back-and-forth'
+alt-h = 'focus left'
+alt-j = 'focus down'
+alt-k = 'focus up'
+alt-l = 'focus right'
+alt-shift-h = 'move left'
+alt-shift-j = 'move down'
+alt-shift-k = 'move up'
+alt-shift-l = 'move right'
+alt-minus = 'resize smart -50'
+alt-equal = 'resize smart +50'
+alt-f = 'fullscreen'
+alt-shift-f = 'layout floating tiling'
+alt-comma = 'layout accordion'
+alt-slash = 'layout tiles'
+alt-shift-n = 'move-window-to-display next'
+alt-shift-semicolon = 'mode service'
+
+[mode.service]
+esc = ['reload-config', 'mode main']
+r = ['flatten-workspace-tree', 'mode main']
+alt-shift-h = ['join-with left', 'mode main']
+alt-shift-j = ['join-with down', 'mode main']
+alt-shift-k = ['join-with up', 'mode main']
+alt-shift-l = ['join-with right', 'mode main']

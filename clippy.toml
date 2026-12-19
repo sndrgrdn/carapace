@@ -1,0 +1,11 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+disallowed-methods = [
+  { path = "std::env::var", reason = "read the environment once at the startup boundary (crates/gary-wm) and pass values down" },
+  { path = "std::env::var_os", reason = "read the environment once at the startup boundary (crates/gary-wm) and pass values down" },
+  { path = "std::time::SystemTime::now", reason = "time is injected: take a `Clock` or receive the time in the event" },
+  { path = "std::time::Instant::now", reason = "time is injected: take a `Clock` or receive the time in the event" },
+  { path = "std::thread::sleep", reason = "waits are timers that arrive as events; only a platform driver may block, with a local #[expect]" },
+]

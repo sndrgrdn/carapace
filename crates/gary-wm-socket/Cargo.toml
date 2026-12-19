@@ -1,0 +1,20 @@
+[package]
+name = "gary-wm-socket"
+description = "The CLI socket: protocol, server and client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Swift's and Foundation's text rules (`trimmingCharacters(in:)`, `firstIndex(of:)`, `String ==`).
+gary-wm-types = { workspace = true }
+# `sockaddr_un`'s path capacity and `ENAMETOOLONG`, as the Swift's `withAddress` used them.
+libc = { workspace = true }
+# Safe `recv(MSG_DONTWAIT)`, `poll` and `send` without SIGPIPE: the syscalls the Swift transport made,
+# without `unsafe` in this crate.
+rustix = { workspace = true, features = ["std", "net", "event"] }
+
+[lints]
+workspace = true

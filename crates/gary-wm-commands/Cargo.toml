@@ -1,0 +1,20 @@
+[package]
+name = "gary-wm-commands"
+description = "The command vocabulary shared by bindings, the CLI and the menu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gary-wm-types = { workspace = true }
+gary-wm-config = { workspace = true }
+
+[dev-dependencies]
+# Reads docs/schemas/gary-wm.json, and matches its command pattern as the editor does.
+serde_json = { workspace = true }
+fancy-regex = { workspace = true }
+
+[lints]
+workspace = true

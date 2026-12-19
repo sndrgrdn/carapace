@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.32.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Workspace crates, bottom layer first. See AGENTS.md for the layering rules.
+gary-wm-types = { path = "crates/gary-wm-types" }
+gary-wm-layout = { path = "crates/gary-wm-layout" }
+gary-wm-frames = { path = "crates/gary-wm-frames" }
+gary-wm-config = { path = "crates/gary-wm-config" }
+gary-wm-commands = { path = "crates/gary-wm-commands" }
+gary-wm-socket = { path = "crates/gary-wm-socket" }
+gary-wm-macos = { path = "crates/gary-wm-macos" }
+gary-wm-core = { path = "crates/gary-wm-core" }
+
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+libc = "0.2"
+# Safe syscalls (`poll`, `recv(MSG_DONTWAIT)`, `send` without SIGPIPE) for the socket transport.
+rustix = { version = "1.1.6", default-features = false }
+fancy-regex = "0.21"
+
+# macOS bindings, for the macOS crates only. Each member names the features it uses.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"] }
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+expect_used = "warn"
+let_underscore_must_use = "deny"
+panic = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Tests run optimised: property tests run thousands of cases per property.
+[profile.test]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# A crash must leave the recovery journal intact for the next launch; nothing unwinds across FFI callbacks.
+panic = "abort"

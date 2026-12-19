@@ -1,0 +1,340 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://sndrgrdn.github.io/gary-wm/schemas/gary-wm.json",
+  "title": "Gary WM configuration",
+  "description": "~/.config/gary/wm.toml. Every key is optional; a key left out keeps its default.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "start-at-login": {
+      "type": "boolean",
+      "default": true,
+      "description": "Register Gary WM as a login item."
+    },
+    "status-item": {
+      "type": "boolean",
+      "default": false,
+      "description": "Show Gary WM's native macOS menu bar icon and dropdown menu. Off by default for Gary."
+    },
+    "workspaces": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 5,
+      "description": "Virtual workspaces across all displays, numbered from 1. Gary WM shows the active workspace per display and parks hidden workspace windows off-screen."
+    },
+    "follow-space-order": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+    "workspace-to-display": {
+      "type": "object",
+      "description": "By workspace number, the display it lives on: a pattern (main, secondary, or a case-insensitive part of the display's name as `gary-wm list-displays` prints it) or a list of them, the first that matches a connected display winning. Other workspaces, and these when no pattern matches, live on the main display.",
+      "propertyNames": { "pattern": "^[1-9][0-9]*$" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+        ]
+      }
+    },
+    "default-layout": {
+      "type": "string",
+      "enum": ["tiles", "dwindle", "accordion"],
+      "default": "tiles",
+      "description": "Workspace layout. tiles is the original name for dwindle."
+    },
+    "default-tiling": { "type": "boolean", "default": true, "description": "Whether Gary WM tiles numbered workspaces." },
+    "workspace": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+    "follow-app-activation": {
+      "type": "boolean",
+      "default": true,
+      "description": "When Cmd-Tab or a Dock click activates an app on another virtual workspace, switch directly to that workspace."
+    },
+    "float-windows-without-fullscreen": {
+      "type": "boolean",
+      "default": true,
+      "description": "Float windows that can't go full screen, such as Finder's copy progress, About This Mac and Calculator. A `layout tiling` rule tiles one anyway."
+    },
+    "fullscreen-width": { "type": "number", "minimum": 0.1, "maximum": 1, "default": 1, "description": "The share of the width, inside the outer gaps, that a fullscreen window takes, centred. Lone windows use it unless lone-window-width is set." },
+    "lone-window-width": { "type": "number", "minimum": 0.1, "maximum": 1, "description": "A lone window's centred share of the width inside the outer gaps. Omitted uses fullscreen-width." },
+    "scrolling": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+    "master": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+    "accordion": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The accordion layout.",
+      "properties": {
+        "padding": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 30,
+          "description": "Maximum points by which neighbouring windows peek out; shrinks in narrow containers to leave content and respect recorded window minima."
+        },
+        "orientation": {
+          "type": "string",
+          "enum": ["auto", "keep"],
+          "default": "auto",
+          "description": "What a container's orientation becomes when it switches to accordion: auto runs along its longer side, keep keeps the orientation it had."
+        }
+      }
+    },
+    "gaps": { "$ref": "#/definitions/gaps" },
+    "display": {
+      "type": "object",
+      "description": "Gaps for one display, keyed by pattern: main, secondary, or a case-insensitive part of the display's name as `gary-wm list-displays` prints it.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "gaps": { "$ref": "#/definitions/gaps" },
+          "fullscreen-width": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+          "lone-window-width": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } }
+        }
+      }
+    },
+    "borders": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The border drawn around windows.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Draw a border around windows." },
+        "width": { "type": "number", "minimum": 0, "default": 4, "description": "Border width in points. Used for inactive windows, and for the focused window when active-width is omitted. 0 hides the border." },
+        "active-width": { "type": "number", "minimum": 0, "description": "Focused window border width in points. Omitted uses width." },
+        "active-color": { "$ref": "#/definitions/themeColor", "default": "#e1e3e4", "description": "Colour of the focused window's border." },
+        "inactive-color": { "$ref": "#/definitions/themeColor", "default": "#494d64", "description": "Colour of other windows' borders." },
+        "order": {
+          "type": "string",
+          "enum": ["below", "above"],
+          "default": "below",
+          "description": "below draws the border directly below the window. above draws it above, as a ring that never covers the window's content or takes clicks."
+        },
+        "rules": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+        "exclude-apps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Bundle IDs whose windows get no border."
+        }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The theme for each appearance. A name with no [themes] table is a warning, and that appearance uses [borders] alone.",
+      "properties": {
+        "light": { "$ref": "#/definitions/themeName", "description": "The theme while macOS is in Light appearance." },
+        "dark": { "$ref": "#/definitions/themeName", "description": "The theme while macOS is in Dark appearance." },
+        "high-contrast": { "$ref": "#/definitions/themeName", "description": "The theme while Increase Contrast is on, over light and dark." }
+      }
+    },
+    "themes": {
+      "type": "object",
+      "description": "Named looks over [borders]. A key a theme leaves out keeps its [borders] value.",
+      "propertyNames": { "$ref": "#/definitions/themeName" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "active-color": { "$ref": "#/definitions/themeColor", "description": "Colour of the focused window's border." },
+          "inactive-color": { "$ref": "#/definitions/themeColor", "description": "Colour of other windows' borders." },
+          "width": { "type": "number", "minimum": 0, "description": "Border width in points." },
+          "active-width": { "type": "number", "minimum": 0, "description": "Focused window border width in points." }
+        }
+      }
+    },
+    "focus-follows-mouse": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+    "swipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Trackpad multi-finger horizontal swipe to switch virtual workspaces.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Listen for multi-finger trackpad swipes to switch virtual workspaces." },
+        "fingers": { "type": "integer", "minimum": 3, "maximum": 4, "default": 3, "description": "Number of fingers required (3 or 4)." },
+        "natural": { "type": "boolean", "default": true, "description": "Match macOS natural swipe direction (swipe right goes to previous workspace, swipe left goes to next)." },
+        "threshold": { "type": "number", "minimum": 0.02, "maximum": 0.5, "default": 0.08, "description": "Minimum horizontal travel as a fraction of trackpad width before switching." },
+        "wrap-around": { "type": "boolean", "default": false, "description": "Wrap from the last workspace on a display back to the first, and vice versa." },
+        "skip-empty": { "type": "boolean", "default": false, "description": "Skip empty workspaces when swiping." },
+        "animate": { "type": "boolean", "default": true, "description": "Slide workspaces continuously with your fingers via a GPU overlay when Screen Recording permission is granted (falls back to instant switching when off or without permission)." }
+      }
+    },
+    "animations": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Windows glide to their tiles instead of jumping. Off while macOS's Reduce Motion is on.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "duration-ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 150,
+          "description": "Roughly how long a window takes to arrive. 0 jumps."
+        }
+      }
+    },
+    "drag": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Dragging a tiled window with the mouse.",
+      "properties": {
+        "placeholders": {
+          "type": "boolean",
+          "default": true,
+          "description": "While you drag a tiled window, outline the tile it came from and the tile it will swap with."
+        },
+        "split-trigger": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+        "split-delay-ms": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } }
+      }
+    },
+    "modifiers": { "deprecated": true, "description": "No longer supported; ignored, with a warning.", "x-taplo": { "hidden": true } },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Gary WM commands run on events. Shell goes through exec-and-forget.",
+      "properties": {
+        "startup": { "$ref": "#/definitions/hook", "description": "Once, when Gary WM starts, after it has read the windows and displays." },
+        "workspace-changing": {
+          "$ref": "#/definitions/hook",
+          "description": "Immediately before a Gary WM workspace switch updates visible windows. exec-and-forget gets GARY_WM_WORKSPACE (the target), GARY_WM_PREV_WORKSPACE and GARY_WM_DISPLAY."
+        },
+        "workspace-changed": {
+          "$ref": "#/definitions/hook",
+          "description": "When a display's active virtual workspace changes. exec-and-forget gets GARY_WM_WORKSPACE, GARY_WM_PREV_WORKSPACE and GARY_WM_DISPLAY."
+        },
+        "focus-changed": { "$ref": "#/definitions/hook", "description": "When the focused window changes, debounced by 50 ms." },
+        "focused-display-changed": { "$ref": "#/definitions/hook", "description": "When focus moves to another display, debounced by 50 ms. exec-and-forget gets GARY_WM_DISPLAY and GARY_WM_PREV_DISPLAY, numbered as list-monitors numbers them." },
+        "mode-changed": { "$ref": "#/definitions/hook", "description": "When the binding mode changes, including back to main when the config reloads. exec-and-forget gets GARY_WM_MODE and GARY_WM_PREV_MODE." },
+        "display-changed": { "$ref": "#/definitions/hook", "description": "When a display connects or disconnects. exec-and-forget gets GARY_WM_DISPLAYS and GARY_WM_PREV_DISPLAYS, how many displays there are now and were before." },
+        "theme-changed": {
+          "$ref": "#/definitions/hook",
+          "description": "When the border look changes: another theme, appearance, accent colour, Increase Contrast or a theme command. exec-and-forget gets GARY_WM_THEME (empty when [borders] alone applies), GARY_WM_PREV_THEME, GARY_WM_APPEARANCE, GARY_WM_ACCENT, GARY_WM_THEME_REASON and the look as GARY_WM_THEME_ACTIVE_COLOR, GARY_WM_THEME_INACTIVE_COLOR, GARY_WM_THEME_WIDTH and GARY_WM_THEME_ACTIVE_WIDTH."
+        }
+      }
+    },
+    "triggers": {
+      "type": "object",
+      "description": "Commands `gary-wm trigger <name> [KEY=VALUE...]` runs. Each pair reaches exec-and-forget as GARY_WM_TRIGGER_<KEY>, and the name as GARY_WM_TRIGGER.",
+      "propertyNames": { "pattern": "^[A-Za-z0-9_-]+$" },
+      "additionalProperties": { "$ref": "#/definitions/hook" }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Rules for new windows. Every rule whose app-id matches the window's app, and every rule without one, runs, in order; for layout floating and layout tiling the last one wins.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run"],
+        "properties": {
+          "app-id": { "type": "string", "minLength": 1, "description": "The app's bundle ID, e.g. com.apple.Safari." },
+          "app-id-regex": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
+          "app-name": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
+          "title": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
+          "window-identifier": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
+          "exclude-window-identifier": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
+          "kind": { "deprecated": true, "description": "No longer supported; a rule with it is skipped, with a warning.", "x-taplo": { "hidden": true } },
+          "run": { "$ref": "#/definitions/commands", "description": "The command or commands to run for a matching window." }
+        }
+      }
+    },
+    "mode": {
+      "type": "object",
+      "description": "Key bindings, grouped in modes. Gary WM starts in main; the `mode <name>` command switches.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "Key combinations mapped to the command or commands they run.",
+        "propertyNames": { "$ref": "#/definitions/keyCombo" },
+        "additionalProperties": { "$ref": "#/definitions/binding" }
+      }
+    }
+  },
+  "definitions": {
+    "gaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Gaps in points. A side or axis left out keeps its default.",
+      "properties": {
+        "inner": {
+          "description": "Points between tiled windows: one value for both axes, or per axis.",
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "horizontal": { "type": "integer", "minimum": 0, "description": "Between side-by-side windows." },
+                "vertical": { "type": "integer", "minimum": 0, "description": "Between stacked windows." }
+              }
+            }
+          ]
+        },
+        "outer": {
+          "description": "Points between tiled windows and the screen edge: one value, or per side.",
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "top": {
+                  "oneOf": [
+                    { "type": "integer", "minimum": 0 },
+                    {
+                      "type": "string",
+                      "pattern": "^gary-bar([+-][0-9]+)?$",
+                      "description": "Gary's bar height from ~/.config/gary/theme.json (default 32), with an optional point offset such as 'gary-bar+8'."
+                    }
+                  ]
+                },
+                "bottom": { "type": "integer", "minimum": 0 },
+                "left": { "type": "integer", "minimum": 0 },
+                "right": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "color": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$",
+      "description": "A colour, '#rrggbb' or '#rrggbbaa'."
+    },
+    "themeColor": {
+      "type": "string",
+      "pattern": "^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|accent(/(0+(\\.[0-9]+)?|0*1(\\.0+)?|-0+(\\.0+)?))?|gary:[A-Za-z0-9_-]+(/(0+(\\.[0-9]+)?|0*1(\\.0+)?|-0+(\\.0+)?))?)$",
+      "description": "A colour, '#rrggbb' or '#rrggbbaa', the system accent ('accent' or 'accent/<opacity>'), or a Gary palette key from ~/.config/gary/palette.toml ('gary:<key>' or 'gary:<key>/<opacity>')."
+    },
+    "themeName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^-]",
+      "not": { "enum": ["auto", "set", "unset"] },
+      "description": "The name of a [themes] table. 'auto', 'set' and 'unset' are words of the theme command, and a name cannot start with '-'."
+    },
+    "command": {
+      "type": "string",
+      "pattern": "^\\s*(workspace|workspace-back-and-forth|move-window-to-workspace|move-window-to-display|focus|focus-monitor|move|join-with|resize|layout|fullscreen|flatten-workspace-tree|balance-sizes|retile|clear-minimum-sizes|mode|reload-config|enable|theme|list-workspaces|list-windows|list-monitors|list-displays|list-modes|list-themes|debug-state|exec-and-forget|subscribe|trigger)(\\s.*)?$",
+      "description": "A Gary WM command, as `gary-wm help` lists them: `workspace 3`, `layout floating`, `exec-and-forget open -a Safari`. move-window-to-workspace, move-window-to-display and layout accept --window-id <id> to target a managed window on a numbered workspace."
+    },
+    "commands": {
+      "description": "A command or a list of commands, run in order.",
+      "oneOf": [
+        { "$ref": "#/definitions/command" },
+        { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/command" } }
+      ]
+    },
+    "binding": {
+      "$ref": "#/definitions/commands",
+      "description": "A command or a list of commands, run in order."
+    },
+    "hook": {
+      "description": "A command or a list of commands, run in order. May be empty.",
+      "oneOf": [
+        { "$ref": "#/definitions/command" },
+        { "type": "array", "items": { "$ref": "#/definitions/command" } }
+      ]
+    },
+    "keyCombo": {
+      "type": "string",
+      "pattern": "^((alt|ctrl|cmd|shift|hyper|meh)-)*([a-z0-9]|f[1-9]|f1[0-9]|f20|keypad-([0-9]|clear|decimal|divide|enter|equal|minus|multiply|plus)|section|minus|equal|left-bracket|right-bracket|backslash|semicolon|quote|comma|period|slash|backtick|page-up|page-down|home|end|forward-delete|space|enter|esc|backspace|tab|left|down|up|right)$",
+      "description": "Zero or more modifiers (alt, ctrl, cmd, shift, or the shorthands hyper and meh) and one key name, joined by '-': alt-shift-h, ctrl-left, alt-page-up, hyper-1, f5."
+    }
+  }
+}

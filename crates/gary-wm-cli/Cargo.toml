@@ -1,0 +1,18 @@
+[package]
+name = "gary-wm-cli"
+description = "Fast zero-AppKit CLI frontend and launcher for Gary WM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gary-wm"
+path = "src/main.rs"
+
+[dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

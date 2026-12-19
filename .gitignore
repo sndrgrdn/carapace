@@ -1,0 +1,13 @@
+/target/
+/build/
+/dist/
+.DS_Store
+__pycache__/
+# Copied from CHANGELOG.md when the manual is built.
+docs/_includes/changelog.md
+docs/_site/
+docs/.jekyll-cache/
+docs/.jekyll-metadata
+/.tools/
+# The VM scripts' key pair, known hosts, logs and reports (scripts/vm/lib.sh).
+/tmp/vm/

@@ -1,0 +1,31 @@
+[package]
+name = "gary-wm"
+description = "A tiling window manager for macOS that leaves System Integrity Protection on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gary-wm-daemon"
+path = "src/main.rs"
+
+[dependencies]
+gary-wm-types = { workspace = true }
+gary-wm-layout = { workspace = true }
+gary-wm-frames = { workspace = true }
+gary-wm-config = { workspace = true }
+gary-wm-commands = { workspace = true }
+gary-wm-socket = { workspace = true }
+gary-wm-core = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gary-wm-macos = { workspace = true }
+
+[dev-dependencies]
+gary-wm-config = { workspace = true, features = ["testing"] }
+gary-wm-core = { workspace = true, features = ["sim"] }
+
+[lints]
+workspace = true

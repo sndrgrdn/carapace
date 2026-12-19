@@ -1,0 +1,15 @@
+[package]
+name = "gary-wm-types"
+description = "Identifiers, CoreGraphics-exact geometry and the layout vocabulary shared by every Gary WM crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+cask "gary-wm" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/sndrgrdn/gary-wm/releases/download/v#{version}/GaryWM-#{version}.zip"
+  name "Gary WM"
+  desc "Tiling window manager for macOS with virtual workspaces"
+  homepage "https://github.com/sndrgrdn/gary-wm"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
+
+  app "GaryWM.app"
+  binary "#{appdir}/GaryWM.app/Contents/MacOS/gary-wm"
+
+  uninstall quit: "com.sndrgrdn.gary-wm"
+
+  zap trash: [
+    "~/Library/Application Support/gary-wm",
+    "~/Library/Logs/gary-wm.log",
+    "~/.config/gary/wm.toml",
+  ]
+
+  caveats <<~EOS
+    Open Gary WM and grant Accessibility (and System & App Protection Override on macOS 27.3+):
+      open -a "Gary WM"
+      gary-wm doctor
+  EOS
+end
