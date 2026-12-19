@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod connection;
 mod io;
 mod server;
 
@@ -17,6 +18,7 @@ pub mod protocol {
 }
 
 pub(crate) const MAX_LINE_BYTES: usize = 64 << 10;
+pub(crate) const MAX_LINE_LIMIT: Limit = Limit(MAX_LINE_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Limit(usize);
@@ -93,8 +95,8 @@ impl SubscriberId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Line(Arc<str>);
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Line(Arc<[u8]>);
 
 impl Line {
     pub fn new(text: &str) -> Result<Self, LineError> {
@@ -104,13 +106,22 @@ impl Line {
         if text.contains('\n') {
             return Err(LineError("a stream line cannot hold a line feed".into()));
         }
-        Ok(Self(Arc::from(format!("{text}\n"))))
+        Ok(Self(Arc::from_iter(
+            text.bytes().chain(std::iter::once(b'\n')),
+        )))
     }
     pub fn as_str(&self) -> &str {
-        self.0.strip_suffix('\n').unwrap_or(&self.0)
+        let body = self.0.strip_suffix(b"\n").unwrap_or(&self.0);
+        std::str::from_utf8(body).unwrap_or("")
     }
     pub fn encoded(&self) -> &[u8] {
-        self.0.as_bytes()
+        &self.0
+    }
+}
+
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Line").field(&self.as_str()).finish()
     }
 }
 

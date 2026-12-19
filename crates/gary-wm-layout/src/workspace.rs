@@ -457,6 +457,17 @@ impl Workspace {
     pub fn layout_arc(&self) -> Arc<Layout> {
         Arc::clone(&self.cached_layouts().effective)
     }
+    /// Returns the cached effective layout, omitting `exclude` if present.
+    ///
+    /// Shares the cached [`Arc`] without cloning when `exclude` is `None` or absent
+    /// from the layout (`container_rects` is already empty on the cached layout).
+    pub fn layout_arc_excluding(&self, exclude: Option<WindowId>) -> Arc<Layout> {
+        let layout = &self.cached_layouts().effective;
+        match exclude {
+            Some(id) if layout.frames.contains_key(&id) => Arc::new(layout.excluding(Some(id))),
+            _ => Arc::clone(layout),
+        }
+    }
     /// Borrows the cached effective layout (`frames` and `order`; `container_rects` is
     /// populated only by [`Self::tiled_layout`]).
     pub fn layout_ref(&self) -> &Layout {

@@ -12,7 +12,8 @@ fn now() -> std::time::Instant {
 }
 
 struct Stats {
-    median_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
     p99_ns: u64,
     samples: usize,
     iters_per_sample: u64,
@@ -36,12 +37,14 @@ fn measure(samples: usize, iters_per_sample: u64, mut f: impl FnMut()) -> Stats 
         per_op.push(ns_per_op);
     }
     per_op.sort_unstable();
-    let median_ns = per_op.get(samples / 2).copied().unwrap_or(0);
-    let p99_idx = ((samples.saturating_mul(99)) / 100).min(samples.saturating_sub(1));
-    let p99_ns = per_op.get(p99_idx).copied().unwrap_or(0);
+    let at = |pct: usize| -> u64 {
+        let idx = ((samples.saturating_mul(pct)) / 100).min(samples.saturating_sub(1));
+        per_op.get(idx).copied().unwrap_or(0)
+    };
     Stats {
-        median_ns,
-        p99_ns,
+        p50_ns: at(50),
+        p95_ns: at(95),
+        p99_ns: at(99),
         samples,
         iters_per_sample,
     }
@@ -79,8 +82,8 @@ fn build_nested_12() -> Option<(Workspace, BTreeMap<WindowId, Size>)> {
 
 fn print_row(name: &str, s: &Stats) {
     println!(
-        "{name:<40} median={:>8} ns/op  p99={:>8} ns/op  (samples={}, iters={})",
-        s.median_ns, s.p99_ns, s.samples, s.iters_per_sample
+        "{name:<40} p50={:>8} ns/op  p95={:>8} ns/op  p99={:>8} ns/op  (samples={}, iters={})",
+        s.p50_ns, s.p95_ns, s.p99_ns, s.samples, s.iters_per_sample
     );
 }
 
@@ -140,6 +143,20 @@ fn main() {
         black_box(l.excluding(None));
     });
 
+    let s_arc_excl_none = measure(40, 1000, || {
+        black_box(ws.layout_arc_excluding(None));
+    });
+
+    let absent_id = wid(999);
+    let s_arc_excl_absent = measure(40, 1000, || {
+        black_box(ws.layout_arc_excluding(Some(absent_id)));
+    });
+
+    let present_id = wid(6);
+    let s_arc_excl_present = measure(40, 200, || {
+        black_box(ws.layout_arc_excluding(Some(present_id)));
+    });
+
     let s_invariants = measure(40, 100, || {
         black_box(ws.check_invariants().is_ok());
     });
@@ -151,5 +168,11 @@ fn main() {
     print_row("workspace_set_minimum_sizes_changed", &s_min_chg);
     print_row("fit_12_constrained", &s_fit);
     print_row("layout_excluding_none", &s_excl_none);
+    print_row("workspace_layout_arc_excluding_none", &s_arc_excl_none);
+    print_row("workspace_layout_arc_excluding_absent", &s_arc_excl_absent);
+    print_row(
+        "workspace_layout_arc_excluding_present",
+        &s_arc_excl_present,
+    );
     print_row("workspace_check_invariants", &s_invariants);
 }

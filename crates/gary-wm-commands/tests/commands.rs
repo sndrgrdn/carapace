@@ -107,3 +107,60 @@ trigger t k=1 K=2|'K' names the same variable as an earlier key";
         "mode.main.alt-h,hooks.display-changed,hooks.theme-changed,triggers.night,triggers.night";
     assert!(pl.join(",") == exp && fs[4].message().contains("unknown event 'nope'"));
 }
+
+#[test]
+fn theme_set_gary_palette_colors() {
+    use gary_wm_config::theme::{ColorSpec, GaryKey, ThemeSetting};
+
+    let cmd = p("theme set active-color gary:accent/0.67");
+    assert_eq!(
+        cmd,
+        Command::Theme(ThemeCommand::Set(ThemeSetting::ActiveColor(
+            ColorSpec::Gary {
+                key: GaryKey::new("accent").expect("key"),
+                alpha: Some(0.67),
+            }
+        )))
+    );
+    assert_eq!(cmd.to_string(), "theme set active-color gary:accent/0.67");
+    assert_eq!(p(&cmd.to_string()), cmd);
+
+    let muted = p("theme set inactive-color gary:muted");
+    assert_eq!(muted.to_string(), "theme set inactive-color gary:muted");
+    assert_eq!(p(&muted.to_string()), muted);
+
+    let neg_zero = p("theme set active-color gary:accent/-0");
+    assert_eq!(neg_zero.to_string(), "theme set active-color gary:accent/0");
+    assert_eq!(p(&neg_zero.to_string()), neg_zero);
+
+    let bad_gary = Command::parse("theme set active-color gary:").unwrap_err();
+    assert!(bad_gary.to_string().contains("Gary palette colour"));
+
+    let bad_opacity = Command::parse("theme set active-color gary:accent/2").unwrap_err();
+    assert!(
+        bad_opacity
+            .to_string()
+            .contains("opacity must be a number from 0 to 1")
+    );
+
+    let bad_red = Command::parse("theme set active-color red").unwrap_err();
+    assert!(
+        bad_red
+            .to_string()
+            .contains("expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+    );
+
+    let bad_accent = Command::parse("theme set active-color accent/2").unwrap_err();
+    assert!(
+        bad_accent
+            .to_string()
+            .contains("the accent's opacity must be a number from 0 to 1")
+    );
+
+    let cfg = Config::parse(
+        "[mode.main]\nalt-t = 'theme set active-color gary:accent/0.67'\n\
+         [hooks]\ntheme-changed = 'theme set inactive-color gary:muted'\n",
+    )
+    .expect("config");
+    assert!(check_config(&cfg).is_empty());
+}

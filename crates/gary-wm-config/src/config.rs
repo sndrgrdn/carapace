@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use gary_wm_types::swift::text;
 
-use crate::gary::{GaryEnv, GaryInsets};
+use crate::gary::{GaryEnv, GaryInsets, GaryPalette};
 use crate::plan::{DisplayOverride, Gaps, GapsPatch};
 use crate::reader::{self, Table};
 use crate::theme::{ThemeSelection, ThemeTable, Themes, border_color};
@@ -38,34 +38,61 @@ choice_enum!(AccordionOrientation { Auto = "auto", Keep = "keep" });
 choice_enum!(BorderOrder { Below = "below", Above = "above" });
 choice_enum!(LayoutKind { Tiles = "tiles", Dwindle = "dwindle", Accordion = "accordion" });
 
-pub(crate) fn removed_msg(table: &str, key: &str) -> Option<&'static str> {
-    let has = |keys: &[&str]| keys.iter().any(|k| text::equal(k, key));
-    let root = [
+const IGNORED_MSG: &str = "no longer supported; ignored";
+const SKIPPED_RULE_MSG: &str = "no longer supported; this rule is skipped";
+
+struct RemovedKey {
+    table: &'static str,
+    key: &'static str,
+    message: &'static str,
+}
+
+macro_rules! removed_keys {
+    (
+        root: [$($rk:literal),+ $(,)?],
+        tables: [$(($table:literal, $key:literal, $msg:ident)),+ $(,)?]
+    ) => {
+        /// Deprecated legacy configuration keys accepted with a warning.
+        pub const REMOVED_KEYS: &[&str] = &[
+            $($rk,)+
+            $(concat!($table, ".", $key),)+
+        ];
+        const REMOVED_TABLE: &[RemovedKey] = &[
+            $(RemovedKey { table: "", key: $rk, message: IGNORED_MSG },)+
+            $(RemovedKey { table: $table, key: $key, message: $msg },)+
+        ];
+    };
+}
+
+removed_keys!(
+    root: [
         "follow-space-order",
         "workspace",
         "scrolling",
         "master",
         "focus-follows-mouse",
         "modifiers",
-    ];
-    let disp = ["fullscreen-width", "lone-window-width"];
-    let drag = ["split-trigger", "split-delay-ms"];
-    let rules = [
-        "app-id-regex",
-        "app-name",
-        "title",
-        "window-identifier",
-        "exclude-window-identifier",
-        "kind",
-    ];
-    match table {
-        "" if has(&root) => Some("no longer supported; ignored"),
-        "display.*" if has(&disp) => Some("no longer supported; ignored"),
-        "borders" if text::equal("rules", key) => Some("no longer supported; ignored"),
-        "drag" if has(&drag) => Some("no longer supported; ignored"),
-        "rules" if has(&rules) => Some("no longer supported; this rule is skipped"),
-        _ => None,
-    }
+    ],
+    tables: [
+        ("display.*", "fullscreen-width", IGNORED_MSG),
+        ("display.*", "lone-window-width", IGNORED_MSG),
+        ("borders", "rules", IGNORED_MSG),
+        ("drag", "split-trigger", IGNORED_MSG),
+        ("drag", "split-delay-ms", IGNORED_MSG),
+        ("rules", "app-id-regex", SKIPPED_RULE_MSG),
+        ("rules", "app-name", SKIPPED_RULE_MSG),
+        ("rules", "title", SKIPPED_RULE_MSG),
+        ("rules", "window-identifier", SKIPPED_RULE_MSG),
+        ("rules", "exclude-window-identifier", SKIPPED_RULE_MSG),
+        ("rules", "kind", SKIPPED_RULE_MSG),
+    ]
+);
+
+pub(crate) fn removed_msg(table: &str, key: &str) -> Option<&'static str> {
+    REMOVED_TABLE
+        .iter()
+        .find(|entry| entry.table == table && text::equal(entry.key, key))
+        .map(|entry| entry.message)
 }
 
 pub(crate) fn non_negative_width(
@@ -308,6 +335,7 @@ def_struct!(
         accordion: Accordion = Accordion::default(),
         gaps: Gaps = Gaps::default(),
         gary_insets: GaryInsets = GaryInsets::default(),
+        gary_palette: GaryPalette = GaryPalette::default(),
         displays: Vec<DisplayOverride> = Vec::new(),
         borders: Borders = Borders::default(),
         border_specs: ThemeTable = ThemeTable::default(),
@@ -355,13 +383,27 @@ impl Config {
             .unwrap_or_default();
         Self::parse_with_gary(s.strip_prefix('\u{feff}').unwrap_or(&s), &env)
     }
+    #[must_use]
+    pub fn requires_retrack(&self, prev: &Config) -> bool {
+        self.workspaces != prev.workspaces
+            || self.workspace_displays != prev.workspace_displays
+            || self.default_layout != prev.default_layout
+            || self.default_tiling != prev.default_tiling
+            || self.float_windows_without_fullscreen != prev.float_windows_without_fullscreen
+            || self.fullscreen_width != prev.fullscreen_width
+            || self.lone_window_width != prev.lone_window_width
+            || self.accordion != prev.accordion
+            || self.rules != prev.rules
+    }
+    #[must_use]
+    pub fn requires_refit(&self, prev: &Config) -> bool {
+        self.gaps != prev.gaps
+            || self.gary_insets != prev.gary_insets
+            || self.displays != prev.displays
+    }
+    #[must_use]
     pub fn requires_window_update(&self, prev: &Config) -> bool {
-        (self.borders == prev.borders && self.swipe == prev.swipe) || {
-            let mut c = self.clone();
-            c.borders = prev.borders.clone();
-            c.swipe = prev.swipe.clone();
-            c != *prev
-        }
+        self.requires_retrack(prev) || self.requires_refit(prev)
     }
     pub fn parse(toml: &str) -> Result<Config, ConfigError> {
         Self::parse_with_gary(toml, &GaryEnv::default())
@@ -399,6 +441,7 @@ impl Config {
         }
         let mut c = Config {
             gary_insets: env.insets.clone(),
+            gary_palette: env.palette.clone(),
             ..Config::default()
         };
         opt!("start-at-login", bool, c.start_at_login);

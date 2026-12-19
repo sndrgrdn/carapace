@@ -4,14 +4,18 @@ use gary_wm_socket::{
     Answer, Handler, Limit, Line, Publisher, Reply, Server, ServerConfig, ServerError,
     SubscriberId, app_is_running, send_to_app, subscribe,
 };
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
+use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HANG: Duration = Duration::from_secs(20);
 
@@ -168,4 +172,174 @@ fn round_trip_subscribe_and_overflow() {
     let got: Vec<_> = within(move || lines.map(Result::unwrap).collect());
     srv.stop();
     assert_eq!(got, [r#"{"_event":"overflow","dropped":"301"}"#]);
+}
+
+#[test]
+fn line_api_and_limits() {
+    let empty = Line::new("").unwrap();
+    assert_eq!(empty.as_str(), "");
+    assert_eq!(empty.encoded(), b"\n");
+
+    let max = "a".repeat(65_536);
+    let exact = Line::new(&max).unwrap();
+    assert_eq!(exact.as_str(), max);
+    assert_eq!(exact.encoded().len(), 65_537);
+    assert_eq!(exact.encoded().last(), Some(&b'\n'));
+
+    assert!(Line::new(&"a".repeat(65_537)).is_err());
+    assert!(Line::new("bad\nline").is_err());
+
+    let a = Line::new("hello").unwrap();
+    let b = a.clone();
+    assert_eq!(a, b);
+    assert_eq!(format!("{a:?}"), r#"Line("hello")"#);
+    let mut set = HashSet::new();
+    set.insert(a);
+    assert!(set.contains(&b));
+}
+
+fn serve_raw_stream(payload: Vec<u8>) -> (Dir, thread::JoinHandle<()>) {
+    let dir = Dir::new();
+    let listener = UnixListener::bind(dir.sock()).unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let _ignored = stream.read_to_end(&mut req);
+        stream.write_all(b"ok\n").unwrap();
+        stream.write_all(&payload).unwrap();
+        let _ignored = stream.shutdown(Shutdown::Both);
+    });
+    (dir, handle)
+}
+
+#[test]
+fn lines_boundary_and_unterminated_eof() {
+    let exact_body = "a".repeat(65_536);
+    let mut exact_wire = exact_body.as_bytes().to_vec();
+    exact_wire.push(b'\n');
+    let (dir, peer) = serve_raw_stream(exact_wire);
+    let mut lines = subscribe("sub", &dir.sock()).unwrap().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), exact_body);
+    assert!(lines.next().is_none());
+    peer.join().unwrap();
+
+    let mut over_wire = vec![b'a'; 65_537];
+    over_wire.push(b'\n');
+    let (dir, peer) = serve_raw_stream(over_wire);
+    let mut lines = subscribe("sub", &dir.sock()).unwrap().unwrap();
+    let err = lines.next().unwrap().unwrap_err();
+    assert!(
+        err.to_string().contains("64 KiB"),
+        "unexpected error: {err}"
+    );
+    assert!(lines.next().is_none());
+    peer.join().unwrap();
+
+    let (dir, peer) = serve_raw_stream(vec![b'b'; 100]);
+    let mut lines = subscribe("sub", &dir.sock()).unwrap().unwrap();
+    assert!(lines.next().unwrap().is_err());
+    assert!(lines.next().is_none());
+    peer.join().unwrap();
+
+    let (dir, peer) = serve_raw_stream(vec![b'c'; 65_536]);
+    let mut lines = subscribe("sub", &dir.sock()).unwrap().unwrap();
+    assert!(lines.next().unwrap().is_err());
+    assert!(lines.next().is_none());
+    peer.join().unwrap();
+
+    let (dir, peer) = serve_raw_stream(vec![b'd'; 70_000]);
+    let mut lines = subscribe("sub", &dir.sock()).unwrap().unwrap();
+    let err = lines.next().unwrap().unwrap_err();
+    assert!(
+        err.to_string().contains("64 KiB"),
+        "unexpected error: {err}"
+    );
+    assert!(lines.next().is_none());
+    peer.join().unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify non-blocking latency bound"
+)]
+fn stalled_client_does_not_block_clients_or_subscribers() {
+    let (dir, srv, pub_, joined, _left) = bus(256, vec![line("init")], Vec::new());
+    let sock = dir.sock();
+
+    let mut sub_lines = subscribe("subscribe", &sock).unwrap().unwrap();
+    let sub_id = joined.recv_timeout(HANG).unwrap();
+    assert_eq!(sub_lines.next().unwrap().unwrap(), "init");
+
+    let _silent = UnixStream::connect(&sock).unwrap();
+    let mut partial = UnixStream::connect(&sock).unwrap();
+    partial.write_all(b"half-sent without shutdown").unwrap();
+
+    let started = Instant::now();
+    assert_eq!(send_to_app("ping", &sock), Some(Reply::ok("ran ping")));
+    pub_.publish(&[sub_id], &line("live-event"));
+    assert_eq!(sub_lines.next().unwrap().unwrap(), "live-event");
+    assert_eq!(send_to_app("second", &sock), Some(Reply::ok("ran second")));
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "stalled client blocked concurrent traffic for {elapsed:?}"
+    );
+    assert!(srv.take_panics().is_empty());
+    drop(sub_lines);
+    srv.stop();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify non-blocking latency bound"
+)]
+fn stalled_writer_and_receive_timeout_and_pending_cap() {
+    let dir = Dir::new();
+    let sock = dir.sock();
+    let big_body = "z".repeat(256 << 10);
+    let big_for_handler = big_body.clone();
+    let mut cfg = ServerConfig::new(&sock);
+    cfg.receive_timeout = Duration::from_millis(120);
+    cfg.send_timeout = Duration::from_millis(200);
+    let srv = Server::start(cfg, move |r: &str| {
+        if r == "big" {
+            Reply::ok(big_for_handler.clone())
+        } else {
+            Reply::ok(format!("ran {r}"))
+        }
+    })
+    .unwrap();
+
+    let mut slow_reader = UnixStream::connect(&sock).unwrap();
+    slow_reader.write_all(b"big\n").unwrap();
+    slow_reader.shutdown(Shutdown::Write).unwrap();
+
+    let started = Instant::now();
+    assert_eq!(send_to_app("fast", &sock), Some(Reply::ok("ran fast")));
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "stalled writer blocked concurrent client for {:?}",
+        started.elapsed()
+    );
+    drop(slow_reader);
+
+    let mut stalled = UnixStream::connect(&sock).unwrap();
+    stalled.write_all(b"unfinished").unwrap();
+    let mut reply = String::new();
+    stalled.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "error\nsocket receive timed out");
+
+    let _flood: Vec<_> = (0..64)
+        .map(|_| UnixStream::connect(&sock).unwrap())
+        .collect();
+    let sock_clone = sock.clone();
+    assert_eq!(
+        within(move || send_to_app("after-flood", &sock_clone)),
+        Some(Reply::ok("ran after-flood"))
+    );
+    assert!(srv.take_panics().is_empty());
+    srv.stop();
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use gary_wm_config::theme::{ColorSpec, ThemeKey, ThemeName, ThemeSetting, Themes};
+use gary_wm_config::theme::{ColorSpec, GaryKey, ThemeKey, ThemeName, ThemeSetting, Themes};
 use gary_wm_config::triggers::{TriggerKey, TriggerName};
 use gary_wm_config::watcher::fake::{FakeDriver, FakeFilesystem};
 use gary_wm_config::*;
@@ -184,7 +184,7 @@ workspaces = [||0|(Line 1) Syntax error:";
     let prev = loaded.clone();
     std::fs::write(gary_dir.join("palette.toml"), "accent = \"#f38ba8\"\n").expect("p2");
     let recolored = Config::load(&path).expect("recolored");
-    assert!(!recolored.requires_window_update(&prev) || recolored.themes != prev.themes);
+    assert!(!recolored.requires_window_update(&prev));
     let borders_only_toml = "[borders]\nactive-color = 'gary:accent'\n";
     let b1 = Config::parse_with_gary(
         borders_only_toml,
@@ -348,4 +348,400 @@ fn swipe_config_parses_validates_and_avoids_retile() {
     assert!(Config::parse("[swipe]\nthreshold = 0.01\n").is_err());
     assert!(Config::parse("[swipe]\nthreshold = 0.6\n").is_err());
     assert!(Config::parse("[swipe]\nthreshold = nan\n").is_err());
+}
+
+#[test]
+fn config_diff_predicates_classify_every_field() {
+    let base = Config::default();
+    assert!(!base.requires_retrack(&base));
+    assert!(!base.requires_refit(&base));
+    assert!(!base.requires_window_update(&base));
+
+    let shipped = Config::shipped();
+    assert!(!shipped.requires_retrack(shipped));
+    assert!(!shipped.requires_refit(shipped));
+    assert!(!shipped.requires_window_update(shipped));
+
+    let retrack_only = [
+        "workspaces = 6\n",
+        "[workspace-to-display]\n1 = 'main'\n",
+        "default-layout = 'accordion'\n",
+        "default-tiling = false\n",
+        "float-windows-without-fullscreen = false\n",
+        "fullscreen-width = 0.8\n",
+        "lone-window-width = 0.7\n",
+        "[accordion]\npadding = 10\n",
+        "[accordion]\norientation = 'keep'\n",
+        "[[rules]]\napp-id = 'com.example'\nrun = 'layout floating'\n",
+    ];
+    for src in retrack_only {
+        let next = ok(src);
+        assert!(next.requires_retrack(&base), "expected retrack for {src:?}");
+        assert!(!next.requires_refit(&base), "unexpected refit for {src:?}");
+        assert!(
+            next.requires_window_update(&base),
+            "expected update for {src:?}"
+        );
+    }
+
+    let refit_only = [
+        "[gaps]\ninner = 12\n",
+        "[gaps]\nouter.top = 20\n",
+        "[display.main]\ngaps.outer.top = 40\n",
+    ];
+    for src in refit_only {
+        let next = ok(src);
+        assert!(
+            !next.requires_retrack(&base),
+            "unexpected retrack for {src:?}"
+        );
+        assert!(next.requires_refit(&base), "expected refit for {src:?}");
+        assert!(
+            next.requires_window_update(&base),
+            "expected update for {src:?}"
+        );
+    }
+
+    let bar_toml = "[gaps]\nouter.top = 'gary-bar'\n";
+    let bar_a = Config::parse_with_gary(
+        bar_toml,
+        &GaryEnv {
+            bar_height: 32,
+            ..GaryEnv::default()
+        },
+    )
+    .expect("bar_a");
+    let bar_b = Config::parse_with_gary(
+        bar_toml,
+        &GaryEnv {
+            bar_height: 44,
+            ..GaryEnv::default()
+        },
+    )
+    .expect("bar_b");
+    assert!(!bar_b.requires_retrack(&bar_a));
+    assert!(bar_b.requires_refit(&bar_a));
+    assert!(bar_b.requires_window_update(&bar_a));
+
+    let insets_a = Config::parse_with_gary("", &GaryEnv::default()).expect("insets_a");
+    let insets_b = Config::parse_with_gary(
+        "",
+        &GaryEnv {
+            insets: gary_wm_config::gary::parse_insets(
+                r#"{"pid": 42, "displays": {"cg-1": {"top": 32}}}"#,
+            )
+            .expect("insets"),
+            ..GaryEnv::default()
+        },
+    )
+    .expect("insets_b");
+    assert!(!insets_b.requires_retrack(&insets_a));
+    assert!(insets_b.requires_refit(&insets_a));
+    assert!(insets_b.requires_window_update(&insets_a));
+
+    let no_update = [
+        "start-at-login = false\n",
+        "status-item = true\n",
+        "follow-app-activation = false\n",
+        "[borders]\nwidth = 8\nactive-color = '#112233'\ninactive-color = 'accent/0.4'\n",
+        "[themes.night]\nactive-color = '#112233'\n",
+        "[themes.night]\nwidth = 2\n[theme]\ndark = 'night'\n",
+        "[animations]\nenabled = false\nduration-ms = 50\n",
+        "[drag]\nplaceholders = false\n",
+        "[swipe]\nenabled = true\n",
+        "[hooks]\nstartup = 'retile'\n",
+        "[triggers]\nnight = 'theme night'\n",
+        "[mode.main]\nalt-h = 'focus left'\n",
+        "follow-space-order = 'yes'\n",
+    ];
+    for src in no_update {
+        let next = ok(src);
+        assert!(
+            !next.requires_retrack(&base),
+            "unexpected retrack for {src:?}"
+        );
+        assert!(!next.requires_refit(&base), "unexpected refit for {src:?}");
+        assert!(
+            !next.requires_window_update(&base),
+            "unexpected update for {src:?}"
+        );
+    }
+
+    let pal_a = Config::parse_with_gary(
+        "[borders]\nactive-color = 'gary:accent'\n",
+        &GaryEnv {
+            palette: GaryPalette::parse("accent = '#112233'\n"),
+            ..GaryEnv::default()
+        },
+    )
+    .expect("pal_a");
+    let pal_b = Config::parse_with_gary(
+        "[borders]\nactive-color = 'gary:accent'\n",
+        &GaryEnv {
+            palette: GaryPalette::parse("accent = '#445566'\n"),
+            ..GaryEnv::default()
+        },
+    )
+    .expect("pal_b");
+    assert_ne!(pal_a.gary_palette, pal_b.gary_palette);
+    assert!(!pal_b.requires_retrack(&pal_a));
+    assert!(!pal_b.requires_refit(&pal_a));
+    assert!(!pal_b.requires_window_update(&pal_a));
+
+    let both = ok("workspaces = 7\n[gaps]\ninner = 16\n");
+    assert!(both.requires_retrack(&base) && both.requires_refit(&base));
+}
+
+#[test]
+fn parse_insets_hostile_inputs_and_zero_alloc_lookup() {
+    use gary_wm_config::gary::parse_insets;
+
+    let empty = parse_insets(r#"{"displays":{}}"#).expect("empty displays");
+    assert!(empty.pid.is_none() && empty.is_empty());
+    assert_eq!(empty.for_display(1, "UUID-1"), ScreenInsets::default());
+
+    let null_pid = parse_insets(r#"{"pid":null,"displays":{}}"#).expect("null pid");
+    assert!(null_pid.pid.is_none() && null_pid.is_empty());
+
+    let max = parse_insets(
+        r#"{"pid":4294967295,"displays":{"cg-4294967295":{"top":10000,"bottom":0.6,"left":0.4,"right":12.5}}}"#,
+    )
+    .expect("u32 max");
+    assert_eq!(max.pid, Some(u32::MAX));
+    assert_eq!(
+        max.for_display(u32::MAX, ""),
+        ScreenInsets {
+            top: 10_000,
+            bottom: 1,
+            left: 0,
+            right: 13,
+        }
+    );
+
+    let escaped = parse_insets(
+        r#"{"extra":"hi\n\t\"\\\/\b\f\uD83D\uDE00","displays":{"cg-\u0031":{"top":32,"ignored":[true,false,null,{"a":1}]}}}"#,
+    )
+    .expect("escaped");
+    assert_eq!(escaped.for_display(1, "").top, 32);
+
+    let dupes = parse_insets(
+        r#"{"pid":0,"pid":77,"displays":{"cg-1":{"top":32},"cg-1":{"top":0},"cg-2":{"top":10},"cg-2":{"top":20}}}"#,
+    )
+    .expect("dupes");
+    assert_eq!(dupes.pid, Some(77));
+    assert_eq!(dupes.for_display(1, ""), ScreenInsets::default());
+    assert_eq!(dupes.for_display(2, "").top, 20);
+
+    let filtered = parse_insets(
+        r#"{"displays":{"":{"top":32},"cg-0":{"top":14},"cg-1":[1,2],"cg-2":"bad","cg-3":null,"UUID-A":{"bottom":18},"*":{"left":6}}}"#,
+    )
+    .expect("filtered");
+    assert_eq!(filtered.for_display(0, "UUID-A").top, 14);
+    assert_eq!(filtered.for_display(9, "UUID-A").bottom, 18);
+    assert_eq!(filtered.for_display(9, "UUID-OTHER").left, 6);
+    assert_eq!(filtered.for_display(9, "").left, 6);
+
+    let clamped = parse_insets(
+        r#"{"displays":{"cg-1":{"top":1e400,"bottom":-1,"left":10000.1,"right":0},"cg-2":{"top":1e400,"bottom":28}}}"#,
+    )
+    .expect("clamped");
+    assert!(!clamped.displays.contains_key("cg-1"));
+    assert_eq!(
+        clamped.for_display(2, ""),
+        ScreenInsets {
+            top: 0,
+            bottom: 28,
+            left: 0,
+            right: 0,
+        }
+    );
+
+    let deep_array = format!(
+        "{{\"x\":{}{},\"displays\":{{}}}}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let deep_object = format!(
+        "{{\"x\":{}{},\"displays\":{{}}}}",
+        "{\"a\":".repeat(200),
+        "}".repeat(200)
+    );
+    let hostile = [
+        "",
+        "   ",
+        "[]",
+        "null",
+        "123",
+        "\"str\"",
+        "{}",
+        r#"{"displays":null}"#,
+        r#"{"displays":[]}"#,
+        r#"{"pid":0,"displays":{}}"#,
+        r#"{"pid":-1,"displays":{}}"#,
+        r#"{"pid":1.5,"displays":{}}"#,
+        r#"{"pid":1e2,"displays":{}}"#,
+        r#"{"pid":4294967296,"displays":{}}"#,
+        r#"{"pid":"123","displays":{}}"#,
+        r#"{"pid":true,"displays":{}}"#,
+        r#"{"displays":{}} extra"#,
+        r#"{"displays":{},}"#,
+        r#"{"displays":{"cg-1":{"top":32,}}}"#,
+        r#"{"displays":{"cg-1":{"top":01}}}"#,
+        r#"{"displays":{"cg-1":{"top":1.}}}"#,
+        r#"{"displays":{"cg-1":{"top":.5}}}"#,
+        r#"{"displays":{"cg-1":{"top":+5}}}"#,
+        r#"{"displays":{"cg-1":{"top":NaN}}}"#,
+        r#"{"displays":{"cg-1":{"top":Infinity}}}"#,
+        "{\"displays\":{\"cg-\n1\":{\"top\":32}}}",
+        r#"{"displays":{"\uD800":{"top":32}}}"#,
+        r#"{"displays":{"\uDC00":{"top":32}}}"#,
+        r#"{"displays":{"\uD800\u0041":{"top":32}}}"#,
+        r#"{"displays":{"cg-1":{"top":32"#,
+        &deep_array,
+        &deep_object,
+    ];
+    for input in hostile {
+        assert!(parse_insets(input).is_none(), "should reject {input:?}");
+    }
+}
+
+#[test]
+fn swift_text_whitespace_and_removed_keys() {
+    for src in [
+        "[hooks]\nstartup = '\u{200b} \u{200b}'\n",
+        "[mode.main]\nalt-h = '\u{200b} \u{200b}'\n",
+        "[[rules]]\napp-id = 'com.a'\nrun = '\u{200b} \u{200b}'\n",
+        "[triggers]\nt = '\u{200b} \u{200b}'\n",
+    ] {
+        let err = Config::parse(src).expect_err(src);
+        assert!(err.message.contains("commands can't be empty"), "{err}");
+    }
+
+    let palette =
+        GaryPalette::parse("\u{200b} accent \u{00a0} = \u{3000} '#112233' \u{200b} # ok\n");
+    assert_eq!(
+        palette.color("accent"),
+        Some(Color::from_hex("#112233").expect("hex"))
+    );
+
+    let width = ThemeKey::Width
+        .parse("\u{200b} 3.5 \u{200b}")
+        .expect("trimmed width");
+    assert_eq!(
+        width,
+        ThemeSetting::Width(NonNegativeWidth::new(3.5).expect("3.5"))
+    );
+
+    assert_eq!(REMOVED_KEYS.len(), 17);
+    assert!(REMOVED_KEYS.contains(&"follow-space-order"));
+    assert!(REMOVED_KEYS.contains(&"display.*.fullscreen-width"));
+    assert!(REMOVED_KEYS.contains(&"borders.rules"));
+    assert!(REMOVED_KEYS.contains(&"drag.split-trigger"));
+    assert!(REMOVED_KEYS.contains(&"rules.app-id-regex"));
+
+    for &entry in REMOVED_KEYS {
+        let src = match entry.split_once('.') {
+            None => format!("{entry} = 'x'\n"),
+            Some(("display", rest)) => {
+                let key = rest.strip_prefix("*.").expect("display wildcard");
+                format!("[display.main]\n{key} = 'x'\n")
+            }
+            Some(("rules", key)) => format!("[[rules]]\n{key} = 'x'\nrun = 'retile'\n"),
+            Some((table, key)) => format!("[{table}]\n{key} = 'x'\n"),
+        };
+        let cfg = ok(&src);
+        assert_eq!(cfg.warnings.len(), 1, "expected 1 warning for {entry}");
+    }
+}
+
+#[test]
+fn gary_color_spec_and_palette_resolution() {
+    let spec = ColorSpec::parse("gary:accent/0.67").expect("gary accent");
+    assert_eq!(
+        spec,
+        ColorSpec::Gary {
+            key: GaryKey::new("accent").expect("key"),
+            alpha: Some(0.67),
+        }
+    );
+    assert_eq!(spec.to_string(), "gary:accent/0.67");
+
+    let bare = ColorSpec::parse("gary:muted").expect("gary muted");
+    assert_eq!(
+        bare,
+        ColorSpec::Gary {
+            key: GaryKey::new("muted").expect("key"),
+            alpha: None,
+        }
+    );
+    assert_eq!(bare.to_string(), "gary:muted");
+
+    let neg_zero = ColorSpec::parse("gary:accent/-0").expect("gary -0");
+    assert_eq!(
+        neg_zero,
+        ColorSpec::Gary {
+            key: GaryKey::new("accent").expect("key"),
+            alpha: Some(0.0),
+        }
+    );
+    assert_eq!(neg_zero.to_string(), "gary:accent/0");
+
+    assert!(GaryKey::new("").is_none());
+    assert!(GaryKey::new(&"a".repeat(GaryKey::MAX_LEN)).is_some());
+    assert!(GaryKey::new(&"a".repeat(GaryKey::MAX_LEN + 1)).is_none());
+    assert!(GaryKey::new("bad key").is_none());
+
+    assert!(ColorSpec::parse("gary:").is_err());
+    assert!(ColorSpec::parse("gary:bad key").is_err());
+    assert!(ColorSpec::parse("gary:accent/2").is_err());
+    assert!(ColorSpec::parse(&format!("gary:{}", "a".repeat(GaryKey::MAX_LEN + 1))).is_err());
+
+    let palette = GaryPalette::parse("accent = '#102030'\nmuted = '#405060'\n");
+    let sys_accent = Color::from_hex("#abcdef").expect("sys accent");
+    let expected_accent = Color::from_hex("#102030").expect("pal accent");
+    assert_eq!(
+        spec.resolve_with(sys_accent, &palette),
+        Some(Color {
+            alpha: 0.67,
+            ..expected_accent
+        })
+    );
+    assert_eq!(
+        bare.resolve_with(sys_accent, &palette),
+        Some(Color::from_hex("#405060").expect("pal muted"))
+    );
+
+    let unknown = ColorSpec::parse("gary:missing_key/0.4").expect("unknown key syntax");
+    assert_eq!(unknown.resolve_with(sys_accent, &palette), None);
+    assert_eq!(
+        unknown.resolve(sys_accent),
+        Color {
+            alpha: 0.4,
+            ..sys_accent
+        }
+    );
+    let builtin_accent = GaryPalette::default().color("accent").expect("builtin");
+    assert_eq!(
+        spec.resolve(sys_accent),
+        Color {
+            alpha: 0.67,
+            ..builtin_accent
+        }
+    );
+
+    let setting = ThemeKey::ActiveColor
+        .parse("gary:accent/0.67")
+        .expect("theme key parse");
+    assert_eq!(setting, ThemeSetting::ActiveColor(spec));
+    assert_eq!(setting.to_string(), "gary:accent/0.67");
+
+    let cfg = Config::parse_with_gary(
+        "",
+        &GaryEnv {
+            palette: palette.clone(),
+            ..GaryEnv::default()
+        },
+    )
+    .expect("cfg");
+    assert_eq!(cfg.gary_palette, palette);
 }

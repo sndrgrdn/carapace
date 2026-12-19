@@ -1,4 +1,4 @@
-use crate::{Limit, MAX_LINE_BYTES, Reply, SocketError, decode, parse_reply};
+use crate::{Limit, MAX_LINE_BYTES, MAX_LINE_LIMIT, Reply, SocketError, decode, parse_reply};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags, recv, send};
@@ -13,8 +13,6 @@ const SEND_FLAGS: SendFlags = SendFlags::empty();
 #[cfg(not(target_vendor = "apple"))]
 const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
 
-pub(crate) struct Stop;
-
 pub(crate) fn poll_to(period: Option<Duration>) -> Option<Timespec> {
     period.map(|p| {
         let c = p.min(Duration::from_millis(i32::MAX as u64));
@@ -25,52 +23,37 @@ pub(crate) fn poll_to(period: Option<Duration>) -> Option<Timespec> {
     })
 }
 
-fn wait(
-    stream: &UnixStream,
-    flags: PollFlags,
-    to: Option<&Timespec>,
-    stop: Option<&UnixStream>,
-) -> Result<bool, Stop> {
+fn wait(stream: &UnixStream, flags: PollFlags) {
     loop {
-        let mut fds = [
-            PollFd::new(stream, flags),
-            PollFd::new(stop.unwrap_or(stream), PollFlags::IN),
-        ];
-        let s = if stop.is_some() {
-            &mut fds[..]
-        } else {
-            &mut fds[..1]
-        };
-        match poll(s, to) {
-            Ok(0) => return Ok(false),
-            Ok(_) if stop.is_some() && !s[1].revents().is_empty() => return Err(Stop),
-            Ok(_) if !s[0].revents().is_empty() => return Ok(true),
+        let mut fds = [PollFd::new(stream, flags)];
+        match poll(&mut fds, None) {
+            Ok(_) if !fds[0].revents().is_empty() => return,
             Ok(_) | Err(Errno::INTR) => {}
-            Err(_) => return Ok(true),
+            Err(_) => return,
         }
     }
 }
 
-pub(crate) fn read_all(
-    stream: &UnixStream,
-    limit: Limit,
-    idle: Option<Duration>,
-    stop: Option<&UnixStream>,
-) -> Result<Result<String, SocketError>, Stop> {
-    let to = poll_to(idle);
+fn read_all(stream: &UnixStream, limit: Limit) -> Result<String, SocketError> {
     let (mut data, mut buf) = (Vec::new(), [0_u8; 4096]);
     loop {
-        let want = (limit.bytes() - data.len() + 1).min(buf.len());
-        match recv(stream, &mut buf[..want], RecvFlags::DONTWAIT) {
-            Ok((0, _)) => return Ok(decode(&data).ok_or_else(bad_utf8)),
-            Ok((n, _)) if data.len() + n > limit.bytes() => return Ok(Err(too_large(limit))),
-            Ok((n, _)) => data.extend_from_slice(&buf[..n]),
-            Err(Errno::INTR) => {}
-            Err(Errno::AGAIN) if !wait(stream, PollFlags::IN, to.as_ref(), stop)? => {
-                return Ok(Err(SocketError("socket receive timed out".into())));
+        let want = (limit.bytes().saturating_sub(data.len()) + 1).min(buf.len());
+        let Some(slice) = buf.get_mut(..want) else {
+            return Err(too_large(limit));
+        };
+        match recv(stream, slice, RecvFlags::DONTWAIT) {
+            Ok((0, _)) => return decode(&data).ok_or_else(bad_utf8),
+            Ok((n, _)) if data.len().saturating_add(n) > limit.bytes() => {
+                return Err(too_large(limit));
             }
-            Err(Errno::AGAIN) => {}
-            Err(e) => return Ok(Err(SocketError(format!("socket: {e}")))),
+            Ok((n, _)) => {
+                if let Some(read) = buf.get(..n) {
+                    data.extend_from_slice(read);
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => wait(stream, PollFlags::IN),
+            Err(e) => return Err(SocketError(format!("socket: {e}"))),
         }
     }
 }
@@ -86,43 +69,38 @@ pub(crate) fn send_some(stream: &UnixStream, bytes: &[u8]) -> Result<usize, Errn
     }
 }
 
-pub(crate) fn write_all(
-    stream: &UnixStream,
-    mut rest: &[u8],
-    timeout: Option<Duration>,
-    stop: Option<&UnixStream>,
-) -> Result<io::Result<()>, Stop> {
-    let to = poll_to(timeout);
+fn write_all(stream: &UnixStream, mut rest: &[u8]) -> io::Result<()> {
     while !rest.is_empty() {
         match send_some(stream, rest) {
-            Ok(0) => return Ok(Err(io::Error::from_raw_os_error(0))),
-            Ok(n) => rest = &rest[n..],
-            Err(Errno::AGAIN) if !wait(stream, PollFlags::OUT, to.as_ref(), stop)? => {
-                return Ok(Err(Errno::AGAIN.into()));
+            Ok(0) => return Err(io::Error::from_raw_os_error(0)),
+            Ok(n) => {
+                rest = rest.get(n..).unwrap_or_default();
             }
-            Err(Errno::AGAIN) => {}
-            Err(e) => return Ok(Err(e.into())),
+            Err(Errno::AGAIN) => wait(stream, PollFlags::OUT),
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(Ok(()))
+    Ok(())
 }
 
 fn open_request(line: &str, path: &Path) -> Option<Result<UnixStream, SocketError>> {
     let stream = UnixStream::connect(path).ok()?;
     Some(
-        write_all(&stream, format!("{line}\n").as_bytes(), None, None)
-            .unwrap_or(Err(Errno::AGAIN.into()))
+        write_all(&stream, format!("{line}\n").as_bytes())
             .and_then(|()| stream.shutdown(Shutdown::Write))
             .map(|()| stream)
             .map_err(|e| SocketError(format!("socket: {e}"))),
     )
 }
 
-fn bad_utf8() -> SocketError {
+pub(crate) fn bad_utf8() -> SocketError {
     SocketError("socket message is not valid UTF-8".into())
 }
-fn too_large(limit: Limit) -> SocketError {
+pub(crate) fn too_large(limit: Limit) -> SocketError {
     SocketError(format!("socket message exceeds {limit}"))
+}
+fn unterminated_line() -> SocketError {
+    SocketError("socket stream ended before newline".into())
 }
 
 pub fn app_is_running(path: &Path) -> bool {
@@ -130,10 +108,7 @@ pub fn app_is_running(path: &Path) -> bool {
 }
 
 pub fn send_to_app(line: &str, path: &Path) -> Option<Reply> {
-    let res = open_request(line, path)?.and_then(|s| {
-        read_all(&s, Limit::SWIFT, None, None)
-            .unwrap_or_else(|_| Err(SocketError("socket receive timed out".into())))
-    });
+    let res = open_request(line, path)?.and_then(|s| read_all(&s, Limit::SWIFT));
     Some(res.map_or_else(|e| Reply::Error(e.0), |r| parse_reply(&r)))
 }
 
@@ -198,15 +173,15 @@ impl Iterator for Lines {
             .read_until(b'\n', &mut line)
         {
             Err(e) => Some(Err(SocketError(format!("socket: {e}")))),
-            Ok(_) => match line.pop() {
-                Some(b'\n') => match decode(&line) {
+            Ok(0) => None,
+            Ok(_) => match line.strip_suffix(b"\n") {
+                Some(body) if body.len() > MAX_LINE_BYTES => Some(Err(too_large(MAX_LINE_LIMIT))),
+                Some(body) => match decode(body) {
                     Some(t) => return Some(Ok(t)),
                     None => Some(Err(bad_utf8())),
                 },
-                Some(_) if line.len() > MAX_LINE_BYTES => {
-                    Limit::new(MAX_LINE_BYTES).map(|l| Err(too_large(l)))
-                }
-                _ => None,
+                None if line.len() > MAX_LINE_BYTES => Some(Err(too_large(MAX_LINE_LIMIT))),
+                None => Some(Err(unterminated_line())),
             },
         };
         self.done = true;

@@ -522,3 +522,100 @@ fn recent_layout_fixes() {
     assert_eq!(acc_b.focused(), Some(w(1)));
     assert!(acc_b.layout().requires_pass(&acc_a.layout()));
 }
+
+#[test]
+fn layout_arc_excluding_shares_cache_and_matches_excluding() {
+    let mut ws = build(4, spec());
+    let cached = ws.layout_arc();
+
+    let none = ws.layout_arc_excluding(None);
+    assert!(std::sync::Arc::ptr_eq(&cached, &none));
+    assert_eq!(*none, ws.layout().excluding(None));
+    assert!(none.container_rects().next().is_none());
+
+    let absent = ws.layout_arc_excluding(Some(w(99)));
+    assert!(std::sync::Arc::ptr_eq(&cached, &absent));
+    assert_eq!(*absent, ws.layout().excluding(Some(w(99))));
+
+    let present = ws.layout_arc_excluding(Some(w(2)));
+    assert!(!std::sync::Arc::ptr_eq(&cached, &present));
+    assert_eq!(*present, ws.layout().excluding(Some(w(2))));
+    assert_eq!(*present, ws.layout().into_excluding(Some(w(2))));
+    assert!(!present.frames.contains_key(&w(2)));
+    assert!(!present.order.contains(&w(2)));
+    assert!(present.container_rects().next().is_none());
+
+    ws.focus(w(3));
+    ws.toggle_fullscreen();
+    let fs_excl = ws.layout_arc_excluding(Some(w(3)));
+    assert_eq!(*fs_excl, ws.layout().excluding(Some(w(3))));
+    assert!(!fs_excl.frames.contains_key(&w(3)));
+    assert!(!fs_excl.order.contains(&w(3)));
+
+    let empty = Workspace::new(spec()).unwrap();
+    let empty_arc = empty.layout_arc();
+    assert!(std::sync::Arc::ptr_eq(
+        &empty_arc,
+        &empty.layout_arc_excluding(None)
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &empty_arc,
+        &empty.layout_arc_excluding(Some(w(1)))
+    ));
+}
+
+#[test]
+fn large_containers_and_deep_trees_spill_scratch_buffers_cleanly() {
+    let mut flat = build(
+        40,
+        spec()
+            .bounds(r(0.0, 0.0, 4000.0, 1000.0))
+            .gaps(Gaps::all(4.0)),
+    );
+    flat.flatten();
+    let mut mins = BTreeMap::new();
+    for i in (1u32..=40).step_by(3) {
+        mins.insert(w(i), Size::new(140.0, 120.0));
+    }
+    flat.set_minimum_sizes(mins).unwrap();
+    assert_eq!(flat.check_invariants(), Ok(()));
+    let flat_layout = flat.layout();
+    assert_eq!(flat_layout.frames.len(), 40);
+    assert_eq!(flat_layout.order.len(), 40);
+    for i in (1u32..=40).step_by(3) {
+        assert!(flat_layout.frames[&w(i)].width() >= 140.0);
+    }
+
+    let sizes_40 = [80.0; 40];
+    let mut mins_40 = [50.0; 40];
+    for m in mins_40.iter_mut().step_by(4) {
+        *m = 130.0;
+    }
+    let fitted = fit(&sizes_40, &mins_40, 3200.0);
+    assert_eq!(fitted.len(), 40);
+    assert!((fitted.iter().sum::<f64>() - 3200.0).abs() <= 1e-6);
+    for (&got, &min) in fitted.iter().zip(&mins_40) {
+        assert!(got + 1e-9 >= min);
+    }
+
+    let mut deep = build(
+        40,
+        spec()
+            .bounds(r(0.0, 0.0, 2560.0, 1440.0))
+            .gaps(Gaps::all(6.0))
+            .auto_orient_accordions(true),
+    );
+    deep.focus(w(20));
+    deep.set_mode(LM::Accordion);
+    deep.set_minimum_sizes(BTreeMap::from([
+        (w(1), Size::new(300.0, 200.0)),
+        (w(20), Size::new(250.0, 180.0)),
+        (w(40), Size::new(120.0, 120.0)),
+    ]))
+    .unwrap();
+    assert_eq!(deep.check_invariants(), Ok(()));
+    let tiled = deep.tiled_layout();
+    assert_eq!(tiled.frames.len(), 40);
+    assert_eq!(tiled.order.len(), 40);
+    assert!(tiled.container_rect(&[]).is_some());
+}

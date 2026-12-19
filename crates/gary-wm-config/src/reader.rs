@@ -51,7 +51,7 @@ fn sorted_keys<'d>(table: &'d DeTable<'d>) -> Vec<(&'d str, usize)> {
 
 pub(crate) fn parse_root<'d>(src: &'d str) -> Result<Spanned<DeTable<'d>>, ConfigError> {
     DeTable::parse(src).map_err(|e| {
-        let m = e.message().trim();
+        let m = text::trimming(e.message(), text::CharacterSet::WhitespacesAndNewlines);
         let l = e.span().and_then(|s| line_at(src, s.start));
         let pre = l.map_or(String::new(), |l| format!("(Line {l}) "));
         ConfigError::new(format!("{pre}Syntax error: {m}."))
@@ -279,7 +279,7 @@ impl<'d> Table<'d> {
         let cmds = str_list(v.get_ref(), true).ok_or_else(|| self.err(key, m))?;
         let blank = cmds
             .iter()
-            .any(|c| c.trim().trim_matches('\u{200b}').is_empty());
+            .any(|c| text::trimming(c, text::CharacterSet::WhitespacesAndNewlines).is_empty());
         if (cmds.is_empty() && !allow_empty) || blank {
             return Err(self.err(key, "commands can't be empty"));
         }

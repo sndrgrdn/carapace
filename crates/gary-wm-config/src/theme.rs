@@ -4,19 +4,74 @@ use std::fmt;
 use gary_wm_types::swift::text;
 
 use crate::config::non_negative_width;
-use crate::gary::{GaryEnv, parse_gary_color};
+use crate::gary::{GaryEnv, GaryPalette, is_palette_key, parse_gary_color, parse_opacity};
 use crate::reader::Table;
 use crate::{Color, ConfigError, NonNegativeWidth};
 
 const ACCENT: &str = "accent";
 
+/// Validated ASCII palette key for `'gary:<key>'` color references.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GaryKey {
+    bytes: [u8; Self::MAX_LEN],
+    len: u8,
+}
+
+impl GaryKey {
+    pub const MAX_LEN: usize = 48;
+
+    #[must_use]
+    pub fn new(key: &str) -> Option<Self> {
+        let raw = key.as_bytes();
+        if raw.is_empty() || raw.len() > Self::MAX_LEN || !is_palette_key(key) {
+            return None;
+        }
+        let mut bytes = [0u8; Self::MAX_LEN];
+        bytes.get_mut(..raw.len())?.copy_from_slice(raw);
+        let len = u8::try_from(raw.len()).ok()?;
+        Some(Self { bytes, len })
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.bytes
+            .get(..usize::from(self.len))
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or("")
+    }
+}
+
+impl fmt::Display for GaryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for GaryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GaryKey").field(&self.as_str()).finish()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorSpec {
     Fixed(Color),
     Accent { alpha: f64 },
+    Gary { key: GaryKey, alpha: Option<f64> },
 }
 impl ColorSpec {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        if let Some(r) = parse_gary_color(text)? {
+            let key = GaryKey::new(r.key).ok_or_else(|| {
+                ConfigError::new(format!(
+                    "'{text}' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'"
+                ))
+            })?;
+            return Ok(Self::Gary {
+                key,
+                alpha: r.alpha,
+            });
+        }
         let bad = || {
             let m = format!(
                 "'{text}' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'"
@@ -30,25 +85,40 @@ impl ColorSpec {
             return Ok(Self::Accent { alpha: 1.0 });
         }
         let w = text.strip_prefix("accent/").ok_or_else(bad)?;
-        let u = w.strip_prefix('-').unwrap_or(w);
-        let (hi, lo) = u.split_once('.').unwrap_or((u, "0"));
-        let dig = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-        if dig(hi)
-            && dig(lo)
-            && let Ok(a) = w.parse::<f64>()
-            && (0.0..=1.0).contains(&a)
-        {
-            return Ok(Self::Accent { alpha: a + 0.0 });
+        if let Some(alpha) = parse_opacity(w) {
+            return Ok(Self::Accent { alpha });
         }
         let m =
             format!("'{text}' is not a colour: the accent's opacity must be a number from 0 to 1");
         Err(ConfigError::new(m))
     }
-    pub const fn resolve(&self, accent: Color) -> Color {
+
+    #[must_use]
+    pub fn resolve_with(&self, accent: Color, palette: &GaryPalette) -> Option<Color> {
+        match *self {
+            Self::Fixed(c) => Some(c),
+            Self::Accent { alpha } => Some(Color { alpha, ..accent }),
+            Self::Gary { key, alpha } => palette.color(key.as_str()).map(|c| with_alpha(c, alpha)),
+        }
+    }
+
+    #[must_use]
+    pub fn resolve(&self, accent: Color) -> Color {
         match *self {
             Self::Fixed(c) => c,
             Self::Accent { alpha } => Color { alpha, ..accent },
+            Self::Gary { key, alpha } => {
+                let base = GaryPalette::default().color(key.as_str()).unwrap_or(accent);
+                with_alpha(base, alpha)
+            }
         }
+    }
+}
+
+const fn with_alpha(color: Color, alpha: Option<f64>) -> Color {
+    match alpha {
+        Some(a) => Color { alpha: a, ..color },
+        None => color,
     }
 }
 impl fmt::Display for ColorSpec {
@@ -57,6 +127,11 @@ impl fmt::Display for ColorSpec {
             Self::Fixed(c) => f.write_str(&hex(c)),
             Self::Accent { alpha: 1.0 } => f.write_str(ACCENT),
             Self::Accent { alpha } => write!(f, "{ACCENT}/{alpha}"),
+            Self::Gary { key, alpha: None } => write!(f, "gary:{key}"),
+            Self::Gary {
+                key,
+                alpha: Some(alpha),
+            } => write!(f, "gary:{key}/{alpha}"),
         }
     }
 }
@@ -121,16 +196,15 @@ theme_fields! {
 }
 
 impl ThemeKey {
-    pub fn parse(self, text: &str) -> Result<ThemeSetting, ConfigError> {
+    pub fn parse(self, input: &str) -> Result<ThemeSetting, ConfigError> {
         let n = self.name();
         let w = || {
-            let v = text
-                .trim()
+            let v = text::trimming(input, text::CharacterSet::WhitespacesAndNewlines)
                 .parse::<f64>()
                 .map_err(|_| ConfigError::at(n, crate::WIDTH_ERROR))?;
             NonNegativeWidth::checked(v).map_err(|m| ConfigError::at(n, m))
         };
-        let c = || ColorSpec::parse(text).map_err(|e| ConfigError::at(n, e.message));
+        let c = || ColorSpec::parse(input).map_err(|e| ConfigError::at(n, e.message));
         Ok(match self {
             Self::ActiveColor => ThemeSetting::ActiveColor(c()?),
             Self::InactiveColor => ThemeSetting::InactiveColor(c()?),
@@ -194,13 +268,7 @@ fn color_spec(
     };
     if let Some(r) = parse_gary_color(&s).map_err(|e| t.err(key, e.message))? {
         return match env.palette.color(r.key) {
-            Some(c) => {
-                let c = match r.alpha {
-                    Some(alpha) => Color { alpha, ..c },
-                    None => c,
-                };
-                Ok(Some(ColorSpec::Fixed(c)))
-            }
+            Some(c) => Ok(Some(ColorSpec::Fixed(with_alpha(c, r.alpha)))),
             None => {
                 t.warn(
                     key,
@@ -223,7 +291,7 @@ pub(crate) fn border_color(
     Ok(match color_spec(t, key, env)? {
         None => (None, None),
         Some(ColorSpec::Fixed(c)) => (Some(c), None),
-        Some(spec @ ColorSpec::Accent { .. }) => (None, Some(spec)),
+        Some(spec @ (ColorSpec::Accent { .. } | ColorSpec::Gary { .. })) => (None, Some(spec)),
     })
 }
 
