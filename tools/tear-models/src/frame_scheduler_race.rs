@@ -2,7 +2,7 @@
 //! pairing, permit revocations, and `learn_minimums` isolation).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +38,9 @@ pub enum SchedAction {
     SetFlaky {
         flaky: bool,
     },
+    SetSlowPid {
+        pid: i32,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -55,6 +58,7 @@ struct MockIo {
     gate: Arc<Mutex<FrameWrites>>,
     revoked_writes: AtomicU64,
     flaky: AtomicBool,
+    slow_pid: AtomicI32,
     drop_after_bug: bool,
 }
 
@@ -91,7 +95,18 @@ impl WindowIo for SharedIo {
         m.get(&job.id).copied()
     }
 
-    fn write(&self, job: &FrameJob, _previous: Option<Rect>) -> gary_wm_frames::driver::WriteOutcome {
+    fn write(
+        &self,
+        job: &FrameJob,
+        _previous: Option<Rect>,
+    ) -> gary_wm_frames::driver::WriteOutcome {
+        if self.0.slow_pid.load(Ordering::Acquire) == job.pid.get() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "simulated slow-app AX latency for concurrent per-PID dispatch isolation"
+            )]
+            std::thread::sleep(Duration::from_millis(2));
+        }
         if let Some(p) = job.permit {
             let allowed = self
                 .0
@@ -146,6 +161,7 @@ impl SchedApp {
             gate: Arc::clone(&gate),
             revoked_writes: AtomicU64::new(0),
             flaky: AtomicBool::new(false),
+            slow_pid: AtomicI32::new(0),
             drop_after_bug: bug_enabled,
         });
         let sched = FrameScheduler::with_clock(
@@ -254,6 +270,9 @@ impl SchedApp {
             }
             SchedAction::SetFlaky { flaky } => {
                 self.io.flaky.store(flaky, Ordering::Release);
+            }
+            SchedAction::SetSlowPid { pid } => {
+                self.io.slow_pid.store(pid, Ordering::Release);
             }
         }
         self.snap()
@@ -391,6 +410,8 @@ impl Test for FrameSchedulerRaceTest {
         c.push(Choice::exact(SchedAction::Revoke));
         c.push(Choice::exact(SchedAction::SetFlaky { flaky: true }));
         c.push(Choice::exact(SchedAction::SetFlaky { flaky: false }));
+        c.push(Choice::exact(SchedAction::SetSlowPid { pid: 1 }));
+        c.push(Choice::exact(SchedAction::SetSlowPid { pid: 0 }));
         c
     }
 

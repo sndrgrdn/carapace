@@ -1,8 +1,8 @@
 mod io;
-use crate::effect::{CoverPlacement, Effect, LinkCommand, LogLine, Reply};
+use crate::effect::{CoverPlacement, Effect, LinkCommand, LogLine, PlaceholderView, Reply};
 use crate::event::{CommandId, CommandOrigin, Completion, ConfigLoad, Event, Input, LaunchInfo, SkyEvent, SkyKind};
 use crate::model::{DisplayUuid, DockSettings, SpaceKind};
-use crate::ports::BorderHandle;
+use crate::ports::{BorderHandle, BorderRequest};
 use crate::root::Wm;
 use crate::theme::AppearanceSample;
 use crate::time::{Instant, WallTime};
@@ -147,6 +147,7 @@ pub struct World {
     pub displays_asleep: bool,
     pub displays_empty: bool,
     pub screen_locked: bool,
+    pub reduce_motion: bool,
     pub ax_canary: bool,
     pub inaccessible_windows: BTreeSet<WindowId>,
     pub sticky_windows: BTreeSet<WindowId>,
@@ -156,6 +157,8 @@ pub struct World {
     pub desktop_windows: BTreeMap<DisplayUuid, Vec<WindowId>>,
     pub fail_next_file_write: bool,
     pub borders: BTreeMap<BorderHandle, (WindowId, Option<f64>)>,
+    pub border_requests: Vec<BorderRequest>,
+    pub placeholders: PlaceholderView,
     pub covers: Vec<CoverPlacement>,
     pub outbox: Vec<OutboxEntry>,
     pub gate: FrameWrites,
@@ -204,6 +207,7 @@ impl World {
             displays_asleep: false,
             displays_empty: false,
             screen_locked: false,
+            reduce_motion: false,
             ax_canary: true,
             inaccessible_windows: BTreeSet::new(),
             sticky_windows: BTreeSet::new(),
@@ -213,6 +217,8 @@ impl World {
             desktop_windows: BTreeMap::new(),
             fail_next_file_write: false,
             borders: BTreeMap::new(),
+            border_requests: Vec::new(),
+            placeholders: PlaceholderView::Hidden,
             covers: Vec::new(),
             outbox: Vec::new(),
             gate: FrameWrites::new(),

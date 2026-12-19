@@ -1,5 +1,7 @@
 #![allow(unsafe_code)]
 
+pub mod machine;
+
 use std::collections::BTreeMap;
 
 use gary_wm_types::{Rect, WindowId};
@@ -15,10 +17,14 @@ use objc2_core_foundation::CGFloat;
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, ns_string};
 
+pub use self::machine::{
+    BorderPanelEffect, BorderPanelEvent, BorderPanelMachine, BorderPanelState, PanelSnapshot,
+    PanelStyle, outer_frame,
+};
 use super::ui::appkit_frame;
 use super::workspace::primary_screen_height;
 use crate::spi::Connection;
-use crate::spi::borders::{BorderColor, BorderOrder, fitted_radius, move_overlay_window};
+use crate::spi::borders::{BorderColor, BorderOrder, move_overlay_window};
 use crate::spi::covers::{
     COVER_WINDOW_LEVEL, CoverColor, CoverKey, CoverSpec, sanitize_cover_frame,
 };
@@ -82,22 +88,15 @@ impl OverlayPanel {
 /// GPU-composited border overlay backed by a single transparent, non-activating `NSPanel`
 /// whose `CALayer` draws the continuous rounded border directly in WindowServer's Metal pipeline.
 ///
-/// Running on the main thread eliminates software `CGContext` rasterization, `SLSDeviceLock`,
-/// and cross-thread `SLSConnectionSetLastSLSCATransaction` contention. Z-order and visibility
-/// go through AppKit (`orderWindow:relativeTo:` / `orderOut:`) so macOS 27's window coordinator
-/// honors both `Above` and `Below`, while 120 Hz follow moves use async `SLSTransaction` commits.
+/// Transitions are governed by [`BorderPanelMachine`]: Z-order and visibility go through AppKit
+/// (`orderWindow:relativeTo:` / `orderOut:`) so macOS 27's window coordinator honors both `Above`
+/// and `Below`, while 120 Hz follow moves use async `SLSTransactionMoveWindowWithGroup`.
 pub struct BorderPanel {
     panel: Retained<OverlayPanel>,
     layer: Retained<AnyObject>,
     window: WindowId,
     cid: i32,
-    visible: bool,
-    last_outer: Option<Rect>,
-    appkit_outer: Option<Rect>,
-    last_width: Option<f64>,
-    last_radius: Option<f64>,
-    last_color: Option<BorderColor>,
-    last_level: Option<i32>,
+    machine: BorderPanelMachine,
 }
 
 impl BorderPanel {
@@ -147,13 +146,7 @@ impl BorderPanel {
             layer,
             window,
             cid,
-            visible: false,
-            last_outer: None,
-            appkit_outer: None,
-            last_width: None,
-            last_radius: None,
-            last_color: None,
-            last_level: None,
+            machine: BorderPanelMachine::new(),
         })
     }
 
@@ -175,44 +168,18 @@ impl BorderPanel {
         width: f64,
         order: BorderOrder,
     ) {
-        let outer = frame.inset_by(-width, -width);
-        let bounds = Rect::new(0.0, 0.0, outer.size.width, outer.size.height);
-        let outer_r = fitted_radius(bounds, f64::from(corner_radius) + width);
-
-        ca_transaction_no_actions(|| {
-            if self.appkit_outer != Some(outer) || self.last_outer != Some(outer) {
-                let appkit = appkit_frame(outer, primary_screen_height(mtm));
-                self.panel.setFrame_display(ns_rect(appkit), false);
-                self.appkit_outer = Some(outer);
-                self.last_outer = Some(outer);
-            }
-            if self.last_width != Some(width) {
-                let w: CGFloat = width;
-                // SAFETY: `CALayer.borderWidth` accepts `CGFloat`.
-                unsafe {
-                    let _: () = msg_send![&*self.layer, setBorderWidth: w];
-                }
-                self.last_width = Some(width);
-            }
-            if self.last_radius != Some(outer_r) {
-                let r: CGFloat = outer_r;
-                // SAFETY: `CALayer.cornerRadius` accepts `CGFloat`.
-                unsafe {
-                    let _: () = msg_send![&*self.layer, setCornerRadius: r];
-                }
-                self.last_radius = Some(outer_r);
-            }
-            if self.last_color != Some(color) {
-                let cg = CGColor::new_srgb(color.red, color.green, color.blue, color.alpha);
-                // SAFETY: `CALayer.borderColor` takes `CGColorRef` and retains it.
-                unsafe {
-                    let _: () = msg_send![&*self.layer, setBorderColor: &*cg];
-                }
-                self.last_color = Some(color);
-            }
+        let target_level = Connection::main().window_level(target).unwrap_or(0);
+        let fx = self.machine.step(BorderPanelEvent::Update {
+            target,
+            target_level,
+            frame,
+            corner_radius,
+            color,
+            width,
+            order,
         });
-
-        self.show_relative(target, order);
+        debug_assert!(self.machine.check_invariants().is_ok());
+        self.apply_effects(mtm, &fx);
     }
 
     /// Repositions and reorders the border relative to `target` without changing stroke style.
@@ -224,58 +191,113 @@ impl BorderPanel {
         width: f64,
         order: BorderOrder,
     ) {
-        let outer = frame.inset_by(-width, -width);
-        if self.appkit_outer != Some(outer) || self.last_outer != Some(outer) {
-            let appkit = appkit_frame(outer, primary_screen_height(mtm));
-            ca_transaction_no_actions(|| {
-                self.panel.setFrame_display(ns_rect(appkit), false);
-            });
-            self.appkit_outer = Some(outer);
-            self.last_outer = Some(outer);
-        }
-        self.show_relative(target, order);
+        let target_level = Connection::main().window_level(target).unwrap_or(0);
+        let fx = self.machine.step(BorderPanelEvent::Place {
+            target,
+            target_level,
+            frame,
+            width,
+            order,
+        });
+        debug_assert!(self.machine.check_invariants().is_ok());
+        self.apply_effects(mtm, &fx);
     }
 
     /// Tracks `frame`'s origin during window movement via an async SkyLight transaction with zero
     /// `CATransaction` or AppKit window-coordinator overhead.
     pub fn follow(&mut self, mtm: MainThreadMarker, frame: Rect, width: f64) {
-        let outer = frame.inset_by(-width, -width);
-        if self.last_outer == Some(outer) {
-            return;
-        }
-        if self.visible && self.last_outer.is_some_and(|prev| prev.size == outer.size) {
-            move_overlay_window(self.cid, self.window, outer.origin);
-        } else {
-            let appkit = appkit_frame(outer, primary_screen_height(mtm));
-            ca_transaction_no_actions(|| {
-                self.panel.setFrame_display(ns_rect(appkit), false);
-            });
-            self.appkit_outer = Some(outer);
-        }
-        self.last_outer = Some(outer);
+        let fx = self.machine.step(BorderPanelEvent::Follow { frame, width });
+        debug_assert!(self.machine.check_invariants().is_ok());
+        self.apply_effects(mtm, &fx);
     }
 
     /// Orders the border panel off-screen.
     pub fn hide(&mut self) {
-        if self.visible {
-            self.panel.orderOut(None);
-            self.visible = false;
+        let fx = self.machine.step(BorderPanelEvent::Hide);
+        debug_assert!(self.machine.check_invariants().is_ok());
+        for effect in fx {
+            if matches!(effect, BorderPanelEffect::OrderOut) {
+                self.panel.orderOut(None);
+            }
         }
     }
 
-    fn show_relative(&mut self, target: WindowId, order: BorderOrder) {
-        let level = Connection::main().window_level(target).unwrap_or(0);
-        if self.last_level != Some(level) {
-            self.panel.setLevel(isize::try_from(level).unwrap_or(0));
-            self.last_level = Some(level);
+    fn apply_effects(&self, mtm: MainThreadMarker, effects: &[BorderPanelEffect]) {
+        if effects.is_empty() {
+            return;
         }
-        let mode = match order {
-            BorderOrder::Below => NSWindowOrderingMode::Below,
-            BorderOrder::Above => NSWindowOrderingMode::Above,
+        let needs_ca = effects.iter().any(|e| {
+            matches!(
+                e,
+                BorderPanelEffect::SetFrame { .. }
+                    | BorderPanelEffect::SetBorderWidth(_)
+                    | BorderPanelEffect::SetCornerRadius(_)
+                    | BorderPanelEffect::SetBorderColor(_)
+            )
+        });
+        let run_ca = || {
+            for &effect in effects {
+                match effect {
+                    BorderPanelEffect::SetFrame { outer } => {
+                        let appkit = appkit_frame(outer, primary_screen_height(mtm));
+                        self.panel.setFrame_display(ns_rect(appkit), false);
+                    }
+                    BorderPanelEffect::SetBorderWidth(w) => {
+                        let w: CGFloat = w;
+                        // SAFETY: `CALayer.borderWidth` accepts `CGFloat`.
+                        unsafe {
+                            let _: () = msg_send![&*self.layer, setBorderWidth: w];
+                        }
+                    }
+                    BorderPanelEffect::SetCornerRadius(r) => {
+                        let r: CGFloat = r;
+                        // SAFETY: `CALayer.cornerRadius` accepts `CGFloat`.
+                        unsafe {
+                            let _: () = msg_send![&*self.layer, setCornerRadius: r];
+                        }
+                    }
+                    BorderPanelEffect::SetBorderColor(color) => {
+                        let cg = CGColor::new_srgb(color.red, color.green, color.blue, color.alpha);
+                        // SAFETY: `CALayer.borderColor` takes `CGColorRef` and retains it.
+                        unsafe {
+                            let _: () = msg_send![&*self.layer, setBorderColor: &*cg];
+                        }
+                    }
+                    BorderPanelEffect::MoveOverlay { .. }
+                    | BorderPanelEffect::SetLevel(_)
+                    | BorderPanelEffect::OrderRelative { .. }
+                    | BorderPanelEffect::OrderOut => {}
+                }
+            }
         };
-        let target_num = isize::try_from(target.get()).unwrap_or(0);
-        self.panel.orderWindow_relativeTo(mode, target_num);
-        self.visible = true;
+        if needs_ca {
+            ca_transaction_no_actions(run_ca);
+        }
+        for &effect in effects {
+            match effect {
+                BorderPanelEffect::MoveOverlay { origin } => {
+                    move_overlay_window(self.cid, self.window, origin);
+                }
+                BorderPanelEffect::SetLevel(level) => {
+                    self.panel.setLevel(isize::try_from(level).unwrap_or(0));
+                }
+                BorderPanelEffect::OrderRelative { mode, target } => {
+                    let ns_mode = match mode {
+                        BorderOrder::Below => NSWindowOrderingMode::Below,
+                        BorderOrder::Above => NSWindowOrderingMode::Above,
+                    };
+                    let target_num = isize::try_from(target.get()).unwrap_or(0);
+                    self.panel.orderWindow_relativeTo(ns_mode, target_num);
+                }
+                BorderPanelEffect::OrderOut => {
+                    self.panel.orderOut(None);
+                }
+                BorderPanelEffect::SetFrame { .. }
+                | BorderPanelEffect::SetBorderWidth(_)
+                | BorderPanelEffect::SetCornerRadius(_)
+                | BorderPanelEffect::SetBorderColor(_) => {}
+            }
+        }
     }
 }
 

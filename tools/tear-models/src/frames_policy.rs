@@ -2,8 +2,10 @@
 //! `Responsiveness` (EWMA, slow-lane, hang backoff), `FrameWrites` (permits), `LatestPasses`,
 //! and `plan_frame_write_with_options` (shrink undershoot, bottom-edge clamping, no-op tolerance).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use gary_wm_core::frames::{RaisePlan, Turn, raise_at_turn};
 use gary_wm_frames::{
     EWMA_CAP_MS, FrameWrites, HANG_BACKOFF, LatestPasses, PidHealth, Responsiveness,
     ShrinkUndershoot, Time, WriteOp, WritePlanOptions, WriteState, plan_frame_write_with_options,
@@ -45,6 +47,14 @@ pub enum FramesAction {
         target_h: i32,
         policy: u8,
         trailing_pos: bool,
+    },
+    CheckRaiseAtTurn {
+        overlapping: bool,
+        same_pid: bool,
+        stale_pass: bool,
+        revoke_permit: bool,
+        front_idx: Option<u8>,
+        focused_idx: Option<u8>,
     },
 }
 
@@ -252,6 +262,99 @@ impl FramesApp {
                     }
                 }
             }
+            FramesAction::CheckRaiseAtTurn {
+                overlapping,
+                same_pid,
+                stale_pass,
+                revoke_permit,
+                front_idx,
+                focused_idx,
+            } => {
+                let w1 = WindowId::new(10).expect("w1");
+                let w2 = WindowId::new(11).expect("w2");
+                let w3 = WindowId::new(12).expect("w3");
+                let order = vec![w1, w2, w3];
+                let mut frames = BTreeMap::new();
+                if overlapping {
+                    frames.insert(w1, Rect::new(100.0, 100.0, 500.0, 400.0));
+                    frames.insert(w2, Rect::new(200.0, 150.0, 500.0, 400.0));
+                    frames.insert(w3, Rect::new(300.0, 200.0, 500.0, 400.0));
+                } else {
+                    frames.insert(w1, Rect::new(0.0, 0.0, 300.0, 400.0));
+                    frames.insert(w2, Rect::new(310.0, 0.0, 300.0, 400.0));
+                    frames.insert(w3, Rect::new(620.0, 0.0, 300.0, 400.0));
+                }
+                let p1 = Pid::new(1).expect("p1");
+                let p2 = Pid::new(2).expect("p2");
+                let mut pids = BTreeMap::new();
+                pids.insert(w1, p1);
+                pids.insert(w2, if same_pid { p1 } else { p2 });
+                pids.insert(w3, p1);
+
+                let mut local_gate = FrameWrites::new();
+                let permit = local_gate.permit().expect("layout permit");
+                if revoke_permit {
+                    local_gate.transition(WriteState::Overview);
+                }
+                let mut local_passes = LatestPasses::new();
+                let pass = local_passes.begin(&order);
+                if stale_pass {
+                    let _ = local_passes.begin(&order);
+                }
+                let pick = |idx: Option<u8>| match idx {
+                    Some(0) => Some(w1),
+                    Some(1) => Some(w2),
+                    Some(2) => Some(w3),
+                    _ => None,
+                };
+                let front = pick(front_idx);
+                let focused = pick(focused_idx);
+                let plan = RaisePlan {
+                    pass,
+                    permit,
+                    frames,
+                    order: order.clone(),
+                    pids: pids.clone(),
+                    front,
+                };
+                // On-screen order reversed so overlapping windows actually need raising!
+                let turn = Turn {
+                    on_screen: vec![w3, w2, w1],
+                    focused,
+                    focused_owner: focused.and_then(|f| pids.get(&f).copied()),
+                };
+                let raises = raise_at_turn(&plan, &local_gate, &local_passes, || turn.clone());
+
+                if (revoke_permit || stale_pass || !overlapping) && !raises.is_empty() {
+                    self.last_plan_err = Some(format!(
+                        "raise_at_turn must be empty (revoke={revoke_permit}, stale={stale_pass}, overlap={overlapping}), got {raises:?}"
+                    ));
+                }
+                for &(p, w) in &raises {
+                    if pids.get(&w) != Some(&p) {
+                        self.last_plan_err =
+                            Some(format!("raise_at_turn returned mismatched ({p:?}, {w:?})"));
+                    }
+                }
+                if let Some(f) = focused
+                    && Some(f) != front
+                    && let Some(owner) = turn.focused_owner
+                    && raises.iter().any(|&(p, _)| p == owner)
+                {
+                    self.last_plan_err = Some(format!(
+                        "raise_at_turn raised sibling of focused window {f:?} (front={front:?}): {raises:?}"
+                    ));
+                }
+                if let Some(fr) = front
+                    && let Some(&fr_pid) = pids.get(&fr)
+                    && raises.iter().any(|&(p, _)| p == fr_pid)
+                    && raises.last().map(|&(_, w)| w) != Some(fr)
+                {
+                    self.last_plan_err = Some(format!(
+                        "raise_at_turn did not place front {fr:?} last among raises: {raises:?}"
+                    ));
+                }
+            }
         }
         self.snap()
     }
@@ -401,6 +504,28 @@ impl Test for FramesPolicyTest {
                     policy,
                     trailing_pos,
                 }));
+            }
+        }
+        for overlapping in [false, true] {
+            for same_pid in [false, true] {
+                for (stale_pass, revoke_permit) in [(false, false), (true, false), (false, true)] {
+                    c.push(Choice::exact(FramesAction::CheckRaiseAtTurn {
+                        overlapping,
+                        same_pid,
+                        stale_pass,
+                        revoke_permit,
+                        front_idx: Some(0),
+                        focused_idx: Some(1),
+                    }));
+                    c.push(Choice::exact(FramesAction::CheckRaiseAtTurn {
+                        overlapping,
+                        same_pid,
+                        stale_pass,
+                        revoke_permit,
+                        front_idx: Some(2),
+                        focused_idx: Some(2),
+                    }));
+                }
             }
         }
         c

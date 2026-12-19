@@ -37,6 +37,7 @@ of release builds.
 - **Power, lock & hardening probes.** `World` exposes `displays_asleep: bool` (default `false`),
   `displays_empty: bool` (default `false`, making `Displays::displays()` return an empty list),
   `screen_locked: bool` (default `false`, driving startup `Settings::is_screen_locked`),
+  `reduce_motion: bool` (default `false`, driving `Settings::reduce_motion`),
   `ax_canary: bool` (default `true`, gated on `trusted`), `inaccessible_windows: BTreeSet<WindowId>`
   (hiding listed windows from `window_ids()` and `window()`), `sticky_windows: BTreeSet<WindowId>`,
   `minimize_disabled: BTreeSet<WindowId>`, `non_rescuable_modals: BTreeSet<WindowId>`,
@@ -53,9 +54,11 @@ of release builds.
   open and ordered out when closed.
 - **Input.** Cursor position, left button state, and the eight `InputCounters`.
 - **The Dock.** Tracked by `dock_pid`.
-- **Borders.** `SimBorder` maps each `BorderHandle` to `(WindowId, Option<f64>)` (hidden when `None`,
-  shown with width when `Some(width)`). `Hide` clears visibility, `Draw`/`Place` show it, and
-  `Destroy` removes it.
+- **Borders & placeholders.** `borders` maps each `BorderHandle` to `(WindowId, Option<f64>)` (hidden
+  when `None`, shown with width when `Some(width)`). `Hide` clears visibility, `Draw`/`Place` show it,
+  `Follow` updates shown width, and `Destroy` removes it. `border_requests: Vec<BorderRequest>` records
+  every emitted border request for Tear models, and `placeholders: PlaceholderView` tracks the latest
+  drag placeholder overlay state.
 - **Files.** In-memory `BTreeMap<String, Vec<u8>>` holding config, `palette.toml`, `theme.json`,
   journal, and minimums files.
 - **Shell platform simulation** (`sim/io.rs`). `launch_info()` loads config (`/Users/sim/.config/gary/wm.toml`

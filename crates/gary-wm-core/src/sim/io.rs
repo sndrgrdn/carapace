@@ -173,6 +173,7 @@ impl World {
             Effect::FramePasses(p) => self.passes = p.clone(),
             Effect::WatchWindows(w) => self.watched = w.clone(),
             Effect::Covers(c) => self.covers = c.clone(),
+            Effect::Placeholders(view) => self.placeholders = *view,
             Effect::CaptureWorkspace { id, .. } => self.push(
                 false,
                 self.now.saturating_add(Duration::from_millis(8)),
@@ -270,28 +271,37 @@ impl World {
                 let result = Box::new(self.load_config());
                 self.done(MS1, Completion::ConfigLoaded { id: *id, result });
             }
-            Request::Border(b) => match *b {
-                BorderRequest::Create { id, window, .. } => {
-                    let border = self.windows.contains_key(&window).then(|| {
-                        let win = self.next_win();
-                        let handle = BorderHandle(self.ids.border);
-                        self.ids.border += 1;
-                        self.borders.insert(handle, (window, None));
-                        CreatedBorder { handle, window: win }
-                    });
-                    self.done(MS1, Completion::BorderCreated { id, border });
+            Request::Border(b) => {
+                self.border_requests.push(*b);
+                match *b {
+                    BorderRequest::Create { id, window, .. } => {
+                        let border = self.windows.contains_key(&window).then(|| {
+                            let win = self.next_win();
+                            let handle = BorderHandle(self.ids.border);
+                            self.ids.border += 1;
+                            self.borders.insert(handle, (window, None));
+                            CreatedBorder { handle, window: win }
+                        });
+                        self.done(MS1, Completion::BorderCreated { id, border });
+                    }
+                    BorderRequest::Draw { border, width, .. } | BorderRequest::Place { border, width, .. } => {
+                        let _ = self.borders.get_mut(&border).map(|b| b.1 = Some(width));
+                    }
+                    BorderRequest::Follow { border, width, .. } => {
+                        let _ = self.borders.get_mut(&border).map(|entry| {
+                            if entry.1.is_some() {
+                                entry.1 = Some(width);
+                            }
+                        });
+                    }
+                    BorderRequest::Hide(b) => {
+                        let _ = self.borders.get_mut(&b).map(|entry| entry.1 = None);
+                    }
+                    BorderRequest::Destroy(b) => {
+                        self.borders.remove(&b);
+                    }
                 }
-                BorderRequest::Draw { border, width, .. } | BorderRequest::Place { border, width, .. } => {
-                    let _ = self.borders.get_mut(&border).map(|b| b.1 = Some(width));
-                }
-                BorderRequest::Hide(b) => {
-                    let _ = self.borders.get_mut(&b).map(|entry| entry.1 = None);
-                }
-                BorderRequest::Destroy(b) => {
-                    self.borders.remove(&b);
-                }
-                _ => {}
-            },
+            }
             Request::Spawn(s) => {
                 let child = self.next_pid();
                 self.done(MS1, Completion::Spawned { id: s.id, result: Ok(child) });
@@ -478,7 +488,7 @@ impl Settings for World {
         self.dock
     }
     fn reduce_motion(&self) -> bool {
-        false
+        self.reduce_motion
     }
     fn boot_session_uuid(&self) -> Option<String> {
         self.boot_session_uuid.clone()

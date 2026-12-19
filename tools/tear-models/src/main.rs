@@ -7,6 +7,8 @@
 //!    `gary_wm_frames::FrameScheduler` across overlapping submits, animation steps, permit
 //!    revocations, PID/window forgets, and flaky `WindowIo`.
 
+#[cfg(target_os = "macos")]
+mod border_panel_os;
 mod core_machines;
 mod frame_scheduler_race;
 mod frames_policy;
@@ -19,6 +21,7 @@ mod types_config_cmds;
 mod wm_anim_recovery;
 mod wm_drags_faults;
 mod wm_ghostty_tabs;
+mod wm_motion_borders;
 mod wm_multidisplay;
 mod wm_tiling_chaos;
 
@@ -698,6 +701,7 @@ fn main() {
         Box::new(socket_race::SocketRaceTest),
         Box::new(wm_drags_faults::WmDragsFaultsTest),
         Box::new(wm_ghostty_tabs::WmGhosttyTabsTest),
+        Box::new(wm_motion_borders::WmMotionBordersTest),
         Box::new(frames_policy::FramesPolicyTest),
         Box::new(wm_multidisplay::WmMultiDisplayTest),
         Box::new(wm_tiling_chaos::WmTilingChaosTest),
@@ -708,7 +712,10 @@ fn main() {
         Box::new(swipe::SwipeTransitionTest),
     ];
     #[cfg(target_os = "macos")]
-    tests.push(Box::new(macos_machines::MacosMachinesTest));
+    {
+        tests.push(Box::new(macos_machines::MacosMachinesTest));
+        tests.push(Box::new(border_panel_os::BorderPanelOsTest));
+    }
     if let Err(err) = serve_tests(tests) {
         eprintln!("gary-wm tear host error: {err}");
         std::process::exit(1);
