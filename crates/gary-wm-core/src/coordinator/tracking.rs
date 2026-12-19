@@ -157,8 +157,13 @@ impl Wm {
                 }
             }
             Change::Added(w) | Change::Updated(w) => {
-                let w = w.clone();
-                defer_park = self.coord_track_window_with(&w, false, TabEligibility::Eligible, os, fx);
+                let fast_moved = matches!(event.change, Change::Updated(_))
+                    && matches!(event.cause, SkyKind::WindowMove | SkyKind::WindowResize)
+                    && self.is_fast_moved_placed(w);
+                if !fast_moved {
+                    let w = w.clone();
+                    defer_park = self.coord_track_window_with(&w, false, TabEligibility::Eligible, os, fx);
+                }
             }
             Change::None => {}
         }
@@ -196,6 +201,26 @@ impl Wm {
         self.follow_window(&event, os, fx);
         if defer_park && let Change::Added(w) | Change::Updated(w) = &event.change {
             self.park_if_on_hidden_workspace(w, os, fx);
+        }
+    }
+    fn is_fast_moved_placed(&self, w: &Window) -> bool {
+        if !self.tiling().is_on()
+            || !w.is_normal()
+            || self.is_excluded_native_space(w.space)
+            || self.park_table.state(w.id).is_some()
+        {
+            return false;
+        }
+        let Some(ws) = self.virtual_ws.workspace_of(w.id) else {
+            return false;
+        };
+        if !self.virtual_ws.is_workspace_visible(ws) {
+            return false;
+        }
+        match self.coordinator.tracked.get(&w.id) {
+            Some(Tracked::Tiling(Tile::Tiled { workspace, departing: None, .. })) => *workspace == ws,
+            Some(Tracked::Floating { .. }) => true,
+            _ => false,
         }
     }
     pub(super) fn coord_track_window(&mut self, w: &Window, os: &dyn Observe, fx: &mut Vec<Effect>) {

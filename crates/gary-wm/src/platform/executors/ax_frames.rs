@@ -8,8 +8,8 @@ use gary_wm_core::frames::{RaisePlan, Turn, raise_at_turn};
 use gary_wm_core::ports::{AxAnswer, AxError, AxOp, AxReply, AxRequest, AxSnapshot};
 use gary_wm_frames::driver::{WindowIo, WriteOutcome};
 use gary_wm_frames::write_plan::{
-    AxFailureKind, Responsiveness, ShrinkUndershoot, WriteOp, WritePlanOptions,
-    classify_ax_failure, plan_frame_write_with_options,
+    AxFailureKind, Responsiveness, ShrinkUndershoot, WriteOp, classify_ax_failure,
+    plan_frame_write_with_options,
 };
 use gary_wm_frames::{FrameJob, FrameWrites, LatestPasses, Permit, Time};
 use gary_wm_macos::ax::{
@@ -271,9 +271,10 @@ impl ElementCache {
             self.try_enable_manual_ax_with(
                 pid,
                 || {
-                    Connection::main()
-                        .window_info(w)
-                        .is_some_and(|info| info.pid == Some(pid) && info.level == 0)
+                    Connection::worker().window_pid(w) == Some(pid)
+                        && Connection::worker()
+                            .window_level(w)
+                            .is_some_and(|level| level == 0)
                 },
                 || {
                     let _ok = app.set_manual_accessibility(true);
@@ -426,31 +427,40 @@ fn classify(el: &AxElement) -> Result<AxSnapshot, SysAxError> {
     })
 }
 
-pub fn run_raise_job(
-    plan: RaisePlan,
+/// Resolves which windows in `plan` need `AXRaise` on the main thread so the background raise
+/// worker never calls `SLSCopyWindowsWithOptionsAndTags` / `SLSWindowQueryWindows` concurrently
+/// with AppKit's `CA::Transaction::commit()`.
+#[must_use]
+pub fn resolve_raise_targets(
+    plan: &RaisePlan,
     writes: &SharedWrites,
     passes: &Mutex<LatestPasses>,
-    cache: &ElementCache,
-) {
+) -> Vec<(Pid, WindowId)> {
     let (gate, latest) = (lock(writes).clone(), lock(passes).clone());
-    let windows = raise_at_turn(&plan, &gate, &latest, || {
+    raise_at_turn(plan, &gate, &latest, || {
         let conn = Connection::main();
         let focused = conn.focused_window();
-        let owner = focused
-            .and_then(|w| conn.window_info(w))
-            .and_then(|i| i.pid);
+        let owner = focused.and_then(|w| conn.window_pid(w));
         Turn {
             on_screen: conn.on_screen_window_ids(),
             focused,
             focused_owner: owner,
         }
-    });
+    })
+}
+
+pub fn run_raise_job(
+    permit: Permit,
+    windows: Vec<(Pid, WindowId)>,
+    writes: &SharedWrites,
+    cache: &ElementCache,
+) {
     for (pid, window) in windows {
-        if !lock(writes).allows(plan.permit) {
+        if !lock(writes).allows(permit) {
             return;
         }
         let _res = cache.with_element(pid, window, |el| {
-            if !lock(writes).allows(plan.permit) {
+            if !lock(writes).allows(permit) {
                 return ((), None);
             }
             let t0 = mono_now();
@@ -555,6 +565,47 @@ impl AxWindowIo {
     }
 }
 
+/// Builds at most two Accessibility writes for an intermediate animation step without duplicating
+/// `AXSize` on mixed-axis resizes.
+#[must_use]
+pub fn step_write_ops(prev: Option<Rect>, target: Rect) -> Vec<WriteOp> {
+    let target = target.standardized();
+    if !(target.origin.x.is_finite()
+        && target.origin.y.is_finite()
+        && target.size.width.is_finite()
+        && target.size.height.is_finite())
+    {
+        return Vec::new();
+    }
+    let Some(prev) = prev.map(Rect::standardized).filter(|r| {
+        r.origin.x.is_finite()
+            && r.origin.y.is_finite()
+            && r.size.width.is_finite()
+            && r.size.height.is_finite()
+    }) else {
+        return vec![WriteOp::Position(target.origin), WriteOp::Size(target.size)];
+    };
+    let tol = gary_wm_frames::write_plan::FRAME_NOOP_TOLERANCE;
+    let same_origin = (target.origin.x - prev.origin.x).abs() <= tol
+        && (target.origin.y - prev.origin.y).abs() <= tol;
+    let same_size = (target.size.width - prev.size.width).abs() <= tol
+        && (target.size.height - prev.size.height).abs() <= tol;
+    if same_origin && same_size {
+        return Vec::new();
+    }
+    if same_size {
+        return vec![WriteOp::Position(target.origin)];
+    }
+    if same_origin {
+        return vec![WriteOp::Size(target.size)];
+    }
+    if target.size.width <= prev.size.width && target.size.height <= prev.size.height {
+        vec![WriteOp::Size(target.size), WriteOp::Position(target.origin)]
+    } else {
+        vec![WriteOp::Position(target.origin), WriteOp::Size(target.size)]
+    }
+}
+
 impl WindowIo for AxWindowIo {
     fn prepare(&self, _pid: Pid) {
         let _ = process::set_current_thread_user_interactive();
@@ -571,7 +622,7 @@ impl WindowIo for AxWindowIo {
         process::is_alive(pid)
     }
     fn read(&self, job: &FrameJob) -> Option<Rect> {
-        Connection::main().window_info(job.id).map(|w| w.frame)
+        Connection::worker().window_frame(job.id)
     }
     fn write(&self, job: &FrameJob, prev: Option<Rect>) -> WriteOutcome {
         let Some(permit) = job.permit else {
@@ -587,8 +638,7 @@ impl WindowIo for AxWindowIo {
         if lock(&self.responsiveness).is_slow(job.pid) {
             return;
         }
-        let plan =
-            plan_frame_write_with_options(self.read(job), job.frame, WritePlanOptions::new());
+        let plan = step_write_ops(self.read(job), job.frame);
         let _ = self.execute_plan(job, permit, &plan, false);
     }
     fn move_window(&self, job: &FrameJob) {

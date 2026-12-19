@@ -67,10 +67,13 @@ pub trait EnhancedUiBackend: Send + Sync + 'static {
     fn restore(&self, pid: Pid);
 }
 
+const ASSISTIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
 /// macOS Accessibility backend for [`EnhancedUiController`].
 pub struct MacEnhancedUiBackend {
     seam: Seam,
     responsiveness: SharedResponsiveness,
+    assistive_cache: Mutex<Option<(bool, std::time::Instant)>>,
 }
 
 impl MacEnhancedUiBackend {
@@ -78,6 +81,7 @@ impl MacEnhancedUiBackend {
         Self {
             seam,
             responsiveness,
+            assistive_cache: Mutex::new(None),
         }
     }
 }
@@ -88,8 +92,19 @@ impl EnhancedUiBackend for MacEnhancedUiBackend {
     }
 
     fn assistive_active(&self) -> bool {
+        let now = mono_now();
+        {
+            let cache = lock(&self.assistive_cache);
+            if let Some((active, at)) = *cache
+                && now.saturating_duration_since(at) < ASSISTIVE_CACHE_TTL
+            {
+                return active;
+            }
+        }
         let (voice_over, switch_control) = workspace::assistive_technology();
-        voice_over || switch_control
+        let active = voice_over || switch_control;
+        *lock(&self.assistive_cache) = Some((active, now));
+        active
     }
 
     fn disable_if_enabled(&self, pid: Pid) -> EnhancedUiDisableOutcome {

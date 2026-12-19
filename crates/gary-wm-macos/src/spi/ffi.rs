@@ -19,6 +19,8 @@ pub type NotifyProc = unsafe extern "C" fn(u32, *mut V, usize, *mut V);
 #[link(name = "SkyLight", kind = "framework")]
 unsafe extern "C" {
     pub fn SLSMainConnectionID() -> I;
+    pub fn SLSNewConnection(attr: I, cid: *mut I) -> CgError;
+    pub fn SLSReleaseConnection(cid: I) -> CgError;
     pub fn SLSCopyManagedDisplaySpaces(c: I) -> CfRef;
     pub fn SLSManagedDisplayGetCurrentSpace(c: I, u: CfRef) -> u64;
     pub fn SLSSpaceGetType(c: I, s: u64) -> I;

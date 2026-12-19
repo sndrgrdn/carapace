@@ -185,12 +185,13 @@ fn dispatch(kind: u32, payload: &[u8]) {
     };
     let c = Connection::main();
     let pid = match kind {
-        EventKind::SpaceCreated
-        | EventKind::SpaceDestroyed
-        | EventKind::SpaceChange
-        | EventKind::WindowMove => None,
+        EventKind::WindowCreate
+        | EventKind::WindowDestroy
+        | EventKind::WindowClose
+        | EventKind::WindowUpdate
+        | EventKind::WindowUnhide => window.and_then(|w| c.window_pid(w)),
         EventKind::FrontApp => c.front_connection().and_then(Connection::connection_pid),
-        _ => window.and_then(|w| c.window_pid(w)),
+        _ => None,
     };
     let ev = Event {
         kind,

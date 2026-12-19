@@ -76,6 +76,7 @@ struct BorderSync<'a> {
     tokens: &'a mut crate::timer::Tokens,
     requests: &'a mut BTreeMap<RequestId, Owner>,
     overview: bool,
+    animate_defer: bool,
     frames: &'a crate::frames::Frames,
     virtual_ws: &'a VirtualWorkspaces,
     park_table: &'a crate::parking::ParkTable,
@@ -89,6 +90,7 @@ macro_rules! sync_border {
             tokens: &mut $wm.tokens,
             requests: &mut $wm.requests,
             overview: $wm.coordinator.overview_active(),
+            animate_defer: $wm.config.animations.enabled,
             frames: &$wm.frames,
             virtual_ws: &$wm.virtual_ws,
             park_table: &$wm.park_table,
@@ -338,7 +340,8 @@ impl Wm {
 }
 impl BorderSync<'_> {
     fn sync(self, os: &dyn Observe, fx: &mut Vec<Effect>, w: &Window) {
-        let animating = self.frames.is_animating(w.id);
+        let animating =
+            self.frames.is_animating(w.id) || (self.animate_defer && self.frames.has_in_flight_workspace_job(w.id));
         let ws_visible = self
             .virtual_ws
             .workspace_of(w.id)

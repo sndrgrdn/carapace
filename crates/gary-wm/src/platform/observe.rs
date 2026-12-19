@@ -69,6 +69,7 @@ pub struct MacObserve {
     own_pid: Pid,
     boot_session_uuid: Option<String>,
     dock_pid: Cell<Option<Pid>>,
+    multi_space: Cell<Option<bool>>,
     radii: RefCell<BTreeMap<(WindowId, Pid), i32>>,
 }
 
@@ -80,6 +81,7 @@ impl MacObserve {
             own_pid: process::own_pid()?,
             boot_session_uuid: process::boot_session_uuid(),
             dock_pid: Cell::new(None),
+            multi_space: Cell::new(None),
             radii: RefCell::default(),
         })
     }
@@ -188,6 +190,10 @@ impl WindowServer for MacObserve {
         self.conn.desktop_role_windows(display_uuid)
     }
     fn is_window_sticky(&self, w: WindowId) -> bool {
+        if self.multi_space.get() == Some(false) {
+            let tags = self.conn.window_tags(w).unwrap_or(0);
+            return mac_spi::is_sticky_window(tags, 0);
+        }
         self.conn.is_window_sticky(w)
     }
 }
@@ -208,6 +214,8 @@ impl Displays for MacObserve {
         if listed.is_empty() {
             return Err(ObserveError::Unavailable);
         }
+        let total_spaces: usize = listed.iter().map(|d| d.spaces.len()).sum();
+        self.multi_space.set(Some(total_spaces > 1));
         let online: Vec<_> = listed
             .into_iter()
             .filter_map(|e| {

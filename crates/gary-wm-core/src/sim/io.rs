@@ -273,11 +273,11 @@ impl World {
             Request::Border(b) => match *b {
                 BorderRequest::Create { id, window, .. } => {
                     let border = self.windows.contains_key(&window).then(|| {
-                        let windows = [self.next_win(), self.next_win(), self.next_win(), self.next_win()];
+                        let win = self.next_win();
                         let handle = BorderHandle(self.ids.border);
                         self.ids.border += 1;
                         self.borders.insert(handle, (window, None));
-                        CreatedBorder { handle, windows }
+                        CreatedBorder { handle, window: win }
                     });
                     self.done(MS1, Completion::BorderCreated { id, border });
                 }

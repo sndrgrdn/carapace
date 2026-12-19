@@ -1,12 +1,16 @@
 mod minimums;
+mod raise;
+#[cfg(test)]
+#[cfg(feature = "sim")]
+mod tests;
 
 use self::minimums::{decode_minimums, encode_minimums};
+use self::raise::raise_effect;
+pub use self::raise::{RaisePlan, Turn, raise_at_turn};
 use crate::coordinator::FlushMode;
 use crate::effect::{Effect, Level, LogLine, arm_timer, cancel_timer};
 use crate::event::Completion;
-use crate::ports::{
-    FileOp, FileReply, FileRequest, FocusRequest, FramePass, FrameRequest, Observe, Progress, Request, RequestId,
-};
+use crate::ports::{FileOp, FileReply, FileRequest, FramePass, FrameRequest, Observe, Progress, Request, RequestId};
 use crate::root::{Owner, Wm};
 use crate::time::Instant;
 use crate::timer::{TimerId, TimerKind, Token};
@@ -25,51 +29,6 @@ const LEGACY_MINIMUMS_FILE: &str = "minimum-sizes.json";
 const WATCHDOG_PERIOD: Duration = Duration::from_secs(1);
 const STALL: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RaisePlan {
-    pub pass: PassId,
-    pub permit: Permit,
-    pub frames: BTreeMap<WindowId, Rect>,
-    pub order: Vec<WindowId>,
-    pub pids: BTreeMap<WindowId, Pid>,
-    pub front: Option<WindowId>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Turn {
-    pub on_screen: Vec<WindowId>,
-    pub focused: Option<WindowId>,
-    pub focused_owner: Option<Pid>,
-}
-pub fn raise_at_turn(
-    plan: &RaisePlan,
-    writes: &FrameWrites,
-    passes: &LatestPasses,
-    read: impl FnOnce() -> Turn,
-) -> Vec<(Pid, WindowId)> {
-    if !writes.allows(plan.permit) || !passes.is_latest(plan.pass, &plan.order) {
-        return Vec::new();
-    }
-    let turn = read();
-    let mut ids = Layout::new(plan.frames.clone(), plan.order.clone()).raises(&turn.on_screen);
-    if ids.is_empty() {
-        return Vec::new();
-    }
-    if let Some(front) = plan.front
-        && let Some(&pid) = plan.pids.get(&front)
-        && ids.last() != Some(&front)
-        && ids.iter().any(|id| plan.pids.get(id) == Some(&pid))
-    {
-        ids.retain(|&id| id != front);
-        ids.push(front);
-    }
-    if let Some(focused) = turn.focused
-        && Some(focused) != plan.front
-        && ids.iter().any(|id| plan.pids.get(id).is_some_and(|&pid| Some(pid) == turn.focused_owner))
-    {
-        return Vec::new();
-    }
-    ids.iter().filter_map(|id| plan.pids.get(id).map(|&pid| (pid, *id))).collect()
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassKind {
     Workspace(WorkspaceNumber),
@@ -189,6 +148,14 @@ impl Frames {
     pub fn is_animating(&self, id: WindowId) -> bool {
         self.running.as_ref().is_some_and(|r| r.entries.contains_key(&id))
     }
+    pub fn has_in_flight_workspace_job(&self, id: WindowId) -> bool {
+        self.in_flight.values().any(|p| {
+            matches!(p.kind, PassKind::Workspace(_)) && !p.gone.contains(&id) && p.jobs.iter().any(|j| j.id == id)
+        })
+    }
+    pub(crate) fn reachable_target(&self, id: WindowId, target: Rect) -> Rect {
+        self.learned.get(&id).map_or(target, |&min| Rect { origin: target.origin, size: target.size.grown_to(min) })
+    }
     pub fn is_resting(&self, id: WindowId, start: Rect, target: Rect) -> bool {
         start.is_close(target, 1.0) || self.landed.get(&id).is_some_and(|&(a, g)| a == target && start.is_close(g, 1.0))
     }
@@ -301,15 +268,17 @@ impl Wm {
         };
         entries.retain(|id, e| e.key != workspace || write.layout.frames.contains_key(id));
         for (&id, &target) in &write.layout.frames {
+            let anim_target = self.frames.reachable_target(id, target);
             if let Some(e) = entries.get_mut(&id) {
-                e.anim.retarget(target);
+                e.anim.retarget(anim_target);
                 e.key = workspace;
             } else if let (Some(&start), Some(&pid)) = (starts.get(&id), write.pids.get(&id))
                 && !self.frames.is_resting(id, start, target)
+                && !start.is_close(anim_target, 1.0)
             {
                 entries.insert(
                     id,
-                    AnimEntry { anim: FrameAnimation::new(start, target), pid, key: workspace, last: None },
+                    AnimEntry { anim: FrameAnimation::new(start, anim_target), pid, key: workspace, last: None },
                 );
             }
         }
@@ -424,11 +393,11 @@ impl Wm {
             }
             fx.push(Effect::Request(Request::Frames(FrameRequest::Step { permit, jobs: steps })));
         }
-        if !arrived.is_empty() {
-            self.borders_arrived(&arrived, os, fx);
-        }
         for f in finished {
             self.frames_write(f, fx);
+        }
+        if !arrived.is_empty() {
+            self.borders_arrived(&arrived, os, fx);
         }
     }
     pub(crate) fn frames_forget_workspace(&mut self, workspace: WorkspaceNumber, fx: &mut Vec<Effect>) {
@@ -655,20 +624,23 @@ impl Wm {
                             if !self.coordinator.table.contains(r.job.id) {
                                 continue;
                             }
-                            if r.written() {
+                            let is_latest = self.frames.latest.is_latest(pass.pass, &[r.job.id]);
+                            if r.written() || r.matched() {
                                 self.frames.skipped.remove(&r.job.id);
                             }
                             if r.got.is_some_and(|g| self.frames.is_resting(r.job.id, g, r.job.frame)) {
                                 self.frames.recovery.remove(&r.job.id);
                             }
                             if let Some(g) = r.got {
-                                if self.frames.latest.is_latest(pass.pass, &[r.job.id]) {
+                                if is_latest {
                                     self.coordinator.table.note_observed_frame(r.job.id, g);
                                 }
-                                if r.written() || g.is_close(r.job.frame, 1.0) {
-                                    self.frames.landed.insert(r.job.id, (r.job.frame, g));
+                                if r.written() || r.matched() {
+                                    if is_latest {
+                                        self.frames.landed.insert(r.job.id, (r.job.frame, g));
+                                    }
                                     self.frames.skipped.remove(&r.job.id);
-                                } else {
+                                } else if is_latest {
                                     self.frames.landed.remove(&r.job.id);
                                     if self.frames.skipped.insert(r.job.id) {
                                         fx.push(Effect::Log(LogLine::stamped(
@@ -680,12 +652,10 @@ impl Wm {
                                         )));
                                     }
                                 }
-                                if self.park_table.state(r.job.id).is_some()
-                                    && self.frames.latest.is_latest(pass.pass, &[r.job.id])
-                                {
+                                if self.park_table.state(r.job.id).is_some() && is_latest {
                                     self.park_observed_frame(r.job.id, g, os, fx);
                                 }
-                            } else {
+                            } else if is_latest {
                                 self.frames.landed.remove(&r.job.id);
                                 if !r.written() {
                                     self.frames.skipped.insert(r.job.id);
@@ -695,6 +665,13 @@ impl Wm {
                         if let Some(ws) = self.coordinator.workspace(ws_num) {
                             let sizes = self.workspace_minimum_sizes(ws);
                             let _ = self.coordinator.edit(ws_num, |w| w.set_minimum_sizes(sizes).is_ok());
+                        }
+                        if self.config.animations.enabled {
+                            let arrived: Vec<WindowId> =
+                                pass.layout.order.iter().copied().filter(|id| !pass.gone.contains(id)).collect();
+                            if !arrived.is_empty() {
+                                self.borders_arrived(&arrived, os, fx);
+                            }
                         }
                     }
                     PassKind::Workspace(_) => {}
@@ -765,84 +742,5 @@ impl Wm {
                     .map(|s| (id, s))
             })
             .collect()
-    }
-}
-fn raise_effect(
-    layout: &Layout,
-    pids: &BTreeMap<WindowId, Pid>,
-    front: Option<WindowId>,
-    pass: PassId,
-    permit: Permit,
-) -> Option<Effect> {
-    layout.has_overlaps().then(|| {
-        Effect::Request(Request::Focus(FocusRequest::Raise(RaisePlan {
-            pass,
-            permit,
-            frames: layout.frames.clone(),
-            order: layout.order.clone(),
-            pids: pids.clone(),
-            front,
-        })))
-    })
-}
-
-#[cfg(test)]
-#[cfg(feature = "sim")]
-mod tests {
-    use super::*;
-    use crate::event::{Completion, Event};
-    use crate::sim::{Driver, Op, WorldConfig};
-    use gary_wm_frames::{Attempts, FrameResult};
-
-    #[test]
-    fn skipped_frame_pass_does_not_poison_landed_and_recovers_on_tiler_scan() {
-        let mut d = Driver::new(WorldConfig::default());
-        d.world.apply(Op::WriteConfig("workspaces = 2\n[animations]\nenabled = false\n".into()));
-        d.world.apply(Op::GrantAccessibility);
-        d.world.apply(Op::LaunchApp(Some("com.example.a".into())));
-        d.world.apply(Op::LaunchApp(Some("com.example.b".into())));
-        d.world.apply(Op::OpenWindow(0, Rect::new(8.0, 40.0, 500.0, 400.0)));
-        d.world.apply(Op::OpenWindow(1, Rect::new(8.0, 535.0, 1488.0, 582.0)));
-        d.launch();
-        for _ in 0..50 {
-            if !d.deliver() {
-                break;
-            }
-        }
-        let ids = d.world.window_ids_sorted();
-        let w1 = ids[1];
-        let pid1 = d.wm.coordinator.windows().get(w1).unwrap().pid;
-        let expected = d.wm.coordinator.workspace(WorkspaceNumber::new(1).unwrap()).unwrap().layout_arc().frames[&w1];
-        let stale = Rect::new(8.0, 535.0, 1488.0, 582.0);
-
-        // Simulate a workspace FramePass where w1 was skipped due to hang backoff, returning its stale frame.
-        let mut layout_frames = BTreeMap::new();
-        layout_frames.insert(w1, expected);
-        let mut pids = BTreeMap::new();
-        pids.insert(w1, pid1);
-        let req_id =
-            d.wm.frames_submit(
-                PassKind::Workspace(WorkspaceNumber::new(1).unwrap()),
-                Layout::new(layout_frames, vec![w1]),
-                pids,
-                None,
-                &mut Vec::new(),
-            )
-            .unwrap();
-        let job = FrameJob::new(pid1, w1, expected);
-        d.input(Event::Completed(Completion::FramePass {
-            id: req_id,
-            results: vec![FrameResult { job, target: expected, got: Some(stale), attempts: Attempts::Skipped }],
-            minimums: Vec::new(),
-        }));
-
-        // Landed MUST NOT be poisoned by the skipped stale frame, and w1 MUST be queued for recovery.
-        assert!(!d.wm.frames.is_resting(w1, stale, expected));
-        assert!(d.wm.frames.skipped.contains(&w1));
-        assert_eq!(d.wm.check_invariants(), Ok(()));
-
-        // Next TilerScan triggers snap recovery and clears `skipped`.
-        d.wm.probe_skipped_frames();
-        assert!(d.wm.frames.skipped.is_empty());
     }
 }

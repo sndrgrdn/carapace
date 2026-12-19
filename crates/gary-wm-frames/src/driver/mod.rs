@@ -105,6 +105,10 @@ thread_local! {
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Time;
     fn wait_until(&self, deadline: Time);
+    fn wait_until_unless(&self, deadline: Time, _stop: &(dyn Fn() -> bool + Sync)) {
+        self.wait_until(deadline);
+    }
+    fn notify(&self) {}
     fn interrupt(&self) {}
 }
 
@@ -132,8 +136,11 @@ impl Clock for SystemClock {
         Time::from_duration(Instant::now().saturating_duration_since(self.origin))
     }
     fn wait_until(&self, deadline: Time) {
+        self.wait_until_unless(deadline, &|| false);
+    }
+    fn wait_until_unless(&self, deadline: Time, should_stop: &(dyn Fn() -> bool + Sync)) {
         let mut stop = lock_of(&self.interrupted);
-        while !*stop {
+        while !*stop && !should_stop() {
             let Some(left) = deadline
                 .since_origin()
                 .checked_sub(self.now().since_origin())
@@ -147,6 +154,10 @@ impl Clock for SystemClock {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+    fn notify(&self) {
+        let _guard = lock_of(&self.interrupted);
+        self.changed.notify_all();
     }
     fn interrupt(&self) {
         *lock_of(&self.interrupted) = true;
@@ -443,6 +454,7 @@ impl<I: WindowIo, C: Clock> FrameScheduler<I, C> {
                 wake(&self.shared, s, pid, inline);
             }
         });
+        self.shared.clock.notify();
     }
     pub fn forget(&self, id: WindowId) {
         let mut s = self.shared.lock();
@@ -450,6 +462,8 @@ impl<I: WindowIo, C: Clock> FrameScheduler<I, C> {
         for app in s.apps.values_mut() {
             app.forget_window(id);
         }
+        drop(s);
+        self.shared.clock.notify();
     }
     pub fn forget_pid(&self, pid: Pid) {
         self.enqueue(|s, inline| {
@@ -464,6 +478,7 @@ impl<I: WindowIo, C: Clock> FrameScheduler<I, C> {
     }
     pub fn cancel(&self) {
         self.shared.lock().cancel_all();
+        self.shared.clock.notify();
     }
     #[must_use]
     pub fn outstanding(&self) -> Vec<(Pid, Work)> {
@@ -628,6 +643,7 @@ fn submit<I: WindowIo, C: Clock>(
             invoke_cb(shared, PanicSite::Completion, || (report.completion)(all));
         }
         Err(inline) => {
+            shared.clock.notify();
             for pid in inline {
                 drain_inline(shared, pid);
             }

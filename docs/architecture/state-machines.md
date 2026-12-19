@@ -414,7 +414,7 @@ pub enum BorderWindow {
 
 Accumulates pending border changes (`refocus`, `all`, `ids`, `moved`) and flushes once directly at
 the end of `Wm::settle` after `flush()` and `sync_covers()` (with a 20 ms `BorderRefocus` debounce on
-focus/reorder/workspace changes), creating 4 edge windows asynchronously and updating or hiding them
+focus/reorder/workspace changes), creating a GPU border panel window asynchronously and updating or hiding it
 when windows are parked on hidden virtual workspaces, resize, restyle via themes, or enter Overview.
 
 ---

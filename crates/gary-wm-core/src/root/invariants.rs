@@ -207,9 +207,7 @@ impl Wm {
                             BorderWindow::Uncreated => true,
                             BorderWindow::Shown { scale, drawn, border, .. } => {
                                 hs.push(border.handle);
-                                for &e in &border.windows {
-                                    es.push(e);
-                                }
+                                es.push(border.window);
                                 scale > 0.0
                                     && drawn.width > 0.0
                                     && table.get(id).is_some_and(|w| {
@@ -224,9 +222,7 @@ impl Wm {
                             }
                             BorderWindow::Hidden { scale, border, .. } => {
                                 hs.push(border.handle);
-                                for &e in &border.windows {
-                                    es.push(e);
-                                }
+                                es.push(border.window);
                                 scale > 0.0
                             }
                             BorderWindow::Creating { scale, request } => {

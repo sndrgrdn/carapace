@@ -120,7 +120,7 @@ impl Completion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedBorder {
     pub handle: BorderHandle,
-    pub windows: [WindowId; 4],
+    pub window: WindowId,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {

@@ -388,3 +388,56 @@ fn scheduler_priority_dispatch_wiring_live_and_inline() {
         vec![pid(4), pid(1), pid(3), pid(2)]
     );
 }
+
+#[test]
+fn submit_drops_stale_queued_steps_and_superseding_wakes_settle_immediately() {
+    use gary_wm_frames::driver::{Clock, SystemClock};
+
+    let sched = FrameScheduler::with_clock(
+        TraceIo::default(),
+        SystemClock::new(),
+        Duration::from_millis(500),
+    );
+    let r1 = Rect::new(10.0, 40.0, 400.0, 300.0);
+    let r2 = Rect::new(200.0, 40.0, 400.0, 300.0);
+    let r3 = Rect::new(350.0, 40.0, 400.0, 300.0);
+
+    // Block before_batch so a step followed by a submit for the same window coalesce before drain.
+    let ((e_tx, e_rx), (r_tx, r_rx)) = (mpsc::channel(), mpsc::channel());
+    *sched.io().before_gate.lock().unwrap() = Some(Gate {
+        entered: e_tx,
+        release: Mutex::new(r_rx),
+    });
+    sched.step(vec![job(1, 10, r1)]);
+    e_rx.recv_timeout(HANG).unwrap();
+    // Queue another step for window 10, then supersede it with an authoritative submit.
+    sched.step(vec![job(1, 10, r2)]);
+    let (tx1, rx1) = mpsc::channel();
+    sched.submit_then(vec![job(1, 10, r3)], move |res| tx1.send(res).unwrap());
+    r_tx.send(()).unwrap();
+
+    // Spin briefly until worker enters WaitUntil (500ms settle window), then supersede with a new step.
+    while !sched
+        .outstanding()
+        .iter()
+        .any(|(_, w)| matches!(w, gary_wm_frames::scheduler::Work::WaitUntil(_)))
+    {
+        std::thread::yield_now();
+    }
+    let t0 = sched.clock().now();
+    sched.step(vec![job(1, 10, r2)]);
+    let res = rx1.recv_timeout(Duration::from_millis(300)).unwrap();
+    assert_eq!(res.len(), 1);
+    let elapsed = sched
+        .clock()
+        .now()
+        .since_origin()
+        .saturating_sub(t0.since_origin());
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "superseding step should wake 500ms settle early; took {elapsed:?}",
+    );
+    while !sched.is_quiet() {
+        std::thread::yield_now();
+    }
+}

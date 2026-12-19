@@ -180,6 +180,22 @@ fn cf_i64(obj: &CFType) -> Option<i64> {
         .map(|b| i64::from(b.as_bool()))
 }
 
+struct ThreadConnection {
+    cid: c_int,
+    owned: bool,
+}
+
+impl Drop for ThreadConnection {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: `self.cid` was created by `SLSNewConnection` and is distinct from main.
+            unsafe {
+                let _ = SLSReleaseConnection(self.cid);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Connection {
     cid: c_int,
@@ -192,6 +208,25 @@ impl Connection {
             unsafe { SLSMainConnectionID() }
         });
         Self { cid }
+    }
+    /// Returns a per-thread dedicated SkyLight connection for background worker threads so
+    /// worker queries never contend on `Connection::main()`'s `SLSCATransaction` unfair lock
+    /// or shape-bounds mutex with AppKit on the main thread.
+    pub fn worker() -> Self {
+        thread_local! {
+            static CONN: ThreadConnection = {
+                let main = Connection::main().id();
+                let mut cid: c_int = 0;
+                // SAFETY: local out-pointer; `SLSNewConnection` initializes `cid` on success.
+                let rc = unsafe { SLSNewConnection(0, &raw mut cid) };
+                if rc == SUCCESS && cid != 0 && cid != main {
+                    ThreadConnection { cid, owned: true }
+                } else {
+                    ThreadConnection { cid: main, owned: false }
+                }
+            };
+        }
+        CONN.with(|c| Self { cid: c.cid })
     }
     pub const fn id(self) -> i32 {
         self.cid
@@ -345,6 +380,14 @@ impl Connection {
     }
     pub fn window_space(self, window: WindowId) -> Option<SpaceId> {
         self.window_spaces(window).into_iter().next()
+    }
+    /// Reads the SkyLight window level for `window` via `SLSGetWindowLevel`.
+    #[must_use]
+    pub fn window_level(self, window: WindowId) -> Option<i32> {
+        let mut level = 0i32;
+        // SAFETY: local out-pointer; returns `SUCCESS` on valid window ID.
+        (unsafe { SLSGetWindowLevel(self.cid, window.get(), &raw mut level) } == SUCCESS)
+            .then_some(level)
     }
     /// Reads the 64-bit SkyLight window tags for `window` via `SLSGetWindowTags`.
     #[must_use]
@@ -611,7 +654,9 @@ impl Connection {
         }
         Pid::new(pid)
     }
-    pub(crate) fn window_pid(self, window: WindowId) -> Option<Pid> {
+    /// Returns the owning PID of `window` via `SLSGetWindowOwner` and `SLSConnectionGetPID`.
+    #[must_use]
+    pub fn window_pid(self, window: WindowId) -> Option<Pid> {
         let mut owner: c_int = 0;
         // SAFETY: local out-pointer.
         let ok = unsafe { SLSGetWindowOwner(self.cid, window.get(), &raw mut owner) } == SUCCESS;

@@ -562,7 +562,7 @@ impl Driver {
             E::Log(line) => self.queue.log_line(&line),
             E::Menu(_) => {}
             E::Placeholders(view) => self.ui.placeholders(view),
-            E::Covers(covers) => self.executors.set_covers(&covers),
+            E::Covers(covers) => self.executors.set_covers(self.mtm, &covers),
             E::StartHotkeyTap => self.taps.start(),
             E::Hotkeys(c) => self.taps.apply(c),
             E::SwipeTap(on) => self.swipe_tap.set_enabled(on),

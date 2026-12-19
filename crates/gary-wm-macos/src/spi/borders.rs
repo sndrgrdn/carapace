@@ -49,6 +49,57 @@ pub fn layout_edges(s: Size, outer_r: f64, w: f64) -> [Rect; EDGES] {
     ]
 }
 
+pub(crate) fn order_overlay_window(
+    cid: c_int,
+    window: WindowId,
+    target: WindowId,
+    order: BorderOrder,
+) {
+    let mut level = 0i32;
+    // SAFETY: local out-pointer.
+    unsafe { SLSGetWindowLevel(cid, target.get(), &raw mut level) };
+    let set_sub = symbols::transaction_set_sub_level().ok();
+    let sub = symbols::window_sub_level()
+        .ok()
+        .filter(|_| set_sub.is_some())
+        .map(|g| {
+            // SAFETY: resolved SkyLight symbol; plain values in.
+            unsafe { g(cid, target.get()) }
+        });
+    let ord = match order {
+        BorderOrder::Below => -1,
+        BorderOrder::Above => 1,
+    };
+    commit_transaction(cid, |tx| {
+        // SAFETY: live transaction, owned overlay window, and target window ID.
+        unsafe {
+            SLSTransactionSetWindowLevel(tx, window.get(), level);
+            if let Some((set, s)) = set_sub.zip(sub) {
+                set(tx, window.get(), s);
+            }
+            SLSTransactionOrderWindow(tx, window.get(), ord, target.get());
+        }
+    });
+}
+
+pub(crate) fn hide_overlay_window(cid: c_int, window: WindowId) {
+    commit_transaction(cid, |tx| {
+        // SAFETY: live transaction and owned overlay window.
+        unsafe {
+            SLSTransactionOrderWindow(tx, window.get(), 0, 0);
+        }
+    });
+}
+
+pub(crate) fn move_overlay_window(cid: c_int, window: WindowId, origin: Point) {
+    commit_transaction(cid, |tx| {
+        // SAFETY: live transaction and owned overlay window.
+        unsafe {
+            SLSTransactionMoveWindowWithGroup(tx, window.get(), CGPoint::new(origin.x, origin.y));
+        }
+    });
+}
+
 #[derive(Debug)]
 pub struct Border {
     windows: [WindowId; EDGES],
@@ -295,9 +346,12 @@ fn build_ring(b: Rect, radius: f64, outer_r: f64, width: f64) -> CFRetained<P> {
                 b.min_y() + outer_r,
                 b.max_y() - outer_r,
             );
+            const CORNER_STEPS: u32 = 16;
             for (c, (cx, cy)) in (0u32..).zip([(x1, y1), (x0, y1), (x0, y0), (x1, y0)]) {
-                for step in 0..=90u32 {
-                    let a = f64::from(c * 90 + step) * PI / 180.0;
+                for step in 0..=CORNER_STEPS {
+                    let deg =
+                        f64::from(c) * 90.0 + f64::from(step) * (90.0 / f64::from(CORNER_STEPS));
+                    let a = deg * PI / 180.0;
                     let r = outer_r + 0.05 * width * (2.0 * a).sin().powi(2);
                     let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
                     if c == 0 && step == 0 {

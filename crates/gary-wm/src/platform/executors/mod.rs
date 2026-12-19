@@ -32,9 +32,10 @@ use gary_wm_macos::spi::FocusCircuitBreaker;
 use gary_wm_macos::{process, signals};
 use gary_wm_types::{Pid, WindowId};
 
+pub use self::ax_frames::step_write_ops;
 use self::ax_frames::{
-    AxWindowIo, ElementCache, SharedResponsiveness, SharedWrites, run_ax_job, run_focus_job,
-    run_raise_job, shrink_undershoot_policy,
+    AxWindowIo, ElementCache, SharedResponsiveness, SharedWrites, resolve_raise_targets,
+    run_ax_job, run_focus_job, run_raise_job, shrink_undershoot_policy,
 };
 use self::borders::BorderWorker;
 pub use self::borders::{
@@ -248,15 +249,15 @@ impl Executors {
                 let _ = workspace::activate_app(mtm, pid);
             }
             R::Focus(F::Raise(plan)) => {
-                let (w, p, c) = (
-                    Arc::clone(&self.writes),
-                    Arc::clone(&self.passes),
-                    Arc::clone(&self.cache),
-                );
-                drop(
-                    self.raises
-                        .submit(0, Box::new(move || run_raise_job(plan, &w, &p, &c))),
-                );
+                let windows = resolve_raise_targets(&plan, &self.writes, &self.passes);
+                if !windows.is_empty() {
+                    let permit = plan.permit;
+                    let (w, c) = (Arc::clone(&self.writes), Arc::clone(&self.cache));
+                    drop(
+                        self.raises
+                            .submit(0, Box::new(move || run_raise_job(permit, windows, &w, &c))),
+                    );
+                }
             }
             R::Frames(FR::Apply(p)) => self.apply_frames(p),
             R::Frames(FR::Step { permit, mut jobs }) => {
@@ -281,7 +282,7 @@ impl Executors {
             }
             R::Frames(FR::ForgetMinimums) => self.frames.forget_minimums(),
             R::Frames(FR::Cancel) => self.frames.cancel(),
-            R::Border(r) => self.borders.send(r),
+            R::Border(r) => self.borders.send(mtm, r),
             R::Spawn(r) => self.execute_spawn(r),
             R::File(FileRequest { id, path, op }) => {
                 let s = self.seam.clone();
@@ -441,8 +442,8 @@ impl Executors {
         *lock(&self.passes) = passes;
     }
 
-    pub fn set_covers(&self, covers: &[CoverPlacement]) {
-        self.borders.set_covers(cover_specs(covers));
+    pub fn set_covers(&mut self, mtm: MainThread, covers: &[CoverPlacement]) {
+        self.borders.set_covers(mtm, cover_specs(covers));
     }
 
     pub fn set_gate(&self, gate: FrameWrites) {

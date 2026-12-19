@@ -1,5 +1,6 @@
 pub mod appearance;
 pub mod application;
+pub mod border_panel;
 pub mod bundle;
 pub mod display_link;
 pub mod displays;

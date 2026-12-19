@@ -72,6 +72,7 @@ impl App {
     pub(crate) fn submit_batch(&mut self, jobs: Vec<FrameJob>, batch: u64) {
         for job in jobs {
             self.supersede(job.id);
+            self.steps.retain(|q| q.id != job.id);
             match self.pending.iter_mut().find(|j| j.id == job.id) {
                 Some(slot) => *slot = job,
                 None => self.pending.push(job),
@@ -238,6 +239,12 @@ impl<I: WindowIo, C: Clock> LaneIo<'_, I, C> {
         self.app(|a| a.running.as_ref().is_some_and(|r| r.live(i)))
             .unwrap_or(false)
     }
+    fn settle_live(&self, i: usize, id: WindowId) -> bool {
+        self.app(|a| {
+            a.running.as_ref().is_some_and(|r| r.live(i)) && !a.steps.iter().any(|s| s.id == id)
+        })
+        .unwrap_or(false)
+    }
 }
 
 /// Explicit batch-guard state for a single per-PID drain.
@@ -319,7 +326,10 @@ fn next_step_action<I: WindowIo, C: Clock>(
     };
     if r.cancelled {
         StepAction::Stop
-    } else if r.forgotten.contains(&job.id) {
+    } else if r.forgotten.contains(&job.id)
+        || a.pending.iter().any(|e| e.id == job.id)
+        || a.steps.iter().any(|q| q.id == job.id)
+    {
         StepAction::Skip
     } else {
         let move_only = a.written.get(&job.id) == Some(&job.frame.size);
@@ -341,8 +351,8 @@ pub(crate) fn run_drain<I: WindowIo, C: Clock>(shared: &Arc<Shared<I, C>>, pid: 
         if a.lifecycle == Lifecycle::Unprepared {
             a.lifecycle = Lifecycle::Prepared;
         }
-        let steps = std::mem::take(&mut a.steps);
         let entries = std::mem::take(&mut a.pending);
+        let steps = std::mem::take(&mut a.steps);
         let batches = std::mem::take(&mut a.batches);
         if let Some(r) = &mut a.running {
             r.standings = entries
@@ -458,7 +468,7 @@ pub(crate) fn run_drain<I: WindowIo, C: Clock>(shared: &Arc<Shared<I, C>>, pid: 
             if res.attempts == Attempts::Written
                 && res.got.is_some()
                 && !res.matched()
-                && lane.live(i)
+                && lane.settle_live(i, res.job.id)
             {
                 let job = res.job;
                 let ok = lane.call(Work::Write { job, current: None }, IoCall::Write, || {
@@ -613,9 +623,13 @@ fn settle<I: WindowIo, C: Clock>(
             })
             .collect()
     };
+    let any_live = |q: &[usize], res: &[FrameResult]| {
+        q.iter()
+            .any(|&i| res.get(i).is_some_and(|r| lane.settle_live(i, r.job.id)))
+    };
     let mut matched_once = BTreeSet::new();
     for &(last, frac) in marks {
-        if queue.is_empty() {
+        if queue.is_empty() || !any_live(&queue, results) {
             break;
         }
         if !zero {
@@ -628,20 +642,25 @@ fn settle<I: WindowIo, C: Clock>(
             let deadline = start.saturating_add(offset);
             if shared.clock.now() < deadline {
                 lane.call(Work::WaitUntil(deadline), IoCall::WaitUntil, || {
-                    shared.clock.wait_until(deadline)
+                    shared
+                        .clock
+                        .wait_until_unless(deadline, &|| !any_live(&queue, results));
                 });
+            }
+            if !any_live(&queue, results) {
+                break;
             }
         }
         let mut carried = Vec::new();
         for i in queue {
-            let live = lane.live(i);
+            let Some(job) = results.get(i).map(|r| r.job) else {
+                continue;
+            };
+            let live = lane.settle_live(i, job.id);
             if live && !last && full.contains(&i) {
                 carried.push(i);
                 continue;
             }
-            let Some(job) = results.get(i).map(|r| r.job) else {
-                continue;
-            };
             let got = lane
                 .call(Work::Read(job), IoCall::Read, || shared.io.read(&job))
                 .flatten();

@@ -278,7 +278,9 @@ impl WindowTable {
             SkyKind::SpaceChange | SkyKind::SpaceCreated | SkyKind::SpaceDestroyed | SkyKind::FrontApp => {
                 out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: e.space });
             }
-            SkyKind::WindowMove if self.windows.contains_key(&id) => self.moved(cx, id, retire, out),
+            SkyKind::WindowMove | SkyKind::WindowResize if self.windows.contains_key(&id) => {
+                self.moved(cx, id, cause, retire, out);
+            }
             _ if self.windows.contains_key(&id) => self.refresh(cx, id, cause, retire, out),
             _ => out.published.push(WindowEvent { cause, change: Change::None, pid: e.pid, space: None }),
         }
@@ -406,26 +408,21 @@ impl WindowTable {
         let snapshot = w.clone();
         out.published.push(WindowEvent { cause, change: Change::Updated(snapshot), pid: Some(pid), space: None });
     }
-    fn moved(&mut self, cx: &mut Cx<'_>, id: WindowId, retire: RetirePolicy, out: &mut TableStep) {
+    fn moved(&mut self, cx: &mut Cx<'_>, id: WindowId, cause: SkyKind, retire: RetirePolicy, out: &mut TableStep) {
         if !self.windows.contains_key(&id) {
             return;
         }
         let Ok(Some(frame)) = cx.os.window_frame(id) else {
-            return self.refresh(cx, id, SkyKind::WindowMove, retire, out);
+            return self.refresh(cx, id, cause, retire, out);
         };
         if frame.is_null() {
-            return self.refresh(cx, id, SkyKind::WindowMove, retire, out);
+            return self.refresh(cx, id, cause, retire, out);
         }
         let Some(w) = self.windows.get_mut(&id) else { return };
         w.frame = frame;
         let pid = w.pid;
         let snapshot = w.clone();
-        out.published.push(WindowEvent {
-            cause: SkyKind::WindowMove,
-            change: Change::Updated(snapshot),
-            pid: Some(pid),
-            space: None,
-        });
+        out.published.push(WindowEvent { cause, change: Change::Updated(snapshot), pid: Some(pid), space: None });
         self.stop_settling(id, out);
         let tok = arm_timer(cx.tokens, &mut out.effects, TimerKind::MoveSettle(id), MOVE_SETTLE);
         self.settling.insert(id, tok);
