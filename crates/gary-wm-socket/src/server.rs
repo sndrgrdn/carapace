@@ -791,12 +791,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 fn peer_left(seen: PollFlags) -> bool {
-    seen.intersects(PollFlags::HUP | PollFlags::ERR) && !seen.contains(PollFlags::OUT)
+    seen.intersects(PollFlags::HUP | PollFlags::ERR)
+        && (!cfg!(target_vendor = "apple") || !seen.contains(PollFlags::OUT))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_left_matches_platform_hup_semantics() {
+        assert!(!peer_left(PollFlags::empty()));
+        assert!(!peer_left(PollFlags::OUT));
+        assert!(peer_left(PollFlags::HUP));
+        assert!(peer_left(PollFlags::ERR));
+        assert_eq!(
+            peer_left(PollFlags::HUP | PollFlags::OUT),
+            !cfg!(target_vendor = "apple")
+        );
+        assert_eq!(
+            peer_left(PollFlags::ERR | PollFlags::OUT),
+            !cfg!(target_vendor = "apple")
+        );
+    }
 
     #[test]
     fn next_poll_timeout_picks_nearest_deadline() {
