@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -10,6 +11,39 @@ use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 
 use super::guarded;
 use super::workspace::{NotificationObserver, WorkspaceNotification};
+
+/// ABI-compatible layout of QuartzCore's `CAFrameRateRange` (`{ float minimum, maximum, preferred }`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaFrameRateRange {
+    minimum: f32,
+    maximum: f32,
+    preferred: f32,
+}
+
+// SAFETY: `CaFrameRateRange` is `#[repr(C)]` with three `f32` fields matching `CAFrameRateRange`.
+unsafe impl Encode for CaFrameRateRange {
+    const ENCODING: Encoding = Encoding::Struct(
+        "CAFrameRateRange",
+        &[f32::ENCODING, f32::ENCODING, f32::ENCODING],
+    );
+}
+
+/// Computes `(minimum, maximum, preferred)` Hz for `CADisplayLink.preferredFrameRateRange`
+/// from `NSScreen.maximumFramesPerSecond` so ProMotion panels step up to 120 Hz while active.
+#[must_use]
+pub fn preferred_frame_rate_range(max_fps: isize) -> (f32, f32, f32) {
+    if max_fps <= 0 {
+        return (60.0, 120.0, 120.0);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "display refresh rate <= 1000 Hz"
+    )]
+    let max = (max_fps.min(1000)) as f32;
+    let min = if max > 60.0 { 60.0 } else { max };
+    (min, max, max)
+}
 
 type FrameCallback = Rc<dyn Fn(u64, Duration)>;
 
@@ -56,8 +90,16 @@ impl Link {
         let link: Option<Retained<AnyObject>> =
             unsafe { msg_send![&*screen, displayLinkWithTarget: obj, selector: sel!(tick:)] };
         let link = link?;
-        // SAFETY: `setPaused:` and `addToRunLoop:forMode:` match `CADisplayLink`.
+        let (minimum, maximum, preferred) =
+            preferred_frame_rate_range(screen.maximumFramesPerSecond());
+        let range = CaFrameRateRange {
+            minimum,
+            maximum,
+            preferred,
+        };
+        // SAFETY: `setPreferredFrameRateRange:`, `setPaused:`, and `addToRunLoop:forMode:` match `CADisplayLink`.
         unsafe {
+            let _: () = msg_send![&*link, setPreferredFrameRateRange: range];
             let _: () = msg_send![&*link, setPaused: false];
             let _: () = msg_send![&*link, addToRunLoop: &*NSRunLoop::mainRunLoop(), forMode: NSRunLoopCommonModes];
         }
@@ -157,5 +199,19 @@ impl DisplayLink {
         };
         st.running = false;
         st.link = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preferred_frame_rate_range;
+
+    #[test]
+    fn preferred_frame_rate_range_requests_full_promotion_rate() {
+        assert_eq!(preferred_frame_rate_range(120), (60.0, 120.0, 120.0));
+        assert_eq!(preferred_frame_rate_range(144), (60.0, 144.0, 144.0));
+        assert_eq!(preferred_frame_rate_range(60), (60.0, 60.0, 60.0));
+        assert_eq!(preferred_frame_rate_range(0), (60.0, 120.0, 120.0));
+        assert_eq!(preferred_frame_rate_range(-1), (60.0, 120.0, 120.0));
     }
 }

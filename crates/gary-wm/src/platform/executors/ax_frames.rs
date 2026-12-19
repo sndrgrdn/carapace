@@ -565,17 +565,67 @@ impl AxWindowIo {
     }
 }
 
+/// Stack-allocated write sequence (at most 2 AX writes) for an intermediate animation step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepOps {
+    ops: [WriteOp; 2],
+    len: usize,
+}
+
+impl StepOps {
+    const EMPTY_OP: WriteOp = WriteOp::Position(gary_wm_types::Point::ZERO);
+
+    const fn empty() -> Self {
+        Self {
+            ops: [Self::EMPTY_OP; 2],
+            len: 0,
+        }
+    }
+
+    const fn one(a: WriteOp) -> Self {
+        Self {
+            ops: [a, Self::EMPTY_OP],
+            len: 1,
+        }
+    }
+
+    const fn two(a: WriteOp, b: WriteOp) -> Self {
+        Self {
+            ops: [a, b],
+            len: 2,
+        }
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[WriteOp] {
+        self.ops.get(..self.len).unwrap_or(&[])
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl std::ops::Deref for StepOps {
+    type Target = [WriteOp];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 /// Builds at most two Accessibility writes for an intermediate animation step without duplicating
-/// `AXSize` on mixed-axis resizes.
+/// `AXSize` on mixed-axis resizes and without heap allocation.
 #[must_use]
-pub fn step_write_ops(prev: Option<Rect>, target: Rect) -> Vec<WriteOp> {
+pub fn step_write_ops(prev: Option<Rect>, target: Rect) -> StepOps {
     let target = target.standardized();
     if !(target.origin.x.is_finite()
         && target.origin.y.is_finite()
         && target.size.width.is_finite()
         && target.size.height.is_finite())
     {
-        return Vec::new();
+        return StepOps::empty();
     }
     let Some(prev) = prev.map(Rect::standardized).filter(|r| {
         r.origin.x.is_finite()
@@ -583,7 +633,7 @@ pub fn step_write_ops(prev: Option<Rect>, target: Rect) -> Vec<WriteOp> {
             && r.size.width.is_finite()
             && r.size.height.is_finite()
     }) else {
-        return vec![WriteOp::Position(target.origin), WriteOp::Size(target.size)];
+        return StepOps::two(WriteOp::Position(target.origin), WriteOp::Size(target.size));
     };
     let tol = gary_wm_frames::write_plan::FRAME_NOOP_TOLERANCE;
     let same_origin = (target.origin.x - prev.origin.x).abs() <= tol
@@ -591,18 +641,18 @@ pub fn step_write_ops(prev: Option<Rect>, target: Rect) -> Vec<WriteOp> {
     let same_size = (target.size.width - prev.size.width).abs() <= tol
         && (target.size.height - prev.size.height).abs() <= tol;
     if same_origin && same_size {
-        return Vec::new();
+        return StepOps::empty();
     }
     if same_size {
-        return vec![WriteOp::Position(target.origin)];
+        return StepOps::one(WriteOp::Position(target.origin));
     }
     if same_origin {
-        return vec![WriteOp::Size(target.size)];
+        return StepOps::one(WriteOp::Size(target.size));
     }
     if target.size.width <= prev.size.width && target.size.height <= prev.size.height {
-        vec![WriteOp::Size(target.size), WriteOp::Position(target.origin)]
+        StepOps::two(WriteOp::Size(target.size), WriteOp::Position(target.origin))
     } else {
-        vec![WriteOp::Position(target.origin), WriteOp::Size(target.size)]
+        StepOps::two(WriteOp::Position(target.origin), WriteOp::Size(target.size))
     }
 }
 

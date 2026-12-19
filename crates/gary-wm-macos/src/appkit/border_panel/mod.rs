@@ -18,8 +18,8 @@ use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, ns_string};
 
 pub use self::machine::{
-    BorderPanelEffect, BorderPanelEvent, BorderPanelMachine, BorderPanelState, PanelSnapshot,
-    PanelStyle, outer_frame,
+    BorderPanelEffect, BorderPanelEffects, BorderPanelEvent, BorderPanelMachine, BorderPanelState,
+    PanelSnapshot, PanelStyle, outer_frame,
 };
 use super::ui::appkit_frame;
 use super::workspace::primary_screen_height;
@@ -36,7 +36,7 @@ fn ns_rect(rect: Rect) -> NSRect {
     )
 }
 
-fn ca_transaction_no_actions(body: impl FnOnce()) {
+pub(crate) fn ca_transaction_no_actions(body: impl FnOnce()) {
     // SAFETY: `CATransaction` `+begin`, `+setDisableActions:`, `+commit` are standard QuartzCore APIs.
     unsafe {
         let _: () = msg_send![class!(CATransaction), begin];
@@ -55,7 +55,7 @@ define_class!(
     #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "GaryWmOverlayPanel"]
-    struct OverlayPanel;
+    pub(crate) struct OverlayPanel;
 
     // SAFETY: `NSObjectProtocol` has no additional requirements.
     unsafe impl NSObjectProtocol for OverlayPanel {}
@@ -70,7 +70,7 @@ define_class!(
 );
 
 impl OverlayPanel {
-    fn new(mtm: MainThreadMarker, rect: NSRect) -> Retained<Self> {
+    pub(crate) fn new(mtm: MainThreadMarker, rect: NSRect) -> Retained<Self> {
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         // SAFETY: standard `NSWindow` designated initializer on an allocated `OverlayPanel`.
         unsafe {
@@ -218,7 +218,7 @@ impl BorderPanel {
     pub fn hide(&mut self) {
         let fx = self.machine.step(BorderPanelEvent::Hide);
         debug_assert!(self.machine.check_invariants().is_ok());
-        for effect in fx {
+        for &effect in &fx {
             if matches!(effect, BorderPanelEffect::OrderOut) {
                 self.panel.orderOut(None);
             }

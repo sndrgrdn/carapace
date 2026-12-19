@@ -112,7 +112,7 @@ impl SimPanel {
                 BorderRequest::Hide(_) => BorderPanelEvent::Hide,
                 BorderRequest::Create { .. } | BorderRequest::Destroy(_) => return Ok(()),
             };
-            let mut fx = self.machine.step(event);
+            let mut fx = self.machine.step(event).as_slice().to_vec();
             if bug_enabled
                 && matches!(event, BorderPanelEvent::Place { .. })
                 && self.appkit_frame != self.ws_frame

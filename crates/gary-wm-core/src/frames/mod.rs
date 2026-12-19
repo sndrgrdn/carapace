@@ -365,9 +365,9 @@ impl Wm {
     fn frames_step_anim(&mut self, dt: f64, os: &dyn Observe, fx: &mut Vec<Effect>) {
         let Some(mut r) = self.frames.running.take() else { return };
         r.last_step_at = self.now;
-        let (mut steps, mut arrived) = (Vec::new(), Vec::new());
-        for id in r.entries.keys().copied().collect::<Vec<_>>() {
-            let Some(e) = r.entries.get_mut(&id) else { continue };
+        let mut steps = Vec::with_capacity(r.entries.len());
+        let mut arrived = Vec::new();
+        for (&id, e) in &mut r.entries {
             let done = e.anim.step(&self.frames.spring, dt, self.frames.timeout);
             let frame = e.anim.frame();
             if e.last != Some(frame) {
@@ -375,11 +375,17 @@ impl Wm {
                 steps.push(FrameJob::new(e.pid, id, frame));
             }
             if done {
-                r.entries.remove(&id);
                 arrived.push(id);
             }
         }
-        let finished = take_arrived(&r.entries, &mut r.finishes);
+        let finished = if arrived.is_empty() {
+            Vec::new()
+        } else {
+            for &id in &arrived {
+                r.entries.remove(&id);
+            }
+            take_arrived(&r.entries, &mut r.finishes)
+        };
         if r.entries.is_empty() {
             r.stop(fx);
         } else {

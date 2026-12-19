@@ -19,15 +19,32 @@ struct SnapshotCache {
     wallpapers: BTreeMap<DisplayUuid, CapturedImage>,
 }
 
+enum OwnedSlot {
+    Absent,
+    Backdrop,
+    Image(CapturedImage),
+}
+
+impl OwnedSlot {
+    fn as_swipe_slot(&self) -> SwipeSlot<'_> {
+        match self {
+            Self::Absent => SwipeSlot::Absent,
+            Self::Backdrop => SwipeSlot::Backdrop,
+            Self::Image(img) => SwipeSlot::Image(img),
+        }
+    }
+}
+
 impl SnapshotCache {
-    fn slot_for(&self, display: &DisplayUuid, ws: Option<WorkspaceNumber>) -> SwipeSlot<'_> {
+    fn clone_slot(&self, display: &DisplayUuid, ws: Option<WorkspaceNumber>) -> OwnedSlot {
         let Some(ws) = ws else {
-            return SwipeSlot::Absent;
+            return OwnedSlot::Absent;
         };
         self.workspaces
             .get(&(display.clone(), ws))
             .or_else(|| self.wallpapers.get(display))
-            .map_or(SwipeSlot::Backdrop, SwipeSlot::Image)
+            .cloned()
+            .map_or(OwnedSlot::Backdrop, OwnedSlot::Image)
     }
 }
 
@@ -95,11 +112,20 @@ impl SwipeCompositor {
                 next,
                 offset,
             } => {
-                let cache = lock(&self.cache);
+                // Clone only the lightweight `CFRetained` handles and drop the cache lock before
+                // calling AppKit so background `SCScreenshotManager` completions never block.
+                let (prev_slot, curr_slot, next_slot) = {
+                    let cache = lock(&self.cache);
+                    (
+                        cache.clone_slot(&display, prev),
+                        cache.clone_slot(&display, Some(origin)),
+                        cache.clone_slot(&display, next),
+                    )
+                };
                 let slots = SwipeSlots {
-                    prev: cache.slot_for(&display, prev),
-                    curr: cache.slot_for(&display, Some(origin)),
-                    next: cache.slot_for(&display, next),
+                    prev: prev_slot.as_swipe_slot(),
+                    curr: curr_slot.as_swipe_slot(),
+                    next: next_slot.as_swipe_slot(),
                 };
                 self.overlay.show(viewport, scale, slots, offset);
             }

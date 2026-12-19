@@ -291,7 +291,7 @@ impl BorderOsApp {
     }
 
     fn run_step(&mut self, event: BorderPanelEvent) -> Result<Vec<BorderPanelEffect>, Failure> {
-        let mut fx = self.machine.step(event);
+        let mut fx = self.machine.step(event).as_slice().to_vec();
         if self.bug_enabled
             && matches!(event, BorderPanelEvent::Place { .. })
             && self.os.appkit_frame != self.os.ws_frame

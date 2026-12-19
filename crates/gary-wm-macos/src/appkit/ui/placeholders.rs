@@ -1,20 +1,16 @@
-use std::cell::Cell;
-
 use gary_wm_types::{Rect, WindowId};
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezierPath, NSColor, NSPanel, NSResponder, NSView,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSColor, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+use objc2_core_foundation::CGFloat;
+use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 
-use crate::appkit::guarded;
+use crate::appkit::border_panel::{OverlayPanel, ca_transaction_no_actions};
 use crate::appkit::workspace::primary_screen_height;
 
-const PLACEHOLDER_DEFAULT_RADIUS: f64 = 10.0;
-const PLACEHOLDER_INSET: f64 = 1.5;
 const PLACEHOLDER_LINE_WIDTH: f64 = 3.0;
 
 /// Converts a top-left CoreGraphics rectangle into AppKit bottom-left screen coordinates.
@@ -47,15 +43,6 @@ fn ns_rect(rect: Rect) -> NSRect {
     )
 }
 
-fn rect_from_ns(frame: NSRect) -> Rect {
-    Rect::new(
-        frame.origin.x,
-        frame.origin.y,
-        frame.size.width,
-        frame.size.height,
-    )
-}
-
 #[derive(Clone, Copy)]
 enum PlaceholderTint {
     SecondaryLabel,
@@ -82,82 +69,17 @@ impl PlaceholderLook {
     };
 }
 
-struct PlaceholderViewIvars {
-    look: PlaceholderLook,
-    radius: Cell<f64>,
-}
-
-define_class!(
-    // SAFETY: `NSView` may be subclassed to draw; this class overrides only `drawRect:` and has no `Drop`.
-    #[unsafe(super(NSView, NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "GaryWmUiPlaceholderView"]
-    #[ivars = PlaceholderViewIvars]
-    struct PlaceholderOutlineView;
-
-    // SAFETY: `NSObjectProtocol` has no safety requirements.
-    unsafe impl NSObjectProtocol for PlaceholderOutlineView {}
-
-    impl PlaceholderOutlineView {
-        // SAFETY: `drawRect:` takes the dirty rect and returns nothing, as `NSView` declares it.
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            let _ = guarded(|| self.draw());
-        }
-    }
-);
-
-impl PlaceholderOutlineView {
-    fn new(mtm: MainThreadMarker, look: PlaceholderLook) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(PlaceholderViewIvars {
-            look,
-            radius: Cell::new(PLACEHOLDER_DEFAULT_RADIUS),
-        });
-        // SAFETY: `-[NSView initWithFrame:]` takes a rect and returns an initialized view.
-        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
-    }
-
-    fn draw(&self) {
-        let iv = self.ivars();
-        let radius = iv.radius.get();
-        let inset = rect_from_ns(self.bounds()).inset_by(PLACEHOLDER_INSET, PLACEHOLDER_INSET);
-        let path =
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ns_rect(inset), radius, radius);
-        let tint = match iv.look.tint {
-            PlaceholderTint::SecondaryLabel => NSColor::secondaryLabelColor(),
-            PlaceholderTint::ControlAccent => NSColor::controlAccentColor(),
-        };
-        tint.colorWithAlphaComponent(iv.look.fill).setFill();
-        path.fill();
-        path.setLineWidth(PLACEHOLDER_LINE_WIDTH);
-        tint.colorWithAlphaComponent(iv.look.stroke).setStroke();
-        path.stroke();
-    }
-
-    fn set_radius(&self, radius: f64) {
-        let cell = &self.ivars().radius;
-        if cell.get() != radius {
-            cell.set(radius);
-            self.setNeedsDisplay(true);
-        }
-    }
-}
-
 struct PlaceholderPanel {
-    panel: Retained<NSPanel>,
-    view: Retained<PlaceholderOutlineView>,
+    panel: Retained<OverlayPanel>,
+    layer: Retained<AnyObject>,
+    look: PlaceholderLook,
     frame: Rect,
+    radius: f64,
 }
 
 impl PlaceholderPanel {
-    fn new(mtm: MainThreadMarker, look: PlaceholderLook) -> Self {
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
-            NSRect::ZERO,
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            true,
-        );
+    fn new(mtm: MainThreadMarker, look: PlaceholderLook) -> Option<Self> {
+        let panel = OverlayPanel::new(mtm, NSRect::ZERO);
         // SAFETY: Rust owns the panel through `Retained`; a panel released by `close` as well would be released twice.
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setOpaque(false);
@@ -171,22 +93,75 @@ impl PlaceholderPanel {
                 | NSWindowCollectionBehavior::IgnoresCycle
                 | NSWindowCollectionBehavior::Transient,
         );
-        let view = PlaceholderOutlineView::new(mtm, look);
+
+        let view = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 1.0)),
+        );
+        // SAFETY: `+[CALayer layer]` returns an autoreleased `CALayer`.
+        let layer: Option<Retained<AnyObject>> = unsafe { msg_send![class!(CALayer), layer] };
+        let layer = layer?;
+        let curve = ns_string!("continuous");
+        let stroke_w: CGFloat = PLACEHOLDER_LINE_WIDTH;
+        // SAFETY: `CALayer` property setters match `QuartzCore/CALayer.h`; `NSView.layer` takes `CALayer`.
+        unsafe {
+            let _: () = msg_send![&*layer, setCornerCurve: curve];
+            let _: () = msg_send![&*layer, setBorderWidth: stroke_w];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
+            let _: () = msg_send![&*view, setLayer: &*layer];
+        }
+        view.setWantsLayer(true);
         panel.setContentView(Some(&view));
-        Self {
+        panel.orderOut(None);
+
+        Some(Self {
             panel,
-            view,
+            layer,
+            look,
             frame: Rect::ZERO,
+            radius: -1.0,
+        })
+    }
+
+    fn apply_colors(&self) {
+        let tint = match self.look.tint {
+            PlaceholderTint::SecondaryLabel => NSColor::secondaryLabelColor(),
+            PlaceholderTint::ControlAccent => NSColor::controlAccentColor(),
+        };
+        let fill = tint.colorWithAlphaComponent(self.look.fill).CGColor();
+        let stroke = tint.colorWithAlphaComponent(self.look.stroke).CGColor();
+        // SAFETY: `CALayer.backgroundColor` and `borderColor` retain their `CGColorRef`.
+        unsafe {
+            let _: () = msg_send![&*self.layer, setBackgroundColor: &*fill];
+            let _: () = msg_send![&*self.layer, setBorderColor: &*stroke];
         }
     }
 
     fn place(&mut self, rect: Rect, primary_height: f64, below: WindowId, radius: f64) {
-        self.view.set_radius(radius);
         let wanted = appkit_frame(rect, primary_height);
-        if self.panel.isVisible() && self.frame == wanted {
+        let r = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
+        if self.panel.isVisible() && self.frame == wanted && self.radius == r {
             return;
         }
-        self.panel.setFrame_display(ns_rect(wanted), true);
+        ca_transaction_no_actions(|| {
+            if self.frame != wanted {
+                self.panel.setFrame_display(ns_rect(wanted), false);
+            }
+            if self.radius != r {
+                let cg_r: CGFloat = r;
+                // SAFETY: `CALayer.cornerRadius` takes `CGFloat`.
+                unsafe {
+                    let _: () = msg_send![&*self.layer, setCornerRadius: cg_r];
+                }
+                self.radius = r;
+            }
+            // Refresh dynamic NSColor CGColors so light/dark and accent changes take effect immediately.
+            self.apply_colors();
+        });
         let number = isize::try_from(below.get()).unwrap_or(0);
         self.panel
             .orderWindow_relativeTo(NSWindowOrderingMode::Below, number);
@@ -205,7 +180,7 @@ impl PlaceholderPanel {
     }
 }
 
-/// Manages the non-activating home and target drag placeholder panels.
+/// Manages the non-activating GPU `CALayer` home and target drag placeholder panels.
 pub struct PlaceholderPanels {
     mtm: MainThreadMarker,
     home: Option<PlaceholderPanel>,
@@ -242,14 +217,21 @@ impl PlaceholderPanels {
                 radius,
             } => {
                 let primary_height = primary_screen_height(mtm);
-                self.home
-                    .get_or_insert_with(|| PlaceholderPanel::new(mtm, PlaceholderLook::HOME))
-                    .place(home, primary_height, below, radius);
+                if self.home.is_none() {
+                    self.home = PlaceholderPanel::new(mtm, PlaceholderLook::HOME);
+                }
+                if let Some(panel) = &mut self.home {
+                    panel.place(home, primary_height, below, radius);
+                }
                 match target {
-                    Some(rect) => self
-                        .target
-                        .get_or_insert_with(|| PlaceholderPanel::new(mtm, PlaceholderLook::TARGET))
-                        .place(rect, primary_height, below, radius),
+                    Some(rect) => {
+                        if self.target.is_none() {
+                            self.target = PlaceholderPanel::new(mtm, PlaceholderLook::TARGET);
+                        }
+                        if let Some(panel) = &mut self.target {
+                            panel.place(rect, primary_height, below, radius);
+                        }
+                    }
                     None => {
                         if let Some(panel) = &self.target {
                             panel.hide();

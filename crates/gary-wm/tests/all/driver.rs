@@ -65,15 +65,15 @@ fn step_write_ops_avoids_duplicate_size_and_skips_noops() {
     assert!(step_write_ops(Some(base), Rect::new(100.2, 40.2, 600.1, 799.9)).is_empty());
     // Pure move emits only Position.
     assert_eq!(
-        step_write_ops(Some(base), Rect::new(200.0, 40.0, 600.0, 800.0)),
-        vec![WriteOp::Position(Point::new(200.0, 40.0))]
+        step_write_ops(Some(base), Rect::new(200.0, 40.0, 600.0, 800.0)).as_slice(),
+        &[WriteOp::Position(Point::new(200.0, 40.0))]
     );
     // Mixed-axis resize (wider + shorter) emits at most 2 ops, never duplicate Size.
     let mixed = Rect::new(50.0, 120.0, 900.0, 500.0);
     let ops = step_write_ops(Some(base), mixed);
     assert_eq!(
-        ops,
-        vec![
+        ops.as_slice(),
+        &[
             WriteOp::Position(Point::new(50.0, 120.0)),
             WriteOp::Size(Size::new(900.0, 500.0)),
         ]
@@ -81,8 +81,8 @@ fn step_write_ops_avoids_duplicate_size_and_skips_noops() {
     // Pure shrink puts Size before Position.
     let smaller = Rect::new(50.0, 120.0, 400.0, 500.0);
     assert_eq!(
-        step_write_ops(Some(base), smaller),
-        vec![
+        step_write_ops(Some(base), smaller).as_slice(),
+        &[
             WriteOp::Size(Size::new(400.0, 500.0)),
             WriteOp::Position(Point::new(50.0, 120.0)),
         ]

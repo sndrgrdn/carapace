@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -262,6 +263,8 @@ pub(crate) struct Shared<I, C> {
     pub(crate) io: I,
     pub(crate) clock: C,
     pub(crate) settle: Duration,
+    has_panics: AtomicBool,
+    poisoned: AtomicBool,
     state: Mutex<State>,
 }
 /// Lifecycle phase of the frame scheduler driver.
@@ -495,11 +498,14 @@ impl<I: WindowIo, C: Clock> FrameScheduler<I, C> {
         s.apps.values().all(App::is_idle) && s.reports.is_empty() && s.callbacks == 0
     }
     pub fn take_panics(&self) -> Vec<DriverPanic> {
+        if !self.shared.has_panics.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.shared.lock().panics)
     }
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
-        self.shared.lock().phase.is_poisoned()
+        self.shared.poisoned.load(Ordering::Acquire)
     }
     pub fn shutdown(&self) {
         let handles = {
@@ -540,6 +546,8 @@ impl<I, C> Shared<I, C> {
             io,
             clock,
             settle,
+            has_panics: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
             state: Mutex::new(State::default()),
         }
     }
@@ -780,6 +788,8 @@ pub(crate) fn guard<I: WindowIo, C: Clock, T>(
             let mut s = shared.lock();
             s.phase.mark_poisoned();
             s.panics.push(DriverPanic { site, message });
+            shared.poisoned.store(true, Ordering::Release);
+            shared.has_panics.store(true, Ordering::Release);
             s.cancel_all();
         })
         .ok()

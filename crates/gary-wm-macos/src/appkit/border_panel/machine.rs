@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::ops::Deref;
+
 use gary_wm_types::{Point, Rect, WindowId};
 
 use crate::InvariantViolation;
@@ -80,6 +82,71 @@ pub enum BorderPanelEffect {
     OrderOut,
 }
 
+/// Stack-allocated ordered effect batch returned by [`BorderPanelMachine::step`] (max 6 effects,
+/// zero heap allocation on every update/place/follow/hide transition).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderPanelEffects {
+    items: [BorderPanelEffect; 6],
+    len: usize,
+}
+
+impl Default for BorderPanelEffects {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BorderPanelEffects {
+    const EMPTY: BorderPanelEffect = BorderPanelEffect::OrderOut;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            items: [Self::EMPTY; 6],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, effect: BorderPanelEffect) {
+        if let Some(slot) = self.items.get_mut(self.len) {
+            *slot = effect;
+            self.len += 1;
+        }
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[BorderPanelEffect] {
+        self.items.get(..self.len).unwrap_or(&[])
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Deref for BorderPanelEffects {
+    type Target = [BorderPanelEffect];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a BorderPanelEffects {
+    type Item = &'a BorderPanelEffect;
+    type IntoIter = std::slice::Iter<'a, BorderPanelEffect>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// Computes the outer border rectangle expanding `frame` outward by `width` on all four sides.
 #[must_use]
 pub fn outer_frame(frame: Rect, width: f64) -> Rect {
@@ -142,8 +209,8 @@ impl BorderPanelMachine {
 
     /// Advances the state machine by one event and returns ordered effects for the shell.
     #[must_use]
-    pub fn step(&mut self, event: BorderPanelEvent) -> Vec<BorderPanelEffect> {
-        let mut fx = Vec::new();
+    pub fn step(&mut self, event: BorderPanelEvent) -> BorderPanelEffects {
+        let mut fx = BorderPanelEffects::new();
         match event {
             BorderPanelEvent::Update {
                 target,
@@ -288,14 +355,16 @@ impl BorderPanelMachine {
         }
     }
 
-    fn hide_if_shown(&mut self) -> Vec<BorderPanelEffect> {
+    fn hide_if_shown(&mut self) -> BorderPanelEffects {
+        let mut fx = BorderPanelEffects::new();
         match self.state {
             BorderPanelState::Shown(snap) => {
                 self.state = BorderPanelState::Hidden(snap);
-                vec![BorderPanelEffect::OrderOut]
+                fx.push(BorderPanelEffect::OrderOut);
             }
-            BorderPanelState::Created | BorderPanelState::Hidden(_) => Vec::new(),
+            BorderPanelState::Created | BorderPanelState::Hidden(_) => {}
         }
+        fx
     }
 }
 
