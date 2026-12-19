@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0
+
 ### Added
 
 - Virtual workspaces with off-screen corner parking, pooled corner covers, and a crash-safe recovery journal.
