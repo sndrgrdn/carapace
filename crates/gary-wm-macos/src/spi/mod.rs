@@ -17,8 +17,9 @@ pub use {
     borders::{BorderColor, BorderOrder},
     connection::{
         Connection, DESKTOP_WINDOW_ROLE, Display, DisplayId, FLOATING_TAG, MAX_NOTIFY_WINDOWS,
-        STICKY_WINDOW_TAG, Space, SpaceType, WindowInfo, WindowRow, cap_notify_windows,
-        filter_space_window_ids, is_minimized, is_sticky_window, is_visible, pick_focused_window,
+        STICKY_WINDOW_TAG, Space, SpaceType, UniqueFocus, WindowInfo, WindowRow,
+        cap_notify_windows, filter_space_window_ids, is_minimized, is_sticky_window, is_visible,
+        pick_focused_window, pick_unique_focused_window,
     },
     covers::{COVER_WINDOW_LEVEL, CoverColor, CoverKey, CoverSpec},
     events::{CallbackFailure, Event, EventKind, EventSink, EventSubscription, SubscribeError},

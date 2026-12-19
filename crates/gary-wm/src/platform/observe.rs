@@ -189,6 +189,9 @@ impl WindowServer for MacObserve {
         Ok(self.conn.space_window_ids(space, min))
     }
     fn focused_window(&self) -> Option<WindowId> {
+        if let Some(space) = self.single_space.get() {
+            return self.conn.focused_window_single_space(space);
+        }
         self.conn.focused_window()
     }
     fn desktop_role_windows(&self, display_uuid: &str) -> Vec<WindowId> {

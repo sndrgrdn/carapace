@@ -33,7 +33,7 @@ unsafe extern "C" {
         cl: *mut u64,
     ) -> CfRef;
     pub fn SLSWindowQueryWindows(c: I, w: CfRef, n: I) -> CfRef;
-    pub fn SLSGetOnScreenWindowList(
+    pub fn SLSGetWindowList(
         c: I,
         target: I,
         max_count: I,

@@ -73,6 +73,44 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 }
 
 #[test]
+fn pick_unique_focused_window_distinguishes_none_unique_and_ambiguous() {
+    use gary_wm_macos::spi::{UniqueFocus, WindowRow, pick_unique_focused_window};
+
+    let row = |id: u32, level: i32, tags: u64, ordered_in: bool| WindowRow {
+        id: WindowId::new(id),
+        parent: None,
+        tags,
+        attributes: if ordered_in { 0x2 } else { 0 },
+        level,
+        ordered_in,
+        is_sticky: false,
+    };
+
+    assert_eq!(pick_unique_focused_window([]), UniqueFocus::None);
+    assert_eq!(
+        pick_unique_focused_window([
+            row(10, 0, 1, false),
+            row(11, 3, 1, true),
+            row(12, 0, 0, true),
+        ]),
+        UniqueFocus::None
+    );
+    assert_eq!(
+        pick_unique_focused_window([
+            row(10, 0, 1, false),
+            row(20, 0, 1, true),
+            row(20, 0, 1, true),
+            row(30, 8, 1, true),
+        ]),
+        UniqueFocus::Unique(wid(20))
+    );
+    assert_eq!(
+        pick_unique_focused_window([row(20, 0, 1, true), row(21, 0, 1, true)]),
+        UniqueFocus::Ambiguous
+    );
+}
+
+#[test]
 fn sticky_window_tag_and_multi_space_boundaries() {
     assert_eq!(STICKY_WINDOW_TAG, 1 << 11);
     assert_eq!(STICKY_WINDOW_TAG, 0x800);
@@ -252,8 +290,20 @@ fn probe_spi_symbols_and_desktop_role_windows_on_macos_host() {
         "Connection::query() must return a valid SkyLight connection"
     );
     assert_eq!(query.displays(), conn.displays());
-    assert_eq!(query.current_space_ids(), conn.current_space_ids());
+    let spaces = query.current_space_ids();
+    assert_eq!(spaces, conn.current_space_ids());
     assert_eq!(query.all_space_ids(), conn.all_space_ids());
+    assert_eq!(query.focused_window_in_spaces(&[]), None);
+    assert_eq!(
+        query.focused_window_in_spaces(&spaces),
+        conn.focused_window()
+    );
+    if spaces.len() == 1 {
+        assert_eq!(
+            query.focused_window_single_space(spaces[0]),
+            conn.focused_window()
+        );
+    }
     assert_eq!(query.focused_window(), conn.focused_window());
     let all_desktops = query.all_desktop_role_windows();
     assert_eq!(all_desktops, conn.all_desktop_role_windows());

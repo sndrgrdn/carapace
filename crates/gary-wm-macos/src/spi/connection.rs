@@ -109,14 +109,41 @@ pub const fn is_minimized(attributes: u64, tags: u64, ordered_in: bool) -> bool 
         && (tags & 0x1000_0000_0000_0000 != 0 || tags & 0x0300_0000_0000_0000 != 0)
 }
 
-/// Picks the first visible, level-0, parentless document window from SkyLight rows.
+/// Result of scanning an unordered per-app window list for a single visible document window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniqueFocus {
+    None,
+    Unique(WindowId),
+    Ambiguous,
+}
+
+const fn is_focusable_row(r: WindowRow) -> bool {
+    r.level == 0 && is_doc(r.parent, r.tags) && is_visible(r.attributes, r.tags, r.ordered_in)
+}
+
+/// Picks the first visible, level-0, parentless document window from z-ordered SkyLight rows.
 #[must_use]
 pub fn pick_focused_window(rows: impl IntoIterator<Item = WindowRow>) -> Option<WindowId> {
-    rows.into_iter().find_map(|r| {
-        (r.level == 0 && is_doc(r.parent, r.tags) && is_visible(r.attributes, r.tags, r.ordered_in))
-            .then_some(r.id)
-            .flatten()
-    })
+    rows.into_iter()
+        .find_map(|r| is_focusable_row(r).then_some(r.id).flatten())
+}
+
+/// Classifies an unordered per-app window list so single-window apps resolve without calling
+/// `SLSCopyWindowsWithOptionsAndTags` (which synchronizes pending `SLSCATransaction`s).
+#[must_use]
+pub fn pick_unique_focused_window(rows: impl IntoIterator<Item = WindowRow>) -> UniqueFocus {
+    let mut found = None;
+    for r in rows {
+        let Some(id) = is_focusable_row(r).then_some(r.id).flatten() else {
+            continue;
+        };
+        match found {
+            None => found = Some(id),
+            Some(prev) if prev == id => {}
+            Some(_) => return UniqueFocus::Ambiguous,
+        }
+    }
+    found.map_or(UniqueFocus::None, UniqueFocus::Unique)
 }
 
 /// Filters SkyLight rows into deduplicated document window IDs for Spaces queries.
@@ -470,7 +497,10 @@ impl Connection {
             .downcast_ref::<CFArray>()
             .and_then(|a| c_int::try_from(a.count()).ok())
             .unwrap_or(0);
-        let Some(iter) = (n > 0).then(|| self.query_iter(as_ref(&*ws), n)).flatten() else {
+        self.rows_from_array(as_ref(&*ws), n)
+    }
+    fn rows_from_array(self, ws: CfRef, count: c_int) -> Vec<WindowRow> {
+        let Some(iter) = (count > 0).then(|| self.query_iter(ws, count)).flatten() else {
             return Vec::new();
         };
         let (it, mut rows) = (as_ref(&*iter), Vec::new());
@@ -631,58 +661,46 @@ impl Connection {
         // SAFETY: `capped` holds `n <= MAX_NOTIFY_WINDOWS` unique window IDs for the call.
         unsafe { SLSRequestNotificationsForWindows(self.cid, capped.as_ptr(), n) };
     }
-    fn rows_for_window_ids_pid(self, ids: &[u32], pid: Pid) -> Vec<WindowRow> {
-        let Ok(n) = c_int::try_from(ids.len()) else {
-            return Vec::new();
-        };
-        if n <= 0 {
-            return Vec::new();
-        }
-        let arr = num_array(ids.iter().map(|&id| i64::from(id)));
-        let Some(iter) = self.query_iter(as_ref(&*arr), n) else {
-            return Vec::new();
-        };
-        let (it, mut rows) = (as_ref(&*iter), Vec::new());
-        // SAFETY: live iterator for the loop.
-        unsafe {
-            while SLSWindowIteratorAdvance(it) != 0 {
-                if Pid::new(SLSWindowIteratorGetPID(it)) == Some(pid) {
-                    rows.push(read_row(self.cid, it));
-                }
-            }
-        }
-        rows
-    }
-    pub fn focused_window(self) -> Option<WindowId> {
+    /// Single-Space fast path: uses `SLSGetWindowList` (no `SLSCATransaction` sync) when the
+    /// frontmost app has zero or one visible document window, falling back to z-ordered
+    /// `SLSCopyWindowsWithOptionsAndTags` only on ties.
+    #[must_use]
+    pub fn focused_window_single_space(self, space: SpaceId) -> Option<WindowId> {
         let owner = self.front_connection()?;
-        if let Some(front_pid) = Self::connection_pid(owner) {
-            let mut buf = [0u32; 256];
-            let mut count: c_int = 0;
-            let cap = c_int::try_from(buf.len()).unwrap_or(256);
-            // SAFETY: `buf` holds `cap` writable `u32` elements and `count` is a local out-pointer.
-            // Passing `target = 0` queries the global on-screen list on our query connection without
-            // synchronizing the frontmost app's pending `SLSCATransaction`.
-            let rc = unsafe {
-                SLSGetOnScreenWindowList(self.cid, 0, cap, buf.as_mut_ptr(), &raw mut count)
-            };
-            if rc == SUCCESS
-                && let Ok(n) = usize::try_from(count)
-                && n < buf.len()
-            {
-                return buf.get(..n).filter(|ids| !ids.is_empty()).and_then(|ids| {
-                    pick_focused_window(self.rows_for_window_ids_pid(ids, front_pid))
-                });
+        let mut buf = [0u32; 64];
+        let mut count: c_int = 0;
+        let cap = c_int::try_from(buf.len()).unwrap_or(64);
+        // SAFETY: `buf` holds `cap` writable `u32` elements and `count` is a local out-pointer.
+        let rc =
+            unsafe { SLSGetWindowList(self.cid, owner, cap, buf.as_mut_ptr(), &raw mut count) };
+        if rc == SUCCESS
+            && let Ok(n) = usize::try_from(count)
+            && n < buf.len()
+        {
+            let arr = num_array(buf.get(..n).unwrap_or(&[]).iter().map(|&id| i64::from(id)));
+            match pick_unique_focused_window(self.rows_from_array(as_ref(&*arr), count)) {
+                UniqueFocus::None => return None,
+                UniqueFocus::Unique(wid) => return Some(wid),
+                UniqueFocus::Ambiguous => {}
             }
         }
-        let sp: Vec<i64> = self
-            .current_space_ids()
-            .into_iter()
-            .map(|s| s.get().cast_signed())
-            .collect();
-        if sp.is_empty() {
+        pick_focused_window(self.listed_rows(owner, &[space.get().cast_signed()], 0x2, 0))
+    }
+    /// Returns the frontmost visible document window of the active app across `spaces`.
+    #[must_use]
+    pub fn focused_window_in_spaces(self, spaces: &[SpaceId]) -> Option<WindowId> {
+        if spaces.is_empty() {
             return None;
         }
+        let owner = self.front_connection()?;
+        let sp: Vec<i64> = spaces.iter().map(|s| s.get().cast_signed()).collect();
         pick_focused_window(self.listed_rows(owner, &sp, 0x2, 0))
+    }
+    /// Returns the frontmost visible document window of the active app on the current spaces.
+    #[must_use]
+    pub fn focused_window(self) -> Option<WindowId> {
+        let spaces = self.current_space_ids();
+        self.focused_window_in_spaces(&spaces)
     }
     pub(crate) fn front_connection(self) -> Option<c_int> {
         let (mut psn, mut front) = (ffi::ProcessSerialNumber::default(), 0 as c_int);
