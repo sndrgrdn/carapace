@@ -30,16 +30,36 @@ use crate::time::{Instant, WallTime};
 use crate::timer::{TimerId, TimerKind, Tokens};
 use crate::ui::{MenuAction, Ui};
 use crate::virtual_ws::VirtualWorkspaces;
-use gary_wm_config::{Config, ConfigError};
+use gary_wm_config::{Config, ConfigError, GaryInsets, GaryPalette};
 use gary_wm_types::{Rect, WindowId};
 use std::collections::{BTreeMap, VecDeque};
 pub(crate) use types::CoversKey;
 pub use types::{Blocker, BusyOwner, Outgoing, Owner, Phase, ReplyTo};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GaryThemeAuthority {
+    #[default]
+    Disk,
+    Live {
+        preview: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GaryInsetsAuthority {
+    #[default]
+    Disk,
+    Live,
+}
+
 pub const QUITTING_REPLY: &str = "gary-wm is quitting";
 #[derive(Debug, Clone, Default)]
 pub struct Wm {
     pub(crate) config: Config,
+    pub(crate) disk_gary_palette: Option<GaryPalette>,
+    pub(crate) disk_gary_insets: Option<GaryInsets>,
+    pub(crate) gary_theme_authority: GaryThemeAuthority,
+    pub(crate) gary_insets_authority: GaryInsetsAuthority,
     pub(crate) config_error: Option<ConfigError>,
     pub(crate) config_path: String,
     pub(crate) socket_path: String,
@@ -318,6 +338,15 @@ impl Wm {
                 if !matches!(self.lifecycle, Lifecycle::Launching) {
                     self.apply_config(*load, os, fx);
                 }
+            }
+            Event::GaryTheme { palette, preview } => {
+                self.apply_gary_theme(palette, preview, os, fx);
+            }
+            Event::GaryInsets(insets) => {
+                self.apply_gary_insets(insets, os, fx);
+            }
+            Event::GaryBusDisconnected => {
+                self.handle_gary_bus_disconnected(os, fx);
             }
             Event::Appearance(s) => {
                 self.theme_step(ThemeEvent::Appearance(s), os, fx);

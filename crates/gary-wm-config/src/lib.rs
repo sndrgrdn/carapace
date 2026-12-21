@@ -2,6 +2,7 @@
 
 mod config;
 pub mod gary;
+pub mod gary_bus;
 mod key_combo;
 mod plan;
 mod reader;
@@ -16,6 +17,11 @@ pub use config::{
     default_config_path, write_default_if_missing,
 };
 pub use gary::{GaryEnv, GaryInsets, GaryMode, GaryPalette, ScreenInsets};
+pub use gary_bus::{
+    BusLinkEffect, BusLinkEvent, BusParseError, GaryBusDisplay, GaryBusMessage, GaryBusReconnect,
+    GaryBusState, INITIAL_BUS_BACKOFF, MAX_BUS_BACKOFF, bus_backoff_for_attempt, encode_hello,
+    encode_subscribe_wm, parse_bus_message,
+};
 pub use key_combo::{Key, KeyCombo, Modifiers};
 pub use plan::{
     DisplayOverride, Gaps, GapsPatch, Inner, Monitor, MonitorPattern, PlanDisplay, Sides,

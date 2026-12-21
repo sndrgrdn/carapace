@@ -475,3 +475,32 @@ fn static_notice_fields_match_variable_notice_json() {
     assert_eq!(from_static.line(), from_vars.line());
     assert_eq!(from_static.text_field("workspace"), Some("2"));
 }
+
+#[test]
+fn gary_bus_events_update_theme_and_insets_preserve_preview_and_revert_on_disconnect() {
+    use gary_wm_config::{Config, GaryInsets, GaryPalette, ScreenInsets};
+
+    let toml = "[borders]\nenabled = true\nactive-color = 'gary:accent'\n";
+    let mut d = launched(toml, WorldConfig::default());
+    let disk_accent = d.wm.look().active_color;
+
+    let preview = GaryPalette::parse("mode = 'dark'\nbackground = '#101018'\naccent = '#ff5500'\n");
+    let preview_accent = preview.color("accent").expect("preview accent");
+    assert_ne!(preview_accent, disk_accent);
+    d.input(Event::GaryTheme { palette: preview.clone(), preview: true });
+    assert_eq!(d.wm.look().active_color, preview_accent);
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    let reloaded = Config::parse(toml).expect("reload config");
+    d.input(Event::ConfigChanged(Box::new(Ok(reloaded))));
+    assert_eq!(d.wm.look().active_color, preview_accent);
+
+    let mut live_insets = GaryInsets::default();
+    live_insets.displays.insert("*".to_owned(), ScreenInsets { top: 44, bottom: 0, left: 0, right: 0 });
+    d.input(Event::GaryInsets(live_insets.clone()));
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+
+    d.input(Event::GaryBusDisconnected);
+    assert_eq!(d.wm.look().active_color, disk_accent);
+    assert_eq!(d.wm.check_invariants(), Ok(()));
+}

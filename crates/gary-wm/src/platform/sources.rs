@@ -1,4 +1,5 @@
 pub mod config_watch;
+pub mod gary_bus;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ pub use self::config_watch::{
     ConfigWatchSource, MultiWatchEvent, MultiWatchState, ReloadKind, WatchBackend, WatchFile,
     reload_config_for,
 };
+pub use self::gary_bus::{GaryBusSource, default_garyd_socket_path};
 use super::{Seam, uptime};
 
 macro_rules! sky_map {

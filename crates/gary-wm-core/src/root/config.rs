@@ -1,4 +1,4 @@
-use super::{Blocker, Owner, Phase, ReplyTo, Wm, log};
+use super::{Blocker, GaryInsetsAuthority, GaryThemeAuthority, Owner, Phase, ReplyTo, Wm, log};
 use crate::effect::{Effect, Level, Reply, Stream};
 use crate::event::{CommandOrigin, ConfigLoad, Event};
 use crate::hooks::{TRIGGER_CHAIN_LIMIT, TRIGGER_STEP_LIMIT, trigger_run};
@@ -81,7 +81,15 @@ impl Wm {
     pub(super) fn apply_config(&mut self, load: ConfigLoad, os: &dyn Observe, fx: &mut Vec<Effect>) -> Vec<String> {
         let mut warnings = Vec::new();
         match load {
-            Ok(config) => {
+            Ok(mut config) => {
+                self.disk_gary_palette = Some(config.gary_palette.clone());
+                self.disk_gary_insets = Some(config.gary_insets.clone());
+                if matches!(self.gary_theme_authority, GaryThemeAuthority::Live { preview: true }) {
+                    config.gary_palette = self.config.gary_palette.clone();
+                }
+                if self.gary_insets_authority == GaryInsetsAuthority::Live {
+                    config.gary_insets = self.config.gary_insets.clone();
+                }
                 let started = self.lifecycle.started();
                 let unchanged = started && self.config_error.is_none() && config == self.config;
                 let previous = std::mem::replace(&mut self.config, config);
@@ -126,6 +134,58 @@ impl Wm {
         self.propagate_enabled(enabled, os, fx);
         warnings
     }
+    fn set_gary_palette(&mut self, palette: gary_wm_config::GaryPalette, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        if self.config.gary_palette == palette {
+            return;
+        }
+        self.config.gary_palette = palette;
+        let ev = self.theme_config();
+        let _ = self.theme_step(ev, os, fx);
+    }
+
+    fn set_gary_insets(&mut self, insets: gary_wm_config::GaryInsets, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        if self.config.gary_insets == insets {
+            return;
+        }
+        let previous = self.config.clone();
+        self.config.gary_insets = insets;
+        if self.lifecycle.started() {
+            let _ = self.coord_update_config(&previous, os, fx);
+        }
+    }
+
+    pub(super) fn apply_gary_theme(
+        &mut self,
+        palette: gary_wm_config::GaryPalette,
+        preview: bool,
+        os: &dyn Observe,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.gary_theme_authority = GaryThemeAuthority::Live { preview };
+        self.set_gary_palette(palette, os, fx);
+    }
+
+    pub(super) fn apply_gary_insets(
+        &mut self,
+        insets: gary_wm_config::GaryInsets,
+        os: &dyn Observe,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.gary_insets_authority = GaryInsetsAuthority::Live;
+        self.set_gary_insets(insets, os, fx);
+    }
+
+    pub(super) fn handle_gary_bus_disconnected(&mut self, os: &dyn Observe, fx: &mut Vec<Effect>) {
+        self.gary_theme_authority = GaryThemeAuthority::Disk;
+        self.gary_insets_authority = GaryInsetsAuthority::Disk;
+        if let Some(disk_palette) = self.disk_gary_palette.clone() {
+            self.set_gary_palette(disk_palette, os, fx);
+        }
+        if let Some(disk_insets) = self.disk_gary_insets.clone() {
+            self.set_gary_insets(disk_insets, os, fx);
+        }
+    }
+
     pub(crate) fn start_reload(&mut self, to: ReplyTo, fx: &mut Vec<Effect>) {
         if !self.phase.is_busy() {
             let id = RequestId(self.tokens.issue());

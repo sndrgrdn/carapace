@@ -34,8 +34,8 @@ use crate::cli::{ExitStatus, Paths};
 use crate::platform::executors::{Executors, load_config};
 use crate::platform::observe::MacObserve;
 use crate::platform::sources::{
-    ConfigWatchSource, DisplayLinkSource, Timers, start_display_reconfig, start_power,
-    start_skylight, start_workspace,
+    ConfigWatchSource, DisplayLinkSource, GaryBusSource, Timers, default_garyd_socket_path,
+    start_display_reconfig, start_power, start_skylight, start_workspace,
 };
 use crate::platform::ui::AppUi;
 use crate::platform::{Item, Queue, bounded, stamp, write_stderr};
@@ -187,6 +187,7 @@ struct Driver {
     link: DisplayLinkSource,
     sources: Option<Sources>,
     config: Option<ConfigWatchSource>,
+    gary_bus: Option<GaryBusSource>,
     socket: Option<SocketBridge>,
     watchdog: Option<RecoveryWatchdog>,
     taps: Taps<MacTaps>,
@@ -333,6 +334,10 @@ impl Host {
                     .log(Level::Warning, format!("config: not watched: {e}"))
             })
             .ok();
+        let gary_bus = Some(GaryBusSource::start(
+            default_garyd_socket_path(),
+            Arc::clone(&self.queue),
+        ));
         let watchdog = RecoveryWatchdog::spawn_current_exe(Path::new(&launch.journal_path))
             .map_err(|e| {
                 self.queue.log(
@@ -359,6 +364,7 @@ impl Host {
                 _display_reconfig: display_reconfig,
             }),
             config: cfg_watch,
+            gary_bus,
             socket,
             watchdog,
             taps: Taps::new(Arc::clone(&self.queue)),
@@ -586,6 +592,9 @@ impl Driver {
         self.link.execute(LinkCommand::Drop);
         if let Some(mut c) = self.config.take() {
             check(c.stop(STOP_BUDGET), "sources");
+        }
+        if let Some(mut bus) = self.gary_bus.take() {
+            check(bus.stop(STOP_BUDGET), "garyd bus");
         }
         self.timers.stop();
         check(self.executors.stop_frames(STOP_BUDGET), "frame driver");

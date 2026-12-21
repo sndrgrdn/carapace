@@ -263,35 +263,38 @@ fn color_spec(
     key: &str,
     env: &GaryEnv,
 ) -> Result<Option<ColorSpec>, ConfigError> {
-    let Some(s) = t.string(key)? else {
-        return Ok(None);
-    };
-    if let Some(r) = parse_gary_color(&s).map_err(|e| t.err(key, e.message))? {
-        return match env.palette.color(r.key) {
-            Some(c) => Ok(Some(ColorSpec::Fixed(with_alpha(c, r.alpha)))),
-            None => {
-                t.warn(
-                    key,
-                    format!("Gary palette has no '{}'; using default", r.key),
-                    None,
-                );
-                Ok(None)
-            }
-        };
-    }
-    ColorSpec::parse(&s)
-        .map(Some)
-        .map_err(|e| t.err(key, e.message))
+    Ok(match border_color(t, key, env)? {
+        (Some(c), _) => Some(ColorSpec::Fixed(c)),
+        (None, spec) => spec,
+    })
 }
+
 pub(crate) fn border_color(
     t: &mut Table<'_>,
     key: &str,
     env: &GaryEnv,
 ) -> Result<(Option<Color>, Option<ColorSpec>), ConfigError> {
-    Ok(match color_spec(t, key, env)? {
-        None => (None, None),
-        Some(ColorSpec::Fixed(c)) => (Some(c), None),
-        Some(spec @ (ColorSpec::Accent { .. } | ColorSpec::Gary { .. })) => (None, Some(spec)),
+    let Some(s) = t.string(key)? else {
+        return Ok((None, None));
+    };
+    let spec = ColorSpec::parse(&s).map_err(|e| t.err(key, e.message))?;
+    Ok(match spec {
+        ColorSpec::Fixed(c) => (Some(c), None),
+        ColorSpec::Accent { .. } => (None, Some(spec)),
+        ColorSpec::Gary {
+            key: gary_key,
+            alpha,
+        } => match env.palette.color(gary_key.as_str()) {
+            Some(c) => (Some(with_alpha(c, alpha)), Some(spec)),
+            None => {
+                t.warn(
+                    key,
+                    format!("Gary palette has no '{gary_key}'; using default"),
+                    None,
+                );
+                (None, None)
+            }
+        },
     })
 }
 

@@ -564,14 +564,7 @@ impl<'a> JsonParser<'a> {
             let Ok(val) = raw.parse::<f64>() else {
                 return Some(0);
             };
-            if !val.is_finite() || val <= 0.0 || val > f64::from(MAX_BAR_HEIGHT) {
-                return Some(0);
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "bounded to 0..=MAX_BAR_HEIGHT"
-            )]
-            Some(val.round() as i64)
+            Some(clamp_inset_edge(val))
         } else {
             self.skip_value()?;
             Some(0)
@@ -699,7 +692,20 @@ fn parse_hex(raw: &str) -> Option<Color> {
     Color::from_hex(raw).ok()
 }
 
-fn is_light(c: Color) -> bool {
+pub(crate) fn clamp_inset_edge(raw: f64) -> i64 {
+    if !raw.is_finite() || raw <= 0.0 || raw > f64::from(MAX_BAR_HEIGHT) {
+        return 0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded to 0..=MAX_BAR_HEIGHT"
+    )]
+    {
+        raw.round() as i64
+    }
+}
+
+pub(crate) fn is_light(c: Color) -> bool {
     0.299 * c.red + 0.587 * c.green + 0.114 * c.blue > 0.5
 }
 
