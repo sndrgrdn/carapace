@@ -71,7 +71,7 @@ Every source of nondeterminism is an explicit input.
 
 ## Rust
 
-- Edition 2024, the pinned toolchain, default `rustfmt`. `scripts/check` runs clippy with `-D warnings`
+- Edition 2024, the pinned toolchain, default `rustfmt`. `just check` runs clippy with `-D warnings`
   under the workspace lints.
 - **No panics outside tests.** No `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!`, slice indexing
   or arithmetic that can fail on reachable input. A crash leaves the user's windows tiled with no window
@@ -136,15 +136,15 @@ request (for example, asking you to install, launch, quit, or switch window mana
   the recovery journal. Tests always take every path as a parameter and use a temporary directory.
 - The default test suite is hermetic: no Accessibility, no WindowServer, no network. A test that needs
   the live system is `#[ignore]`d and also gated on `GARY_WM_LIVE=1`.
-- Automated live verification of the app happens on a disposable macOS VM (`scripts/vm-*.sh`), not on
+- Automated live verification of the app happens on a disposable macOS VM (`just vm-*`), not on
   a desk Mac.
 
 ## Verification
 
-- `scripts/check` is the one check: formatting, file sizes, clippy, tests. Run it before you report
-  (`scripts/check -p <crate>` when you own one crate).
-- `just tear` runs the Tear property and state-machine suite in `tools/tear-models/` (pass `--runs N`
-  or `--time <duration>` for deeper runs).
+`Justfile` is the single entry point for build, check, test, bundle, install, release, Tear, and VM commands.
+
+- Run `just check` before reporting (`just check -p <crate>` when you own one crate).
+- Run `just tear` for the Tear suite in `tools/tear-models/` (pass `--runs N` or `--time <duration>` for deeper runs).
 - Report only what you ran and saw, with the command and its output. If something fails, say so.
 
 ## Documentation

@@ -1,5 +1,5 @@
 [tools]
 rust = { version = "1.100.1", mr_boxington = true }
 just = "1.59.0"
-mr-boxington = "2.2.0"
+mr-boxington = "2.5.1"
 "github:nextest-rs/cargo-nextest" = "cargo-nextest-0.9.154"
