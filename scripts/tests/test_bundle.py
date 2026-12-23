@@ -1,6 +1,6 @@
-"""Isolated bundling regressions: no cargo builds, signing keys, network, or installed app.
+"""Isolated bundling regressions: no blood builds, signing keys, network, or installed app.
 
-Every external command scripts/bundle.sh runs (cargo, rustup, plutil, xcrun, codesign, security) is a mock that
+Every external command scripts/bundle.sh runs (blood, plutil, xcrun, codesign, security) is a mock that
 logs its arguments, so these run the real script in a temporary directory.
 """
 import json
@@ -14,24 +14,20 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGET = "aarch64-apple-darwin"
 MOCK = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open("commands.jsonl", "a") as log:
     log.write(json.dumps([name, *args]) + "\n")
-if name == "cargo":
+if name == "blood":
     assert args[0] == "build", args
-    if "--target" in args:
-        path = pathlib.Path("target", args[args.index("--target") + 1], "release")
+    out = pathlib.Path(args[args.index("-o") + 1])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.name == "gary-wm":
+        out.write_text("arm64")
     else:
-        path = pathlib.Path("target", "release" if "--release" in args else "debug")
-    path.mkdir(parents=True, exist_ok=True)
-    (path / "gary-wm").write_text("arm64")
-    (path / "gary-wm-daemon").write_text("arm64-daemon")
-elif name == "rustup":
-    assert args[:2] == ["target", "add"], args
+        out.write_text("arm64-daemon")
 elif name == "plutil":
     import plistlib
     path = pathlib.Path(args[-1])
@@ -71,7 +67,7 @@ class BundleTests(unittest.TestCase):
         }))
         mock_bin = self.root / "mock-bin"
         mock_bin.mkdir()
-        for name in ["cargo", "rustup", "plutil", "xcrun", "codesign", "security"]:
+        for name in ["blood", "plutil", "xcrun", "codesign", "security"]:
             path = mock_bin / name
             path.write_text(MOCK)
             path.chmod(0o755)
@@ -88,19 +84,14 @@ class BundleTests(unittest.TestCase):
     def commands(self):
         return [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
 
-    def test_release_builds_for_apple_silicon_only(self):
+    def test_release_builds_with_thin_lto(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        builds = [cmd for cmd in self.commands() if cmd[0] == "cargo"]
+        builds = [cmd for cmd in self.commands() if cmd[0] == "blood"]
         self.assertEqual(builds, [
-            [
-                "cargo", "build", "--locked", "--release",
-                "-p", "gary-wm-cli", "--bin", "gary-wm",
-                "-p", "gary-wm", "--bin", "gary-wm-daemon",
-                "--target", TARGET,
-            ],
+            ["blood", "build", "gary_wm_cli.main", "--release", "--lto=thin", "-o", "build/gary-wm"],
+            ["blood", "build", "gary_wm_daemon.main", "--release", "--lto=thin", "-o", "build/gary-wm-daemon"],
         ])
-        self.assertIn(["rustup", "target", "add", TARGET], self.commands())
         app = self.root / "build/GaryWM.app/Contents"
         self.assertEqual((app / "MacOS/gary-wm").read_text(), "arm64")
         self.assertEqual((app / "MacOS/gary-wm-daemon").read_text(), "arm64-daemon")
@@ -108,12 +99,14 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(info["CFBundleShortVersionString"], "0.24")
         self.assertEqual(info["CFBundleIconName"], "GaryWM")
 
-    def test_debug_stays_native(self):
+    def test_debug_uses_dev_profile(self):
         result = self.run_script("--debug")
         self.assertEqual(result.returncode, 0, result.stderr)
-        builds = [cmd for cmd in self.commands() if cmd[0] == "cargo"]
-        self.assertTrue(builds)
-        self.assertTrue(all("--target" not in cmd and "--release" not in cmd for cmd in builds))
+        builds = [cmd for cmd in self.commands() if cmd[0] == "blood"]
+        self.assertEqual(builds, [
+            ["blood", "build", "gary_wm_cli.main", "--dev", "-o", "build/gary-wm"],
+            ["blood", "build", "gary_wm_daemon.main", "--dev", "-o", "build/gary-wm-daemon"],
+        ])
 
     def test_the_minimum_macos_comes_from_the_plist(self):
         result = self.run_script("--debug")
@@ -154,15 +147,15 @@ name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open("commands.jsonl", "a") as log:
     log.write(json.dumps([name, *args]) + "\n")
-if name == "cargo":
-    path = pathlib.Path("target", args[args.index("--target") + 1], "release")
-    path.mkdir(parents=True, exist_ok=True)
-    cli = path / "gary-wm"
-    cli.write_text("#!/bin/sh\nprintf 'gary-wm %s (%s)\\n' \"$MOCK_VER\" \"$MOCK_BUILD\"\n")
-    cli.chmod(0o755)
-    (path / "gary-wm-daemon").write_text("arm64-daemon")
-elif name == "rustup":
-    pass
+if name == "blood":
+    assert args[0] == "build", args
+    out = pathlib.Path(args[args.index("-o") + 1])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.name == "gary-wm":
+        out.write_text("#!/bin/sh\nprintf 'gary-wm %s (%s)\\n' \"$MOCK_VER\" \"$MOCK_BUILD\"\n")
+        out.chmod(0o755)
+    else:
+        out.write_text("arm64-daemon")
 elif name == "git":
     if args[:2] == ["rev-list", "--count"]:
         print(os.environ.get("MOCK_BUILD", "42"))
@@ -224,7 +217,7 @@ class PackageReleaseTests(unittest.TestCase):
         }))
         mock_bin = self.root / "mock-bin"
         mock_bin.mkdir()
-        for name in ["cargo", "rustup", "plutil", "xcrun", "codesign", "security", "ditto", "spctl", "git"]:
+        for name in ["blood", "plutil", "xcrun", "codesign", "security", "ditto", "spctl", "git"]:
             path = mock_bin / name
             path.write_text(RELEASE_MOCK)
             path.chmod(0o755)

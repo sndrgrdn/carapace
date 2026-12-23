@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- Ported Gary WM end-to-end from Rust to Blood (`0.0.21`) across 10 workspace packages (`gary_wm.{types,layout,frames,config,commands,socket,core,macos}`, `gary_wm_daemon`, and `gary_wm_cli`) with full 1-to-1 feature parity.
+- Isolated all pure domain packages (`caps: []`, zero `unsafe`, deterministic `OrderedMap`/`SecureMap`, algebraic `bundle Observe` effects) and moved all AppKit, Accessibility, `CGEventTap`, `ScreenCaptureKit`, `QuartzCore`, and dynamically resolved SkyLight SPI code into ARC C23 `pkg/gary_wm/macos/native/*.m` behind `linear struct` OS handles.
+- Replaced external Tear models with native `pkg/verify` proofs (`Spec.explore`, `Spec.refine_out`, `Spec.liveness_of`, `verify.explore_dpor`, `ReachTracker`, and fail-first `verify.breaks` mutation gates) plus `@budget(max_heap_allocs: 0)` hot-path allocation gates and ASan/UBSan test coverage on `pkg/gary_wm/macos`.
+
+### Fixed
+
+- Armed the 10-second `QUIT_PATIENCE` shutdown deadline on signal-initiated daemon termination, pruned worker `ElementCache` handles across AX/focus/raise lanes, aborted in-flight `SwipeTransition` on mid-gesture interactive toggles, and fixed `FrameScheduler` forgotten-lane re-preparation, `ConfigWatcher` retry timer transitions, symlink `lstat` identity resolution, `EAGAIN` handling in `app_is_running`, and UTF-8 boundary truncation across the C/ObjC FFI boundary.
+
 ## 0.1.1
 
 ### Added

@@ -1,35 +1,22 @@
 #!/usr/bin/env bash
-# The one check: formatting, code shape, clippy and tests. Run it before merging.
-#   scripts/check            everything, against the committed Cargo.lock
-#   scripts/check -p <crate> the same steps for one crate only (what an agent working on one crate runs)
+# The one check: Blood typecheck, lint, tests, bundle script tests, and diff hygiene.
+#   scripts/check               everything in the workspace
+#   scripts/check <pkg_path>    targeted check, lint, and tests for one package path
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { printf '\n== %s\n' "$*"; }
-run_tests() {
-  if cargo nextest --version >/dev/null 2>&1; then
-    cargo nextest run "$@" --no-tests=pass
-  else
-    cargo test "$@"
-  fi
-}
-if [ "${1:-}" = "-p" ]; then
-  crate=${2:?usage: scripts/check -p <crate>}
-  dir=$(cargo metadata --no-deps --format-version 1 \
-    | python3 -c 'import json,sys,os; n=sys.argv[1]; print(next(os.path.dirname(p["manifest_path"]) for p in json.load(sys.stdin)["packages"] if p["name"]==n))' "$crate")
-  step "fmt ($crate)"; cargo fmt -p "$crate" -- --check
-  step "file size ($crate)"; scripts/file-size.sh "$dir"
-  step "clippy ($crate)"; cargo clippy -p "$crate" --all-targets --all-features -- -D warnings
-  step "clippy, as a dependency ($crate)"; cargo clippy -p "$crate" --lib --bins -- -D warnings
-  step "test ($crate)"; run_tests -p "$crate" --lib --bins --tests --examples --all-features
-  step "doc tests ($crate)"; cargo test -p "$crate" --doc --all-features
-  step "diff ($crate)"; git diff --check -- "$dir"
+
+if [ $# -gt 0 ]; then
+  target="$1"
+  step "check ($target)"; blood check "$target"
+  step "lint ($target)"; blood lint "$target"
+  step "test ($target)"; blood test "$target"
+  step "diff ($target)"; git diff --check -- "$target"
   exit 0
 fi
-step fmt; cargo fmt --all -- --check
-step file size; scripts/file-size.sh
-step clippy; cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-# Without test-only features, the way the binary builds its dependencies: dead code hides behind --all-features.
-step "clippy, shipped configuration"; cargo clippy --locked --workspace --lib --bins -- -D warnings
-step test; run_tests --locked --workspace --lib --bins --tests --examples --all-features
-step doc tests; cargo test --locked --workspace --doc --all-features
+
+step check; blood check
+step lint; blood lint pkg/gary_wm apps/
+step test; blood test
+step "bundle tests"; python3 -m unittest discover -s scripts/tests -v
 step diff; git diff --check

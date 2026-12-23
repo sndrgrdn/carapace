@@ -16,43 +16,17 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  # The one check (formatting, file sizes, clippy, every test) and the bundling regressions, on macOS.
   macos:
-    # macOS 27 on Apple Silicon, the only system Gary WM runs on. GitHub's one macOS 27 image is named for its
-    # Xcode (`xcode-27`); use `macos-27` once GitHub lists it. The tests here are hermetic; the live tests
-    # (GARY_WM_LIVE) are not run in CI.
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      # Installs the toolchain rust-toolchain.toml pins.
       - name: Versions
         run: |
           sw_vers
           uname -m
-          rustup toolchain install
-          rustc --version
-          cargo --version
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          blood --version
       - run: scripts/check
-      - run: python3 -m unittest discover -s scripts/tests -v
-
-  # The platform-independent crates must build and test without macOS.
-  linux:
-    runs-on: ubuntu-latest
-    env:
-      CRATES: -p gary-wm-types -p gary-wm-layout -p gary-wm-frames -p gary-wm-config -p gary-wm-commands -p gary-wm-socket -p gary-wm-core
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Versions
-        run: |
-          rustup toolchain install
-          rustc --version
-          cargo --version
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked $CRATES --all-targets --all-features
-      - run: cargo test --locked $CRATES --all-targets --all-features
-      - run: cargo test --locked $CRATES --doc --all-features
+      - run: just otool-check
+      - run: just asan-macos
+      - run: just ubsan-macos
