@@ -1,0 +1,213 @@
+namespace gary_wm_cli
+
+priv const EXIT_OK: u8 = 0u8
+priv const EXIT_FAILURE: u8 = 1u8
+priv const EXIT_USAGE: u8 = 64u8
+
+priv const MAX_JOINED_ARGS: u64 = 8192u64
+priv const INFO_PLIST_MAX_BYTES: u64 = 4096u64
+
+priv const ERR_LOCATE_DAEMON: str = "gary-wm: could not locate gary-wm-daemon\n"
+priv const ERR_LAUNCH_DAEMON: str = "gary-wm: failed to launch gary-wm-daemon\n"
+
+priv service CliRuntime {
+    fn self_path() -> Option<str>;
+    fn read_info_plist(path: str) -> Option<str>;
+    fn write_stdout(data: [u8]) -> WriteStatus;
+    fn write_stderr(data: [u8]);
+    fn exec_daemon(daemon: str, args: [str], strip_args: bool) -> u8;
+    fn send_command(line: str) -> Option<u8>;
+    fn subscribe_command(line: str) -> Option<u8>;
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn join_args(args: [str]) -> Option<str> {
+    let raw: bool = args.len() > 0u64 && args[0u64] == "exec-and-forget"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..args.len() {
+        if i > 0u64 {
+            if out.len() >= MAX_JOINED_ARGS {
+                return .None
+            }
+            out.push_byte(' ')
+        }
+        let w: [u8] = args[i]
+        let has_special: bool = false
+        let has_single: bool = false
+        let has_double: bool = false
+        for j in 0u64..w.len() {
+            let b: u8 = w[j]
+            if b == '\'' {
+                has_single = true
+                has_special = true
+            } else if b == '"' {
+                has_double = true
+                has_special = true
+            } else if is_ascii_whitespace(b) || b >= 0x80u8 {
+                has_special = true
+            }
+        }
+        let plain: bool = raw || (!w.is_empty() && !has_special)
+        if plain {
+            if w.len() > MAX_JOINED_ARGS - out.len() {
+                return .None
+            }
+            out.push_bytes(w)
+        } else if !has_single {
+            if w.len() + 2u64 > MAX_JOINED_ARGS - out.len() {
+                return .None
+            }
+            out.push_byte('\'')
+            out.push_bytes(w)
+            out.push_byte('\'')
+        } else if !has_double {
+            if w.len() + 2u64 > MAX_JOINED_ARGS - out.len() {
+                return .None
+            }
+            out.push_byte('"')
+            out.push_bytes(w)
+            out.push_byte('"')
+        } else {
+            return .None
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn last_slash_before(path: str, limit: u64) -> Option<u64> {
+    let bs: [u8] = path
+    let i: u64 = if limit <= bs.len() { limit } else { bs.len() }
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sibling_daemon_path(exe_path: str) -> Option<str> {
+    let .Some(slash) = last_slash_before(exe_path, exe_path.len()) else {
+        return .None
+    }
+    .Some("${exe_path[0u64..slash + 1u64]}gary-wm-daemon")
+}
+
+priv fn info_plist_path(exe_path: str) -> Option<str> {
+    let .Some(s1) = last_slash_before(exe_path, exe_path.len()) else {
+        return .None
+    }
+    let .Some(s2) = last_slash_before(exe_path, s1) else {
+        return .None
+    }
+    .Some("${exe_path[0u64..s2 + 1u64]}Info.plist")
+}
+
+priv fn plist_value(xml: str, key: str) -> Option<str> {
+    let pat: str = "<key>$key</key>"
+    let key_idx: u64 = try {
+        xml.find(pat)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let after_key: u64 = key_idx + pat.len()
+    let open_idx: u64 = try {
+        xml.find_from("<string>", after_key)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let body_start: u64 = open_idx + 8u64
+    let close_idx: u64 = try {
+        xml.find_from("</string>", body_start)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    .Some(xml[body_start..close_idx].clone())
+}
+
+priv fn format_version_line(plist: Option<str>) -> str {
+    match plist {
+        .Some(xml) => {
+            let ver: str = plist_value(xml, "CFBundleShortVersionString") ?? "dev"
+            let bld: str = plist_value(xml, "CFBundleVersion") ?? "0"
+            "gary-wm $ver ($bld)\n"
+        },
+        .None => "gary-wm dev (0)\n",
+    }
+}
+
+priv fn load_info_plist() -> Option<str> needs { CliRuntime } {
+    let .Some(exe) = CliRuntime.self_path() else {
+        return .None
+    }
+    let .Some(plist_path) = info_plist_path(exe) else {
+        return .None
+    }
+    CliRuntime.read_info_plist(plist_path)
+}
+
+priv fn launch_daemon(args: [str], strip_args: bool) -> u8 needs { CliRuntime } {
+    let daemon_opt: Option<str> = match CliRuntime.self_path() {
+        .Some(exe) => sibling_daemon_path(exe),
+        .None => .None,
+    }
+    let .Some(daemon) = daemon_opt else {
+        let msg: [u8] = ERR_LOCATE_DAEMON
+        CliRuntime.write_stderr(msg)
+        return EXIT_FAILURE
+    }
+    CliRuntime.exec_daemon(daemon, args, strip_args)
+}
+
+priv fn dispatch_cli(args: [str]) -> u8 needs { CliRuntime } {
+    if args.is_empty() {
+        if load_info_plist() is .Some(plist) {
+            if plist_value(plist, "CFBundleIdentifier").is_some() {
+                return launch_daemon(args, true)
+            }
+        }
+        let usage: [u8] = gary_wm.commands.USAGE
+        CliRuntime.write_stderr(usage)
+        return EXIT_USAGE
+    }
+    let cmd: view str = args[0u64]
+    if args.len() == 1u64 && cmd.starts_with("-psn_") {
+        return launch_daemon(args, true)
+    }
+    match cmd {
+        "app" | "doctor" | "debug" | "help" | "--help" | "-h" => launch_daemon(args, false),
+        "version" | "--version" | "-v" => {
+            let line: str = format_version_line(load_info_plist())
+            let bytes: [u8] = line
+            let _status: WriteStatus = CliRuntime.write_stdout(bytes)
+            EXIT_OK
+        },
+        "recover" => {
+            match CliRuntime.send_command("recover") {
+                .Some(code) => code,
+                .None => launch_daemon(args, false),
+            }
+        },
+        "subscribe" => {
+            let .Some(line) = join_args(args) else {
+                return launch_daemon(args, false)
+            }
+            match CliRuntime.subscribe_command(line) {
+                .Some(code) => code,
+                .None => launch_daemon(args, false),
+            }
+        },
+        _ => {
+            let .Some(line) = join_args(args) else {
+                return launch_daemon(args, false)
+            }
+            match CliRuntime.send_command(line) {
+                .Some(code) => code,
+                .None => launch_daemon(args, false),
+            }
+        },
+    }
+}

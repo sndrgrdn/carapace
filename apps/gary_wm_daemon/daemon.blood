@@ -1,0 +1,914 @@
+namespace gary_wm_daemon
+
+priv const WATCHED_SIGNALS: [gary_wm.macos.Signal; 3] = [.Terminate, .Interrupt, .Hangup]
+
+priv fn support_directory(home: str) -> str {
+    std.path.join(home, "Library/Application Support/gary-wm")
+}
+
+priv fn journal_path(home: str) -> str {
+    std.path.join(support_directory(home), "journal.json")
+}
+
+priv fn appearance_sample(a: gary_wm.macos.Appearance) -> gary_wm.core.AppearanceSample {
+    gary_wm.core.AppearanceSample {
+        dark: a.dark,
+        accent: gary_wm.config.Color {
+            red: a.accent_rgba[0u64],
+            green: a.accent_rgba[1u64],
+            blue: a.accent_rgba[2u64],
+            alpha: a.accent_rgba[3u64],
+        },
+        increase_contrast: a.increase_contrast,
+    }
+}
+
+priv fn launch_info(
+    paths: Paths,
+    home: str,
+    move config: Result<gary_wm.config.Config, gary_wm.config.Error>,
+    appearance: gary_wm.core.AppearanceSample,
+) -> gary_wm.core.LaunchInfo {
+    gary_wm.core.LaunchInfo {
+        config_path: paths.config.clone(),
+        socket_path: paths.socket.clone(),
+        config: move config,
+        support_directory: support_directory(home),
+        journal_path: journal_path(home),
+        window_server_events: true,
+        appearance: appearance,
+    }
+}
+
+priv fn load_config(path: str) -> Result<gary_wm.config.Config, gary_wm.config.Error> needs { std.sys.Fs } {
+    provide { FsSource } {
+        gary_wm.config.write_default_if_missing(path)
+        try gary_wm.config.Config.load(path)
+    }
+}
+
+priv fn perform_file(
+    path: str,
+    op: gary_wm.core.FileOp,
+) -> Result<gary_wm.core.FileReply, gary_wm.core.FileError> needs { std.sys.Fs, gary_wm.macos.MacSys } {
+    match op {
+        .Read => {
+            try {
+                .Ok(.Contents(std.sys.Fs.read(path)?))
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => .Err(.NotFound),
+                std.sys.IoError { kind, path: p } => .Err(.Io("${std.text.show(kind)}: $p")),
+            }
+        }
+        .Remove => {
+            try {
+                std.sys.Fs.remove(path)?
+                .Ok(.Done)
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => .Ok(.Done),
+                std.sys.IoError { kind, path: p } => .Err(.Io("${std.text.show(kind)}: $p")),
+            }
+        }
+        .Write(bytes) => {
+            if path.is_empty() || path.ends_with("/") {
+                return .Err(.Io("no file name"))
+            }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+            if parent_opt is .Some(p) {
+                if !p.is_empty() {
+                    try {
+                        std.sys.Fs.make_dir_all(p)?
+                    } catch {
+                        std.sys.IoError { kind, path: dp } => return .Err(.Io("${std.text.show(kind)}: $dp"))
+                    }
+                }
+            }
+            try {
+                gary_wm.macos.write_atomic_0600(path, bytes)?
+                .Ok(.Done)
+            } catch {
+                gary_wm.macos.OsError { errno } => .Err(.Io("errno $errno")),
+            }
+        }
+    }
+}
+
+priv fn write_log_line(line: gary_wm.core.LogLine) needs { std.sys.Stdio, gary_wm.macos.MacSys } {
+    let text = match line.stamp {
+        .TimeOfDay => "${gary_wm.macos.local_time_stamp()} ${line.message}\n",
+        .Plain => "${line.message}\n",
+    }
+    match line.level {
+        .Debug => {}
+        .Info => {
+            let b: [u8] = text
+            let _wrote = try {
+                std.sys.Stdio.write_out(b)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        .Warning => std.sys.Stdio.eprintln(line.message),
+    }
+}
+
+pub struct TimerWheel {
+    priv armed: std.OrderedMap<gary_wm.core.TimerId, u64>,
+}
+
+pub fn TimerWheel.new() -> TimerWheel {
+    TimerWheel {
+        armed: std.OrderedMap.new<gary_wm.core.TimerId, u64>(),
+    }
+}
+
+pub fn TimerWheel.execute(mut w: TimerWheel, cmd: gary_wm.core.TimerCommand, now_ns: u64) -> Option<gary_wm.core.TimerId> {
+    match cmd {
+        .Cancel(id) => {
+            let _ = w.armed.remove(id)
+            .None
+        }
+        .Arm { id, after } => {
+            let _ = w.armed.remove(id)
+            let delay_ns: u64 = if after.ns > 0i64 { after.ns.to_u64() } else { 0u64 }
+            if delay_ns == 0u64 {
+                return .Some(id)
+            }
+            w.armed.insert(id, sat_add_u64(now_ns, delay_ns))
+            .None
+        }
+    }
+}
+
+pub fn TimerWheel.drain_due(mut w: TimerWheel, now_ns: u64) -> Vec<gary_wm.core.TimerId> {
+    let due: Vec<gary_wm.core.TimerId> = []
+    w.armed.for_each { id, at =>
+        if at <= now_ns {
+            due.push(id)
+        }
+    }
+    for id in due {
+        let _ = w.armed.remove(id)
+    }
+    due
+}
+
+pub fn TimerWheel.next_deadline_ns(w: TimerWheel) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    w.armed.for_each { _id, at =>
+        earliest = match earliest {
+            .None => .Some(at),
+            .Some(cur) => .Some(if at < cur { at } else { cur }),
+        }
+    }
+    earliest
+}
+
+pub fn TimerWheel.clear(mut w: TimerWheel) {
+    w.armed = std.OrderedMap.new<gary_wm.core.TimerId, u64>()
+}
+
+priv const IDLE_WAIT_SECS: f64 = 60.0
+
+priv fn next_wait_timeout_secs(
+    now_ns: u64,
+    timers: TimerWheel,
+    quit_deadline_ns: Option<u64>,
+    cfg_deadline_ns: Option<u64>,
+) -> f64 {
+    let earliest = min_opt_u64(
+        min_opt_u64(timers.next_deadline_ns(), quit_deadline_ns),
+        cfg_deadline_ns,
+    )
+    let .Some(dl) = earliest else { return IDLE_WAIT_SECS }
+    if dl <= now_ns {
+        return 0.0
+    }
+    let rem_secs = (dl - now_ns).to_f64() / 1_000_000_000.0
+    if rem_secs < IDLE_WAIT_SECS { rem_secs } else { IDLE_WAIT_SECS }
+}
+
+priv fn execute_spawn_request(
+    req: gary_wm.core.SpawnRequest,
+    exe_path: str,
+) -> gary_wm.core.Completion needs { gary_wm.macos.MacSys, std.sys.Env } {
+    let b = std.bytes.Bytes.new()
+    let has_path_override = req.env.contains("PATH")
+    if !has_path_override {
+        let prefixed = build_spawn_path(exe_path, std.sys.Env.var("PATH"))
+        b.push_str("export PATH='")
+        b.push_str(prefixed.replace("'", "'\\''"))
+        b.push_str("'; ")
+    }
+    req.env.for_each { k, v =>
+        let val = if k == "PATH" { build_spawn_path(exe_path, .Some(v.clone())) } else { v.clone() }
+        b.push_str("export ")
+        b.push_str(k)
+        b.push_byte(61u8)
+        b.push_byte(39u8)
+        b.push_str(val.replace("'", "'\\''"))
+        b.push_byte(39u8)
+        b.push_str("; ")
+    }
+    b.push_str(req.command)
+    let full_cmd = bytes_into_str(move b)
+    let result: Result<gary_wm.types.Pid, gary_wm.core.SpawnError> = match gary_wm.macos.spawn_shell_command(full_cmd) {
+        .Some(pid) => .Ok(pid),
+        .None => .Err(.Failed("spawn failed")),
+    }
+    .Spawned { id: req.id, result: result }
+}
+
+priv fn execute_scan_request(req: gary_wm.core.ScanRequest) -> gary_wm.core.Completion needs { gary_wm.macos.MacSys } {
+    match req {
+        .OtherTilers(id) => {
+            let pids = try { gary_wm.macos.all_pids()? } catch { gary_wm.macos.OsError { .. } => [] }
+            let names: Vec<str> = []
+            for p in pids {
+                if gary_wm.macos.process_name(p) is .Some(n) {
+                    names.push(n)
+                }
+            }
+            .OtherTilers { id: id, names: other_tilers(names) }
+        }
+    }
+}
+
+priv fn poll_socket_commands(
+    mut opt: Option<SocketBridge>,
+    req_ch: view std.sync.Channel<SocketReq>,
+    left_ch: view std.sync.Channel<gary_wm.socket.SubscriberId>,
+    mut cmd_tokens: gary_wm.core.Tokens,
+    mut events: Vec<gary_wm.core.Event>,
+) needs { std.sys.Stdio, gary_wm.macos.MacSys } {
+    let cur = std.mem.replace(mut opt, .None)
+    if move cur is .Some(sb) {
+        let sb_mut = move sb
+        sb_mut.poll_commands(req_ch, left_ch, mut cmd_tokens, mut events)
+        for line in sb_mut.warnings() {
+            write_log_line(line)
+        }
+        let prev = std.mem.replace(mut opt, .Some(move sb_mut))
+        if move prev is .Some(x) { x.close() }
+    }
+}
+
+priv fn reply_socket(
+    mut opt: Option<SocketBridge>,
+    id: gary_wm.core.CommandId,
+    move reply: gary_wm.core.Reply,
+) {
+    let cur = std.mem.replace(mut opt, .None)
+    if move cur is .Some(sb) {
+        let sb_mut = move sb
+        sb_mut.reply(id, move reply)
+        let prev = std.mem.replace(mut opt, .Some(move sb_mut))
+        if move prev is .Some(x) { x.close() }
+    }
+}
+
+priv fn send_frame_lane(
+    lane_idx: u64,
+    ch0: view std.sync.Channel<FrameLaneMsg>,
+    ch1: view std.sync.Channel<FrameLaneMsg>,
+    ch2: view std.sync.Channel<FrameLaneMsg>,
+    ch3: view std.sync.Channel<FrameLaneMsg>,
+    move msg: FrameLaneMsg,
+) {
+    let _sent = match lane_idx {
+        0u64 => ch0.try_send(move msg).is_ok(),
+        1u64 => ch1.try_send(move msg).is_ok(),
+        2u64 => ch2.try_send(move msg).is_ok(),
+        _ => ch3.try_send(move msg).is_ok(),
+    }
+}
+
+priv fn broadcast_forget_window(
+    ch0: view std.sync.Channel<FrameLaneMsg>,
+    ch1: view std.sync.Channel<FrameLaneMsg>,
+    ch2: view std.sync.Channel<FrameLaneMsg>,
+    ch3: view std.sync.Channel<FrameLaneMsg>,
+    w: gary_wm.types.WindowId,
+) {
+    let _ = ch0.try_send(.ForgetWindow(w))
+    let _ = ch1.try_send(.ForgetWindow(w))
+    let _ = ch2.try_send(.ForgetWindow(w))
+    let _ = ch3.try_send(.ForgetWindow(w))
+}
+
+priv fn broadcast_forget_minimums(
+    ch0: view std.sync.Channel<FrameLaneMsg>,
+    ch1: view std.sync.Channel<FrameLaneMsg>,
+    ch2: view std.sync.Channel<FrameLaneMsg>,
+    ch3: view std.sync.Channel<FrameLaneMsg>,
+) {
+    let _ = ch0.try_send(.ForgetMinimums)
+    let _ = ch1.try_send(.ForgetMinimums)
+    let _ = ch2.try_send(.ForgetMinimums)
+    let _ = ch3.try_send(.ForgetMinimums)
+}
+
+priv fn broadcast_cancel(
+    ch0: view std.sync.Channel<FrameLaneMsg>,
+    ch1: view std.sync.Channel<FrameLaneMsg>,
+    ch2: view std.sync.Channel<FrameLaneMsg>,
+    ch3: view std.sync.Channel<FrameLaneMsg>,
+) {
+    let _ = ch0.try_send(.Cancel)
+    let _ = ch1.try_send(.Cancel)
+    let _ = ch2.try_send(.Cancel)
+    let _ = ch3.try_send(.Cancel)
+}
+
+priv fn set_shared_writes(
+    shared_writes: view std.sync.Mutex<gary_wm.frames.FrameWrites>,
+    gate: gary_wm.frames.FrameWrites,
+) {
+    shared_writes.with { mut w => w = gate }
+}
+
+priv fn read_shared_writes(
+    shared_writes: view std.sync.Mutex<gary_wm.frames.FrameWrites>,
+) -> gary_wm.frames.FrameWrites {
+    shared_writes.with { w => w }
+}
+
+priv fn read_slow_pids(
+    shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
+) -> Set<gary_wm.types.Pid> {
+    shared_resp.with { r => r.slow_pids() }
+}
+
+priv fn register_pass_tracker(
+    pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
+    token: u64,
+    id: gary_wm.core.RequestId,
+    active_lanes: u64,
+    move wins: Vec<gary_wm.types.WindowId>,
+) {
+    pass_trackers.with { mut map =>
+        map.insert(token, PassTracker {
+            id: id,
+            pending_lanes: active_lanes,
+            windows: move wins,
+            results: [],
+            minimums: std.OrderedMap.new<gary_wm.types.WindowId, gary_wm.types.Size>(),
+        })
+    }
+}
+
+priv fn launch_daemon(
+    paths: Paths,
+    home: str,
+) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, gary_wm.socket.ChmodSys, gary_wm.macos.MacBridges, EnhancedUiBackend } {
+    let _ = gary_wm.macos.set_activation_policy(.Accessory)
+    let .Some(obs_state) = MacObserveState.new() else {
+        return .Failure
+    }
+    let sig_watcher: Option<gary_wm.macos.SignalWatcher> = try {
+        .Some(gary_wm.macos.SignalWatcher.new(WATCHED_SIGNALS)?)
+    } catch {
+        gary_wm.macos.OsError { .. } => .None
+    }
+
+    let app_delegate = gary_wm.macos.AppDelegateGuard.install(.Later)
+    let app_machine = AppMachine.new()
+    let config = load_config(paths.config)
+    let initial_cfg: Option<gary_wm.config.Config> = match config {
+        .Ok(c) => .Some(c.clone()),
+        .Err(_) => .None,
+    }
+
+    let app_obs_pair = gary_wm.macos.AppearanceObserver.start()
+    let (appearance_obs, sample): (Option<gary_wm.macos.AppearanceObserver>, gary_wm.core.AppearanceSample) = match move app_obs_pair {
+        .Some((obs, raw_app)) => (.Some(move obs), appearance_sample(raw_app)),
+        .None => (.None, appearance_sample(gary_wm.macos.read_appearance())),
+    }
+
+    let launch = launch_info(paths, home, move config, sample)
+    let sky_res = try gary_wm.macos.SkyObserverSession.start()
+    let sky_opt: Option<gary_wm.macos.SkyObserverSession> = match move sky_res {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+    launch.window_server_events = sky_opt.is_some()
+
+    let ws_obs = gary_wm.macos.WorkspaceObserver.new()
+    let power_obs = gary_wm.macos.PowerObserver.new()
+    let disp_reconfig: Option<gary_wm.macos.DisplayReconfigObserver> = try {
+        .Some(gary_wm.macos.DisplayReconfigObserver.new()?)
+    } catch {
+        gary_wm.macos.CgError { .. } => .None
+    }
+    let display_link = gary_wm.macos.DisplayLinkSession.new()
+    let cfg_watch: Option<ConfigWatchSource> = try {
+        .Some(ConfigWatchSource.start(paths.config, move initial_cfg)?)
+    } catch {
+        gary_wm.macos.OsError { .. } => .None
+    }
+    let gary_bus_path = default_garyd_socket_path()
+    let bus_stop = std.sync.Atomic.new(false)
+    let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)
+    let raw_req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+    let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+    let left_ch: std.sync.Channel<gary_wm.socket.SubscriberId> = std.sync.Channel.unbounded()
+    let socket_path_for_srv = paths.socket.clone()
+
+    let worker_out_ch: std.sync.Channel<WorkerMsg> = std.sync.Channel.unbounded()
+    let frame_ch0: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let frame_ch1: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let frame_ch2: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let frame_ch3: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let ax_ch: std.sync.Channel<gary_wm.core.AxRequest> = std.sync.Channel.unbounded()
+    let focus_ch: std.sync.Channel<FocusJob> = std.sync.Channel.unbounded()
+    let raise_ch: std.sync.Channel<RaiseJob> = std.sync.Channel.unbounded()
+    let io_ch: std.sync.Channel<IoJob> = std.sync.Channel.unbounded()
+
+    let shared_writes = std.sync.Mutex.new(gary_wm.frames.FrameWrites.new())
+    let shared_resp = std.sync.Mutex.new(gary_wm.frames.Responsiveness.new())
+    let shared_breaker = std.sync.Mutex.new(gary_wm.macos.FocusCircuitBreaker.new())
+    let pass_trackers = std.sync.Mutex.new(std.OrderedMap.new<u64, PassTracker>())
+    let focus_gen = std.sync.Atomic.new(0u64)
+    let cancel_gen = std.sync.Atomic.new(0u64)
+    let next_pass_token: u64 = 1u64
+
+    scope {
+        let socket_task = fork {
+            let socket_cfg = gary_wm.socket.ServerConfig.new(socket_path_for_srv.clone())
+            run_socket_server_task(move socket_cfg, ready_ch.sink(), raw_req_ch.sink(), left_ch.sink())
+        }
+        let socket_wake_task = fork {
+            run_socket_wake_relay(raw_req_ch, req_ch)
+        }
+
+        let frame_task0 = fork {
+            run_frame_lane_worker(frame_ch0, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
+        }
+        let frame_task1 = fork {
+            run_frame_lane_worker(frame_ch1, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
+        }
+        let frame_task2 = fork {
+            run_frame_lane_worker(frame_ch2, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
+        }
+        let frame_task3 = fork {
+            run_frame_lane_worker(frame_ch3, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
+        }
+        let ax_task = fork {
+            run_ax_worker(ax_ch, worker_out_ch, shared_resp)
+        }
+        let focus_task = fork {
+            run_focus_worker(focus_ch, worker_out_ch, focus_gen, shared_resp, shared_breaker)
+        }
+        let raise_task = fork {
+            run_raise_worker(raise_ch, shared_writes, shared_resp)
+        }
+        let io_task = fork {
+            run_io_worker(io_ch, worker_out_ch)
+        }
+        let gary_bus_task = fork {
+            run_gary_bus_worker(gary_bus_path.clone(), bus_stop, worker_out_ch)
+        }
+
+        let socket_opt: Option<SocketBridge> = match ready_ch.recv_timeout(2_000_000_000u64) {
+            .Ok(ready) => {
+                let sb = SocketBridge.from_ready(move ready)
+                sb.open()
+                .Some(move sb)
+            }
+            .Err(_) => .None,
+        }
+
+        let exe_path: str = try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Env.arg(0u64) ?? "gary-wm-daemon"
+        }
+        let watchdog: Option<gary_wm.macos.RecoveryWatchdog> = try {
+            .Some(gary_wm.macos.RecoveryWatchdog.spawn(exe_path, launch.journal_path)?)
+        } catch {
+            gary_wm.macos.OsError { errno } => {
+                write_log_line(gary_wm.core.LogLine.plain(.Warning, "recovery: watchdog not started: errno $errno"))
+                .None
+            }
+        }
+
+        let core = gary_wm.core.Wm.new()
+        let timers = TimerWheel.new()
+        let borders = BorderWorker.new()
+        let ui = AppUi.new()
+        let hotkeys = HotkeyTaps.new()
+        let swipe_tap = SwipeTap.new()
+        let swipe_comp = SwipeCompositor.new()
+        let passes = gary_wm.frames.LatestPasses.new()
+        let cmd_tokens = gary_wm.core.Tokens.new()
+
+        let events: Vec<gary_wm.core.Event> = [.Launched(move launch)]
+        let running = true
+        let quit_deadline_ns: Option<u64> = .None
+
+        gary_wm.macos.finish_launching()
+        let _ = app_machine.step(.DidFinishLaunching)
+
+        while running {
+            if events.is_empty() {
+                let cfg_dl: Option<u64> = .None
+                if cfg_watch is .Some(cw) {
+                    cfg_dl = cw.next_deadline_ns()
+                }
+                let wait_s = next_wait_timeout_secs(gary_wm.macos.uptime_nanos(), timers, quit_deadline_ns, cfg_dl)
+                gary_wm.macos.schedule_next_wake(wait_s)
+                let _ = gary_wm.macos.wait_runloop_once(wait_s)
+            } else {
+                let _ = gary_wm.macos.wait_runloop_once(0.0)
+            }
+            let now_ns = gary_wm.macos.uptime_nanos()
+
+            if app_delegate is .Some(dg) {
+                while dg.pop() is .Some(dev) {
+                    let app_ev: AppEvent = match dev {
+                        .DidFinishLaunching => .DidFinishLaunching,
+                        .ShouldTerminate => .ShouldTerminate,
+                    }
+                    for act in app_machine.step(app_ev) {
+                        match act {
+                            .Deliver(c) => events.push(.TerminateRequested(c)),
+                            .AnswerNow => {
+                                gary_wm.macos.reply_should_terminate(true)
+                                running = false
+                            }
+                            .ArmDeadline(_tok, dur) => {
+                                let d_ns: u64 = if dur.ns > 0i64 { dur.ns.to_u64() } else { 0u64 }
+                                quit_deadline_ns = .Some(sat_add_u64(now_ns, d_ns))
+                            }
+                            .Abort => {
+                                write_log_line(gary_wm.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
+                                running = false
+                            }
+                            .StartDriver | .AnswerLater | .ReplyTerminate | .Terminate => {}
+                        }
+                    }
+                }
+            }
+
+            if quit_deadline_ns is .Some(dl) {
+                if now_ns >= dl {
+                    write_log_line(gary_wm.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
+                    running = false
+                }
+            }
+
+            if sig_watcher is .Some(sw) {
+                let sw_res = try { sw.wait(.Some(0i64))? } catch { gary_wm.macos.OsError { .. } => .TimedOut }
+                if sw_res is .Signals(sigs) {
+                    for s in sigs {
+                        let acts = app_machine.step(.Signal(s.number()))
+                        for act in acts {
+                            if act is .Terminate {
+                                let term_acts = app_machine.step(.ShouldTerminate)
+                                for ta in term_acts {
+                                    if ta is .Deliver(c) {
+                                        events.push(.TerminateRequested(c))
+                                    }
+                                }
+                            } else if act is .Abort {
+                                write_log_line(gary_wm.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
+                                running = false
+                            }
+                        }
+                    }
+                }
+            }
+
+            if sky_opt is .Some(sky) {
+                while sky.pop() is .Some(item) {
+                    match item {
+                        .Event(ev) => events.push(.WindowServer(map_sky_event(ev))),
+                        .NotificationsDropped { count, .. } => events.push(.NotificationsDropped { dropped: count }),
+                    }
+                }
+            }
+
+            if ws_obs is .Some(wo) {
+                while wo.pop() is .Some(pair) {
+                    match pair {
+                        (.AppActivated, .Some(p)) => events.push(.AppActivated(p)),
+                        (.AppHidden, .Some(p)) => events.push(.AppHidden(p)),
+                        (.AppUnhidden, .Some(p)) => events.push(.AppUnhidden(p)),
+                        (.AppLaunched, .Some(p)) => events.push(.AppLaunched(p)),
+                        (.AppTerminated, .Some(p)) => events.push(.AppTerminated(p)),
+                        (.ActiveSpaceChanged, _) => events.push(.ActiveSpaceChanged),
+                        (.ScreenParametersChanged, _) => events.push(.ScreenParametersChanged),
+                        _ => {}
+                    }
+                }
+            }
+
+            if power_obs is .Some(po) {
+                while po.pop() is .Some(ev) {
+                    events.push(.Power(map_power_event(ev)))
+                }
+            }
+
+            if disp_reconfig is .Some(dr) {
+                while dr.pop() is .Some(_) {
+                    events.push(.ScreenParametersChanged)
+                }
+            }
+
+            if appearance_obs is .Some(ao) {
+                while ao.pop_changed() is .Some(a) {
+                    events.push(.Appearance(appearance_sample(a)))
+                }
+            }
+
+            if display_link is .Some(dl) {
+                let latest_tick: Option<(u64, u64)> = .None
+                while dl.pop_tick() is .Some(tick) {
+                    latest_tick = .Some(tick)
+                }
+                if latest_tick is .Some(tick) {
+                    events.push(.DisplayFrame {
+                        timestamp: gary_wm.core.Instant.from_nanos(tick.0),
+                        duration: std.time.Duration { ns: tick.1.to_i64() },
+                    })
+                }
+            }
+
+            let warnings: Vec<str> = []
+            hotkeys.poll(mut events)
+            swipe_tap.poll(mut events)
+            swipe_comp.poll(mut events)
+            ui.poll_events(mut events, mut warnings)
+
+            let cur_cw = std.mem.replace(mut cfg_watch, .None)
+            if move cur_cw is .Some(cw) {
+                let cw_mut = move cw
+                if cw_mut.poll() is .Some(res) {
+                    events.push(.ConfigChanged(move res))
+                }
+                let prev_cw = std.mem.replace(mut cfg_watch, .Some(move cw_mut))
+                if move prev_cw is .Some(x) { x.close() }
+            }
+
+            poll_socket_commands(mut socket_opt, req_ch, left_ch, mut cmd_tokens, mut events)
+
+            for w_msg in move warnings {
+                write_log_line(gary_wm.core.LogLine.plain(.Warning, move w_msg))
+            }
+
+            for tid in timers.drain_due(now_ns) {
+                events.push(.Timer(tid))
+            }
+
+            while worker_out_ch.try_recv() is .Ok(wmsg) {
+                match move wmsg {
+                    .Completed(comp) => events.push(.Completed(move comp)),
+                    .Event(ev) => events.push(move ev),
+                    .Warning(msg) => write_log_line(gary_wm.core.LogLine.plain(.Warning, move msg)),
+                    .ActivateApp(pid) => {
+                        let _ = gary_wm.macos.activate_app(pid)
+                    }
+                }
+            }
+
+            let batch = std.mem.take(mut events)
+            for ev in move batch {
+                if !running {
+                    break
+                }
+                let input = gary_wm.core.Input {
+                    now: gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos()),
+                    wall: current_wall_time(),
+                    event: move ev,
+                }
+                let effects = provide {
+                    MacClock,
+                    MacWindowServer(obs_state),
+                    MacDisplays,
+                    MacPointer,
+                    MacApps(obs_state),
+                    MacSettings(obs_state),
+                    MacAxQuery(obs_state, shared_resp),
+                } {
+                    core.step(move input)
+                }
+                for effect in move effects {
+                    match move effect {
+                        .Log(line) => write_log_line(line),
+                        .Timer(cmd) => {
+                            if timers.execute(cmd, gary_wm.macos.uptime_nanos()) is .Some(immediate_id) {
+                                events.push(.Timer(immediate_id))
+                            }
+                        }
+                        .StartHotkeyTap => hotkeys.start(mut events),
+                        .Hotkeys(cmd) => hotkeys.apply(move cmd),
+                        .SwipeTap(on) => {
+                            let w_buf: Vec<str> = []
+                            swipe_tap.set_enabled(on, mut w_buf)
+                            for m in move w_buf { write_log_line(gary_wm.core.LogLine.plain(.Warning, move m)) }
+                        }
+                        .SwipeOverlay(cmd) => swipe_comp.execute_overlay(cmd),
+                        .CaptureWorkspace { id, display, viewport, scale, workspace } => {
+                            swipe_comp.capture_workspace(id, display, viewport, scale, workspace)
+                        }
+                        .CaptureWallpaper { display, display_id, display_frame, viewport, scale } => {
+                            swipe_comp.capture_wallpaper(display, display_id, display_frame, viewport, scale)
+                        }
+                        .RequestScreenCaptureAccess => {
+                            let _ = gary_wm.macos.request_screen_capture_access()
+                        }
+                        .WatchWindows(ids) => gary_wm.macos.Connection.main_connection().watch_windows(ids),
+                        .Status(view) => ui.status(view),
+                        .Menu(model) => ui.populate_menu(model),
+                        .Placeholders(view) => ui.placeholders(view),
+                        .Covers(covers) => borders.set_covers(covers),
+                        .DisplayLink(cmd) => {
+                            if display_link is .Some(dl) {
+                                match cmd {
+                                    .Start => dl.start(),
+                                    .Stop => dl.stop(),
+                                    .Drop => dl.invalidate(),
+                                }
+                            }
+                        }
+                        .Reply { id, reply } => reply_socket(mut socket_opt, id, move reply),
+                        .Notice(n) => {
+                            let cur = std.mem.replace(mut socket_opt, .None)
+                            if move cur is .Some(sb) {
+                                let sb_mut = move sb
+                                sb_mut.publish(n)
+                                let prev = std.mem.replace(mut socket_opt, .Some(move sb_mut))
+                                if move prev is .Some(x) { x.close() }
+                            }
+                        }
+                        .FrameGate(gate) => set_shared_writes(shared_writes, gate),
+                        .FramePasses(p) => passes = p,
+                        .Onboarding(view) => ui.onboarding(view),
+                        .Open(target) => ui.open(target),
+                        .LoginItem(on) => {
+                            let w_buf: Vec<str> = []
+                            ui.login_item(on, mut w_buf)
+                            for m in move w_buf { write_log_line(gary_wm.core.LogLine.plain(.Warning, move m)) }
+                        }
+                        .Beep => ui.beep(),
+                        .Exit => {
+                            timers.clear()
+                            running = false
+                            break
+                        }
+                        .Request(req) => {
+                            match move req {
+                                .Ax(r) => {
+                                    let _ = ax_ch.try_send(r)
+                                }
+                                .Focus(.Window { id, pid, window, same_app }) => {
+                                    let gen = focus_gen.fetch_add(1u64, .SeqCst) + 1u64
+                                    let _ = focus_ch.try_send(FocusJob {
+                                        id: id,
+                                        pid: pid,
+                                        window: window,
+                                        same_app: same_app,
+                                        gen: gen,
+                                    })
+                                }
+                                .Focus(.Activate(pid)) => {
+                                    let _ = gary_wm.macos.activate_app(pid)
+                                }
+                                .Focus(.Raise(plan)) => {
+                                    let permit = plan.permit
+                                    let cur_writes = read_shared_writes(shared_writes)
+                                    let targets = resolve_raise_targets(plan, cur_writes, passes)
+                                    if !targets.is_empty() {
+                                        let _ = raise_ch.try_send(RaiseJob { permit: permit, targets: move targets })
+                                    }
+                                }
+                                .Frames(.Apply(pass)) => {
+                                    dispatch_frame_apply(
+                                        pass,
+                                        shared_resp,
+                                        pass_trackers,
+                                        mut next_pass_token,
+                                        frame_ch0,
+                                        frame_ch1,
+                                        frame_ch2,
+                                        frame_ch3,
+                                        mut events,
+                                    )
+                                }
+                                .Frames(.Step { permit, jobs }) => {
+                                    dispatch_frame_step(
+                                        permit,
+                                        jobs,
+                                        shared_resp,
+                                        frame_ch0,
+                                        frame_ch1,
+                                        frame_ch2,
+                                        frame_ch3,
+                                    )
+                                }
+                                .Frames(.Forget(pid)) => {
+                                    send_frame_lane(lane_for_pid(pid), frame_ch0, frame_ch1, frame_ch2, frame_ch3, .ForgetPid(pid))
+                                }
+                                .Frames(.ForgetWindow(w)) => {
+                                    broadcast_forget_window(frame_ch0, frame_ch1, frame_ch2, frame_ch3, w)
+                                }
+                                .Frames(.ForgetMinimums) => {
+                                    broadcast_forget_minimums(frame_ch0, frame_ch1, frame_ch2, frame_ch3)
+                                }
+                                .Frames(.Cancel) => {
+                                    let _ = cancel_gen.fetch_add(1u64, .SeqCst)
+                                    broadcast_cancel(frame_ch0, frame_ch1, frame_ch2, frame_ch3)
+                                }
+                                .Border(breq) => {
+                                    if borders.execute(breq) is .Some(comp) {
+                                        events.push(.Completed(move comp))
+                                    }
+                                }
+                                .Spawn(sreq) => events.push(.Completed(execute_spawn_request(sreq, exe_path))),
+                                .File(freq) => {
+                                    let _ = io_ch.try_send(.File(freq))
+                                }
+                                .LoadConfig(id) => {
+                                    let _ = io_ch.try_send(.LoadConfig { id: id, path: paths.config.clone() })
+                                }
+                                .Scan(sreq) => {
+                                    let _ = io_ch.try_send(.Scan(sreq))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        bus_stop.store(true, .Relaxed)
+        std.sync.Channel.close(raw_req_ch)
+        std.sync.Channel.close(frame_ch0)
+        std.sync.Channel.close(frame_ch1)
+        std.sync.Channel.close(frame_ch2)
+        std.sync.Channel.close(frame_ch3)
+        std.sync.Channel.close(ax_ch)
+        std.sync.Channel.close(focus_ch)
+        std.sync.Channel.close(raise_ch)
+        std.sync.Channel.close(io_ch)
+        hotkeys.close()
+        swipe_tap.close()
+        swipe_comp.close()
+        borders.close()
+        ui.close()
+        if move socket_opt is .Some(sb) { sb.close() }
+        if move cfg_watch is .Some(cw) { cw.close() }
+        if move sig_watcher is .Some(sw) { sw.close() }
+        if move display_link is .Some(dl) { dl.close() }
+        if move disp_reconfig is .Some(dr) { dr.close() }
+        if move power_obs is .Some(po) { po.close() }
+        if move ws_obs is .Some(wo) { wo.close() }
+        if move sky_opt is .Some(sky) { sky.close() }
+        if move appearance_obs is .Some(ao) { ao.close() }
+        if move watchdog is .Some(wd) {
+            let _wd_res = try wd.shutdown_and_wait()
+        }
+        if move app_delegate is .Some(dg) { dg.close() }
+        socket_task.join()
+        socket_wake_task.join()
+        frame_task0.join()
+        frame_task1.join()
+        frame_task2.join()
+        frame_task3.join()
+        ax_task.join()
+        focus_task.join()
+        raise_task.join()
+        io_task.join()
+        gary_bus_task.join()
+    }
+    let _ = std.sync.Mutex.into_inner(move shared_writes)
+    let _ = std.sync.Mutex.into_inner(move shared_resp)
+    let _ = std.sync.Mutex.into_inner(move shared_breaker)
+    let _ = std.sync.Mutex.into_inner(move pass_trackers)
+    std.sync.Channel.release(move worker_out_ch)
+    std.sync.Channel.release(move frame_ch0)
+    std.sync.Channel.release(move frame_ch1)
+    std.sync.Channel.release(move frame_ch2)
+    std.sync.Channel.release(move frame_ch3)
+    std.sync.Channel.release(move ax_ch)
+    std.sync.Channel.release(move focus_ch)
+    std.sync.Channel.release(move raise_ch)
+    std.sync.Channel.release(move io_ch)
+    std.sync.Channel.close_drain(move ready_ch, { move r =>
+        let SocketReady { stopper: s0, publisher: p0 } = move r
+        gary_wm.socket.Stopper.close(move s0)
+        gary_wm.socket.Publisher.close(move p0)
+    })
+    std.sync.Channel.close_drain(move raw_req_ch, { move req =>
+        let SocketReq { client, .. } = move req
+        let _ = reply_and_close_client(move client, .Reply { reply: gary_wm.socket.Reply.error(gary_wm.socket.NO_REPLY) })
+    })
+    std.sync.Channel.close_drain(move req_ch, { move req =>
+        let SocketReq { client, .. } = move req
+        let _ = reply_and_close_client(move client, .Reply { reply: gary_wm.socket.Reply.error(gary_wm.socket.NO_REPLY) })
+    })
+    std.sync.Channel.release(move left_ch)
+    gary_wm.macos.reply_should_terminate(true)
+    .Success
+}

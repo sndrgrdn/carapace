@@ -1,0 +1,118 @@
+namespace gary_wm_daemon
+
+priv const QUIT_PATIENCE: std.time.Duration = std.time.Duration { ns: 10_000_000_000i64 }
+priv const ABORT_RETRY: std.time.Duration = std.time.Duration { ns: 100_000_000i64 }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AppPhase {
+    NotLaunched { pending_signal: Option<i32> },
+    Running { pending_signal: Option<i32> },
+    Quitting { cause: gary_wm.core.TerminateCause, deadline: u64 },
+    Stopped,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum AppEvent {
+    DidFinishLaunching,
+    StartFailed,
+    Signal(i32),
+    ShouldTerminate,
+    DriverStopped,
+    Deadline(u64),
+    AbortRefused,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AppAction {
+    StartDriver,
+    Deliver(gary_wm.core.TerminateCause),
+    AnswerNow,
+    AnswerLater,
+    ReplyTerminate,
+    Terminate,
+    Abort,
+    ArmDeadline(u64, std.time.Duration),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct AppMachine {
+    priv phase: AppPhase,
+}
+
+pub fn AppMachine.new() -> AppMachine {
+    AppMachine {
+        phase: .NotLaunched { pending_signal: .None },
+    }
+}
+
+priv fn app_machine_phase(m: AppMachine) -> AppPhase {
+    m.phase
+}
+
+priv fn app_machine_check_invariants(m: AppMachine) -> Result<(), gary_wm.types.InvariantViolation> {
+    match m.phase {
+        .NotLaunched { .. } | .Running { .. } | .Stopped => .Ok(()),
+        .Quitting { deadline, .. } => {
+            if deadline == 0u64 {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "AppMachine",
+                    "quitting phase has zero deadline token",
+                ))
+            }
+            .Ok(())
+        }
+    }
+}
+
+pub fn AppMachine.step(mut m: AppMachine, event: AppEvent) -> Vec<AppAction> {
+    let actions: Vec<AppAction> = match (m.phase, event) {
+        (.NotLaunched { pending_signal }, .DidFinishLaunching) => {
+            m.phase = .Running { pending_signal: pending_signal }
+            [.StartDriver]
+        }
+        (.NotLaunched { .. }, .Signal(n)) => {
+            m.phase = .NotLaunched { pending_signal: .Some(n) }
+            [.Terminate]
+        }
+        (.NotLaunched { .. }, .ShouldTerminate) => {
+            m.phase = .Stopped
+            [.AnswerNow]
+        }
+        (.NotLaunched { .. }, .StartFailed | .DriverStopped | .Deadline(_) | .AbortRefused) => []
+        (.Running { .. }, .Signal(n)) => {
+            m.phase = .Running { pending_signal: .Some(n) }
+            [.Terminate]
+        }
+        (.Running { .. }, .StartFailed | .DriverStopped) => {
+            m.phase = .Stopped
+            [.Terminate]
+        }
+        (.Running { pending_signal }, .ShouldTerminate) => {
+            let cause: gary_wm.core.TerminateCause = match pending_signal {
+                .Some(n) => .Signal(n),
+                .None => .Quit,
+            }
+            m.phase = .Quitting { cause: cause, deadline: 1u64 }
+            [.Deliver(cause), .AnswerLater, .ArmDeadline(1u64, QUIT_PATIENCE)]
+        }
+        (.Running { .. }, .DidFinishLaunching | .Deadline(_) | .AbortRefused) => []
+        (.Quitting { .. }, .ShouldTerminate) => [.Abort, .AnswerLater]
+        (.Quitting { .. }, .Signal(_)) => [.Abort]
+        (.Quitting { deadline, .. }, .Deadline(t)) => {
+            if t == deadline { [.Abort] } else { [] }
+        }
+        (.Quitting { cause, deadline }, .AbortRefused) => {
+            let next: u64 = if deadline < std.u64.MAX { deadline + 1u64 } else { std.u64.MAX }
+            m.phase = .Quitting { cause: cause, deadline: next }
+            [.ArmDeadline(next, ABORT_RETRY)]
+        }
+        (.Quitting { .. }, .DriverStopped) => {
+            m.phase = .Stopped
+            [.ReplyTerminate]
+        }
+        (.Quitting { .. }, .DidFinishLaunching | .StartFailed) => []
+        (.Stopped, .ShouldTerminate) => [.AnswerNow]
+        (.Stopped, .DidFinishLaunching | .StartFailed | .Signal(_) | .DriverStopped | .Deadline(_) | .AbortRefused) => []
+    }
+    actions
+}

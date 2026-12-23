@@ -1,0 +1,243 @@
+namespace gary_wm_daemon
+
+priv const FOCUS_CONFIRM_POLLS: u64 = 3u64
+priv const FOCUS_CONFIRM_INTERVAL: std.time.Duration = std.time.Duration { ns: 10_000_000i64 }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum FocusConfirm {
+    Confirmed,
+    NotConfirmed,
+    Superseded,
+}
+
+priv fn confirm_frontmost(
+    pid: gary_wm.types.Pid,
+    frontmost: () -> Option<gary_wm.types.Pid>,
+    sleep_fn: (std.time.Duration) -> (),
+    live: () -> bool,
+) -> FocusConfirm {
+    if !live() {
+        return .Superseded
+    }
+    if frontmost() == .Some(pid) {
+        return .Confirmed
+    }
+    for _ in 0u64..FOCUS_CONFIRM_POLLS {
+        sleep_fn(FOCUS_CONFIRM_INTERVAL)
+        if !live() {
+            return .Superseded
+        }
+        if frontmost() == .Some(pid) {
+            return .Confirmed
+        }
+    }
+    .NotConfirmed
+}
+
+priv service FocusOps {
+    fn set_main_and_focused() -> Option<gary_wm.core.AxError>
+    fn private_focus(same_app: bool) -> bool
+    fn raise_window() -> Option<gary_wm.core.AxError>
+    fn frontmost_pid() -> Option<gary_wm.types.Pid>
+    fn sleep(duration: std.time.Duration)
+    fn set_app_frontmost()
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv enum FocusOutcome {
+    Done(Option<gary_wm.core.AxError>),
+    NeedsMainThreadActivate(Option<gary_wm.core.AxError>),
+}
+
+priv fn run_focus_pipeline(
+    pid: gary_wm.types.Pid,
+    same_app: bool,
+    live: () -> bool,
+) -> FocusOutcome needs { FocusOps } {
+    if !live() {
+        return .Done(.Some(.Superseded))
+    }
+    if FocusOps.set_main_and_focused() == .Some(.Superseded) || !live() {
+        return .Done(.Some(.Superseded))
+    }
+    let private_ok = FocusOps.private_focus(same_app)
+    if !live() {
+        return .Done(.Some(.Superseded))
+    }
+    let result = FocusOps.raise_window()
+    if !live() {
+        return .Done(.Some(.Superseded))
+    }
+    if private_ok {
+        match confirm_frontmost(
+            pid,
+            { => FocusOps.frontmost_pid() },
+            { d => FocusOps.sleep(d) },
+            live,
+        ) {
+            .Superseded => return .Done(.Some(.Superseded)),
+            .Confirmed => return .Done(result),
+            .NotConfirmed => {}
+        }
+    }
+    FocusOps.set_app_frontmost()
+    if !live() {
+        return .Done(.Some(.Superseded))
+    }
+    .NeedsMainThreadActivate(result)
+}
+
+priv fn run_private_focus_step(
+    mut breaker: gary_wm.macos.FocusCircuitBreaker,
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    same_app: bool,
+) -> (bool, bool) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi } {
+    if breaker.is_open() {
+        return (false, false)
+    }
+    let was_open = breaker.is_open()
+    let probe = gary_wm.macos.FocusCircuitBreaker.new()
+    let res: Result<(), gary_wm.macos.FocusSpiError> = if same_app {
+        try gary_wm.macos.focus_same_app_window_private(pid, window, mut probe)
+    } else {
+        try gary_wm.macos.focus_window_private(pid, window, mut probe)
+    }
+    match res {
+        .Ok(_) => {
+            let _ = breaker.record_success()
+        }
+        .Err(.SymbolUnavailable(_) | .SetFrontFailed(_) | .PostEventFailed(_)) => {
+            let _ = breaker.record_failure()
+        }
+        .Err(.UnsupportedOs | .CircuitOpen | .ProcessLookupFailed(_)) => {}
+    }
+    let tripped = !was_open && breaker.is_open()
+    (res.is_ok(), tripped)
+}
+
+priv fn run_private_focus_shared(
+    shared_breaker: view std.sync.Mutex<gary_wm.macos.FocusCircuitBreaker>,
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    same_app: bool,
+) -> (bool, bool) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi } {
+    shared_breaker.with { mut b =>
+        run_private_focus_step(mut b, pid, window, same_app)
+    }
+}
+
+priv fn confirm_frontmost_atomic(
+    pid: gary_wm.types.Pid,
+    my_gen: u64,
+    focus_gen: std.sync.Atomic<u64>,
+) -> FocusConfirm needs { gary_wm.macos.MacSys, std.sys.Clock } {
+    if focus_gen.load(.SeqCst) != my_gen {
+        return .Superseded
+    }
+    if gary_wm.macos.frontmost_pid() == .Some(pid) {
+        return .Confirmed
+    }
+    for _ in 0u64..FOCUS_CONFIRM_POLLS {
+        std.sys.Clock.sleep(FOCUS_CONFIRM_INTERVAL)
+        if focus_gen.load(.SeqCst) != my_gen {
+            return .Superseded
+        }
+        if gary_wm.macos.frontmost_pid() == .Some(pid) {
+            return .Confirmed
+        }
+    }
+    .NotConfirmed
+}
+
+priv fn is_focus_superseded(focus_gen: std.sync.Atomic<u64>, my_gen: u64) -> bool {
+    focus_gen.load(.SeqCst) != my_gen
+}
+
+priv fn focus_element_with_gen(
+    el: gary_wm.macos.AxElement,
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    same_app: bool,
+    my_gen: u64,
+    focus_gen: std.sync.Atomic<u64>,
+    shared_breaker: view std.sync.Mutex<gary_wm.macos.FocusCircuitBreaker>,
+    mut warnings: Vec<str>,
+) -> (bool, bool, Option<gary_wm.core.AxError>) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
+    let superseded = is_focus_superseded(focus_gen, my_gen)
+    let private_ok = false
+    let raise_err: Option<gary_wm.core.AxError> = .None
+    if !superseded {
+        let main_attrs: [gary_wm.macos.Attribute; 2] = [.Main, .Focused]
+        for attr in main_attrs {
+            let _ok = (try el.set_bool(attr, true)).is_ok()
+        }
+        superseded = is_focus_superseded(focus_gen, my_gen)
+    }
+    if !superseded {
+        let (pok, tripped) = run_private_focus_shared(shared_breaker, pid, window, same_app)
+        private_ok = pok
+        if tripped {
+            warnings.push("focus: private SPI circuit breaker tripped open; falling back to AppKit activation")
+        }
+        superseded = is_focus_superseded(focus_gen, my_gen)
+    }
+    if !superseded {
+        let p_res = try el.perform(.Raise)
+        if p_res is .Err(e) {
+            raise_err = .Some(ax_err(pid, .Some(e)))
+        }
+    }
+    (superseded, private_ok, raise_err)
+}
+
+priv fn execute_focus_window_async(
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    same_app: bool,
+    my_gen: u64,
+    focus_gen: std.sync.Atomic<u64>,
+    mut cache: ElementCache,
+    shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
+    shared_breaker: view std.sync.Mutex<gary_wm.macos.FocusCircuitBreaker>,
+    mut warnings: Vec<str>,
+) -> FocusOutcome needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys, std.sys.Clock } {
+    if focus_gen.load(.SeqCst) != my_gen {
+        return .Done(.Some(.Superseded))
+    }
+    let el_res = cache.get_or_lookup(pid, window, gary_wm.macos.MessagingTimeout.FRAME, shared_resp)
+    let el = match move el_res {
+        .Ok(.Some(e)) => move e,
+        .Ok(.None) => return .Done(.Some(ax_err(pid, .None))),
+        .Err(e) => return .Done(.Some(ax_err(pid, .Some(e)))),
+    }
+    let (superseded, private_ok, raise_err) = focus_element_with_gen(
+        el,
+        pid,
+        window,
+        same_app,
+        my_gen,
+        focus_gen,
+        shared_breaker,
+        mut warnings,
+    )
+    el.close()
+    if superseded || focus_gen.load(.SeqCst) != my_gen {
+        return .Done(.Some(.Superseded))
+    }
+    if private_ok {
+        match confirm_frontmost_atomic(pid, my_gen, focus_gen) {
+            .Superseded => return .Done(.Some(.Superseded)),
+            .Confirmed => return .Done(raise_err),
+            .NotConfirmed => {}
+        }
+    }
+    let app = gary_wm.macos.AxElement.application(pid)
+    let _t = (try app.set_messaging_timeout(gary_wm.macos.MessagingTimeout.QUICK)).is_ok()
+    let _f = (try app.set_frontmost(true)).is_ok()
+    app.close()
+    if focus_gen.load(.SeqCst) != my_gen {
+        return .Done(.Some(.Superseded))
+    }
+    .NeedsMainThreadActivate(raise_err)
+}

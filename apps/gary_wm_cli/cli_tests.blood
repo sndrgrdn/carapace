@@ -1,0 +1,1060 @@
+namespace gary_wm_cli
+
+priv struct MemoryIoState {
+    priv input: Vec<u8>,
+    priv pos: u64,
+    priv max_chunk: u64,
+    priv stdout: std.bytes.Bytes,
+    priv stderr: std.bytes.Bytes,
+    priv stdout_mode: WriteStatus,
+    priv allow_spill: bool,
+    priv inject_stream: Option<StreamRead>,
+}
+
+priv fn MemoryIoState.from_bytes(move input: Vec<u8>) -> MemoryIoState {
+    MemoryIoState {
+        input: move input,
+        pos: 0u64,
+        max_chunk: std.u64.MAX,
+        stdout: std.bytes.Bytes.new(),
+        stderr: std.bytes.Bytes.new(),
+        stdout_mode: .Ok,
+        allow_spill: true,
+        inject_stream: .None,
+    }
+}
+
+priv fn MemoryIoState.from_str(s: str) -> MemoryIoState {
+    MemoryIoState.from_bytes(std.bytes.of_str(s))
+}
+
+priv fn MemoryIoState.take_chunk(mut st: MemoryIoState, max_len: u64) -> Option<Vec<u8>> {
+    if st.pos >= st.input.len() {
+        return .None
+    }
+    let avail: u64 = st.input.len() - st.pos
+    let cap: u64 = if max_len < st.max_chunk { max_len } else { st.max_chunk }
+    let take: u64 = if avail < cap { avail } else { cap }
+    let chunk: Vec<u8> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        chunk.push(st.input[st.pos + i])
+    }
+    st.pos += take
+    .Some(move chunk)
+}
+
+priv fn copy_chunk_into(chunk: Vec<u8>, mut buf: [u8]) -> u64 {
+    let n: u64 = chunk.len()
+    for i in 0u64..n {
+        buf[i] = chunk[i]
+    }
+    n
+}
+
+priv layer MemoryCliIo(slot: std.sync.Shared<std.sync.Mutex<MemoryIoState>>): CliIo {
+    fn write_stdout(data: [u8]) -> WriteStatus {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            match st.stdout_mode {
+                .Ok => {
+                    st.stdout.push_bytes(data)
+                    .Ok
+                },
+                .BrokenPipe => .BrokenPipe,
+                .Error => .Error,
+            }
+        })
+    }
+    fn write_stderr(data: [u8]) {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            st.stderr.push_bytes(data)
+        })
+    }
+    fn read_reply(mut buf: [u8]) -> ReplyRead {
+        let cap: u64 = buf.len()
+        let chunk_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(slot, { mut st =>
+            st.take_chunk(cap)
+        })
+        match chunk_opt {
+            .Some(chunk) => .Bytes { count: copy_chunk_into(chunk, mut buf) },
+            .None => .Eof,
+        }
+    }
+    fn read_stream(mut buf: [u8]) -> StreamRead {
+        let cap: u64 = buf.len()
+        let injected: Option<StreamRead> = std.sync.Shared.with_mutex(slot, { mut st =>
+            let got: Option<StreamRead> = st.inject_stream
+            st.inject_stream = .None
+            got
+        })
+        if injected is .Some(ev) {
+            return ev
+        }
+        let chunk_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(slot, { mut st =>
+            st.take_chunk(cap)
+        })
+        match chunk_opt {
+            .Some(chunk) => .Bytes { count: copy_chunk_into(chunk, mut buf) },
+            .None => .Eof,
+        }
+    }
+    fn allow_reply_spill() -> bool {
+        std.sync.Shared.with_mutex(slot, { mut st => st.allow_spill })
+    }
+}
+
+priv struct IoRunResult {
+    priv code: u8,
+    priv stdout: Vec<u8>,
+    priv stderr: Vec<u8>,
+}
+
+priv fn run_cli_io_mem(move init: MemoryIoState, is_subscribe: bool) -> IoRunResult {
+    let slot: std.sync.Shared<std.sync.Mutex<MemoryIoState>> = std.sync.Shared.new_mutex(move init)
+    let code: u8 = provide { MemoryCliIo(slot) } {
+        if is_subscribe { run_subscribe() } else { run_reply() }
+    }
+    let out: (Vec<u8>, Vec<u8>) = std.sync.Shared.with_mutex(slot, { mut st =>
+        let o: std.bytes.Bytes = std.mem.replace(mut st.stdout, std.bytes.Bytes.new())
+        let e: std.bytes.Bytes = std.mem.replace(mut st.stderr, std.bytes.Bytes.new())
+        (std.bytes.Bytes.into_vec(move o), std.bytes.Bytes.into_vec(move e))
+    })
+    std.sync.Shared.release_mutex(move slot)
+    IoRunResult { code: code, stdout: move out.0, stderr: move out.1 }
+}
+
+priv fn run_subscribe_mem(move init: MemoryIoState) -> IoRunResult {
+    run_cli_io_mem(move init, true)
+}
+
+priv fn run_reply_mem(move init: MemoryIoState) -> IoRunResult {
+    run_cli_io_mem(move init, false)
+}
+
+priv fn vec_push_str(mut v: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        v.push(bs[i])
+    }
+}
+
+priv fn vec_push_repeat(mut v: Vec<u8>, b: u8, count: u64) {
+    for _ in 0u64..count {
+        v.push(b)
+    }
+}
+
+priv fn vec_eq_str(v: Vec<u8>, s: str) -> bool {
+    let bs: [u8] = s
+    if v.len() != bs.len() {
+        return false
+    }
+    for i in 0u64..v.len() {
+        if v[i] != bs[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv layer PairCaptureIo(
+    raw_fd: i32,
+    out_slot: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    err_slot: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+): CliIo needs { std.os.Libc } {
+    fn write_stdout(data: [u8]) -> WriteStatus {
+        std.sync.Shared.with_mutex(out_slot, { mut b => b.push_bytes(data) })
+        .Ok
+    }
+    fn write_stderr(data: [u8]) {
+        std.sync.Shared.with_mutex(err_slot, { mut b => b.push_bytes(data) })
+    }
+    fn read_reply(mut buf: [u8]) -> ReplyRead {
+        read_raw_reply(raw_fd, mut buf)
+    }
+    fn read_stream(mut buf: [u8]) -> StreamRead {
+        match read_raw_reply(raw_fd, mut buf) {
+            .Bytes { count } => .Bytes { count: count },
+            .Eof => .Eof,
+            .ReadError => .ReadError,
+        }
+    }
+}
+
+priv fn run_subscribe_over_unix_pair(move payload: Vec<u8>) -> IoRunResult needs { std.os.Libc, std.tasks.Tasks } {
+    let pair_res: Result<(std.os.Fd, std.os.Fd), bool> = try {
+        .Ok(std.os.unix_pair()?)
+    } catch {
+        std.os.Errno { .. } => .Err(false),
+    }
+    let .Ok((writer, reader)) = pair_res else {
+        return IoRunResult { code: 255u8, stdout: [], stderr: [] }
+    }
+    let writer_raw: i32 = std.os.into_raw(move writer)
+    let reader_raw: i32 = reader.borrow().raw_fd()
+    let out_slot: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    let err_slot: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    let code: u8 = scope {
+        let writer_task = fork {
+            let w: std.os.Fd = std.os.from_raw(writer_raw)
+            let _ok: bool = try {
+                std.os.write_raw_all(writer_raw, payload.view_of())?
+                std.os.shutdown_write(w)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            std.os.close_quiet(move w)
+        }
+        let c: u8 = provide { PairCaptureIo(reader_raw, out_slot, err_slot) } {
+            run_subscribe()
+        }
+        writer_task.join_ok()
+        c
+    }
+    std.os.close_quiet(move reader)
+    let out_bytes: std.bytes.Bytes = std.sync.Shared.with_mutex(out_slot, { mut b =>
+        std.mem.replace(mut b, std.bytes.Bytes.new())
+    })
+    let err_bytes: std.bytes.Bytes = std.sync.Shared.with_mutex(err_slot, { mut b =>
+        std.mem.replace(mut b, std.bytes.Bytes.new())
+    })
+    std.sync.Shared.release_mutex(move out_slot)
+    std.sync.Shared.release_mutex(move err_slot)
+    IoRunResult {
+        code: code,
+        stdout: std.bytes.Bytes.into_vec(move out_bytes),
+        stderr: std.bytes.Bytes.into_vec(move err_bytes),
+    }
+}
+
+test "valid 20 KiB and exact 64 KiB lines succeed verbatim" {
+    let wire: Vec<u8> = []
+    vec_push_str(mut wire, "ok\n")
+    vec_push_repeat(mut wire, 'a', 20480u64)
+    wire.push('\n')
+    vec_push_repeat(mut wire, 'b', MAX_LINE_BYTES)
+    wire.push('\n')
+
+    let expected: Vec<u8> = []
+    vec_push_repeat(mut expected, 'a', 20480u64)
+    expected.push('\n')
+    vec_push_repeat(mut expected, 'b', MAX_LINE_BYTES)
+    expected.push('\n')
+
+    let chunks: [u64; 4] = [std.u64.MAX, 4096u64, 17u64, 1u64]
+    for i in 0u64..4u64 {
+        let st: MemoryIoState = MemoryIoState.from_bytes(wire.clone())
+        st.max_chunk = chunks[i]
+        let res: IoRunResult = run_subscribe_mem(move st)
+        assert res.code == 0u8
+        assert res.stdout == expected
+        assert res.stderr.is_empty()
+    }
+}
+
+test "valid 20 KiB and exact 64 KiB lines over unix pair" {
+    let wire: Vec<u8> = []
+    vec_push_str(mut wire, "ok\n")
+    vec_push_repeat(mut wire, 'a', 20480u64)
+    wire.push('\n')
+    vec_push_repeat(mut wire, 'b', MAX_LINE_BYTES)
+    wire.push('\n')
+
+    let expected: Vec<u8> = []
+    vec_push_repeat(mut expected, 'a', 20480u64)
+    expected.push('\n')
+    vec_push_repeat(mut expected, 'b', MAX_LINE_BYTES)
+    expected.push('\n')
+
+    provide { std.os.Libc, std.tasks.PoolTasks } {
+        let res: IoRunResult = run_subscribe_over_unix_pair(move wire)
+        assert res.code == 0u8
+        assert res.stdout == expected
+        assert res.stderr.is_empty()
+    }
+}
+
+test "exact 64 KiB line following header in same initial chunk succeeds" {
+    let wire: Vec<u8> = []
+    vec_push_str(mut wire, "ok\n")
+    vec_push_repeat(mut wire, 'x', MAX_LINE_BYTES)
+    wire.push('\n')
+
+    let res: IoRunResult = run_subscribe_mem(MemoryIoState.from_bytes(move wire))
+    assert res.code == 0u8
+    assert res.stdout.len() == MAX_LINE_BYTES + 1u64
+    assert res.stdout[0u64] == 'x'
+    assert res.stdout[MAX_LINE_BYTES - 1u64] == 'x'
+    assert res.stdout[MAX_LINE_BYTES] == '\n'
+    assert res.stderr.is_empty()
+}
+
+test "line of 65537 bytes fails with clear stderr diagnostic" {
+    let modes: [bool; 2] = [true, false]
+    for i in 0u64..2u64 {
+        let wire: Vec<u8> = []
+        vec_push_str(mut wire, "ok\n")
+        vec_push_repeat(mut wire, 'z', MAX_LINE_BYTES + 1u64)
+        if modes[i] {
+            wire.push('\n')
+        }
+        let res: IoRunResult = run_subscribe_mem(MemoryIoState.from_bytes(move wire))
+        assert res.code == 1u8
+        assert res.stdout.is_empty()
+        assert vec_eq_str(res.stderr, ERR_LINE_TOO_LONG)
+    }
+}
+
+test "non-empty unterminated EOF fails with stderr diagnostic" {
+    let lengths: [u64; 4] = [1u64, 100u64, 20480u64, MAX_LINE_BYTES]
+    for i in 0u64..4u64 {
+        let wire: Vec<u8> = []
+        vec_push_str(mut wire, "ok\nfirst\n")
+        vec_push_repeat(mut wire, 'q', lengths[i])
+        let res: IoRunResult = run_subscribe_mem(MemoryIoState.from_bytes(move wire))
+        assert res.code == 1u8
+        assert vec_eq_str(res.stdout, "first\n")
+        assert vec_eq_str(res.stderr, ERR_UNTERMINATED_STREAM)
+    }
+}
+
+test "error reply larger than 16 KiB and up to 1 MiB prints full message" {
+    let lengths: [u64; 3] = [24576u64, 102400u64, max_reply_bytes() - 6u64]
+    for i in 0u64..3u64 {
+        let wire: Vec<u8> = []
+        vec_push_str(mut wire, "error\n")
+        vec_push_repeat(mut wire, 'e', lengths[i])
+
+        let expected_err: Vec<u8> = []
+        vec_push_repeat(mut expected_err, 'e', lengths[i])
+        expected_err.push('\n')
+
+        let st: MemoryIoState = MemoryIoState.from_bytes(move wire)
+        st.max_chunk = 4096u64
+        let res: IoRunResult = run_subscribe_mem(move st)
+        assert res.code == 1u8
+        assert res.stdout.is_empty()
+        assert res.stderr == expected_err
+    }
+}
+
+test "error reply exceeding 1 MiB fails with clear stderr diagnostic" {
+    let wire: Vec<u8> = []
+    vec_push_str(mut wire, "error\n")
+    vec_push_repeat(mut wire, 'e', max_reply_bytes())
+    let res: IoRunResult = run_subscribe_mem(MemoryIoState.from_bytes(move wire))
+    assert res.code == 1u8
+    assert res.stdout.is_empty()
+    assert vec_eq_str(res.stderr, ERR_REPLY_TOO_LARGE)
+}
+
+test "header edge cases and BOM stripping" {
+    let shorts: [str; 3] = ["", "o", "ok"]
+    for i in 0u64..3u64 {
+        let st: MemoryIoState = MemoryIoState.from_str(shorts[i])
+        st.max_chunk = 1u64
+        let res: IoRunResult = run_subscribe_mem(move st)
+        assert res.code == 1u8
+        assert res.stdout.is_empty()
+        assert vec_eq_str(res.stderr, err_no_reply())
+    }
+
+    let diverged: Vec<u8> = []
+    vec_push_str(mut diverged, "oops\n")
+    vec_push_repeat(mut diverged, 'd', 24576u64)
+    let st_div: MemoryIoState = MemoryIoState.from_bytes(move diverged)
+    st_div.max_chunk = 1u64
+    let res_div: IoRunResult = run_subscribe_mem(move st_div)
+    assert res_div.code == 1u8
+    assert res_div.stdout.is_empty()
+    assert res_div.stderr.len() == 24577u64
+    assert res_div.stderr[0u64] == 'd'
+    assert res_div.stderr[24575u64] == 'd'
+    assert res_div.stderr[24576u64] == '\n'
+
+    let bom: Vec<u8> = []
+    vec_push_str(mut bom, "ok\n")
+    bom.push(0xEFu8)
+    bom.push(0xBBu8)
+    bom.push(0xBFu8)
+    vec_push_str(mut bom, "hello\n\n")
+    let res_bom: IoRunResult = run_subscribe_mem(MemoryIoState.from_bytes(move bom))
+    assert res_bom.code == 0u8
+    assert vec_eq_str(res_bom.stdout, "hello\n\n")
+    assert res_bom.stderr.is_empty()
+}
+
+test "io, poll, stdout-closed, broken-pipe, and OOM errors in subscribe" {
+    let st_read: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
+    st_read.inject_stream = .Some(.ReadError)
+    let r1: IoRunResult = run_subscribe_mem(move st_read)
+    assert r1.code == 1u8
+    assert vec_eq_str(r1.stderr, ERR_READ_FAILED)
+
+    let st_poll: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
+    st_poll.inject_stream = .Some(.PollError)
+    let r2: IoRunResult = run_subscribe_mem(move st_poll)
+    assert r2.code == 1u8
+    assert vec_eq_str(r2.stderr, ERR_POLL_FAILED)
+
+    let st_werr: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
+    st_werr.stdout_mode = .Error
+    let r3: IoRunResult = run_subscribe_mem(move st_werr)
+    assert r3.code == 1u8
+    assert vec_eq_str(r3.stderr, ERR_WRITE_FAILED)
+
+    let st_pipe: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
+    st_pipe.stdout_mode = .BrokenPipe
+    let r4: IoRunResult = run_subscribe_mem(move st_pipe)
+    assert r4.code == 0u8
+    assert r4.stderr.is_empty()
+
+    let st_closed: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
+    st_closed.inject_stream = .Some(.StdoutClosed)
+    let r5: IoRunResult = run_subscribe_mem(move st_closed)
+    assert r5.code == 0u8
+    assert r5.stderr.is_empty()
+
+    let big_err: Vec<u8> = []
+    vec_push_str(mut big_err, "error\n")
+    vec_push_repeat(mut big_err, 'e', MAX_LINE_WIRE_BYTES + 10u64)
+    let st_oom: MemoryIoState = MemoryIoState.from_bytes(move big_err)
+    st_oom.allow_spill = false
+    let r6: IoRunResult = run_subscribe_mem(move st_oom)
+    assert r6.code == 1u8
+    assert vec_eq_str(r6.stderr, ERR_OUT_OF_MEMORY)
+}
+
+test "run_reply handles small, large spill, BOM, errors, and overflow" {
+    let r1: IoRunResult = run_reply_mem(MemoryIoState.from_str("ok\nhello"))
+    assert r1.code == 0u8
+    assert vec_eq_str(r1.stdout, "hello\n")
+    assert r1.stderr.is_empty()
+
+    let r_empty: IoRunResult = run_reply_mem(MemoryIoState.from_str("ok\n"))
+    assert r_empty.code == 0u8
+    assert r_empty.stdout.is_empty()
+    assert r_empty.stderr.is_empty()
+
+    let r_err: IoRunResult = run_reply_mem(MemoryIoState.from_str("error\nbad cmd"))
+    assert r_err.code == 1u8
+    assert r_err.stdout.is_empty()
+    assert vec_eq_str(r_err.stderr, "bad cmd\n")
+
+    let r_none: IoRunResult = run_reply_mem(MemoryIoState.from_str("no-newline"))
+    assert r_none.code == 1u8
+    assert vec_eq_str(r_none.stderr, err_no_reply())
+
+    let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    vec_push_str(mut bom, "ok\nbom-ok")
+    let r_bom: IoRunResult = run_reply_mem(MemoryIoState.from_bytes(move bom))
+    assert r_bom.code == 0u8
+    assert vec_eq_str(r_bom.stdout, "bom-ok\n")
+
+    let big: Vec<u8> = []
+    vec_push_str(mut big, "ok\n")
+    vec_push_repeat(mut big, 'm', 24576u64)
+    let r_big: IoRunResult = run_reply_mem(MemoryIoState.from_bytes(move big))
+    assert r_big.code == 0u8
+    assert r_big.stdout.len() == 24577u64
+    assert r_big.stderr.is_empty()
+
+    let over: Vec<u8> = []
+    vec_push_str(mut over, "ok\n")
+    vec_push_repeat(mut over, 'm', max_reply_bytes())
+    let r_over: IoRunResult = run_reply_mem(MemoryIoState.from_bytes(move over))
+    assert r_over.code == 1u8
+    assert r_over.stdout.is_empty()
+    assert vec_eq_str(r_over.stderr, ERR_REPLY_TOO_LARGE)
+
+    let oom_wire: Vec<u8> = []
+    vec_push_str(mut oom_wire, "ok\n")
+    vec_push_repeat(mut oom_wire, 'm', SMALL_REPLY_BYTES + 16u64)
+    let st_oom: MemoryIoState = MemoryIoState.from_bytes(move oom_wire)
+    st_oom.allow_spill = false
+    let r_oom: IoRunResult = run_reply_mem(move st_oom)
+    assert r_oom.code == 1u8
+    assert vec_eq_str(r_oom.stderr, ERR_OUT_OF_MEMORY)
+}
+
+priv struct FakeRuntimeState {
+    priv exe_path: Option<str>,
+    priv plist: Option<str>,
+    priv send_result: Option<u8>,
+    priv subscribe_result: Option<u8>,
+    priv daemon_exit: u8,
+    priv stdout: std.bytes.Bytes,
+    priv stderr: std.bytes.Bytes,
+    priv sent_lines: Vec<str>,
+    priv subscribed_lines: Vec<str>,
+    priv exec_calls: Vec<(str, Vec<str>, bool)>,
+}
+
+priv fn FakeRuntimeState.new() -> FakeRuntimeState {
+    FakeRuntimeState {
+        exe_path: .Some("/Applications/GaryWM.app/Contents/MacOS/gary-wm"),
+        plist: .None,
+        send_result: .Some(0u8),
+        subscribe_result: .Some(0u8),
+        daemon_exit: 0u8,
+        stdout: std.bytes.Bytes.new(),
+        stderr: std.bytes.Bytes.new(),
+        sent_lines: [],
+        subscribed_lines: [],
+        exec_calls: [],
+    }
+}
+
+priv layer FakeCliRuntime(slot: std.sync.Shared<std.sync.Mutex<FakeRuntimeState>>): CliRuntime {
+    fn self_path() -> Option<str> {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            match st.exe_path {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            }
+        })
+    }
+    fn read_info_plist(_path: str) -> Option<str> {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            match st.plist {
+                .Some(xml) => .Some(xml.clone()),
+                .None => .None,
+            }
+        })
+    }
+    fn write_stdout(data: [u8]) -> WriteStatus {
+        std.sync.Shared.with_mutex(slot, { mut st => st.stdout.push_bytes(data) })
+        .Ok
+    }
+    fn write_stderr(data: [u8]) {
+        std.sync.Shared.with_mutex(slot, { mut st => st.stderr.push_bytes(data) })
+    }
+    fn exec_daemon(daemon: str, args: [str], strip_args: bool) -> u8 {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            let copy_args: Vec<str> = []
+            for i in 0u64..args.len() {
+                copy_args.push(args[i].clone())
+            }
+            st.exec_calls.push((daemon.clone(), move copy_args, strip_args))
+            st.daemon_exit
+        })
+    }
+    fn send_command(line: str) -> Option<u8> {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            st.sent_lines.push(line.clone())
+            st.send_result
+        })
+    }
+    fn subscribe_command(line: str) -> Option<u8> {
+        std.sync.Shared.with_mutex(slot, { mut st =>
+            st.subscribed_lines.push(line.clone())
+            st.subscribe_result
+        })
+    }
+}
+
+priv struct DispatchOutcome {
+    priv code: u8,
+    priv stdout: str,
+    priv stderr: str,
+    priv sent_lines: Vec<str>,
+    priv subscribed_lines: Vec<str>,
+    priv exec_calls: Vec<(str, Vec<str>, bool)>,
+}
+
+priv fn run_dispatch_fake(move init: FakeRuntimeState, args: [str]) -> DispatchOutcome {
+    let slot: std.sync.Shared<std.sync.Mutex<FakeRuntimeState>> = std.sync.Shared.new_mutex(move init)
+    let code: u8 = provide { FakeCliRuntime(slot) } {
+        dispatch_cli(args)
+    }
+    let out: DispatchOutcome = std.sync.Shared.with_mutex(slot, { mut st =>
+        let o: std.bytes.Bytes = std.mem.replace(mut st.stdout, std.bytes.Bytes.new())
+        let e: std.bytes.Bytes = std.mem.replace(mut st.stderr, std.bytes.Bytes.new())
+        let sent: Vec<str> = std.mem.replace(mut st.sent_lines, [])
+        let subs: Vec<str> = std.mem.replace(mut st.subscribed_lines, [])
+        let execs: Vec<(str, Vec<str>, bool)> = std.mem.replace(mut st.exec_calls, [])
+        DispatchOutcome {
+            code: code,
+            stdout: o.into_str_lossy(),
+            stderr: e.into_str_lossy(),
+            sent_lines: move sent,
+            subscribed_lines: move subs,
+            exec_calls: move execs,
+        }
+    })
+    std.sync.Shared.release_mutex(move slot)
+    out
+}
+
+test "join_args quoting, raw exec-and-forget, and overflow rules" {
+    assert join_args(["workspace", "2"]) == .Some("workspace 2")
+    assert join_args(["list-windows", "--format", "%{window-id} | %{window-title}"])
+        == .Some("list-windows --format '%{window-id} | %{window-title}'")
+    assert join_args(["trigger", "foo", "A=it's"]) == .Some("trigger foo \"A=it's\"")
+    assert join_args(["trigger", "foo", ""]) == .Some("trigger foo ''")
+    assert join_args(["trigger", "both", "a'b\"c"]).is_none()
+    assert join_args(["exec-and-forget", "echo", "a'b\"c", "hello world"])
+        == .Some("exec-and-forget echo a'b\"c hello world")
+
+    let huge_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_JOINED_ARGS + 1u64)
+    for _ in 0u64..(MAX_JOINED_ARGS + 1u64) {
+        huge_bytes.push_byte('a')
+    }
+    let huge: str = huge_bytes.into_str_lossy()
+    assert join_args([huge]).is_none()
+}
+
+test "plist and path helpers" {
+    assert sibling_daemon_path("/Applications/GaryWM.app/Contents/MacOS/gary-wm")
+        == .Some("/Applications/GaryWM.app/Contents/MacOS/gary-wm-daemon")
+    assert sibling_daemon_path("gary-wm").is_none()
+    assert info_plist_path("/Applications/GaryWM.app/Contents/MacOS/gary-wm")
+        == .Some("/Applications/GaryWM.app/Contents/Info.plist")
+    assert info_plist_path("/gary-wm").is_none()
+
+    let sample_plist: str = "<plist><dict><key>CFBundleIdentifier</key><string>app.gary.wm</string><key>CFBundleShortVersionString</key><string>1.2.3</string><key>CFBundleVersion</key><string>42</string></dict></plist>"
+    assert plist_value(sample_plist, "CFBundleIdentifier") == .Some("app.gary.wm")
+    assert plist_value(sample_plist, "CFBundleShortVersionString") == .Some("1.2.3")
+    assert plist_value(sample_plist, "CFBundleVersion") == .Some("42")
+    assert plist_value(sample_plist, "MissingKey").is_none()
+    assert format_version_line(.Some(sample_plist)) == "gary-wm 1.2.3 (42)\n"
+    assert format_version_line(.None) == "gary-wm dev (0)\n"
+}
+
+test "dispatch_cli covers all routes, fallbacks, and exit codes" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Reachable, "no_args_usage")
+    rt.expect(.Reachable, "no_args_bundle_exec")
+    rt.expect(.Reachable, "psn_exec")
+    rt.expect(.Reachable, "direct_daemon_subcommand")
+    rt.expect(.Reachable, "version")
+    rt.expect(.Reachable, "recover_fast")
+    rt.expect(.Reachable, "subscribe_fast")
+    rt.expect(.Reachable, "command_fast")
+    rt.expect(.Reachable, "socket_fallback")
+
+    let r_usage: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), [])
+    assert r_usage.code == EXIT_USAGE
+    assert r_usage.stderr == gary_wm.commands.USAGE
+    assert r_usage.exec_calls.is_empty()
+    rt.reachable("no_args_usage")
+
+    let st_bundle: FakeRuntimeState = FakeRuntimeState.new()
+    st_bundle.plist = .Some("<dict><key>CFBundleIdentifier</key><string>app.gary.wm</string></dict>")
+    let r_bundle: DispatchOutcome = run_dispatch_fake(move st_bundle, [])
+    assert r_bundle.code == 0u8
+    assert r_bundle.exec_calls.len() == 1u64
+    assert r_bundle.exec_calls[0u64].0 == "/Applications/GaryWM.app/Contents/MacOS/gary-wm-daemon"
+    assert r_bundle.exec_calls[0u64].2
+    rt.reachable("no_args_bundle_exec")
+
+    let r_psn: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), ["-psn_0_123456"])
+    assert r_psn.code == 0u8
+    assert r_psn.exec_calls.len() == 1u64
+    assert r_psn.exec_calls[0u64].2
+    rt.reachable("psn_exec")
+
+    let direct_cmds: [str; 6] = ["app", "doctor", "debug", "help", "--help", "-h"]
+    for i in 0u64..6u64 {
+        let r_dir: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), [direct_cmds[i].clone(), "--flag"])
+        assert r_dir.exec_calls.len() == 1u64
+        assert !r_dir.exec_calls[0u64].2
+        assert r_dir.exec_calls[0u64].1.len() == 2u64
+        assert r_dir.exec_calls[0u64].1[0u64] == direct_cmds[i]
+    }
+    rt.reachable("direct_daemon_subcommand")
+
+    let st_ver: FakeRuntimeState = FakeRuntimeState.new()
+    st_ver.plist = .Some("<dict><key>CFBundleShortVersionString</key><string>2.0.0</string><key>CFBundleVersion</key><string>99</string></dict>")
+    let r_ver: DispatchOutcome = run_dispatch_fake(move st_ver, ["--version"])
+    assert r_ver.code == 0u8
+    assert r_ver.stdout == "gary-wm 2.0.0 (99)\n"
+    rt.reachable("version")
+
+    let r_ver_dev: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), ["-v"])
+    assert r_ver_dev.code == 0u8
+    assert r_ver_dev.stdout == "gary-wm dev (0)\n"
+
+    let r_rec: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), ["recover", "ignored"])
+    assert r_rec.code == 0u8
+    assert r_rec.sent_lines.len() == 1u64
+    assert r_rec.sent_lines[0u64] == "recover"
+    rt.reachable("recover_fast")
+
+    let r_sub: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), ["subscribe", "--all"])
+    assert r_sub.code == 0u8
+    assert r_sub.subscribed_lines.len() == 1u64
+    assert r_sub.subscribed_lines[0u64] == "subscribe --all"
+    rt.reachable("subscribe_fast")
+
+    let r_cmd: DispatchOutcome = run_dispatch_fake(FakeRuntimeState.new(), ["workspace", "3"])
+    assert r_cmd.code == 0u8
+    assert r_cmd.sent_lines.len() == 1u64
+    assert r_cmd.sent_lines[0u64] == "workspace 3"
+    rt.reachable("command_fast")
+
+    let st_fb: FakeRuntimeState = FakeRuntimeState.new()
+    st_fb.send_result = .None
+    st_fb.daemon_exit = 7u8
+    let r_fb: DispatchOutcome = run_dispatch_fake(move st_fb, ["workspace", "3"])
+    assert r_fb.code == 7u8
+    assert r_fb.exec_calls.len() == 1u64
+    assert !r_fb.exec_calls[0u64].2
+    rt.reachable("socket_fallback")
+
+    let st_no_exe: FakeRuntimeState = FakeRuntimeState.new()
+    st_no_exe.exe_path = .None
+    let r_no_exe: DispatchOutcome = run_dispatch_fake(move st_no_exe, ["doctor"])
+    assert r_no_exe.code == EXIT_FAILURE
+    assert r_no_exe.stderr == ERR_LOCATE_DAEMON
+
+    rt.assert_all()
+}
+
+priv fn close_temp_dir(move td: std.r#test.TempDir) -> bool needs { std.sys.Fs } {
+    try {
+        td.close()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "hermetic TempDir unix socket connect_and_send and KqueueWatcher" {
+    provide { std.sys.Host, std.os.Libc, std.os.KqueueSys } {
+        let td_res: Result<std.r#test.TempDir, bool> = try {
+            .Ok(std.r#test.TempDir.with_prefix("gwc")?)
+        } catch {
+            std.sys.IoError { .. } => .Err(false),
+        }
+        let .Ok(td) = td_res else {
+            assert false
+            return
+        }
+        let sock_res: Result<str, bool> = try {
+            .Ok(td.join("s")?)
+        } catch {
+            std.sys.IoError { .. } => .Err(false),
+        }
+        let .Ok(sock_path) = sock_res else {
+            assert close_temp_dir(move td)
+            assert false
+            return
+        }
+        let listener_res: Result<std.os.Fd, bool> = try {
+            .Ok(std.os.unix_listen(sock_path, 4i32)?)
+        } catch {
+            std.os.Errno { .. } => .Err(false),
+        }
+        let .Ok(listener) = listener_res else {
+            assert close_temp_dir(move td)
+            assert false
+            return
+        }
+
+        let .Some(client_fd) = connect_and_send("workspace 2", sock_path) else {
+            std.os.close_quiet(move listener)
+            assert close_temp_dir(move td)
+            assert false
+            return
+        }
+        let peer_res: Result<std.os.Fd, bool> = try {
+            .Ok(std.os.unix_accept(listener)?)
+        } catch {
+            std.os.Errno { .. } => .Err(false),
+        }
+        let .Ok(peer) = peer_res else {
+            std.os.close_quiet(move client_fd)
+            std.os.close_quiet(move listener)
+            assert close_temp_dir(move td)
+            assert false
+            return
+        }
+        let req_buf: Vec<u8> = alloc_zero_vec(64u64)
+        let n_read: u64 = try {
+            std.os.read(peer, mut req_buf.items.slice_mut(0u64, 64u64))?
+        } catch {
+            std.os.Errno { .. } => 0u64,
+        }
+        assert n_read == 12u64
+        let got_req: Vec<u8> = req_buf.slice(0u64, n_read)
+        assert vec_eq_str(got_req, "workspace 2\n")
+
+        let reply_bytes: [u8] = "ok\nfocused\n"
+        let _w: bool = try {
+            std.os.write_raw_all(peer.borrow().raw_fd(), reply_bytes)?
+            std.os.shutdown_write(peer)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        let .Some(watcher) = open_kqueue_watcher(client_fd) else {
+            std.os.close_quiet(move peer)
+            std.os.close_quiet(move client_fd)
+            std.os.close_quiet(move listener)
+            assert close_temp_dir(move td)
+            assert false
+            return
+        }
+        let recv_buf: Vec<u8> = alloc_zero_vec(64u64)
+        let sr: StreamRead = kqueue_read_stream(
+            watcher.kq.borrow().raw_fd(),
+            client_fd.borrow().raw_fd(),
+            mut recv_buf.items.slice_mut(0u64, 64u64),
+        )
+        assert sr == .Bytes { count: 11u64 }
+        close_kqueue_watcher(move watcher)
+        std.os.close_quiet(move peer)
+        std.os.close_quiet(move client_fd)
+        std.os.close_quiet(move listener)
+        assert close_temp_dir(move td)
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SubModelMutant {
+    None,
+    AllowOversizeStreaming,
+    IgnoreEofInStreaming,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SubModelAction {
+    ReadOkHeader,
+    ReadErrorHeader,
+    ReadLineWithNewline,
+    ReadPartialBytes,
+    EmitDone,
+    Eof,
+    StdoutClosed,
+    ReadFailed,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SubModelState {
+    priv fsm: SubscribeState,
+    priv last_was_emit: bool,
+    priv reads_taken: u64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SubModelPred {
+    IsDone,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SubModelLaw {
+    EmitProgress,
+    TerminateProgress,
+}
+
+@derive(Copy)
+priv struct SubModel {
+    priv mutant: SubModelMutant,
+}
+
+impl verify.Named<SubModelAction> for SubModel {
+    fn action_name(_m: SubModel, a: SubModelAction) -> str {
+        match a {
+            .ReadOkHeader => "ReadOkHeader",
+            .ReadErrorHeader => "ReadErrorHeader",
+            .ReadLineWithNewline => "ReadLineWithNewline",
+            .ReadPartialBytes => "ReadPartialBytes",
+            .EmitDone => "EmitDone",
+            .Eof => "Eof",
+            .StdoutClosed => "StdoutClosed",
+            .ReadFailed => "ReadFailed",
+        }
+    }
+}
+
+impl verify.Model<SubModelState, SubModelAction> for SubModel {
+    fn init(_m: SubModel, mut out: Vec<SubModelState>) {
+        out.push(SubModelState {
+            fsm: .AwaitingHeader { matched: 0u64 },
+            last_was_emit: false,
+            reads_taken: 0u64,
+        })
+    }
+
+    fn actions(_m: SubModel, s: SubModelState, mut out: Vec<SubModelAction>) {
+        match s.fsm {
+            .AwaitingHeader { .. } => {
+                out.push(.ReadOkHeader)
+                out.push(.ReadErrorHeader)
+                out.push(.Eof)
+                out.push(.StdoutClosed)
+                out.push(.ReadFailed)
+            },
+            .Streaming { .. } => {
+                if s.last_was_emit {
+                    out.push(.EmitDone)
+                    out.push(.StdoutClosed)
+                } else {
+                    if s.reads_taken < 3u64 {
+                        out.push(.ReadLineWithNewline)
+                        out.push(.ReadPartialBytes)
+                    }
+                    out.push(.Eof)
+                    out.push(.StdoutClosed)
+                    out.push(.ReadFailed)
+                }
+            },
+            .ReadingReply { .. } => {
+                if s.reads_taken < 3u64 {
+                    out.push(.ReadPartialBytes)
+                }
+                out.push(.Eof)
+                out.push(.ReadFailed)
+            },
+            .Done => {},
+        }
+    }
+
+    fn step(m: SubModel, s: SubModelState, a: SubModelAction) -> Option<SubModelState> {
+        let next: SubModelState = s
+        if m.mutant == .AllowOversizeStreaming && a == .ReadPartialBytes {
+            if next.fsm is .Streaming { .. } {
+                next.fsm = .Streaming { cursor: 0u64, used: MAX_LINE_BYTES + 1u64 }
+                next.last_was_emit = false
+                return .Some(next)
+            }
+        }
+        if m.mutant == .IgnoreEofInStreaming && a == .Eof {
+            if next.fsm is .Streaming { .. } {
+                return .Some(next)
+            }
+        }
+        let buf: Vec<u8> = match a {
+            .ReadOkHeader => ['o', 'k', '\n'],
+            .ReadErrorHeader => ['e', 'r', 'r', '\n'],
+            .ReadLineWithNewline => {
+                let v: Vec<u8> = alloc_zero_vec(16u64)
+                v[0u64] = 'a'
+                v[1u64] = '\n'
+                v[2u64] = 'b'
+                v[3u64] = '\n'
+                v[4u64] = 'c'
+                v[5u64] = '\n'
+                v[6u64] = 'd'
+                v[7u64] = '\n'
+                v
+            },
+            .ReadPartialBytes => alloc_zero_vec(16u64),
+            .EmitDone | .Eof | .StdoutClosed | .ReadFailed => alloc_zero_vec(16u64),
+        }
+        let ev: SubscribeEvent = match a {
+            .ReadOkHeader => .ReadBytes { count: 3u64 },
+            .ReadErrorHeader => .ReadBytes { count: 4u64 },
+            .ReadLineWithNewline => .ReadBytes { count: 2u64 },
+            .ReadPartialBytes => .ReadBytes { count: 2u64 },
+            .EmitDone => .LineWritten,
+            .Eof => .Eof,
+            .StdoutClosed => .StdoutClosed,
+            .ReadFailed => .ReadFailed,
+        }
+        let eff: SubscribeEffect = step_subscribe(mut next.fsm, ev, buf.view_of())
+        next.last_was_emit = eff is .EmitLine { .. }
+        if a == .ReadLineWithNewline || a == .ReadPartialBytes {
+            next.reads_taken += 1u64
+        }
+        .Some(next)
+    }
+
+    fn check(_m: SubModel, s: SubModelState, mut broken: Vec<verify.FailureId>) {
+        if check_subscribe_invariants(s.fsm) is .Err(_) {
+            broken.push(verify.FailureId.invariant("check_invariants", verify.FailureKind.Custom("invariant")))
+        }
+    }
+}
+
+impl verify.Temporal<SubModelState, SubModelAction, SubModelPred, SubModelLaw> for SubModel {
+    fn holds(_m: SubModel, p: SubModelPred, s: SubModelState) -> bool {
+        match p {
+            .IsDone => s.fsm == .Done,
+        }
+    }
+
+    fn law(_m: SubModel, a: SubModelAction) -> Option<SubModelLaw> {
+        match a {
+            .EmitDone => .Some(.EmitProgress),
+            .Eof => .Some(.TerminateProgress),
+            .ReadOkHeader | .ReadErrorHeader | .ReadLineWithNewline | .ReadPartialBytes | .StdoutClosed | .ReadFailed => .None,
+        }
+    }
+
+    fn law_bit(_m: SubModel, law: SubModelLaw) -> u8 {
+        match law {
+            .EmitProgress => 0u8,
+            .TerminateProgress => 1u8,
+        }
+    }
+}
+
+priv fn sub_liveness_props() -> Vec<verify.Property<SubModelPred>> {
+    [verify.Property.Eventually { pred: .IsDone }]
+}
+
+priv fn sub_liveness_fair() -> Vec<verify.Fairness<SubModelLaw>> {
+    [
+        verify.Fairness.Weak { law: .EmitProgress },
+        verify.Fairness.Weak { law: .TerminateProgress },
+    ]
+}
+
+test "verify SubscribeState FSM safety and liveness" {
+    let sp = verify.spec<SubModel, SubModelState, SubModelAction>(SubModel { mutant: .None })
+    let space = sp.explore(verify.ExploreOptions { name: "subscribe_state", max_states: .Some(2000u64), deadlock: false })
+    sp.liveness_of(space, sub_liveness_props(), sub_liveness_fair(), verify.LivenessOptions { name: "subscribe_state_liveness" })
+}
+
+test "verify SubscribeState fail-first mutation gate" {
+    let sp_over = verify.spec<SubModel, SubModelState, SubModelAction>(SubModel { mutant: .AllowOversizeStreaming })
+    let over_explored = sp_over.try_explore(verify.ExploreOptions { name: "subscribe_state", max_states: .Some(2000u64), deadlock: false })
+
+    let sp_eof = verify.spec<SubModel, SubModelState, SubModelAction>(SubModel { mutant: .IgnoreEofInStreaming })
+    let eof_space = sp_eof.explore(verify.ExploreOptions { name: "subscribe_state", max_states: .Some(2000u64), deadlock: false })
+    let eof_proof = sp_eof.try_liveness_of(eof_space, sub_liveness_props(), sub_liveness_fair(), verify.LivenessOptions { name: "subscribe_state_liveness" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "allow_oversize_streaming",
+            over_explored.verdict,
+            verify.BreakOptions {
+                op: .Some("check_invariants"),
+                kind: .Some(verify.FailureKind.Custom("invariant")),
+            },
+        ),
+        verify.breaks(
+            "ignore_eof_in_streaming",
+            eof_proof,
+            verify.BreakOptions {
+                op: .None,
+                kind: .Some(verify.FailureKind.Liveness),
+            },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_subscribe_step_zero_alloc(buf: [u8]) -> bool {
+    let st: SubscribeState = SubscribeState.Streaming { cursor: 0u64, used: 0u64 }
+    let e1: SubscribeEffect = step_subscribe(mut st, SubscribeEvent.ReadBytes { count: 6u64 }, buf)
+    let e2: SubscribeEffect = step_subscribe(mut st, SubscribeEvent.LineWritten, buf)
+    let e3: SubscribeEffect = step_subscribe(mut st, SubscribeEvent.Eof, buf)
+    (e1 is SubscribeEffect.EmitLine { start: 0u64, end: 5u64 }) && (e2 is SubscribeEffect.CompactAndRead { keep_from: 6u64, used: 6u64 }) && (e3 == SubscribeEffect.ExitOk)
+}
+
+test "SubscribeState steady-state step allocates zero heap memory" {
+    let line: [u8] = "hello\n"
+    assert bench_subscribe_step_zero_alloc(line)
+}
+
+test "spawn_daemon shields parent from SIGINT while child handles SIGINT cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let script: str = r"trap 'exit 0' INT; kill -INT $PPID 2>/dev/null; kill -INT $$; sleep 1; exit 9"
+        let code: u8 = spawn_daemon("/bin/sh", ["-c", script], false)
+        assert code == 0u8
+    }
+}

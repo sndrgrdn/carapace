@@ -1,0 +1,237 @@
+namespace gary_wm_daemon
+
+priv const GARY_BUS_MAX_LINE_BYTES: u64 = 1024u64 * 1024u64
+priv const GARY_BUS_CLIENT_NAME: str = "gary-wm"
+
+priv fn default_garyd_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("GARYD_SOCKET") is .Some(custom) {
+        if !custom.is_empty() {
+            return custom
+        }
+    }
+    let tmp = match std.sys.Env.var("TMPDIR") {
+        .Some(t) if !t.is_empty() => t,
+        _ => "/tmp",
+    }
+    std.path.join(tmp, "garyd.sock")
+}
+
+priv linear enum BusConn {
+    Disconnected,
+    Connected { fd: std.os.Fd, buf: Vec<u8> },
+}
+
+pub linear struct GaryBusSource {
+    priv socket_path: str,
+    priv reconnect: gary_wm.config.GaryBusReconnect,
+    priv conn: BusConn,
+    priv next_attempt_ns: u64,
+    priv last_displays: Option<Vec<gary_wm.config.GaryBusDisplay>>,
+    priv stopped: bool,
+}
+
+pub fn GaryBusSource.new(move socket_path: str) -> GaryBusSource {
+    GaryBusSource {
+        socket_path: move socket_path,
+        reconnect: gary_wm.config.GaryBusReconnect.new(),
+        conn: .Disconnected,
+        next_attempt_ns: 0u64,
+        last_displays: .None,
+        stopped: false,
+    }
+}
+
+priv fn write_all_nonblocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc } {
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.send(fd, data[sent..data.len()])?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match res {
+            .Ok(0u64) => return false,
+            .Ok(n) => sent += n,
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn try_connect_bus(socket_path: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.unix_connect(socket_path)?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+    }
+    let .Ok(fd) = move fd_res else { return .None }
+    let _ = gary_wm.socket.set_nosigpipe(fd)
+    let hello = gary_wm.config.encode_hello(GARY_BUS_CLIENT_NAME)
+    let hello_b: [u8] = hello
+    if !write_all_nonblocking(fd, hello_b) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    let sub = gary_wm.config.encode_subscribe_wm()
+    let sub_b: [u8] = sub
+    if !write_all_nonblocking(fd, sub_b) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    try {
+        std.os.set_nonblocking(fd)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move fd)
+            return .None
+        }
+    }
+    .Some(move fd)
+}
+
+priv fn extract_line(mut buf: Vec<u8>) -> Option<str> {
+    let nl_pos: Option<u64> = .None
+    for i in 0u64..buf.len() {
+        if buf[i] == 10u8 {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(nl) = nl_pos else { return .None }
+    let slice = buf.slice(0u64, nl)
+    let rest = if nl + 1u64 < buf.len() { buf.slice(nl + 1u64, buf.len()) } else { [] }
+    buf = move rest
+    let utf8_res = try std.text.from_utf8(slice)
+    match utf8_res {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn close_bus_conn(move c: BusConn) needs { std.os.Libc } {
+    match move c {
+        .Disconnected => {}
+        .Connected { fd, .. } => std.os.close_quiet(move fd),
+    }
+}
+
+pub fn GaryBusSource.poll(
+    mut src: GaryBusSource,
+    now_ns: u64,
+    mut out_events: Vec<gary_wm.core.Event>,
+    mut out_warnings: Vec<str>,
+) needs { std.os.Libc } {
+    if src.stopped {
+        return
+    }
+    let conn = std.mem.replace(mut src.conn, .Disconnected)
+    let next_conn: BusConn = match move conn {
+        .Disconnected => {
+            if now_ns < src.next_attempt_ns {
+                .Disconnected
+            } else {
+                if src.next_attempt_ns > 0u64 {
+                    let _ = src.reconnect.step(.BackoffElapsed)
+                }
+                match try_connect_bus(src.socket_path) {
+                    .Some(fd) => {
+                        let _ = src.reconnect.step(.Connected { client: 1u64 })
+                        src.last_displays = .None
+                        .Connected { fd: move fd, buf: [] }
+                    }
+                    .None => {
+                        let fx = src.reconnect.step(.ConnectFailed)
+                        for eff in fx {
+                            if eff is .WaitBackoff(delay_ms) {
+                                src.next_attempt_ns = sat_add_u64(now_ns, delay_ms * 1_000_000u64)
+                            }
+                        }
+                        .Disconnected
+                    }
+                }
+            }
+        }
+        .Connected { fd, buf } => {
+            let b = move buf
+            let chunk: [u8; 4096] = [0u8; 4096]
+            let disconnected = false
+            loop {
+                let res: Result<u64, std.os.Errno> = try {
+                    .Ok(std.os.recv(fd, mut chunk)?)
+                } catch {
+                    std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+                }
+                match res {
+                    .Ok(0u64) => {
+                        disconnected = true
+                        break
+                    }
+                    .Ok(n) => {
+                        for i in 0u64..n {
+                            b.push(chunk[i])
+                        }
+                        if b.len() > GARY_BUS_MAX_LINE_BYTES {
+                            disconnected = true
+                            break
+                        }
+                    }
+                    .Err(e) if e.code == std.os.EAGAIN => break,
+                    .Err(e) if e.code == std.os.EINTR => continue,
+                    .Err(_) => {
+                        disconnected = true
+                        break
+                    }
+                }
+            }
+            while extract_line(mut b) is .Some(line) {
+                let parsed = try gary_wm.config.parse_bus_message(line)
+                if parsed is .Ok(msg) {
+                    match move msg {
+                        .Theme { palette, preview } => {
+                            out_events.push(.GaryTheme { palette: move palette, preview: preview })
+                        }
+                        .Insets { insets } => {
+                            out_events.push(.GaryInsets(move insets))
+                        }
+                        .Displays { displays } => {
+                            if src.last_displays is .Some(prev) {
+                                if prev != displays {
+                                    out_events.push(.ScreenParametersChanged)
+                                }
+                            }
+                            src.last_displays = .Some(move displays)
+                        }
+                        .Error { message } => {
+                            out_warnings.push("garyd bus: $message")
+                        }
+                        .Welcome { .. } | .Pong | .Ignored => {}
+                    }
+                }
+            }
+            if disconnected {
+                std.os.close_quiet(move fd)
+                let fx = src.reconnect.step(.Disconnected)
+                for eff in fx {
+                    match eff {
+                        .NotifyDisconnected => out_events.push(.GaryBusDisconnected),
+                        .WaitBackoff(delay_ms) => {
+                            src.next_attempt_ns = sat_add_u64(now_ns, delay_ms * 1_000_000u64)
+                        }
+                        .AttemptConnect | .Shutdown => {}
+                    }
+                }
+                .Disconnected
+            } else {
+                .Connected { fd: move fd, buf: move b }
+            }
+        }
+    }
+    let prev = std.mem.replace(mut src.conn, move next_conn)
+    close_bus_conn(move prev)
+}
+
+pub fn GaryBusSource.close(move src: GaryBusSource) needs { std.os.Libc } {
+    let GaryBusSource { conn, .. } = move src
+    close_bus_conn(move conn)
+}

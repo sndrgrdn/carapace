@@ -1,0 +1,472 @@
+namespace gary_wm_daemon
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum DoctorLevel {
+    Ok,
+    Warning,
+    Note,
+}
+
+@derive(std.Eq, std.Show)
+priv struct DoctorFinding {
+    level: DoctorLevel,
+    message: str,
+}
+
+pub fn DoctorFinding.ok(move message: str) -> DoctorFinding {
+    DoctorFinding { level: .Ok, message: move message }
+}
+
+pub fn DoctorFinding.warning(move message: str) -> DoctorFinding {
+    DoctorFinding { level: .Warning, message: move message }
+}
+
+pub fn DoctorFinding.note(move message: str) -> DoctorFinding {
+    DoctorFinding { level: .Note, message: move message }
+}
+
+@derive(std.Eq, std.Show)
+priv struct DoctorSystemSnapshot {
+    os_version: (i64, i64, i64),
+    all_apps_trust_keys_present: bool,
+    trusted_standard: bool,
+    trusted_all_apps: bool,
+    display_count: u64,
+    screens_have_separate_spaces: Option<bool>,
+    user_spaces_per_display: Vec<(str, u64)>,
+    stage_manager_enabled: Option<bool>,
+    expose_group_apps: Option<bool>,
+    spi_probe: gary_wm.macos.SpiProbeReport,
+    secure_event_input: gary_wm.macos.SecureInputStatus,
+    swipe_enabled: bool,
+    swipe_animate: bool,
+    swipe_fingers: u8,
+    native_horiz_swipe_conflict: Option<bool>,
+}
+
+priv fn doctor_protection_override_note(version: (i64, i64, i64)) -> Option<str> {
+    if gary_wm.macos.is_27_3_or_later(version) {
+        .Some("macOS 27.3+: grant all-apps Accessibility in System Settings > Privacy & Security > System & App Protection Override")
+    } else {
+        .None
+    }
+}
+
+priv fn evaluate_system_checks(snapshot: DoctorSystemSnapshot) -> Vec<DoctorFinding> {
+    let findings: Vec<DoctorFinding> = []
+
+    if snapshot.trusted_all_apps {
+        findings.push(DoctorFinding.ok("this terminal has Accessibility (the app needs its own grant)"))
+        if doctor_protection_override_note(snapshot.os_version) is .Some(note) {
+            findings.push(DoctorFinding.note(note))
+        }
+    } else if snapshot.all_apps_trust_keys_present && snapshot.trusted_standard {
+        findings.push(DoctorFinding.warning(
+            "standard Accessibility is granted, but System & App Protection Override is missing; grant it in System Settings > Privacy & Security > System & App Protection Override",
+        ))
+    } else {
+        findings.push(DoctorFinding.ok("this terminal has no Accessibility grant; only the app needs one"))
+        if doctor_protection_override_note(snapshot.os_version) is .Some(note) {
+            findings.push(DoctorFinding.note(note))
+        }
+    }
+
+    if snapshot.display_count > 1u64 {
+        match snapshot.screens_have_separate_spaces {
+            .Some(false) => findings.push(DoctorFinding.warning(
+                "\"Displays have separate Spaces\" is off; enable it in System Settings > Desktop & Dock > Mission Control",
+            )),
+            .Some(true) => findings.push(DoctorFinding.ok("\"Displays have separate Spaces\" is enabled")),
+            .None => {}
+        }
+    }
+
+    let multi_count: u64 = 0u64
+    for i in 0u64..snapshot.user_spaces_per_display.len() {
+        let pair = snapshot.user_spaces_per_display[i]
+        if pair.1 > 1u64 {
+            multi_count += 1u64
+            let label = pair.0
+            let count = pair.1
+            findings.push(DoctorFinding.warning(
+                "$label has $count native Desktop Spaces; Gary WM manages virtual workspaces on a single Desktop Space per display",
+            ))
+        }
+    }
+    if multi_count == 0u64 && !snapshot.user_spaces_per_display.is_empty() {
+        findings.push(DoctorFinding.ok("each display has a single native Desktop Space"))
+    }
+
+    match snapshot.stage_manager_enabled {
+        .Some(true) => findings.push(DoctorFinding.warning(
+            "Stage Manager is enabled; disable it in System Settings > Desktop & Dock so it does not interfere with Gary WM",
+        )),
+        .Some(false) | .None => findings.push(DoctorFinding.ok("Stage Manager is off")),
+    }
+
+    match snapshot.expose_group_apps {
+        .Some(false) => findings.push(DoctorFinding.warning(
+            "Mission Control \"Group windows by application\" is off; enable it with: defaults write com.apple.dock expose-group-apps -bool true",
+        )),
+        .Some(true) => findings.push(DoctorFinding.ok("Mission Control groups windows by application")),
+        .None => {}
+    }
+
+    let missing_spi = snapshot.spi_probe.missing()
+    if missing_spi.is_empty() {
+        let total_spi = snapshot.spi_probe.symbols().len()
+        findings.push(DoctorFinding.ok("all $total_spi SkyLight/HIServices SPI symbols resolved"))
+    } else {
+        let joined = std.text.join(missing_spi, ", ")
+        findings.push(DoctorFinding.warning("missing SkyLight/HIServices SPI symbols: $joined"))
+    }
+
+    match snapshot.secure_event_input {
+        .Inactive => findings.push(DoctorFinding.ok("Secure Event Input is inactive")),
+        .Active { pid: .Some(pid) } => findings.push(DoctorFinding.warning(
+            "Secure Event Input is active (pid ${pid.get()}); global hotkeys cannot fire while it is held",
+        )),
+        .Active { pid: .None } => findings.push(DoctorFinding.warning(
+            "Secure Event Input is active; global hotkeys cannot fire while it is held",
+        )),
+    }
+
+    if snapshot.swipe_enabled {
+        let n = snapshot.swipe_fingers
+        match snapshot.native_horiz_swipe_conflict {
+            .Some(true) => findings.push(DoctorFinding.warning(
+                "macOS native $n-finger horizontal trackpad swipe is enabled and will conflict with [swipe]; disable it or switch it to another finger count in System Settings > Trackpad > More Gestures",
+            )),
+            .Some(false) | .None => findings.push(DoctorFinding.ok(
+                "trackpad $n-finger horizontal swipe has no detected macOS gesture conflict",
+            )),
+        }
+        if snapshot.swipe_animate {
+            findings.push(DoctorFinding.note(
+                "animated [swipe]: grant Screen Recording in System Settings > Privacy & Security > Screen & System Audio Recording for smooth 120fps sliding (falls back to instant switching without it)",
+            ))
+        }
+    }
+
+    findings
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_file_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn bytes_into_str(move b: std.bytes.Bytes) -> str {
+    let res = try b.into_str()
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "<invalid utf8>",
+    }
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    let res = try b.to_str()
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "<invalid utf8>",
+    }
+}
+
+priv fn check_journal_dir_writable(dir: str) -> Result<(), str> needs { std.sys.Fs, gary_wm.macos.MacSys } {
+    let probe_dir = dir.clone()
+    while !fs_exists_quiet(probe_dir) {
+        let parent = try {
+            std.path.parent(probe_dir)?
+        } catch {
+            std.NotFound { .. } => return .Err("no existing parent directory")
+        }
+        if parent == probe_dir {
+            return .Err("no existing parent directory")
+        }
+        probe_dir = parent
+    }
+    let is_dir = try {
+        let meta = std.sys.Fs.lstat(probe_dir)?
+        meta.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        return .Err("$probe_dir is not a directory")
+    }
+    let pid_val = gary_wm.macos.own_pid().map { move p => p.get() } ?? 0i32
+    let probe = std.path.join(probe_dir, ".gary-wm-doctor-probe-$pid_val")
+    let wrote: Result<(), str> = try {
+        let fd = std.sys.Fs.open(probe, .CreateNew)?
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("${std.text.show(kind)}: $path")
+    }
+    if wrote is .Err(msg) {
+        return .Err(msg)
+    }
+    let _ = remove_file_best_effort(probe)
+    .Ok(())
+}
+
+priv fn resolve_path(arg: str, cwd: str, home: str) -> str {
+    let joined = if arg.starts_with("/") {
+        arg.clone()
+    } else if arg.starts_with("~/") {
+        let h = trim_trailing_slashes(home)
+        let r: view str = arg[2u64..arg.len()]
+        "$h/$r"
+    } else {
+        let c = trim_trailing_slashes(cwd)
+        "$c/$arg"
+    }
+    let parts = joined.split("/")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !out.is_empty() {
+                let _popped = (try out.pop()).is_ok()
+            }
+        } else {
+            out.push(seg.clone())
+        }
+    }
+    let joined_out = std.text.join(out, "/")
+    "/$joined_out"
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    let b: [u8] = s
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    let v: view str = s[0u64..end]
+    v.clone()
+}
+
+priv fn display_label(index: u64, name: str) -> str {
+    let n = index + 1u64
+    if name.is_empty() {
+        "display $n"
+    } else {
+        "display $n ($name)"
+    }
+}
+
+priv fn run_doctor(
+    args: [str],
+    paths: Paths,
+    env: Environment,
+) -> ExitStatus needs { CliHost, std.sys.Fs, std.os.Libc, gary_wm.macos.MacBridges } {
+    let out = std.bytes.Bytes.new()
+    let err_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+
+    let cfg = paths.config.clone()
+    for i in 0u64..args.len() {
+        if gary_wm.types.text_equal(args[i], "--config") && i + 1u64 < args.len() {
+            cfg = resolve_path(args[i + 1u64], env.current_dir, env.home)
+            break
+        }
+    }
+
+    let screens = gary_wm.macos.screens()
+    let raw_displays = gary_wm.macos.Connection.query().displays()
+    let total = raw_displays.len()
+    let plans: Vec<gary_wm.config.PlanDisplay> = Vec.with_capacity<gary_wm.config.PlanDisplay>(total)
+    let user_spaces_per_display: Vec<(str, u64)> = Vec.with_capacity<(str, u64)>(total)
+
+    for idx in 0u64..total {
+        let d = raw_displays[idx]
+        let name = match d.display_id {
+            .Some(did) => {
+                let found = ""
+                for s in screens {
+                    if s.display_number == .Some(did.get()) {
+                        found = s.name.clone()
+                        break
+                    }
+                }
+                found
+            }
+            .None => ""
+        }
+        let user_space_count: u64 = 0u64
+        for sp in d.spaces {
+            if sp.space_type is .User {
+                user_space_count += 1u64
+            }
+        }
+        user_spaces_per_display.push((display_label(idx, name), user_space_count))
+        let is_main = match d.display_id {
+            .Some(did) => gary_wm.macos.display_is_main(did),
+            .None => false,
+        }
+        let monitor = gary_wm.config.Monitor.new(name, is_main, total)
+        plans.push(gary_wm.config.PlanDisplay {
+            uuid: d.uuid.clone(),
+            monitor: monitor,
+        })
+    }
+
+    let (maj, min, pat) = gary_wm.macos.os_version()
+    let all_pids = try {
+        gary_wm.macos.all_pids()?
+    } catch {
+        gary_wm.macos.OsError { .. } => []
+    }
+    let proc_names: Vec<str> = []
+    for p in all_pids {
+        if gary_wm.macos.process_name(p) is .Some(n) {
+            proc_names.push(n)
+        }
+    }
+    let tilers = other_tilers(proc_names)
+
+    out.push_str("gary-wm doctor\n  macOS $maj.$min.$pat; Gary WM is developed and tested on macOS 27\n")
+    if maj < 27i64 {
+        err_count += 1u64
+        out.push_str("  error: Gary WM needs macOS 27 or later\n")
+    }
+    out.push_str("  config: $cfg\n  log: ${paths.log}\n")
+
+    let config = if !fs_exists_quiet(cfg) {
+        warn_count += 1u64
+        out.push_str("  warning: no config file yet; the app writes the default one on first run\n")
+        gary_wm.config.Config.shipped()
+    } else {
+        let loaded = provide { FsSource } {
+            try gary_wm.config.Config.load(cfg)
+        }
+        match loaded {
+            .Ok(c) => {
+                let ws = c.workspaces
+                let bs = c.bindings.len()
+                let rs = c.rules.len()
+                out.push_str("  ok: parses: $ws workspaces, $bs bindings, $rs window rules\n")
+                c
+            }
+            .Err(e) => {
+                err_count += 1u64
+                out.push_str("  error: ${std.text.show(e)}\n")
+                gary_wm.config.Config.shipped()
+            }
+        }
+    }
+
+    for f in gary_wm.commands.check_config(config) {
+        match f.level {
+            .Error => {
+                err_count += 1u64
+                out.push_str("  error: ${f.message}\n")
+            }
+            .Warning => {
+                warn_count += 1u64
+                out.push_str("  warning: ${f.message}\n")
+            }
+        }
+    }
+
+    let journal_dir = support_directory(env.home)
+    match check_journal_dir_writable(journal_dir) {
+        .Ok(_) => out.push_str("  ok: recovery journal directory is writable ($journal_dir)\n"),
+        .Err(why) => {
+            err_count += 1u64
+            out.push_str("  error: recovery journal directory is not writable ($journal_dir): $why\n")
+        }
+    }
+
+    let homes = gary_wm.config.WorkspacePlan.from_config(config).homes(plans)
+    for idx in 0u64..plans.len() {
+        let plan = plans[idx]
+        let label = display_label(idx, plan.monitor.name)
+        let here: Vec<str> = []
+        homes.for_each { w, u =>
+            if gary_wm.types.text_equal(u, plan.uuid) {
+                here.push("${w.get()}")
+            }
+        }
+        let ws_desc = if here.is_empty() {
+            "no workspaces"
+        } else if here.len() == 1u64 {
+            "workspace ${here[0u64]}"
+        } else {
+            "workspaces ${std.text.join(here, ", ")}"
+        }
+        out.push_str("  $label: $ws_desc\n")
+    }
+
+    if tilers.is_empty() {
+        out.push_str("  ok: no other tiling window manager is running\n")
+    } else {
+        warn_count += 1u64
+        out.push_str("  warning: ${gary_wm.core.other_tilers_warning(tilers)}\n")
+    }
+
+    let conflict: Option<bool> = if config.swipe.enabled {
+        gary_wm.macos.native_horiz_swipe_enabled(config.swipe.fingers)
+    } else {
+        .None
+    }
+
+    let snapshot = DoctorSystemSnapshot {
+        os_version: (maj, min, pat),
+        all_apps_trust_keys_present: gary_wm.macos.all_apps_trust_key_names().is_some(),
+        trusted_standard: gary_wm.macos.is_trusted_standard(),
+        trusted_all_apps: gary_wm.macos.is_trusted(),
+        display_count: total,
+        screens_have_separate_spaces: .Some(gary_wm.macos.screens_have_separate_spaces()),
+        user_spaces_per_display: user_spaces_per_display,
+        stage_manager_enabled: gary_wm.macos.stage_manager_enabled(),
+        expose_group_apps: gary_wm.macos.expose_group_apps(),
+        spi_probe: gary_wm.macos.probe_spi_symbols(),
+        secure_event_input: gary_wm.macos.secure_event_input(),
+        swipe_enabled: config.swipe.enabled,
+        swipe_animate: config.swipe.animate,
+        swipe_fingers: config.swipe.fingers,
+        native_horiz_swipe_conflict: conflict,
+    }
+
+    for finding in evaluate_system_checks(snapshot) {
+        match finding.level {
+            .Ok => out.push_str("  ok: ${finding.message}\n"),
+            .Warning => {
+                warn_count += 1u64
+                out.push_str("  warning: ${finding.message}\n")
+            }
+            .Note => out.push_str("  ${finding.message}\n"),
+        }
+    }
+
+    let first_chunk = bytes_to_str(out)
+    let _ = CliHost.stdout(first_chunk)
+    out.clear()
+
+    let q = "list-monitors --focused --format '%{monitor-name}'"
+    match gary_wm.socket.send_to_app(q, paths.socket) {
+        .Some(.Ok(name)) => out.push_str("  ok: app is running, focused display: $name\n"),
+        _ => {
+            warn_count += 1u64
+            out.push_str("  warning: app is not running (${paths.socket})\n")
+        }
+    }
+    out.push_str("$err_count errors, $warn_count warnings\n")
+    let second_chunk = bytes_into_str(move out)
+    let _ = CliHost.stdout(second_chunk)
+
+    if err_count == 0u64 { .Success } else { .Failure }
+}

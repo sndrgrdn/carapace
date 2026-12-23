@@ -1,0 +1,374 @@
+namespace gary_wm_cli
+
+priv const STDOUT_FD: i32 = 1i32
+priv const S_IFMT: u16 = 0xF000u16
+priv const S_IFIFO: u16 = 0x1000u16
+priv const S_IFSOCK: u16 = 0xC000u16
+
+priv fn write_stdout_raw(data: [u8]) -> WriteStatus needs { std.os.Libc } {
+    try {
+        std.os.write_raw_all(STDOUT_FD, data)?
+        .Ok
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EPIPE {
+                .BrokenPipe
+            } else {
+                .Error
+            }
+        },
+    }
+}
+
+priv fn read_raw_reply(raw_fd: i32, mut buf: [u8]) -> ReplyRead needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: ReplyRead = try {
+        let n: u64 = std.os.read(fd, mut buf)?
+        if n == 0u64 {
+            .Eof
+        } else {
+            .Bytes { count: n }
+        }
+    } catch {
+        std.os.Errno { .. } => .ReadError,
+    }
+    let _raw: i32 = std.os.into_raw(move fd)
+    res
+}
+
+priv fn stdout_is_pipe_or_socket() -> bool needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(STDOUT_FD)
+    let mode_opt: Option<u16> = try {
+        let st: std.sys.CStat = fd.fstat()?
+        .Some(std.sys.stat_mode(st))
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let _raw: i32 = std.os.into_raw(move fd)
+    match mode_opt {
+        .Some(mode) => {
+            let kind: u16 = mode & S_IFMT
+            kind == S_IFIFO || kind == S_IFSOCK
+        },
+        .None => false,
+    }
+}
+
+priv linear struct KqueueWatcher {
+    priv kq: std.os.Fd,
+}
+
+priv fn zero_kevent_batch() -> std.os.KeventBatch8 {
+    std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] }
+}
+
+priv fn open_kqueue_watcher(sock: std.os.Fd) -> Option<KqueueWatcher> needs { std.os.Libc, std.os.KqueueSys } {
+    let sock_raw: i32 = sock.borrow().raw_fd()
+    if sock_raw < 0i32 {
+        return .None
+    }
+    let sock_ident: u64 = sock_raw.to_u64()
+    let kq_raw: i32 = try {
+        std.os.KqueueSys.kqueue()?
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let kq: std.os.Fd = std.os.from_raw(kq_raw)
+    let changes: std.os.KeventBatch8 = zero_kevent_batch()
+    changes.items[0u64] = std.os.Kevent64.change(
+        sock_ident,
+        std.os.EVFILT_READ,
+        std.os.EV_ADD,
+        0u64,
+    )
+    let nch: i32 = 1i32
+    if stdout_is_pipe_or_socket() {
+        changes.items[1u64] = std.os.Kevent64.change(
+            1u64,
+            std.os.EVFILT_WRITE,
+            std.os.EV_ADD | std.os.EV_CLEAR,
+            0u64,
+        )
+        nch = 2i32
+    }
+    let dummy: std.os.KeventBatch8 = zero_kevent_batch()
+    let reg_ok: bool = try {
+        let _rc: i32 = std.os.KqueueSys.kevent64_8(kq_raw, changes, nch, mut dummy, 0i32, 0u32, .None)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !reg_ok {
+        std.os.close_quiet(move kq)
+        return .None
+    }
+    .Some(KqueueWatcher { kq: move kq })
+}
+
+priv fn close_kqueue_watcher(move watcher: KqueueWatcher) needs { std.os.Libc } {
+    let KqueueWatcher { kq } = move watcher
+    std.os.close_quiet(move kq)
+}
+
+priv fn connect_and_send(line: str, path: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+    if path.len() > std.os.UNIX_PATH_MAX {
+        return .None
+    }
+    let fd: std.os.Fd = try {
+        std.os.unix_connect(path)?
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let _nosig: bool = gary_wm.socket.set_nosigpipe(fd)
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    req.push_str(line)
+    req.push_byte('\n')
+    let raw: i32 = fd.borrow().raw_fd()
+    let sent_ok: bool = try {
+        std.os.write_raw_all(raw, req.view_of())?
+        std.os.shutdown_write(fd)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !sent_ok {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+priv layer LiveReplyIo(raw_fd: i32): CliIo needs { std.os.Libc } {
+    fn write_stdout(data: [u8]) -> WriteStatus {
+        write_stdout_raw(data)
+    }
+    fn write_stderr(data: [u8]) {
+        std.os.write_stderr(data)
+    }
+    fn read_reply(mut buf: [u8]) -> ReplyRead {
+        read_raw_reply(raw_fd, mut buf)
+    }
+    fn read_stream(mut buf: [u8]) -> StreamRead {
+        match read_raw_reply(raw_fd, mut buf) {
+            .Bytes { count } => .Bytes { count: count },
+            .Eof => .Eof,
+            .ReadError => .ReadError,
+        }
+    }
+}
+
+priv layer LiveSubscribeIo(sock_raw: i32, kq_raw: i32): CliIo needs { std.os.Libc, std.os.KqueueSys } {
+    fn write_stdout(data: [u8]) -> WriteStatus {
+        write_stdout_raw(data)
+    }
+    fn write_stderr(data: [u8]) {
+        std.os.write_stderr(data)
+    }
+    fn read_reply(mut buf: [u8]) -> ReplyRead {
+        read_raw_reply(sock_raw, mut buf)
+    }
+    fn read_stream(mut buf: [u8]) -> StreamRead {
+        kqueue_read_stream(kq_raw, sock_raw, mut buf)
+    }
+}
+
+priv fn kqueue_read_stream(
+    kq_raw: i32,
+    sock_raw: i32,
+    mut buf: [u8],
+) -> StreamRead needs { std.os.Libc, std.os.KqueueSys } {
+    if sock_raw < 0i32 {
+        return .ReadError
+    }
+    let sock_ident: u64 = sock_raw.to_u64()
+    let empty: std.os.KeventBatch8 = zero_kevent_batch()
+    loop {
+        let events: std.os.KeventBatch8 = zero_kevent_batch()
+        let nev_res: Result<i32, i32> = try {
+            .Ok(std.os.KqueueSys.kevent64_8(kq_raw, empty, 0i32, mut events, 2i32, 0u32, .None)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        let nev: i32 = match nev_res {
+            .Ok(n) => n,
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return .PollError
+            },
+        }
+        if nev < 0i32 || nev > 2i32 {
+            return .PollError
+        }
+        let count: u64 = nev.to_u64()
+        let got_read: bool = false
+        for i in 0u64..count {
+            let ev: std.os.Kevent64 = events.items[i]
+            if ev.ident == 1u64 && (ev.flags & std.os.EV_EOF) != 0u16 {
+                return .StdoutClosed
+            }
+            if ev.ident == sock_ident {
+                got_read = true
+            }
+        }
+        if !got_read {
+            continue
+        }
+        match read_raw_reply(sock_raw, mut buf) {
+            .Bytes { count } => return .Bytes { count: count },
+            .Eof => return .Eof,
+            .ReadError => return .ReadError,
+        }
+    }
+}
+
+priv fn run_reply_fd(move fd: std.os.Fd) -> u8 needs { std.os.Libc } {
+    let raw: i32 = fd.borrow().raw_fd()
+    let code: u8 = provide { LiveReplyIo(raw) } {
+        run_reply()
+    }
+    std.os.close_quiet(move fd)
+    code
+}
+
+priv fn run_subscribe_fd(move fd: std.os.Fd) -> u8 needs { std.os.Libc, std.os.KqueueSys } {
+    let .Some(watcher) = open_kqueue_watcher(fd) else {
+        std.os.close_quiet(move fd)
+        let msg: [u8] = ERR_POLL_FAILED
+        std.os.write_stderr(msg)
+        return EXIT_FAILURE
+    }
+    let sock_raw: i32 = fd.borrow().raw_fd()
+    let kq_raw: i32 = watcher.kq.borrow().raw_fd()
+    let code: u8 = provide { LiveSubscribeIo(sock_raw, kq_raw) } {
+        run_subscribe()
+    }
+    close_kqueue_watcher(move watcher)
+    std.os.close_quiet(move fd)
+    code
+}
+
+priv fn close_signal_watcher(move w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.close(move w)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn spawn_daemon(
+    daemon: str,
+    args: [str],
+    strip_args: bool,
+) -> u8 needs { std.sys.Process, std.sys.Signals, std.os.Libc } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let prog: std.bytes.Bytes = std.bytes.Bytes.with_capacity(daemon.len())
+    prog.push_str(daemon)
+    argv.push(move prog)
+    if !strip_args {
+        for i in 0u64..args.len() {
+            let item: std.bytes.Bytes = std.bytes.Bytes.with_capacity(args[i].len())
+            item.push_str(args[i])
+            argv.push(move item)
+        }
+    }
+    let cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv: move argv,
+        cwd: "",
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let res: Result<std.sys.Exit, bool> = try {
+        .Ok(std.sys.run_raw_inherit(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(false),
+    }
+    match move watcher_opt {
+        .Some(w) => {
+            let _closed: bool = close_signal_watcher(move w)
+        },
+        .None => {},
+    }
+    match res {
+        .Ok(.Code { code }) => code,
+        .Ok(.Signal { number }) => {
+            if number < 128u8 { 128u8 + number } else { EXIT_FAILURE }
+        },
+        .Ok(.Unknown) => EXIT_FAILURE,
+        .Err(_) => {
+            let msg: [u8] = ERR_LAUNCH_DAEMON
+            std.os.write_stderr(msg)
+            EXIT_FAILURE
+        },
+    }
+}
+
+priv fn read_info_plist_bounded(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, INFO_PLIST_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.is_empty() {
+        return .None
+    }
+    try {
+        .Some(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv layer LiveCliRuntime: CliRuntime needs { std.sys.Host, std.sys.Signals, std.os.Libc, std.os.KqueueSys } {
+    fn self_path() -> Option<str> {
+        try {
+            .Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+    fn read_info_plist(path: str) -> Option<str> {
+        read_info_plist_bounded(path)
+    }
+    fn write_stdout(data: [u8]) -> WriteStatus {
+        write_stdout_raw(data)
+    }
+    fn write_stderr(data: [u8]) {
+        std.os.write_stderr(data)
+    }
+    fn exec_daemon(daemon: str, forward: [str], strip_args: bool) -> u8 {
+        spawn_daemon(daemon, forward, strip_args)
+    }
+    fn send_command(line: str) -> Option<u8> {
+        let path: str = gary_wm.socket.default_socket_path()
+        let .Some(fd) = connect_and_send(line, path) else {
+            return .None
+        }
+        .Some(run_reply_fd(move fd))
+    }
+    fn subscribe_command(line: str) -> Option<u8> {
+        let path: str = gary_wm.socket.default_socket_path()
+        let .Some(fd) = connect_and_send(line, path) else {
+            return .None
+        }
+        .Some(run_subscribe_fd(move fd))
+    }
+}
+
+priv fn live_run_cli(args: [str]) -> u8 needs { std.sys.Host, std.sys.Signals, std.os.Libc, std.os.KqueueSys } {
+    provide { LiveCliRuntime } {
+        dispatch_cli(args)
+    }
+}
