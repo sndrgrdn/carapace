@@ -33,7 +33,7 @@ brew install --cask sndrgrdn/tap/gary-wm
 
 ### Build from source
 
-Install [rustup](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`), the Xcode Command Line Tools, and [`just`](https://github.com/casey/just).
+Install [Blood](https://github.com/anomalyco/blood) (`0.0.21`), the Xcode Command Line Tools, and [`just`](https://github.com/casey/just).
 
 ```sh
 just install
@@ -93,13 +93,15 @@ See [Getting started](docs/getting-started.md) for a step-by-step walkthrough of
 ## Build, test, and release
 
 ```sh
-just build                     # cargo build --workspace
-just check                     # formatting, file sizes, clippy -D warnings, tests, doc tests
-just test                      # unit, integration, doc, and bundling regression tests
-just tear                      # 19 Tear property and state-machine models (pass --runs N or --time 5m)
-just bundle                    # build/GaryWM.app, Apple Silicon release build, signed
-just bundle --debug            # build/GaryWM.app, native debug build
-just package-release <version> # sign (--timestamp), notarize, staple, verify Gatekeeper into dist/
+just build            # release --lto=thin build of build/gary-wm and build/gary-wm-daemon
+just verify           # blood check, blood test, and blood lint pkg/gary_wm apps/
+just otool-check      # release build + verify binaries link only system frameworks/libs
+just asan-macos       # AddressSanitizer run of pkg/gary_wm/macos
+just ubsan-macos      # UndefinedBehaviorSanitizer run of pkg/gary_wm/macos
+just bundle           # build/GaryWM.app, Apple Silicon release build, signed
+just bundle --debug   # build/GaryWM.app, dev build
+scripts/check         # full check, lint, tests, bundle script tests, and diff check
+scripts/release.sh <version> # build, sign (--timestamp), notarize, staple, publish, update tap
 ```
 
 `scripts/bundle.sh` picks a `Developer ID Application` certificate from your keychain when present, or falls back to a local signing identity (override with `IDENTITY="..."`). `scripts/package-release.sh` and `scripts/release.sh` notarize builds with `NOTARYTOOL_PROFILE` (default `GaryNotary`) and update the Homebrew cask.
