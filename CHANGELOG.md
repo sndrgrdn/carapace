@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 ### Changed
 
 - Ported Gary WM end-to-end from Rust to Blood (`0.0.21`) across 10 workspace packages (`gary_wm.{types,layout,frames,config,commands,socket,core,macos}`, `gary_wm_daemon`, and `gary_wm_cli`) with full 1-to-1 feature parity.
