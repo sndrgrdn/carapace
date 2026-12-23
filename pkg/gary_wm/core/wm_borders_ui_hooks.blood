@@ -1,0 +1,1447 @@
+namespace gary_wm.core
+
+priv fn Wm.sync_border(mut wm: Wm, w: Window, reorder: bool, mut fx: Vec<Effect>) needs { Observe } {
+    let animating = wm.frames.is_animating(w.id)
+        || (wm.config.animations.enabled && wm.frames.has_in_flight_workspace_job(w.id))
+    let ws_visible = match wm.virtual_ws.workspace_of(w.id) {
+        .Some(ws) => match wm.borders.active {
+            .Some(a) => a.visible.contains(ws),
+            .None => false,
+        },
+        .None => false,
+    }
+    let parked = wm.park_table.is_parked_or_settling(w.id)
+    let suppressed = wm.close_watch.is_border_suppressed(w.id)
+    let overview = wm.coordinator.overview_active()
+    let scale = border_backing_scale(wm.displays.displays(), w.frame)
+
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    let Some(a) = cur else { return }
+    let active = move a
+
+    let style_opt: Option<gary_wm.config.BorderStyle> = if active.config.enabled && w.document {
+        active.config.style(w.bundle_id)
+    } else {
+        .None
+    }
+    let Some(style) = style_opt else {
+        if active.borders.remove(w.id) is .Some(old_b) {
+            destroy_border(old_b, mut wm.borders.orphans, mut fx)
+        }
+        wm.borders.active = .Some(move active)
+        return
+    }
+    let focused = Option.Some(w.id) == active.focused
+    let width = style.width_for(if focused { .Focused } else { .Unfocused })
+    if !(width > 0.0
+        && w.ordered_in
+        && w.visible
+        && !w.minimized
+        && ws_visible
+        && !parked
+        && !overview
+        && !suppressed)
+    {
+        if active.borders.get_cloned(w.id) is .Some(b) {
+            let b_mut = b
+            b_mut.hide(mut fx)
+            active.borders.insert(w.id, b_mut)
+        }
+        wm.borders.active = .Some(move active)
+        return
+    }
+    let color = if focused { active.config.active_color } else { active.config.inactive_color }
+    let corner_radius: i32 = if w.corner_radius.is_nan() {
+        0
+    } else {
+        let clamped = if w.corner_radius < -2147483648.0 {
+            -2147483648.0
+        } else if w.corner_radius > 2147483647.0 {
+            2147483647.0
+        } else {
+            w.corner_radius
+        }
+        clamped.to_i32()
+    }
+    let look = BorderLook { size: w.frame.size, corner_radius: corner_radius, color: color, width: width }
+    let b = active.borders.get_cloned(w.id) ?? .Uncreated
+    let drawn: Option<BorderLook> = match b {
+        .Hidden { drawn, .. } => drawn,
+        .Shown { drawn, .. } => .Some(drawn),
+        .Uncreated | .Creating { .. } | .Failed { .. } => .None,
+    }
+    let anim_differs = match drawn {
+        .Some(d) => BorderLook { size: d.size, corner_radius: d.corner_radius, color: color, width: d.width } != look,
+        .None => true,
+    }
+    if animating && anim_differs {
+        let b_mut = b
+        b_mut.hide(mut fx)
+        active.borders.insert(w.id, b_mut)
+        wm.borders.active = .Some(move active)
+        return
+    }
+    if scale != b.scale() {
+        destroy_border(b, mut wm.borders.orphans, mut fx)
+        let id = RequestId.new(wm.tokens.issue())
+        active.borders.insert(w.id, .Creating { request: id, scale: scale })
+        if !wm.requests.contains(id) {
+            wm.requests.insert(id, .Borders)
+        }
+        fx.push(.Request(.Border(.Create { id: id, window: w.id, scale: scale })))
+        wm.borders.active = .Some(move active)
+        return
+    }
+    let was_shown = b is .Shown { .. }
+    match b {
+        .Hidden { border, scale: sc, .. } | .Shown { border, scale: sc, .. } => {
+            let r: BorderRequest = if drawn == .Some(look) {
+                .Place {
+                    border: border.handle,
+                    target: w.id,
+                    frame: w.frame,
+                    width: width,
+                    order: active.config.order,
+                }
+            } else if !reorder && was_shown {
+                .Restyle {
+                    border: border.handle,
+                    frame: w.frame,
+                    corner_radius: corner_radius,
+                    color: color,
+                    width: width,
+                }
+            } else {
+                .Draw {
+                    border: border.handle,
+                    target: w.id,
+                    frame: w.frame,
+                    corner_radius: corner_radius,
+                    color: color,
+                    width: width,
+                    order: active.config.order,
+                }
+            }
+            fx.push(.Request(.Border(move r)))
+            active.borders.insert(w.id, .Shown { border: border, scale: sc, drawn: look })
+        }
+        .Uncreated | .Creating { .. } | .Failed { .. } => {
+            active.borders.insert(w.id, b)
+        }
+    }
+    wm.borders.active = .Some(move active)
+}
+
+pub fn Wm.update_borders(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let on = wm.lifecycle.started() && wm.enablement.is_enabled()
+    let look = wm.look()
+    let want = on && look.enabled
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    match (want, move cur) {
+        (true, .None) => {
+            wm.borders.active = .Some(ActiveBorders {
+                config: move look,
+                borders: std.OrderedMap.new(),
+                focused: WindowServer.focused_window(),
+                visible: visible_workspaces_set(wm.virtual_ws),
+                pending: BorderPending.empty(),
+                refocus: .None,
+            })
+            wm.borders_sync_all(mut fx)
+        }
+        (true, .Some(a)) => {
+            let active = move a
+            if active.config != look {
+                active.config = move look
+                wm.borders.active = .Some(move active)
+                wm.borders_sync_all(mut fx)
+            } else {
+                wm.borders.active = .Some(move active)
+            }
+        }
+        (false, .Some(a)) => {
+            let active = move a
+            active.borders.for_each { _wid, b =>
+                destroy_border(b, mut wm.borders.orphans, mut fx)
+            }
+            if active.refocus is .Some(t) {
+                cancel_timer(mut fx, .BorderRefocus, t)
+            }
+            wm.borders.active = .None
+        }
+        (false, .None) => {}
+    }
+}
+
+priv fn border_redraw_key(
+    c: gary_wm.config.Borders,
+    w: Window,
+    focused: bool,
+) -> Option<(gary_wm.config.Color, f64, gary_wm.config.BorderOrder)> {
+    if !(c.enabled && w.document) {
+        return .None
+    }
+    let Some(s) = c.style(w.bundle_id) else { return .None }
+    let color = if focused { c.active_color } else { c.inactive_color }
+    let width = s.width_for(if focused { .Focused } else { .Unfocused })
+    .Some((color, width, c.order))
+}
+
+pub fn Wm.borders_redraw(mut wm: Wm, move look: gary_wm.config.Borders, mut fx: Vec<Effect>) needs { Observe } {
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    let Some(a) = cur else { return }
+    let active = move a
+    if active.config == look {
+        wm.borders.active = .Some(move active)
+        return
+    }
+    let old = std.mem.replace(mut active.config, move look)
+    let focused = active.focused
+    let order_changed = old.order != active.config.order
+    let new_cfg = active.config.clone()
+    wm.borders.active = .Some(move active)
+
+    let wins: Vec<Window> = []
+    wm.coordinator.table.windows.for_each { _id, w =>
+        let is_focused = Option.Some(w.id) == focused
+        if border_redraw_key(old, w, is_focused) != border_redraw_key(new_cfg, w, is_focused) {
+            wins.push(w.clone())
+        }
+    }
+    for w in move wins {
+        wm.sync_border(w, order_changed, mut fx)
+    }
+}
+
+pub fn Wm.borders_created(
+    mut wm: Wm,
+    id: RequestId,
+    border: Option<CreatedBorder>,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.borders.orphans.remove(id) {
+        if border is .Some(b) {
+            fx.push(.Request(.Border(.Destroy(b.handle))))
+        }
+        return
+    }
+    let found_w: Option<gary_wm.types.WindowId> = .None
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        active.borders.for_each { wid, b =>
+            if found_w.is_none() {
+                if b is .Creating { request, .. } {
+                    if request == id {
+                        found_w = .Some(wid)
+                    }
+                }
+            }
+        }
+        if found_w is .Some(w) {
+            if active.borders.get_cloned(w) is .Some(.Creating { scale, .. }) {
+                let next_b: BorderWindow = match border {
+                    .Some(cb) => .Hidden { border: cb, scale: scale, drawn: .None },
+                    .None => .Failed { scale: scale },
+                }
+                active.borders.insert(w, next_b)
+            }
+        }
+        wm.borders.active = .Some(move active)
+    }
+    match found_w {
+        .Some(w) => {
+            match wm.coordinator.table.get(w) {
+                .Some(win) => wm.sync_border(win, true, mut fx),
+                .None => drop_border(mut wm.borders, mut fx, w),
+            }
+        }
+        .None => {
+            if border is .Some(b) {
+                fx.push(.Request(.Border(.Destroy(b.handle))))
+            }
+        }
+    }
+}
+
+pub fn Wm.borders_workspaces_changed(mut wm: Wm, mut fx: Vec<Effect>) {
+    let fresh = visible_workspaces_set(wm.virtual_ws)
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        active.visible = move fresh
+        if active.refocus.is_none() {
+            active.refocus = .Some(arm_timer(mut wm.tokens, mut fx, .BorderRefocus, BORDER_REFOCUS_DELAY))
+        }
+        active.pending.refocus = true
+        active.pending.all = true
+        wm.borders.active = .Some(move active)
+    }
+}
+
+pub fn Wm.borders_mark_window(mut wm: Wm, id: gary_wm.types.WindowId) {
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        let _ = active.pending.ids.insert(id)
+        wm.borders.active = .Some(move active)
+    }
+}
+
+pub fn Wm.borders_window(mut wm: Wm, e: WindowEvent, mut fx: Vec<Effect>) {
+    if wm.borders.active.is_none() {
+        return
+    }
+    let refocus = false
+    let all = false
+    let arm_refocus = false
+    match e.cause {
+        .SpaceChange | .SpaceCreated | .SpaceDestroyed => {
+            refocus = true
+            all = true
+        }
+        .FrontApp | .WindowReorder => {
+            refocus = true
+            arm_refocus = true
+        }
+        .WindowUpdate | .WindowCreate | .WindowDestroy => {
+            refocus = true
+        }
+        .WindowTitle => {
+            if !e.is_removal() {
+                return
+            }
+        }
+        .WindowClose | .WindowMove | .WindowResize | .WindowLevel | .WindowUnhide | .WindowHide => {}
+    }
+    if arm_refocus {
+        let cur = std.mem.replace(mut wm.borders.active, .None)
+        if move cur is .Some(a) {
+            let active = move a
+            if active.refocus.is_none() {
+                active.refocus = .Some(arm_timer(mut wm.tokens, mut fx, .BorderRefocus, BORDER_REFOCUS_DELAY))
+            }
+            wm.borders.active = .Some(move active)
+        }
+    }
+    let id: Option<gary_wm.types.WindowId> = .None
+    let moved: Option<gary_wm.types.WindowId> = .None
+    let extra: Vec<gary_wm.types.WindowId> = []
+    match e.change {
+        .Removed(w) => drop_border(mut wm.borders, mut fx, w.id),
+        .Added(w) | .Updated(w) => match e.cause {
+            .WindowMove => { moved = .Some(w.id) }
+            .WindowReorder => {
+                id = .Some(w.id)
+                if wm.borders.active is .Some(active) {
+                    let w_pad: f64 = if active.config.enabled && w.document {
+                        match active.config.style(w.bundle_id) {
+                            .Some(s) => {
+                                let wf = s.width_for(.Focused)
+                                let wu = s.width_for(.Unfocused)
+                                if wf > wu { wf } else { wu }
+                            }
+                            .None => 0.0,
+                        }
+                    } else {
+                        0.0
+                    }
+                    let w_rect = expanded_border_rect(w.frame, w_pad)
+                    active.borders.for_each { other_id, b =>
+                        if other_id != w.id {
+                            if b is .Shown { drawn, .. } {
+                                if wm.coordinator.table.get(other_id) is .Some(other) {
+                                    if !w_rect.intersection(expanded_border_rect(other.frame, drawn.width)).is_empty() {
+                                        extra.push(other_id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => { id = .Some(w.id) }
+        },
+        .None => {}
+    }
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        active.pending.refocus = active.pending.refocus || refocus
+        active.pending.all = active.pending.all || all
+        if id is .Some(wid) { let _ = active.pending.ids.insert(wid) }
+        for i in 0..extra.len() { let _ = active.pending.ids.insert(extra[i]) }
+        if moved is .Some(wid) { let _ = active.pending.moved.insert(wid) }
+        wm.borders.active = .Some(move active)
+    }
+}
+
+pub fn Wm.borders_arrived(mut wm: Wm, ids: [gary_wm.types.WindowId], mut fx: Vec<Effect>) needs { Observe } {
+    if wm.borders.active.is_none() {
+        return
+    }
+    for i in 0..ids.len() {
+        if wm.coordinator.table.get(ids[i]) is .Some(w) {
+            wm.sync_border(w, true, mut fx)
+        }
+    }
+}
+
+pub fn Wm.borders_overview(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.borders.active.is_some() {
+        wm.borders_sync_all(mut fx)
+    }
+}
+
+pub fn Wm.borders_flush(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let work_opt: Option<BorderPending> = .None
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        if !active.pending.is_empty() {
+            work_opt = .Some(std.mem.replace(mut active.pending, BorderPending.empty()))
+        }
+        wm.borders.active = .Some(move active)
+    }
+    let Some(work) = work_opt else { return }
+    if work.refocus {
+        wm.borders_refocus(mut fx)
+    }
+    if work.all {
+        wm.borders_sync_all(mut fx)
+        return
+    }
+    let ids = work.ids.items_view()
+    for i in 0..ids.len() {
+        if wm.coordinator.table.get(ids[i]) is .Some(w) {
+            wm.sync_border(w, true, mut fx)
+        }
+    }
+    let moved = work.moved.items_view()
+    for i in 0..moved.len() {
+        let wid = moved[i]
+        if work.ids.contains(wid) {
+            continue
+        }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        let visible = wm.virtual_ws.is_window_visible(wid)
+            && !wm.park_table.is_parked_or_settling(wid)
+            && !wm.close_watch.is_border_suppressed(wid)
+        if !visible {
+            wm.sync_border(w, true, mut fx)
+            continue
+        }
+        let followed: Option<BorderRequest> = match wm.borders.active {
+            .Some(active) => match active.borders.get_cloned(wid) {
+                .Some(.Shown { border, scale, drawn }) => {
+                    if drawn.size == w.frame.size && border_backing_scale(wm.displays.displays(), w.frame) == scale {
+                        .Some(.Follow { border: border.handle, frame: w.frame, width: drawn.width })
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None,
+            },
+            .None => .None,
+        }
+        match move followed {
+            .Some(r) => fx.push(.Request(.Border(move r))),
+            .None => wm.sync_border(w, true, mut fx),
+        }
+    }
+}
+
+pub fn Wm.borders_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    if id.kind != .BorderRefocus {
+        return
+    }
+    let matched = false
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        if active.refocus == .Some(id.token) {
+            active.refocus = .None
+            matched = true
+        }
+        wm.borders.active = .Some(move active)
+    }
+    if matched {
+        wm.borders_refocus(mut fx)
+    }
+}
+
+priv fn Wm.borders_sync_all(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let gone: Vec<gary_wm.types.WindowId> = []
+    if wm.borders.active is .Some(active) {
+        active.borders.for_each { wid, _b =>
+            if !wm.coordinator.table.contains(wid) {
+                gone.push(wid)
+            }
+        }
+    }
+    for wid in gone {
+        drop_border(mut wm.borders, mut fx, wid)
+    }
+    let wins: Vec<Window> = []
+    wm.coordinator.table.windows.for_each { _id, w => wins.push(w.clone()) }
+    for w in move wins {
+        wm.sync_border(w, true, mut fx)
+    }
+}
+
+priv fn Wm.borders_refocus(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let id = WindowServer.focused_window()
+    let old_opt: Option<Option<gary_wm.types.WindowId>> = .None
+    let cur = std.mem.replace(mut wm.borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        if id != active.focused {
+            old_opt = .Some(active.focused)
+            active.focused = id
+        }
+        wm.borders.active = .Some(move active)
+    }
+    if old_opt is .Some(old) {
+        if old is .Some(wid) {
+            if wm.coordinator.table.get(wid) is .Some(w) {
+                wm.sync_border(w, false, mut fx)
+            }
+        }
+        if id is .Some(wid) {
+            if wm.coordinator.table.get(wid) is .Some(w) {
+                wm.sync_border(w, true, mut fx)
+            }
+        }
+    }
+}
+
+priv fn Wm.ui_workspace(wm: Wm) -> Option<gary_wm.config.WorkspaceNumber> needs { Observe } {
+    let pending = wm.focus.pending_in(wm.now, wm.coordinator.table)
+    let lookup_w: Option<gary_wm.types.WindowId> = match pending {
+        .Some(w) => .Some(w),
+        .None => wm.focus.last_focused(),
+    }
+    let Some(display) = wm.displays.focused_display(wm.virtual_ws, .Window(lookup_w)) else { return .None }
+    wm.active_workspace_on(display.uuid)
+}
+
+pub fn Wm.wants_status_refresh(wm: Wm) -> bool {
+    !wm.sleep_wake.is_layout_suspended() && (wm.config.status_item || !wm.hotkeys.active())
+}
+
+pub fn Wm.wants_tiler_scan(wm: Wm) -> bool {
+    !wm.sleep_wake.is_layout_suspended()
+}
+
+priv fn Wm.wants_other_tilers_scan(wm: Wm) -> bool {
+    !wm.sleep_wake.is_layout_suspended() && (wm.config.status_item || !wm.ui.other_tilers.is_empty())
+}
+
+pub fn Wm.ui_sync_timers(mut wm: Wm, mut fx: Vec<Effect>) {
+    let want_refresh = wm.wants_status_refresh()
+    let want_scan = wm.wants_tiler_scan()
+    let .Started { refresh, scan } = wm.ui.timers else { return }
+    let next_refresh: Option<Token> = match (refresh, want_refresh) {
+        (.None, true) => .Some(arm_timer(mut wm.tokens, mut fx, .StatusRefresh, UI_REFRESH_INTERVAL)),
+        (.Some(tok), false) => {
+            cancel_timer(mut fx, .StatusRefresh, tok)
+            .None
+        }
+        (cur, _) => cur,
+    }
+    let next_scan: Option<Token> = match (scan, want_scan) {
+        (.None, true) => .Some(arm_timer(mut wm.tokens, mut fx, .TilerScan, UI_TILER_INTERVAL)),
+        (.Some(tok), false) => {
+            cancel_timer(mut fx, .TilerScan, tok)
+            .None
+        }
+        (cur, _) => cur,
+    }
+    wm.ui.timers = .Started { refresh: next_refresh, scan: next_scan }
+}
+
+pub fn Wm.ui_start(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.ui.started() {
+        return
+    }
+    wm.ui.timers = .Started { refresh: .None, scan: .None }
+    wm.ui_sync_timers(mut fx)
+    if wm.wants_other_tilers_scan() {
+        wm.ui_start_scan(mut fx)
+    }
+    wm.ui_redraw(mut fx)
+}
+
+pub fn Wm.ui_refresh(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.ui.started() {
+        wm.ui_sync_timers(mut fx)
+        wm.ui_redraw(mut fx)
+    }
+}
+
+pub fn Wm.ui_status_item_enabled(mut wm: Wm, mut fx: Vec<Effect>) {
+    if wm.ui.started() && wm.wants_other_tilers_scan() {
+        wm.ui_start_scan(mut fx)
+    }
+}
+
+pub fn Wm.ui_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    let .Started { refresh, scan } = wm.ui.timers else { return }
+    if id.kind == .StatusRefresh && refresh == .Some(id.token) {
+        wm.ui.timers = .Started { refresh: .None, scan: scan }
+        wm.ui_sync_timers(mut fx)
+        wm.ui_redraw(mut fx)
+    } else if id.kind == .TilerScan && scan == .Some(id.token) {
+        wm.ui.timers = .Started { refresh: refresh, scan: .None }
+        wm.ui_sync_timers(mut fx)
+        if wm.wants_other_tilers_scan() {
+            wm.ui_start_scan(mut fx)
+        }
+    }
+}
+
+pub fn Wm.ui_scanned(mut wm: Wm, id: RequestId, move names: Vec<str>, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.ui.scan != .Some(id) {
+        return
+    }
+    wm.ui.scan = .None
+    if names != wm.ui.other_tilers {
+        if !names.is_empty() {
+            let warn = other_tilers_warning(names.view_of())
+            fx.push(.Log(LogLine.plain(.Info, "app: $warn")))
+        }
+        wm.ui.other_tilers = move names
+        wm.ui_refresh(mut fx)
+    }
+}
+
+priv fn mk_menu_item(
+    mut next: u32,
+    mut actions: std.OrderedMap<MenuItemId, MenuAction>,
+    move title: str,
+    move cmds: Vec<str>,
+    key: Option<gary_wm.config.KeyCombo>,
+    enabled: bool,
+    checked: bool,
+) -> MenuEntry {
+    next = next.wrapping_add(1)
+    let id = MenuItemId.new(next)
+    let tip: Option<str> = if cmds.is_empty() {
+        .None
+    } else {
+        let lines: Vec<str> = Vec.with_capacity(cmds.len())
+        for i in 0..cmds.len() {
+            lines.push("gary-wm ${cmds[i]}")
+        }
+        .Some(std.text.join(lines, "\n"))
+    }
+    let act: MenuAction = if cmds.is_empty() { .Quit } else { .Run(move cmds) }
+    actions.insert(id, move act)
+    let filtered_key: Option<gary_wm.config.KeyCombo> = match key {
+        .Some(k) if has_menu_key(k) => .Some(k),
+        _ => .None,
+    }
+    .Item(MenuItem {
+        id: id,
+        title: move title,
+        enabled: enabled,
+        checked: checked,
+        tool_tip: move tip,
+        key: filtered_key,
+    })
+}
+
+priv fn find_binding_key(
+    bindings: [(gary_wm.config.KeyCombo, Vec<str>, Option<gary_wm.commands.Command>)],
+    cmd: str,
+    mut shown: Set<gary_wm.config.KeyCombo>,
+) -> Option<gary_wm.config.KeyCombo> {
+    let parsed_opt: Option<gary_wm.commands.Command> = try { .Some(gary_wm.commands.Command.parse(cmd)?) } catch { gary_wm.commands.CommandError { .. } => .None }
+    let Some(parsed) = parsed_opt else { return .None }
+    for i in 0..bindings.len() {
+        if bindings[i].2 == .Some(parsed.clone()) {
+            let k = bindings[i].0
+            let _ = shown.insert(k)
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+pub fn Wm.ui_menu_opened(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let bindings: Vec<(gary_wm.config.KeyCombo, Vec<str>, Option<gary_wm.commands.Command>)> = []
+    wm.config.bindings.for_each { combo, binding =>
+        let slice = binding.as_slice()
+        let cmds: Vec<str> = Vec.with_capacity(slice.len())
+        for i in 0..slice.len() {
+            cmds.push(slice[i].clone())
+        }
+        let parsed: Option<gary_wm.commands.Command> = if cmds.len() == 1 {
+            try { .Some(gary_wm.commands.Command.parse(cmds[0])?) } catch { gary_wm.commands.CommandError { .. } => .None }
+        } else {
+            .None
+        }
+        bindings.push((combo, move cmds, move parsed))
+    }
+    bindings.sort_by { a, b => gary_wm.types.text_compare("${a.0}", "${b.0}") }
+
+    let shown: Set<gary_wm.config.KeyCombo> = Set.new()
+    let actions: std.OrderedMap<MenuItemId, MenuAction> = std.OrderedMap.new()
+    let next = wm.ui.last_item
+
+    let cur: Option<u64> = match wm.ui_workspace() {
+        .Some(n) => .Some(n.value),
+        .None => .None,
+    }
+    let count = wm.config.workspaces.value
+    let cur_str = match cur {
+        .Some(n) => "$n",
+        .None => "?",
+    }
+    let m: Vec<MenuEntry> = [.Label("Workspace $cur_str of $count")]
+    if wm.config_error is .Some(e) {
+        m.push(.Label("Config error: $e"))
+    }
+    for i in 0..wm.config.warnings.len() {
+        m.push(.Label("Config warning: ${wm.config.warnings[i]}"))
+    }
+    if !wm.ui.other_tilers.is_empty() {
+        m.push(.Label(other_tilers_warning(wm.ui.other_tilers.view_of())))
+    }
+    if !wm.hotkeys.active() {
+        m.push(.Label("Key bindings are off: Gary WM can't read the keyboard. Check Accessibility in System Settings."))
+    }
+    m.push(.Separator)
+
+    let ws_groups: [(str, str, str, bool); 3] = [
+        ("Go to Workspace", "workspace ", "", true),
+        ("Move Window to Workspace", "move-window-to-workspace ", "", false),
+        ("Move Window and Follow", "move-window-to-workspace ", " --follow", false),
+    ]
+    let max_n = if count >= 1 { count } else { 1 }
+    for gi in 0..ws_groups.len() {
+        let grp = ws_groups[gi]
+        let entries: Vec<MenuEntry> = []
+        for n in 1..=max_n {
+            let here = Option.Some(n) == cur
+            let avail = !here && match gary_wm.config.WorkspaceNumber.new(n) {
+                .Some(wn) => wm.virtual_ws.display_of(wn).is_some(),
+                .None => false,
+            }
+            let title = if here { "Workspace $n (current)" } else { "Workspace $n" }
+            let cmd = "${grp.1}$n${grp.2}"
+            let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+            entries.push(mk_menu_item(mut next, mut actions, move title, [move cmd], key, avail, false))
+        }
+        entries.push(.Separator)
+        let prev_cmd = "${grp.1}prev${grp.2}"
+        let prev_key = find_binding_key(bindings.view_of(), prev_cmd, mut shown)
+        entries.push(mk_menu_item(mut next, mut actions, "Previous", [move prev_cmd], prev_key, true, false))
+        let next_cmd = "${grp.1}next${grp.2}"
+        let next_key = find_binding_key(bindings.view_of(), next_cmd, mut shown)
+        entries.push(mk_menu_item(mut next, mut actions, "Next", [move next_cmd], next_key, true, false))
+        if grp.3 {
+            let baf_key = find_binding_key(bindings.view_of(), "workspace-back-and-forth", mut shown)
+            entries.push(mk_menu_item(mut next, mut actions, "Back and Forth", ["workspace-back-and-forth"], baf_key, true, false))
+        }
+        m.push(.Submenu { title: grp.0.clone(), entries: move entries })
+    }
+    m.push(.Separator)
+
+    let sub_groups: [(str, [(str, str)]); 4] = [
+        ("Focus", [("Left", "focus left"), ("Down", "focus down"), ("Up", "focus up"), ("Right", "focus right")]),
+        ("Move Window", [("Left", "move left"), ("Down", "move down"), ("Up", "move up"), ("Right", "move right")]),
+        ("Join With", [("Left", "join-with left"), ("Down", "join-with down"), ("Up", "join-with up"), ("Right", "join-with right")]),
+        ("Resize", [
+            ("Grow", "resize smart +50"),
+            ("Shrink", "resize smart -50"),
+            ("Wider", "resize width +50"),
+            ("Narrower", "resize width -50"),
+            ("Taller", "resize height +50"),
+            ("Shorter", "resize height -50"),
+        ]),
+    ]
+    for si in 0..sub_groups.len() {
+        let entries: Vec<MenuEntry> = []
+        let items = sub_groups[si].1
+        for ii in 0..items.len() {
+            let cmd = items[ii].1.clone()
+            let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+            entries.push(mk_menu_item(mut next, mut actions, items[ii].0.clone(), [move cmd], key, true, false))
+        }
+        m.push(.Submenu { title: sub_groups[si].0.clone(), entries: move entries })
+    }
+    let layout_entries: Vec<MenuEntry> = []
+    let layout_part1: [(str, str); 2] = [("Tiles", "layout tiles"), ("Accordion", "layout accordion")]
+    for i in 0..layout_part1.len() {
+        let cmd = layout_part1[i].1.clone()
+        let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+        layout_entries.push(mk_menu_item(mut next, mut actions, layout_part1[i].0.clone(), [move cmd], key, true, false))
+    }
+    layout_entries.push(.Separator)
+    let layout_part2: [(str, str); 3] = [
+        ("Horizontal", "layout horizontal"),
+        ("Vertical", "layout vertical"),
+        ("Follow Longer Side", "layout auto"),
+    ]
+    for i in 0..layout_part2.len() {
+        let cmd = layout_part2[i].1.clone()
+        let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+        layout_entries.push(mk_menu_item(mut next, mut actions, layout_part2[i].0.clone(), [move cmd], key, true, false))
+    }
+    layout_entries.push(.Separator)
+    let tf_key = find_binding_key(bindings.view_of(), "layout floating tiling", mut shown)
+    layout_entries.push(mk_menu_item(mut next, mut actions, "Toggle Floating", ["layout floating tiling"], tf_key, true, false))
+    m.push(.Submenu { title: "Layout", entries: move layout_entries })
+
+    let top_actions: [(str, str); 4] = [
+        ("Fullscreen", "fullscreen"),
+        ("Rotate", "rotate"),
+        ("Balance Sizes", "balance-sizes"),
+        ("Flatten Workspace Tree", "flatten-workspace-tree"),
+    ]
+    for i in 0..top_actions.len() {
+        let cmd = top_actions[i].1.clone()
+        let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+        m.push(mk_menu_item(mut next, mut actions, top_actions[i].0.clone(), [move cmd], key, true, false))
+    }
+    m.push(.Separator)
+
+    let disp_entries: Vec<MenuEntry> = []
+    let disp_part1: [(str, str); 6] = [
+        ("Focus Left", "focus-monitor left"),
+        ("Focus Down", "focus-monitor down"),
+        ("Focus Up", "focus-monitor up"),
+        ("Focus Right", "focus-monitor right"),
+        ("Focus Next", "focus-monitor next"),
+        ("Focus Previous", "focus-monitor prev"),
+    ]
+    for i in 0..disp_part1.len() {
+        let cmd = disp_part1[i].1.clone()
+        let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+        disp_entries.push(mk_menu_item(mut next, mut actions, disp_part1[i].0.clone(), [move cmd], key, true, false))
+    }
+    disp_entries.push(.Separator)
+    let disp_part2: [(str, str); 4] = [
+        ("Move Window to Next", "move-window-to-display next"),
+        ("Move Window to Previous", "move-window-to-display prev"),
+        ("Move Window to Next and Follow", "move-window-to-display next --follow"),
+        ("Move Window to Previous and Follow", "move-window-to-display prev --follow"),
+    ]
+    for i in 0..disp_part2.len() {
+        let cmd = disp_part2[i].1.clone()
+        let key = find_binding_key(bindings.view_of(), cmd, mut shown)
+        disp_entries.push(mk_menu_item(mut next, mut actions, disp_part2[i].0.clone(), [move cmd], key, true, false))
+    }
+    m.push(.Submenu { title: "Display", entries: move disp_entries })
+
+    let unshown: Vec<MenuEntry> = []
+    for i in 0..bindings.len() {
+        let combo = bindings[i].0
+        if !shown.contains(combo) {
+            let cmds: Vec<str> = Vec.with_capacity(bindings[i].1.len())
+            for j in 0..bindings[i].1.len() {
+                cmds.push(bindings[i].1[j].clone())
+            }
+            let title = std.text.join(cmds, "; ")
+            unshown.push(mk_menu_item(mut next, mut actions, move title, move cmds, .Some(combo), true, false))
+        }
+    }
+    if !unshown.is_empty() {
+        m.push(.Submenu { title: "Other Key Bindings", entries: move unshown })
+    }
+
+    m.push(.Separator)
+    let retile_key = find_binding_key(bindings.view_of(), "retile", mut shown)
+    m.push(mk_menu_item(mut next, mut actions, "Re-tile", ["retile"], retile_key, true, false))
+    let cms_key = find_binding_key(bindings.view_of(), "clear-minimum-sizes", mut shown)
+    m.push(mk_menu_item(mut next, mut actions, "Clear Saved Minimum Sizes", ["clear-minimum-sizes"], cms_key, true, false))
+    let rc_key = find_binding_key(bindings.view_of(), "reload-config", mut shown)
+    m.push(mk_menu_item(mut next, mut actions, "Reload Config", ["reload-config"], rc_key, true, false))
+    let en_key = find_binding_key(bindings.view_of(), "enable toggle", mut shown)
+    m.push(mk_menu_item(mut next, mut actions, "Enabled", ["enable toggle"], en_key, true, wm.enablement.is_enabled()))
+    let rec = wm.recovery.recoverable()
+    if rec > 0 {
+        let rec_key = find_binding_key(bindings.view_of(), "recover", mut shown)
+        m.push(mk_menu_item(mut next, mut actions, "Restore $rec windows from the previous session", ["recover"], rec_key, true, false))
+    }
+    m.push(.Separator)
+    m.push(mk_menu_item(mut next, mut actions, "Quit Gary WM", [], .None, true, false))
+
+    wm.ui.last_item = next
+    wm.ui.actions = .Some(move actions)
+    fx.push(.Menu(MenuModel { entries: move m }))
+}
+
+priv fn Wm.ui_start_scan(mut wm: Wm, mut fx: Vec<Effect>) {
+    if wm.ui.scan.is_none() {
+        let id = RequestId.new(wm.tokens.issue())
+        wm.ui.scan = .Some(id)
+        wm.req(.Ui, .Scan(.OtherTilers(id)), mut fx)
+    }
+}
+
+priv fn Wm.ui_redraw(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let view: StatusView = if wm.config.status_item {
+        let trouble = wm.config_error.is_some()
+            || !wm.config.warnings.is_empty()
+            || !wm.ui.other_tilers.is_empty()
+            || !wm.hotkeys.active()
+        let ws = match wm.ui_workspace() {
+            .Some(n) => "${n.value}",
+            .None => "?",
+        }
+        let title = if trouble { "$ws!" } else { move ws }
+        .Shown { title: move title, appears_disabled: !wm.enablement.is_enabled() }
+    } else {
+        .Hidden
+    }
+    if wm.ui.shown != .Some(view.clone()) {
+        wm.ui.shown = .Some(view.clone())
+        fx.push(.Status(move view))
+    }
+}
+
+pub fn Wm.emit_hook_runs(mut wm: Wm, move runs: Vec<HookRun>, depth: u32, mut fx: Vec<Effect>) needs { Observe } {
+    let lines: Vec<CommandLine> = []
+    for run in move runs {
+        fx.push(.Notice(Notice.of(run)))
+        let env = move run.env
+        for cmd in move run.commands {
+            lines.push(CommandLine {
+                to: .Hook(cmd.clone()),
+                line: move cmd,
+                origin: .Hook,
+                env: env.clone(),
+                depth: depth,
+            })
+        }
+    }
+    if !lines.is_empty() {
+        wm.run_lines(move lines, mut fx)
+    }
+}
+
+priv fn Wm.hook_commands(wm: Wm, event: gary_wm.commands.EventName) -> Vec<str> {
+    let h = wm.config.hooks
+    match event {
+        .Startup => h.startup.clone(),
+        .DisplayChanged => h.display_changed.clone(),
+        .WorkspaceChanging => h.workspace_changing.clone(),
+        .WorkspaceChanged => h.workspace_changed.clone(),
+        .ThemeChanged => h.theme_changed.clone(),
+        .FocusChanged => h.focus_changed.clone(),
+        .FocusedDisplayChanged => h.focused_display_changed.clone(),
+        .Trigger | .Workspaces => [],
+    }
+}
+
+priv fn Wm.emit_static_hook(
+    mut wm: Wm,
+    event: gary_wm.commands.EventName,
+    pairs: [(str, str, str)],
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if event == .Trigger || event == .Workspaces {
+        return
+    }
+    let cmds = wm.hook_commands(event)
+    let fields: std.OrderedMap<str, NoticeValue> = std.OrderedMap.new()
+    let vars: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for i in 0..pairs.len() {
+        fields.insert(pairs[i].1.clone(), .Text(pairs[i].2.clone()))
+        vars.insert(pairs[i].0.clone(), pairs[i].2.clone())
+    }
+    fx.push(.Notice(Notice { event: event, fields: move fields }))
+    if cmds.is_empty() {
+        return
+    }
+    let depth = wm.depth
+    let lines: Vec<CommandLine> = Vec.with_capacity(cmds.len())
+    for cmd in move cmds {
+        lines.push(CommandLine {
+            to: .Hook(cmd.clone()),
+            line: move cmd,
+            origin: .Hook,
+            env: vars.clone(),
+            depth: depth,
+        })
+    }
+    wm.run_lines(move lines, mut fx)
+}
+
+pub fn Wm.hooks_start(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.hooks.started() {
+        return
+    }
+    let lookup = FocusLookup.Front { pending: wm.focus.pending_in(wm.now, wm.coordinator.table) }
+    let ds = wm.displays.displays()
+    let workspaces: std.OrderedMap<DisplayUuid, str> = std.OrderedMap.new()
+    let connected: Set<DisplayUuid> = Set.new()
+    for i in 0..ds.len() {
+        let uuid = ds[i].uuid.clone()
+        workspaces.insert(uuid.clone(), wm.workspace_label(uuid))
+        let _ = connected.insert(move uuid)
+    }
+    let focused: Option<DisplayUuid> = match wm.displays.focused_display(wm.virtual_ws, lookup) {
+        .Some(d) => .Some(d.uuid.clone()),
+        .None => .None,
+    }
+    let snap = wm.compute_workspaces_snapshot(focused)
+    let initial_ws = Notice.workspaces(snap)
+    wm.hooks.state = .Some(HooksStarted {
+        workspaces: move workspaces,
+        connected: move connected,
+        focused: move focused,
+        workspaces_snapshot: move snap,
+        focus: .None,
+        display_focus: .None,
+    })
+    wm.emit_static_hook(.Startup, [], mut fx)
+    fx.push(.Notice(move initial_ws))
+}
+
+priv fn Wm.focused_display_uuid(wm: Wm, hooks_focused: Option<DisplayUuid>) -> Option<DisplayUuid> {
+    let ds = wm.displays.displays()
+    if ds.len() == 1 {
+        return .Some(ds[0].uuid.clone())
+    }
+    if wm.displays.focused_by() is .Display(u) {
+        for i in 0..ds.len() {
+            if ds[i].uuid == u {
+                return .Some(u.clone())
+            }
+        }
+    }
+    if wm.focus.pending_in(wm.now, wm.coordinator.table) is .Some(pending) {
+        if wm.virtual_ws.workspace_of(pending) is .Some(ws) {
+            if wm.virtual_ws.display_of(ws) is .Some(u) {
+                for i in 0..ds.len() {
+                    if ds[i].uuid == u {
+                        return .Some(u.to_owned())
+                    }
+                }
+            }
+        }
+    }
+    if hooks_focused is .Some(u) {
+        for i in 0..ds.len() {
+            if ds[i].uuid == u {
+                return .Some(u.clone())
+            }
+        }
+    }
+    if wm.virtual_ws.focused_workspace() is .Some(ws) {
+        if wm.virtual_ws.display_of(ws) is .Some(u) {
+            for i in 0..ds.len() {
+                if ds[i].uuid == u {
+                    return .Some(u.to_owned())
+                }
+            }
+        }
+    }
+    match wm.displays.main_or_first() {
+        .Some(d) => .Some(d.uuid.clone()),
+        .None => .None,
+    }
+}
+
+priv fn Wm.workspace_is_occupied(wm: Wm, ws: gary_wm.config.WorkspaceNumber) -> bool {
+    let occupied = false
+    wm.virtual_ws.for_each_window { wid =>
+        if !occupied && wm.virtual_ws.workspace_of(wid) == .Some(ws) {
+            if wm.coordinator.table.get(wid) is .Some(w) {
+                if w.is_normal()
+                    && !w.minimized
+                    && !wm.is_excluded_native_space(w.space)
+                    && !wm.close_watch.is_closing(wid)
+                {
+                    occupied = true
+                }
+            }
+        }
+    }
+    occupied
+}
+
+priv fn Wm.compute_workspaces_snapshot(wm: Wm, hooks_focused: Option<DisplayUuid>) -> WorkspacesSnapshot {
+    let ds = wm.displays.displays()
+    let focused_disp = wm.focused_display_uuid(hooks_focused)
+    let workspaces: Vec<WorkspaceItem> = []
+    wm.virtual_ws.workspaces().for_each { n, disp_uuid =>
+        let mon_idx: Option<u64> = .None
+        for i in 0..ds.len() {
+            if ds[i].uuid == disp_uuid {
+                mon_idx = .Some(i)
+                break
+            }
+        }
+        if mon_idx is .Some(i) {
+            let visible = wm.virtual_ws.is_workspace_visible(n)
+            let focused = visible && focused_disp == .Some(disp_uuid.clone())
+            workspaces.push(WorkspaceItem {
+                id: "${n.value}",
+                focused: focused,
+                visible: visible,
+                occupied: wm.workspace_is_occupied(n),
+                monitor: "${i + 1}",
+            })
+        }
+    }
+    WorkspacesSnapshot { workspaces: move workspaces }
+}
+
+pub fn Wm.workspaces_snapshot_is_synced(wm: Wm) -> bool {
+    let Some(s) = wm.hooks.state else { return true }
+    let next = wm.compute_workspaces_snapshot(s.focused)
+    s.workspaces_snapshot == next
+}
+
+pub fn Wm.hooks_sync_workspaces(mut wm: Wm, mut fx: Vec<Effect>) {
+    let Some(s) = wm.hooks.state else { return }
+    let next = wm.compute_workspaces_snapshot(s.focused)
+    if s.workspaces_snapshot == next {
+        return
+    }
+    let cur = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur is .Some(st) {
+        let state = move st
+        state.workspaces_snapshot = move next
+        fx.push(.Notice(Notice.workspaces(state.workspaces_snapshot)))
+        wm.hooks.state = .Some(move state)
+    }
+}
+
+pub fn Wm.hooks_workspace_changing(
+    mut wm: Wm,
+    display: DisplayUuid,
+    from: Option<gary_wm.config.WorkspaceNumber>,
+    to: gary_wm.config.WorkspaceNumber,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if !wm.hooks.started() {
+        return
+    }
+    let ds = wm.displays.displays()
+    let idx: Option<u64> = .None
+    for i in 0..ds.len() {
+        if ds[i].uuid == display {
+            idx = .Some(i)
+            break
+        }
+    }
+    if idx is .Some(i) {
+        let prev = match from {
+            .Some(n) => "${n.value}",
+            .None => "",
+        }
+        wm.emit_static_hook(
+            .WorkspaceChanging,
+            [
+                ("GARY_WM_WORKSPACE", "workspace", "${to.value}"),
+                ("GARY_WM_PREV_WORKSPACE", "prev-workspace", move prev),
+                ("GARY_WM_DISPLAY", "display", "${i + 1}"),
+            ],
+            mut fx,
+        )
+    }
+}
+
+pub fn Wm.hooks_workspace_changed(
+    mut wm: Wm,
+    display: DisplayUuid,
+    from: Option<gary_wm.config.WorkspaceNumber>,
+    to: gary_wm.config.WorkspaceNumber,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if !wm.hooks.started() {
+        return
+    }
+    let ds = wm.displays.displays()
+    let idx: Option<u64> = .None
+    for i in 0..ds.len() {
+        if ds[i].uuid == display {
+            idx = .Some(i)
+            break
+        }
+    }
+    let Some(i) = idx else { return }
+    let new_label = "${to.value}"
+    let prev: str = ""
+    let cur = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur is .Some(st) {
+        let state = move st
+        prev = match from {
+            .Some(n) => "${n.value}",
+            .None => state.workspaces.get_cloned(display) ?? "",
+        }
+        state.workspaces.insert(display.clone(), new_label.clone())
+        wm.hooks.state = .Some(move state)
+    }
+    wm.emit_static_hook(
+        .WorkspaceChanged,
+        [
+            ("GARY_WM_WORKSPACE", "workspace", move new_label),
+            ("GARY_WM_PREV_WORKSPACE", "prev-workspace", move prev),
+            ("GARY_WM_DISPLAY", "display", "${i + 1}"),
+        ],
+        mut fx,
+    )
+}
+
+pub fn Wm.hooks_focus_changed(mut wm: Wm, mut fx: Vec<Effect>) {
+    let cur = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur is .Some(st) {
+        let state = move st
+        state.focus = .Some(arm_timer(mut wm.tokens, mut fx, .HookFocus, HOOK_DEBOUNCE))
+        state.display_focus = .Some(arm_timer(mut wm.tokens, mut fx, .HookDisplayFocus, HOOK_DEBOUNCE))
+        wm.hooks.state = .Some(move state)
+    }
+}
+
+pub fn Wm.hooks_override_changed(mut wm: Wm, mut fx: Vec<Effect>) {
+    let cur = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur is .Some(st) {
+        let state = move st
+        state.display_focus = .Some(arm_timer(mut wm.tokens, mut fx, .HookDisplayFocus, HOOK_DEBOUNCE))
+        wm.hooks.state = .Some(move state)
+    }
+}
+
+pub fn Wm.hooks_theme_changed(mut wm: Wm, change: ThemeChange, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.hooks.started() {
+        return
+    }
+    let p = theme_look_pairs(change.now)
+    let prev_theme: str = match change.prev.theme {
+        .Some(n) => n.as_str().to_owned(),
+        .None => "",
+    }
+    let pairs: Vec<(str, str, str)> = Vec.with_capacity(9)
+    for i in 0..p.len() {
+        pairs.push((p[i].0.clone(), p[i].1.clone(), p[i].2.clone()))
+    }
+    pairs.push(("GARY_WM_PREV_THEME", "prev-theme", move prev_theme))
+    pairs.push(("GARY_WM_THEME_REASON", "theme-reason", change.reason.name()))
+    wm.emit_static_hook(.ThemeChanged, pairs.view_of(), mut fx)
+}
+
+pub fn Wm.hooks_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    let matched = false
+    let cur = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur is .Some(st) {
+        let state = move st
+        match id.kind {
+            .HookFocus => {
+                if state.focus == .Some(id.token) {
+                    state.focus = .None
+                    matched = true
+                }
+            }
+            .HookDisplayFocus => {
+                if state.display_focus == .Some(id.token) {
+                    state.display_focus = .None
+                    matched = true
+                }
+            }
+            _ => {}
+        }
+        wm.hooks.state = .Some(move state)
+    }
+    if !matched {
+        return
+    }
+    if id.kind == .HookFocus {
+        wm.emit_static_hook(.FocusChanged, [], mut fx)
+        return
+    }
+    let lookup = FocusLookup.Front { pending: wm.focus.pending_in(wm.now, wm.coordinator.table) }
+    let Some(now_disp) = wm.displays.focused_display(wm.virtual_ws, lookup) else { return }
+    let now_uuid = now_disp.uuid.clone()
+    let prev_idx: Option<u64> = .None
+    let cur_idx: Option<u64> = .None
+    let changed = false
+    let cur2 = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur2 is .Some(st) {
+        let state = move st
+        if state.focused != .Some(now_uuid.clone()) {
+            changed = true
+            let prev = state.focused
+            state.focused = .Some(now_uuid.clone())
+            let ds = wm.displays.displays()
+            if prev is .Some(p) {
+                for i in 0..ds.len() {
+                    if ds[i].uuid == p { prev_idx = .Some(i); break }
+                }
+            }
+            for i in 0..ds.len() {
+                if ds[i].uuid == now_uuid { cur_idx = .Some(i); break }
+            }
+        }
+        wm.hooks.state = .Some(move state)
+    }
+    if changed {
+        match (prev_idx, cur_idx) {
+            (.Some(p), .Some(c)) => wm.emit_static_hook(
+                .FocusedDisplayChanged,
+                [
+                    ("GARY_WM_DISPLAY", "display", "${c + 1}"),
+                    ("GARY_WM_PREV_DISPLAY", "prev-display", "${p + 1}"),
+                ],
+                mut fx,
+            ),
+            _ => {}
+        }
+    }
+}
+
+pub fn Wm.hooks_displays_reconciled(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.hooks.started() {
+        return
+    }
+    let ds_slice = wm.displays.displays()
+    let ds: Vec<DisplayUuid> = Vec.with_capacity(ds_slice.len())
+    let now_set: Set<DisplayUuid> = Set.new()
+    let labels: Vec<str> = Vec.with_capacity(ds_slice.len())
+    for i in 0..ds_slice.len() {
+        let u = ds_slice[i].uuid.clone()
+        labels.push(wm.workspace_label(u))
+        let _ = now_set.insert(u.clone())
+        ds.push(move u)
+    }
+    let display_change: Option<(u64, u64)> = .None
+    let ws_changes: Vec<(u64, str, str)> = []
+    let cur = std.mem.replace(mut wm.hooks.state, .None)
+    if move cur is .Some(st) {
+        let state = move st
+        if now_set != state.connected {
+            let prev = state.connected.len()
+            let count = now_set.len()
+            state.connected = now_set.clone()
+            display_change = .Some((count, prev))
+        }
+        let stale_ws: Vec<DisplayUuid> = []
+        state.workspaces.for_each { u, _lbl =>
+            if !now_set.contains(u) { stale_ws.push(u.clone()) }
+        }
+        for u in stale_ws {
+            let _ = state.workspaces.remove(u)
+        }
+        if state.focused is .Some(u) {
+            if !now_set.contains(u) {
+                state.focused = .None
+            }
+        }
+        for i in 0..ds.len() {
+            let uuid = ds[i].clone()
+            let new_lbl = labels[i].clone()
+            match state.workspaces.get_cloned(uuid) {
+                .None => {
+                    state.workspaces.insert(move uuid, move new_lbl)
+                }
+                .Some(old_lbl) => {
+                    if !gary_wm.types.text_equal(old_lbl, new_lbl) {
+                        state.workspaces.insert(move uuid, new_lbl.clone())
+                        ws_changes.push((i, move new_lbl, move old_lbl))
+                    }
+                }
+            }
+        }
+        wm.hooks.state = .Some(move state)
+    }
+    if display_change is .Some(pair) {
+        wm.emit_static_hook(
+            .DisplayChanged,
+            [
+                ("GARY_WM_DISPLAYS", "displays", "${pair.0}"),
+                ("GARY_WM_PREV_DISPLAYS", "prev-displays", "${pair.1}"),
+            ],
+            mut fx,
+        )
+    }
+    if !ws_changes.is_empty() {
+        if wm.config.hooks.workspace_changed.is_empty() {
+            for item in move ws_changes {
+                fx.push(.Notice(Notice.from_pairs(
+                    .WorkspaceChanged,
+                    [("workspace", move item.1), ("prev-workspace", move item.2), ("display", "${item.0 + 1}")],
+                )))
+            }
+        } else {
+            let cmds = wm.config.hooks.workspace_changed.clone()
+            let runs: Vec<HookRun> = Vec.with_capacity(ws_changes.len())
+            for item in move ws_changes {
+                let env: std.OrderedMap<str, str> = std.OrderedMap.new()
+                env.insert("GARY_WM_WORKSPACE", move item.1)
+                env.insert("GARY_WM_PREV_WORKSPACE", move item.2)
+                env.insert("GARY_WM_DISPLAY", "${item.0 + 1}")
+                runs.push(HookRun { event: .WorkspaceChanged, commands: cmds.clone(), env: move env })
+            }
+            wm.emit_hook_runs(move runs, wm.depth, mut fx)
+        }
+    }
+}
+
+pub fn Wm.handle_power(mut wm: Wm, event: PowerEvent, mut fx: Vec<Effect>) needs { Observe } {
+    wm.swipe_reset(.PowerReset, mut fx)
+    let actions = wm.sleep_wake.step_power(event)
+    wm.apply_sleep_wake_actions(move actions, mut fx)
+}
+
+pub fn Wm.wake_settle_tick(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let displays = try { Displays.displays()? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    let obs = WakeObservation { displays_asleep: Displays.displays_asleep(), ax_canary_ok: AxQuery.ax_canary() }
+    let actions = wm.sleep_wake.step_wake_observation(wm.now, displays.view_of(), obs)
+    wm.apply_sleep_wake_actions(move actions, mut fx)
+}
+
+priv fn Wm.apply_sleep_wake_actions(mut wm: Wm, move actions: Vec<SleepWakeAction>, mut fx: Vec<Effect>) needs { Observe } {
+    for action in move actions {
+        match action {
+            .CancelWakePoll(tok) => cancel_timer(mut fx, .WakeSettle, tok),
+            .SuspendLayout => wm.power_suspend_layout(mut fx),
+            .ArmWakePoll => wm.arm_wake_poll(mut fx),
+            .ResumeAndReassertParked => wm.power_resume_and_reassert(mut fx),
+        }
+    }
+    wm.ui_sync_timers(mut fx)
+}
+
+priv fn Wm.arm_wake_poll(mut wm: Wm, mut fx: Vec<Effect>) {
+    if wm.sleep_wake.take_poll_timer() is .Some(prev) {
+        cancel_timer(mut fx, .WakeSettle, prev)
+    }
+    let tok = arm_timer(mut wm.tokens, mut fx, .WakeSettle, WAKE_TOPOLOGY_SETTLE_POLL)
+    let _ = wm.sleep_wake.set_poll_timer(tok)
+}
+
+priv fn Wm.power_suspend_layout(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.close_watch_reset(mut fx)
+    wm.coordinator.mark_all_flush(.Animate)
+    wm.frames_sync_gate(true, mut fx)
+    wm.cancel_all_park_restore_retries(mut fx)
+    wm.drag_cancel(mut fx)
+    wm.follow_clear_pending(mut fx)
+}
+
+priv fn Wm.power_resume_and_reassert(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.frames_sync_gate(false, mut fx)
+    wm.coord_reconcile_windows(.None, mut fx)
+    let parked_all = wm.reconcile_displays_returning_parked(mut fx)
+    if !parked_all {
+        let _ = wm.park_table.step(wm.now, .TopologyChanged)
+        wm.park_hidden_workspaces_reassert(mut fx)
+    }
+    wm.show_parked_visible_workspaces(mut fx)
+    wm.coordinator.mark_all_flush(.Snap)
+    wm.flush(mut fx)
+    wm.sync_covers(mut fx)
+}
+
+pub fn Wm.reset_logout_guard(mut wm: Wm, mut fx: Vec<Effect>) {
+    let was_burst = wm.logout_guard.state() != .Normal
+    wm.logout_guard.reset()
+    if was_burst {
+        wm.recovery_resume_after_logout_burst(mut fx)
+    }
+}

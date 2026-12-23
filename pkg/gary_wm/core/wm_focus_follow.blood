@@ -1,0 +1,924 @@
+namespace gary_wm.core
+
+priv fn log_follow_info(mut fx: Vec<Effect>, move msg: str) {
+    fx.push(.Log(LogLine.stamped(.Info, move msg)))
+}
+
+priv fn apply_follow_phase_effect(move effect: FollowPhaseEffect, mut fx: Vec<Effect>) -> Option<FollowPhaseEffect> {
+    match move effect {
+        .None => .None,
+        .Cancel(kind, tok) => {
+            cancel_timer(mut fx, kind, tok)
+            .None
+        }
+        .CancelAndLog { kind, token, message } => {
+            cancel_timer(mut fx, kind, token)
+            log_follow_info(mut fx, move message)
+            .None
+        }
+        .RunGrace(g) => .Some(.RunGrace(move g)),
+        .RunPoll(p) => .Some(.RunPoll(move p)),
+    }
+}
+
+priv fn query_main_win(pid: gary_wm.types.Pid) -> Option<gary_wm.types.WindowId> needs { AxQuery } {
+    match AxQuery.main_window(pid) {
+        .Known(w) => w,
+        .Unknown => .None,
+    }
+}
+
+pub fn Wm.check_release_fallback(mut wm: Wm, mut fx: Vec<Effect>) {
+    let should_fallback = match wm.focus.refocus {
+        .WaitingTabRelease { repair, deadline } => {
+            wm.coordinator.departing_deadline(repair.leaving.id) != .Some(deadline)
+        }
+        .Idle | .WaitingTimer { .. } => false,
+    }
+    if should_fallback {
+        let prev = std.mem.replace(mut wm.focus.refocus, .Idle)
+        if move prev is .WaitingTabRelease { repair, deadline } {
+            let delay = deadline.saturating_since(wm.now)
+            let token = arm_timer(mut wm.tokens, mut fx, .RefocusCheck, delay)
+            wm.focus.refocus = .WaitingTimer { repair: move repair, token: token }
+        }
+    }
+}
+
+pub fn Wm.focus_on_window(
+    mut wm: Wm,
+    ev: WindowEvent,
+    before: Option<Placement>,
+    before_ws: Option<gary_wm.config.WorkspaceNumber>,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    wm.check_release_fallback(mut fx)
+    let Some(w) = ev.window() else { return }
+    let removed = ev.change is .Removed(_)
+    let minimized = !removed && w.minimized && wm.focus.minimized.insert(w.id)
+    if removed || !w.minimized {
+        let _ = wm.focus.minimized.remove(w.id)
+    }
+    if !(removed || minimized) {
+        return
+    }
+    let input = Pointer.input_counters()
+    let owner: Option<gary_wm.types.WindowId> = match wm.focus.claimed(wm.now) {
+        .Some(c) => .Some(c),
+        .None => wm.focus.last,
+    }
+    let ignored = match wm.focus.ignored {
+        .Suppressed { window, input: ii } => window == w.id && ii == input,
+        .None => false,
+    }
+    let lost = match wm.focus.loss {
+        .Lost { window, input: li } => window == w.id && li == input,
+        .None => false,
+    }
+    let had = !input.dragged && !ignored && (Option.Some(w.id) == owner || lost)
+    let repair: Option<Repair> = if had {
+        match before {
+            .Some(p) => {
+                let ws_opt: Option<gary_wm.config.WorkspaceNumber> = match p.workspace {
+                    .Some(ws) => .Some(ws),
+                    .None => match before_ws {
+                        .Some(ws) => .Some(ws),
+                        .None => match wm.virtual_ws.workspace_of(w.id) {
+                            .Some(ws) => .Some(ws),
+                            .None => match wm.displays.display_containing(w.frame) {
+                                .Some(d) => wm.active_workspace_on(d.uuid),
+                                .None => .None,
+                            },
+                        },
+                    },
+                }
+                match ws_opt {
+                    .Some(ws) => {
+                        let disp: Option<DisplayUuid> = match wm.virtual_ws.display_of(ws) {
+                            .Some(d) => .Some(d.to_owned()),
+                            .None => .None,
+                        }
+                        .Some(Repair {
+                            leaving: LeavingWin { id: w.id, pid: w.pid, workspace: ws, display: move disp },
+                            removed: removed,
+                            input: input,
+                        })
+                    }
+                    .None => .None,
+                }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if wm.focus.loss is .Lost { window, .. } {
+        if window == w.id {
+            wm.focus.loss = .None
+        }
+    }
+    if move repair is .Some(rep) {
+        wm.clear_refocus(mut fx)
+        let id = rep.leaving.id
+        let ws = rep.leaving.workspace
+        let departing = wm.coordinator.departing_deadline(id)
+        let Some(succ) = wm.coordinator.workspace_focused(ws) else { return }
+        if wm.drag.dragging().is_some() || Pointer.left_button_down() || (succ == id && departing.is_none()) {
+            return
+        }
+        wm.focus.refocus = match departing {
+            .Some(deadline) => .WaitingTabRelease { repair: move rep, deadline: deadline },
+            .None => {
+                let token = arm_timer(mut wm.tokens, mut fx, .RefocusCheck, REFOCUS_CHECK_DELAY)
+                .WaitingTimer { repair: move rep, token: token }
+            }
+        }
+    }
+}
+
+pub fn Wm.focus_handled(mut wm: Wm, kind: SkyKind, mut fx: Vec<Effect>) needs { Observe } {
+    wm.check_release_fallback(mut fx)
+    match kind {
+        .FrontApp | .WindowReorder | .WindowCreate => wm.sync_focus(mut fx),
+        _ => {}
+    }
+    match kind {
+        .FrontApp | .WindowReorder => {
+            if wm.focus.sync is .Armed(t) {
+                cancel_timer(mut fx, .FocusSync, t)
+            }
+            let tok = arm_timer(mut wm.tokens, mut fx, .FocusSync, FOCUS_SYNC_DELAY)
+            wm.focus.sync = .Armed(tok)
+        }
+        _ => {}
+    }
+}
+
+pub fn Wm.focus_displays_changed(mut wm: Wm, before: [DisplayInfo], mut fx: Vec<Effect>) needs { Observe } {
+    wm.check_release_fallback(mut fx)
+    let now = wm.displays.displays()
+    let diff = before.len() != now.len()
+    if !diff {
+        for i in 0..before.len() {
+            if before[i].uuid != now[i].uuid || before[i].frame != now[i].frame || before[i].current != now[i].current {
+                diff = true
+                break
+            }
+        }
+    }
+    if diff {
+        wm.cancel_refocus(mut fx)
+    }
+}
+
+pub fn Wm.focus_tab_released(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    let matches = match wm.focus.refocus {
+        .WaitingTabRelease { repair, .. } => repair.leaving.id == id,
+        .Idle | .WaitingTimer { .. } => false,
+    }
+    if matches {
+        wm.run_refocus_check(mut fx)
+    }
+}
+
+pub fn Wm.focus_timer(mut wm: Wm, t: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    wm.check_release_fallback(mut fx)
+    match t.kind {
+        .FocusSync => {
+            if wm.focus.sync == .Armed(t.token) {
+                wm.focus.sync = .Idle
+                wm.sync_focus(mut fx)
+            }
+        }
+        .RefocusCheck => {
+            let matches = match wm.focus.refocus {
+                .WaitingTimer { token, .. } => token == t.token,
+                .Idle | .WaitingTabRelease { .. } => false,
+            }
+            if matches {
+                wm.run_refocus_check(mut fx)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Wm.send_focus(
+    mut wm: Wm,
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    track: bool,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.displays.set_focus_override(.Window) {
+        wm.hooks_override_changed(mut fx)
+    }
+    if wm.displays.display_of_window(wm.virtual_ws, window) is .Some(disp) {
+        wm.follow_own_switch_on(.Some(disp.uuid.clone()), mut fx)
+    }
+    let id = RequestId.new(wm.tokens.issue())
+    if track {
+        let _ = wm.focus.requests.insert(id)
+    }
+    let same_app = Apps.frontmost() == .Some(pid)
+    wm.req(.Focus, .Focus(.Window { id: id, pid: pid, window: window, same_app: same_app }), mut fx)
+}
+
+pub fn Wm.focus_id(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    wm.check_release_fallback(mut fx)
+    wm.chain.focus = if wm.depth > 0 { .Some((id, wm.depth)) } else { .None }
+    wm.cancel_refocus(mut fx)
+    let Some(w) = wm.coordinator.table.get(id) else { return }
+    let pid = w.pid
+    if wm.virtual_ws.workspace_of(id) is .Some(ws) {
+        if wm.virtual_ws.is_workspace_visible(ws) {
+            let _ = wm.try_switch_workspace(ws)
+        }
+    }
+    wm.focus.claim = .Active { window: id, until: wm.now.saturating_add(FOCUS_CLAIM_DURATION) }
+    wm.send_focus(pid, id, true, mut fx)
+}
+
+pub fn Wm.focus_window(mut wm: Wm, pid: gary_wm.types.Pid, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.coordinator.table.contains(id) {
+        wm.focus_id(id, mut fx)
+    } else {
+        wm.send_focus(pid, id, false, mut fx)
+    }
+}
+
+pub fn Wm.sync_focus(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.check_release_fallback(mut fx)
+    let id = WindowServer.focused_window()
+    let deferring = match wm.focus.claimed(wm.now) {
+        .Some(c) => Option.Some(c) != id,
+        .None => false,
+    }
+    if id != wm.focus.last {
+        wm.focus.display_before = match wm.displays.focused_display(wm.virtual_ws, .Window(wm.focus.last)) {
+            .Some(d) => .Some(d.uuid.clone()),
+            .None => .None,
+        }
+        if !deferring {
+            let input = Pointer.input_counters()
+            let departed = match wm.focus.last {
+                .Some(w) => {
+                    let info_opt = try { WindowServer.window(w)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                    match info_opt {
+                        .Some(p) => p.minimized,
+                        .None => true,
+                    }
+                }
+                .None => true,
+            }
+            match wm.focus.last {
+                .Some(from) => {
+                    let ign = match wm.focus.ignored {
+                        .Suppressed { window, input: i } => window == from && i == input,
+                        .None => false,
+                    }
+                    wm.focus.loss = if !ign && (id.is_none() || departed) {
+                        .Lost { window: from, input: input }
+                    } else {
+                        .None
+                    }
+                }
+                .None => {
+                    if wm.focus.loss is .Lost { input: i, .. } {
+                        if i != input {
+                            wm.focus.loss = .None
+                        }
+                    }
+                }
+            }
+            if id.is_some() {
+                wm.focus.ignored = .None
+            }
+            let disallowed = match wm.focus.refocus {
+                .WaitingTimer { repair, .. } | .WaitingTabRelease { repair, .. } => {
+                    !repair.allows(query_kb_window(wm.virtual_ws), input)
+                }
+                .Idle => false,
+            }
+            if disallowed {
+                wm.clear_refocus(mut fx)
+            }
+        }
+        wm.focus.last = id
+        if id.is_some() && wm.displays.set_focus_override(.Window) {
+            wm.hooks_override_changed(mut fx)
+        }
+        let c_depth = wm.chain.focus_changed(id)
+        let depth = if c_depth > wm.depth { c_depth } else { wm.depth }
+        let saved = wm.depth
+        wm.depth = depth
+        let fx_start = fx.len()
+        wm.hooks_focus_changed(mut fx)
+        if depth > 0 && fx.len() > fx_start {
+            let slice = fx.view_of()
+            wm.chain.record(slice[fx_start..fx.len()], depth)
+        }
+        wm.depth = saved
+    }
+    if deferring {
+        return
+    }
+    wm.focus.claim = .None
+    if id is .Some(wid) {
+        if wm.virtual_ws.workspace_of(wid) is .Some(ws) {
+            if wm.virtual_ws.is_workspace_visible(ws) {
+                let _ = wm.try_switch_workspace(ws)
+            }
+        }
+        if wm.coordinator.workspace_of(wid) is .Some(key) {
+            if wm.coordinator.workspace_focused(key) != .Some(wid) {
+                let _ = wm.coordinator.focus_in_workspace(key, wid)
+            }
+        }
+    }
+}
+
+pub fn Wm.cancel_refocus(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.clear_refocus(mut fx)
+    wm.focus.loss = .None
+    let input = Pointer.input_counters()
+    wm.focus.ignored = match wm.focus.last {
+        .Some(window) => .Suppressed { window: window, input: input },
+        .None => .None,
+    }
+}
+
+priv fn Wm.clear_refocus(mut wm: Wm, mut fx: Vec<Effect>) {
+    let prev = std.mem.replace(mut wm.focus.refocus, .Idle)
+    if move prev is .WaitingTimer { token, .. } {
+        cancel_timer(mut fx, .RefocusCheck, token)
+    }
+}
+
+priv fn Wm.run_refocus_check(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let prev = std.mem.replace(mut wm.focus.refocus, .Idle)
+    let repair = match move prev {
+        .WaitingTimer { repair, .. } | .WaitingTabRelease { repair, .. } => move repair,
+        .Idle => return,
+    }
+    let id = repair.leaving.id
+    let ws = repair.leaving.workspace
+    if !wm.enablement.is_enabled()
+        || wm.layout_paused()
+        || !wm.virtual_ws.is_workspace_visible(ws)
+        || wm.displays.focused_by() != .Window
+        || Pointer.left_button_down()
+    {
+        return
+    }
+    let Some(target) = wm.coordinator.workspace_focused(ws) else { return }
+    let Some(w) = wm.coordinator.table.get(target) else { return }
+    if !w.is_normal() {
+        return
+    }
+    let app_ok = match Apps.app(w.pid) {
+        .Some(a) => !a.hidden && !a.terminated,
+        .None => false,
+    }
+    if target == id
+        || !repair.allows(query_kb_window(wm.virtual_ws), Pointer.input_counters())
+        || !app_ok
+    {
+        return
+    }
+    fx.push(.Log(LogLine.stamped(.Info, "focus: ${id.value} left workspace ${ws.value}, focused ${target.value}")))
+    wm.focus_id(target, mut fx)
+}
+
+priv fn Wm.step_follow_phase(mut wm: Wm, move event: FollowPhaseEvent, mut fx: Vec<Effect>) -> Option<FollowPhaseEffect> {
+    let eff = wm.follower.phase.step(move event)
+    apply_follow_phase_effect(move eff, mut fx)
+}
+
+pub fn Wm.gate_switcher(mut wm: Wm) {
+    if wm.lifecycle.started() {
+        wm.direct.step(.AppSwitcherCommitted(wm.now))
+    }
+}
+
+pub fn Wm.gate_mouse_up(mut wm: Wm, pt: gary_wm.types.Point) needs { Observe } {
+    if wm.lifecycle.started() && !wm.layout_paused() && Displays.point_hits_dock(pt) {
+        wm.direct.step(.DockClicked(wm.now))
+    }
+}
+
+pub fn Wm.follow_install(mut wm: Wm) needs { Observe } {
+    wm.follower.active = .Installed(Apps.frontmost())
+}
+
+pub fn Wm.follow_own_switch_on(mut wm: Wm, move display: Option<DisplayUuid>, mut fx: Vec<Effect>) {
+    if wm.lifecycle.started() {
+        let _ = wm.follower.switch.step(.OwnSwitch { at: wm.now, display: move display })
+        let _ = wm.step_follow_phase(.OwnSwitch, mut fx)
+    }
+}
+
+pub fn Wm.follow_note_parked(mut wm: Wm, pid: gary_wm.types.Pid) {
+    if wm.lifecycle.started() {
+        let now = wm.now
+        let stale: Vec<gary_wm.types.Pid> = []
+        wm.follower.last_parked.for_each { k, at =>
+            let keep = match now.checked_since(at) {
+                .Some(age) => age < POST_PARK_STALE_FOCUS,
+                .None => false,
+            }
+            if !keep { stale.push(k) }
+        }
+        for k in stale {
+            let _ = wm.follower.last_parked.remove(k)
+        }
+        wm.follower.last_parked.insert(pid, now)
+    }
+}
+
+pub fn Wm.follow_app_gone(mut wm: Wm, pid: gary_wm.types.Pid) {
+    if wm.lifecycle.started() {
+        wm.follower.last_gone = .Some((pid, wm.now))
+    }
+}
+
+pub fn Wm.follow_clear_pending(mut wm: Wm, mut fx: Vec<Effect>) {
+    let _ = wm.step_follow_phase(.Clear, mut fx)
+}
+
+pub fn Wm.follow_activated(mut wm: Wm, pid: gary_wm.types.Pid, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.lifecycle.started() {
+        return
+    }
+    let prev = match wm.follower.active {
+        .Installed(p) => p,
+        .Uninstalled => Apps.frontmost(),
+    }
+    wm.follower.active = .Installed(.Some(pid))
+    let _ = wm.step_follow_phase(.SupersededByActivation, mut fx)
+    let app = Apps.app(pid)
+    let name: str = match app {
+        .Some(a) => match a.name {
+            .Some(n) => n.clone(),
+            .None => "?",
+        },
+        .None => "?",
+    }
+    let bundle: Option<str> = match app {
+        .Some(a) => a.bundle_id.clone(),
+        .None => .None,
+    }
+    if !(wm.enablement.is_enabled() && wm.config.follow_app_activation) {
+        return
+    }
+    if bundle is .Some(b) {
+        if gary_wm.types.text_equal(b, FINDER_BUNDLE) && AxQuery.is_desktop_focused(pid) {
+            log_follow_info(mut fx, "activate $name: not followed, Finder desktop is focused")
+            return
+        }
+    }
+    if Apps.key_focus_pid() is .Some(kf) {
+        if kf != pid {
+            log_follow_info(mut fx, "activate $name: not followed, another process holds keyboard focus")
+            return
+        }
+    }
+    let direct = wm.direct.consume(wm.now, bundle)
+    if wm.follower.loop_guard.step(.Check(wm.now)) == .Paused {
+        log_follow_info(mut fx, "activate $name: not followed, following is paused")
+        return
+    }
+    if wm.layout_paused() {
+        let why = if wm.coordinator.overview_active() { "Mission Control is open" } else { "layout is suspended" }
+        log_follow_info(mut fx, "activate $name: not followed, $why")
+        return
+    }
+    if !direct && wm.stale_post_park(pid, wm.now) {
+        log_follow_info(mut fx, "activate $name: not followed, stale post-park focus")
+        return
+    }
+    wm.reconcile_displays(mut fx)
+    if wm.follower.switch.step(.ConsumeArrival { now: wm.now, direct: direct }) {
+        log_follow_info(mut fx, "activate $name: not followed, macOS activated it on arrival")
+        return
+    }
+    let lookup = FocusLookup.Front { pending: wm.focus.pending_in(wm.now, wm.coordinator.table) }
+    let Some(here_disp) = wm.displays.focused_display(wm.virtual_ws, lookup) else {
+        log_follow_info(mut fx, "activate $name: not followed, no focused display")
+        return
+    }
+    let here = wm.active_workspace_on(here_disp.uuid)
+    if wm.follow_has_window(pid, here) {
+        log_follow_info(mut fx, "activate $name: stayed, it has a window here")
+        return
+    }
+    if !direct && wm.sibling_handoff(pid, wm.now) && wm.has_hidden_normal_window(pid) {
+        log_follow_info(mut fx, "activate $name: not followed, sibling handoff after window close")
+        return
+    }
+    let has_normal = false
+    let has_minimized = false
+    wm.coordinator.table.windows.for_each { _id, w =>
+        if w.pid == pid {
+            if w.is_normal() { has_normal = true }
+            if w.minimized { has_minimized = true }
+        }
+    }
+    if direct && has_normal && !has_minimized {
+        wm.do_follow(pid, name, .None, wm.now, true, mut fx)
+        return
+    }
+    let token = arm_timer(mut wm.tokens, mut fx, .FollowGrace, FOLLOW_WINDOW_GRACE)
+    let _ = wm.step_follow_phase(
+        .BeginGrace(GraceFollow {
+            pid: pid,
+            name: move name,
+            prev: prev,
+            origin: here,
+            at: wm.now,
+            direct: direct,
+            token: token,
+        }),
+        mut fx,
+    )
+}
+
+pub fn Wm.follow_window(mut wm: Wm, ev: WindowEvent, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.lifecycle.started() {
+        return
+    }
+    if ev.cause == .WindowClose || ev.cause == .WindowDestroy {
+        let pid_opt: Option<gary_wm.types.Pid> = match ev.window() {
+            .Some(w) => .Some(w.pid),
+            .None => ev.pid,
+        }
+        if pid_opt is .Some(pid) {
+            let now = wm.now
+            wm.follower.last_gone = .Some((pid, now))
+            let stale: Vec<gary_wm.types.Pid> = []
+            wm.follower.last_closed.for_each { k, at =>
+                let keep = match now.checked_since(at) {
+                    .Some(age) => age < SIBLING_HANDOFF,
+                    .None => false,
+                }
+                if !keep { stale.push(k) }
+            }
+            for k in stale {
+                let _ = wm.follower.last_closed.remove(k)
+            }
+            wm.follower.last_closed.insert(pid, now)
+        }
+    }
+    if ev.is_removal() {
+        return
+    }
+    let Some(w) = ev.window() else { return }
+    let p_opt: Option<PendingFollow> = match wm.follower.phase {
+        .Polling(p) => .Some(p.clone()),
+        .Idle | .Grace(_) => .None,
+    }
+    let Some(p) = p_opt else { return }
+    if !(wm.enablement.is_enabled() && wm.config.follow_app_activation) || wm.now > p.deadline {
+        let _ = wm.step_follow_phase(.Clear, mut fx)
+        return
+    }
+    let ws = wm.virtual_ws.workspace_of(w.id)
+    if w.pid == p.pid && w.is_normal() && ws.is_some() {
+        let _ = wm.step_follow_phase(.WindowArrived, mut fx)
+        if ws != p.origin {
+            wm.do_follow(p.pid, p.name, .None, wm.now, p.direct, mut fx)
+        }
+    }
+}
+
+pub fn Wm.follow_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.lifecycle.started() {
+        return
+    }
+    let ev: FollowPhaseEvent = match id.kind {
+        .FollowGrace => .GraceFired(id.token),
+        .FollowPoll => .PollFired(id.token),
+        _ => return,
+    }
+    let Some(action) = wm.step_follow_phase(move ev, mut fx) else { return }
+    match move action {
+        .RunGrace(g) => {
+            if wm.layout_paused() {
+                let why = if wm.coordinator.overview_active() { "Mission Control is open" } else { "layout is suspended" }
+                log_follow_info(mut fx, "activate ${g.name}: not followed, $why")
+            } else if wm.follow_has_window(g.pid, g.origin) {
+                log_follow_info(mut fx, "activate ${g.name}: stayed, its new window opened here")
+            } else {
+                let prev_has_onscreen = match g.prev {
+                    .Some(p) => !wm.normal_wins(p, .OnScreen).is_empty(),
+                    .None => false,
+                }
+                if !g.direct && wm.replaced_gone(g.prev, g.at) && !prev_has_onscreen {
+                    log_follow_info(mut fx, "activate ${g.name}: not followed, macOS replaced the app that went away")
+                } else {
+                    wm.do_follow(g.pid, g.name, .Some(g.origin), g.at, g.direct, mut fx)
+                }
+            }
+        }
+        .RunPoll(p) => {
+            if wm.now >= p.deadline
+                || !(wm.enablement.is_enabled() && wm.config.follow_app_activation)
+                || wm.layout_paused()
+            {
+                let _ = wm.follower.phase.step(.AbortPoll)
+                if wm.now >= p.deadline {
+                    log_follow_info(mut fx, "activate ${p.name}: not followed, no window appeared")
+                }
+                return
+            }
+            if !wm.refresh_non_normal(p.pid, mut fx) {
+                wm.coord_reconcile_windows(.None, mut fx)
+            }
+            let deadline_opt: Option<Instant> = match wm.follower.phase {
+                .Polling(cur) => .Some(cur.deadline),
+                .Idle | .Grace(_) => .None,
+            }
+            if deadline_opt is .Some(dl) {
+                let rem = match dl.checked_since(wm.now) {
+                    .Some(l) => if l < FOLLOW_POLL_INTERVAL { l } else { FOLLOW_POLL_INTERVAL },
+                    .None => std.time.Duration { ns: 0 },
+                }
+                let next_poll = arm_timer(mut wm.tokens, mut fx, .FollowPoll, rem)
+                let _ = wm.follower.phase.step(.RearmPoll(next_poll))
+            }
+        }
+        .None | .Cancel(_, _) | .CancelAndLog { .. } => {}
+    }
+}
+
+priv fn Wm.replaced_gone(wm: Wm, prev: Option<gary_wm.types.Pid>, at: Instant) -> bool {
+    match wm.follower.last_gone {
+        .Some(pair) => Option.Some(pair.0) == prev && pair.1.saturating_add(GONE_WINDOW) > at,
+        .None => false,
+    }
+}
+
+priv fn Wm.sibling_handoff(wm: Wm, pid: gary_wm.types.Pid, at: Instant) -> bool {
+    match wm.follower.last_closed.get_cloned(pid) {
+        .Some(closed_at) => match at.checked_since(closed_at) {
+            .Some(age) => age < SIBLING_HANDOFF,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn Wm.has_hidden_normal_window(wm: Wm, pid: gary_wm.types.Pid) -> bool {
+    let found = false
+    wm.coordinator.table.windows.for_each { _id, w =>
+        if !found && w.pid == pid && w.is_normal() {
+            if wm.virtual_ws.workspace_of(w.id) is .Some(ws) {
+                if !wm.virtual_ws.is_workspace_visible(ws) {
+                    found = true
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn Wm.stale_post_park(wm: Wm, pid: gary_wm.types.Pid, at: Instant) -> bool {
+    match wm.follower.last_parked.get_cloned(pid) {
+        .Some(parked_at) => match at.checked_since(parked_at) {
+            .Some(age) => age < POST_PARK_STALE_FOCUS,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn Wm.follow_has_window(wm: Wm, pid: gary_wm.types.Pid, ws_opt: Option<gary_wm.config.WorkspaceNumber>) -> bool {
+    let Some(ws) = ws_opt else { return false }
+    let found = false
+    wm.coordinator.table.windows.for_each { _id, w =>
+        if !found && w.pid == pid && w.is_normal() && wm.virtual_ws.workspace_of(w.id) == .Some(ws) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn Wm.normal_wins(wm: Wm, pid: gary_wm.types.Pid, scope: ListScope) -> Vec<gary_wm.types.WindowId> needs { WindowServer } {
+    let listed = try { WindowServer.window_list(scope)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    let out: Vec<gary_wm.types.WindowId> = []
+    for i in 0..listed.len() {
+        let w = listed[i]
+        if w.pid == pid && w.level == 0 {
+            let is_norm = match wm.coordinator.table.get(w.id) {
+                .Some(known) => known.is_normal(),
+                .None => false,
+            }
+            if is_norm && (scope != .OnScreen || wm.virtual_ws.is_window_visible(w.id)) {
+                out.push(w.id)
+            }
+        }
+    }
+    out
+}
+
+priv fn Wm.resolve_follow(
+    wm: Wm,
+    pid: gary_wm.types.Pid,
+) -> Option<(Option<gary_wm.types.WindowId>, gary_wm.config.WorkspaceNumber, DisplayInfo)> needs { Observe } {
+    let matching: Vec<(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)> = []
+    wm.coordinator.table.windows.for_each { _id, w =>
+        if w.pid == pid && w.is_normal() {
+            if wm.virtual_ws.workspace_of(w.id) is .Some(ws) {
+                if wm.workspace_display(ws).is_some() {
+                    matching.push((w.id, ws))
+                }
+            }
+        }
+    }
+    if !matching.is_empty() {
+        let first = matching[0].0
+        let ws = matching[0].1
+        let all_same = for i in 1..matching.len() {
+            if matching[i].1 != ws { break false }
+        } else {
+            true
+        }
+        if all_same {
+            if wm.workspace_display(ws) is .Some(d) {
+                let only_one: Option<gary_wm.types.WindowId> = if matching.len() == 1 { .Some(first) } else { .None }
+                return .Some((only_one, ws, move d))
+            }
+        }
+    }
+    let wins = wm.normal_wins(pid, .All)
+    let candidates: Vec<gary_wm.types.WindowId> = []
+    if query_main_win(pid) is .Some(m) {
+        let in_wins = for i in 0..wins.len() {
+            if wins[i] == m { break true }
+        } else {
+            false
+        }
+        if in_wins {
+            candidates.push(m)
+        }
+    }
+    for i in 0..wins.len() {
+        candidates.push(wins[i])
+    }
+    for i in 0..candidates.len() {
+        let id = candidates[i]
+        if wm.virtual_ws.workspace_of(id) is .Some(ws) {
+            if wm.workspace_display(ws) is .Some(d) {
+                return .Some((.Some(id), ws, move d))
+            }
+        }
+    }
+    .None
+}
+
+priv fn Wm.refresh_non_normal(mut wm: Wm, pid: gary_wm.types.Pid, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    let stale: Vec<gary_wm.types.WindowId> = []
+    wm.coordinator.table.windows.for_each { _id, w =>
+        if w.pid == pid && !w.is_normal() {
+            stale.push(w.id)
+        }
+    }
+    if stale.is_empty() {
+        return false
+    }
+    wm.coord_reconcile_windows(.Some(move stale), mut fx)
+    true
+}
+
+priv fn Wm.do_follow(
+    mut wm: Wm,
+    pid: gary_wm.types.Pid,
+    name: str,
+    pending_origin: Option<Option<gary_wm.config.WorkspaceNumber>>,
+    activation_at: Instant,
+    direct: bool,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.follower.loop_guard.step(.Check(wm.now)) == .Paused {
+        log_follow_info(mut fx, "activate $name: not followed, following is paused")
+        return
+    }
+    if wm.layout_paused() {
+        let why = if wm.coordinator.overview_active() { "Mission Control is open" } else { "layout is suspended" }
+        log_follow_info(mut fx, "activate $name: not followed, $why")
+        return
+    }
+    if Apps.key_focus_pid() is .Some(kf) {
+        if kf != pid {
+            log_follow_info(mut fx, "activate $name: not followed, another process holds keyboard focus")
+            return
+        }
+    }
+    if !direct && wm.stale_post_park(pid, activation_at) {
+        log_follow_info(mut fx, "activate $name: not followed, stale post-park focus")
+        return
+    }
+    let resolved = wm.resolve_follow(pid)
+    if resolved.is_none() && wm.refresh_non_normal(pid, mut fx) {
+        resolved = wm.resolve_follow(pid)
+    }
+    if resolved.is_none() {
+        wm.coord_reconcile_windows(.None, mut fx)
+        resolved = wm.resolve_follow(pid)
+    }
+    if pending_origin is .Some(origin) {
+        if wm.follow_has_window(pid, origin) {
+            log_follow_info(mut fx, "activate $name: stayed, its new window opened here")
+            return
+        }
+    }
+    let Some(res) = resolved else {
+        if pending_origin is .Some(origin) {
+            let dl = wm.now.saturating_add(PENDING_FOLLOW_WINDOW)
+            let rem = match dl.checked_since(wm.now) {
+                .Some(l) => if l < FOLLOW_POLL_INTERVAL { l } else { FOLLOW_POLL_INTERVAL },
+                .None => std.time.Duration { ns: 0 },
+            }
+            let poll = arm_timer(mut wm.tokens, mut fx, .FollowPoll, rem)
+            let _ = wm.step_follow_phase(
+                .BeginPolling(PendingFollow {
+                    pid: pid,
+                    name: name.clone(),
+                    origin: origin,
+                    direct: direct,
+                    deadline: dl,
+                    poll: poll,
+                }),
+                mut fx,
+            )
+            return
+        }
+        log_follow_info(mut fx, "activate $name: not followed, no workspace holds its windows")
+        return
+    }
+    let window = res.0
+    let ws = res.1
+    let display = move res.2
+    if !direct && wm.follower.switch.bounce_suppressed(activation_at, display.uuid) {
+        log_follow_info(mut fx, "activate $name: not followed, bounce suppression after workspace switch")
+        return
+    }
+    if wm.display_suspended(display.uuid) {
+        log_follow_info(mut fx, "activate $name: not followed, display is suspended")
+        return
+    }
+    let from_ws = wm.active_workspace_on(display.uuid)
+    if from_ws == .Some(ws) {
+        log_follow_info(mut fx, "activate $name: not followed, already on workspace ${ws.value}")
+        return
+    }
+    if !direct && wm.sibling_handoff(pid, activation_at) {
+        log_follow_info(mut fx, "activate $name: not followed, sibling handoff after window close")
+        return
+    }
+    let target_window = window
+    if target_window.is_none() {
+        if query_main_win(pid) is .Some(m) {
+            if wm.virtual_ws.workspace_of(m) == .Some(ws) {
+                target_window = .Some(m)
+            }
+        }
+    }
+    if target_window.is_none() {
+        if wm.coordinator.workspace_focused(ws) is .Some(fid) {
+            if wm.coordinator.table.get(fid) is .Some(w) {
+                if w.pid == pid {
+                    target_window = .Some(fid)
+                }
+            }
+        }
+    }
+    if target_window.is_none() {
+        let ws_wins = wm.virtual_ws.windows_on(ws)
+        for i in 0..ws_wins.len() {
+            let wid = ws_wins[i]
+            if wm.coordinator.table.get(wid) is .Some(w) {
+                if w.pid == pid && w.is_normal() {
+                    target_window = .Some(wid)
+                    break
+                }
+            }
+        }
+    }
+    let reply = wm.show_workspace(ws, target_window, mut fx)
+    if !reply.is_ok() {
+        let rtxt = reply.text()
+        log_follow_info(mut fx, "activate $name: not followed, $rtxt")
+        return
+    }
+    let on = if display.name.is_empty() { "display ${display.id}" } else { display.name.clone() }
+    let from_label = match from_ws {
+        .Some(n) => "${n.value}",
+        .None => "?",
+    }
+    let text = "activate $name: followed workspace $from_label -> ${ws.value} on $on"
+    log_follow_info(mut fx, text.clone())
+    if wm.follower.loop_guard.step(.Record { now: wm.now, text: move text }) is .Tripped(msg) {
+        fx.push(.Log(LogLine.stamped(.Warning, move msg)))
+    }
+}

@@ -1,0 +1,151 @@
+namespace gary_wm.core
+
+pub const VARIABLE_PREFIX: str = "GARY_WM_"
+pub const INITIAL_FIELD: str = "_initial"
+pub const NOTICE_LINE_LIMIT: u64 = 65536
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceItem {
+    pub id: str,
+    pub focused: bool,
+    pub visible: bool,
+    pub occupied: bool,
+    pub monitor: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspacesSnapshot {
+    pub workspaces: Vec<WorkspaceItem>,
+}
+
+pub fn WorkspacesSnapshot.empty() -> WorkspacesSnapshot {
+    WorkspacesSnapshot { workspaces: [] }
+}
+
+@derive(std.Eq, std.Show)
+pub enum NoticeValue {
+    Text(str),
+    Workspaces(Vec<WorkspaceItem>),
+}
+
+pub fn NoticeValue.as_str(v: NoticeValue) -> Option<view str> from { v } {
+    match v {
+        .Text(s) => .Some(s),
+        .Workspaces(_) => .None,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Notice {
+    pub event: gary_wm.commands.EventName,
+    pub fields: std.OrderedMap<str, NoticeValue>,
+}
+
+pub fn Notice.from_variables(
+    event: gary_wm.commands.EventName,
+    variables: std.OrderedMap<str, str>,
+) -> Notice {
+    let fields: std.OrderedMap<str, NoticeValue> = std.OrderedMap.new()
+    variables.for_each { k, v =>
+        if field_name(k) is .Some(name) {
+            fields.insert(move name, .Text(v.clone()))
+        }
+    }
+    Notice { event: event, fields: move fields }
+}
+
+pub fn Notice.from_pairs(
+    event: gary_wm.commands.EventName,
+    pairs: [(str, str)],
+) -> Notice {
+    let fields: std.OrderedMap<str, NoticeValue> = std.OrderedMap.new()
+    for pair in pairs {
+        fields.insert(pair.0.clone(), .Text(pair.1.clone()))
+    }
+    Notice { event: event, fields: move fields }
+}
+
+pub fn Notice.workspaces(snapshot: WorkspacesSnapshot) -> Notice {
+    let fields: std.OrderedMap<str, NoticeValue> = std.OrderedMap.new()
+    fields.insert("workspaces", .Workspaces(snapshot.workspaces.clone()))
+    Notice { event: .Workspaces, fields: move fields }
+}
+
+pub fn Notice.initial(move n: Notice) -> Notice {
+    let out = move n
+    out.fields.insert(INITIAL_FIELD.clone(), .Text("true"))
+    out
+}
+
+pub fn Notice.text_field(n: Notice, name: str) -> Option<view str> from { n } {
+    match n.fields.get_view(name) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn Notice.line(n: Notice) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    buf.push_str("{\"_event\":")
+    std.json.push_str(mut buf, n.event.as_str())
+    let keys: Vec<str> = []
+    n.fields.for_each { k, _v =>
+        keys.push(k.clone())
+    }
+    keys.sort()
+    for key in keys {
+        if n.fields.get_view(key) is .Some(val) {
+            buf.push_byte(',')
+            std.json.push_str(mut buf, key)
+            buf.push_byte(':')
+            match val {
+                .Text(s) => std.json.push_str(mut buf, s),
+                .Workspaces(items) => push_workspace_items(mut buf, items),
+            }
+        }
+    }
+    buf.push_byte('}')
+    try { buf.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn push_workspace_items(mut buf: std.bytes.Bytes, items: [WorkspaceItem]) {
+    buf.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            buf.push_byte(',')
+        }
+        let item = items[i]
+        buf.push_str("{\"focused\":")
+        buf.push_str(if item.focused { "true" } else { "false" })
+        buf.push_str(",\"id\":")
+        std.json.push_str(mut buf, item.id)
+        buf.push_str(",\"monitor\":")
+        std.json.push_str(mut buf, item.monitor)
+        buf.push_str(",\"occupied\":")
+        buf.push_str(if item.occupied { "true" } else { "false" })
+        buf.push_str(",\"visible\":")
+        buf.push_str(if item.visible { "true" } else { "false" })
+        buf.push_byte('}')
+    }
+    buf.push_byte(']')
+}
+
+pub fn field_name(variable: str) -> Option<str> {
+    if !variable.starts_with(VARIABLE_PREFIX) {
+        return .None
+    }
+    let rest: view str = variable[VARIABLE_PREFIX.len()..variable.len()]
+    let bs: [u8] = rest
+    let buf = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '_' {
+            buf.push_byte('-')
+        } else if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { .Some(buf.into_str()?) } catch { std.Malformed { .. } => .None }
+}

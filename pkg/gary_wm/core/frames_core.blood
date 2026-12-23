@@ -1,0 +1,292 @@
+namespace gary_wm.core
+
+pub const MINIMUMS_FILE: str = "learned-minimum-sizes.json"
+pub const LEGACY_MINIMUMS_FILE: str = "minimum-sizes.json"
+pub const ANIMATOR_WATCHDOG_PERIOD: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+pub const ANIMATOR_STALL: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum PassKind {
+    Workspace(gary_wm.config.WorkspaceNumber),
+    Parking,
+    Restore,
+}
+
+@derive(std.Eq)
+pub struct PendingWrite {
+    pub workspace: gary_wm.config.WorkspaceNumber,
+    pub layout: gary_wm.layout.Layout,
+    pub pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid>,
+    pub front: Option<gary_wm.types.WindowId>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnimEntry {
+    pub anim: gary_wm.frames.FrameAnimation,
+    pub pid: gary_wm.types.Pid,
+    pub key: gary_wm.config.WorkspaceNumber,
+    pub last: Option<gary_wm.types.Rect>,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DisplayLinkState {
+    Idle,
+    Started,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum MinimumsLoad {
+    Unstarted,
+    Loading(RequestId),
+    Loaded,
+}
+
+@derive(std.Eq)
+pub struct RunningAnim {
+    pub entries: std.OrderedMap<gary_wm.types.WindowId, AnimEntry>,
+    pub finishes: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite>,
+    pub link: DisplayLinkState,
+    pub clock: gary_wm.frames.AnimationClock,
+    pub last_step_at: Instant,
+    pub watchdog: Token,
+}
+
+pub fn RunningAnim.run(mut r: RunningAnim, now: Instant) {
+    r.link = .Started
+    r.last_step_at = now
+}
+
+pub fn RunningAnim.stop(mut r: RunningAnim, mut fx: Vec<Effect>) {
+    r.link = .Idle
+    cancel_timer(mut fx, .AnimatorWatchdog, r.watchdog)
+}
+
+pub fn RunningAnim.has_pass_in_flight(r: RunningAnim) -> bool {
+    !r.entries.is_empty() || !r.finishes.is_empty()
+}
+
+@derive(std.Eq)
+pub struct InFlightPass {
+    pub kind: PassKind,
+    pub layout: gary_wm.layout.Layout,
+    pub pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid>,
+    pub front: Option<gary_wm.types.WindowId>,
+    pub permit: gary_wm.frames.Permit,
+    pub pass: gary_wm.frames.PassId,
+    pub jobs: Vec<gary_wm.frames.FrameJob>,
+    pub gone: Set<gary_wm.types.WindowId>,
+}
+
+@derive(std.Eq)
+pub struct Frames {
+    pub gate: gary_wm.frames.FrameWrites,
+    pub in_flight: std.OrderedMap<RequestId, InFlightPass>,
+    pub latest: gary_wm.frames.LatestPasses,
+    pub recovery: std.OrderedMap<gary_wm.types.WindowId, gary_wm.frames.FrameRecovery>,
+    pub unreadable: Set<gary_wm.types.WindowId>,
+    pub skipped: Set<gary_wm.types.WindowId>,
+    pub spring: gary_wm.frames.Spring,
+    pub timeout: f64,
+    pub landed: std.OrderedMap<gary_wm.types.WindowId, (gary_wm.types.Rect, gary_wm.types.Rect)>,
+    pub running: Option<RunningAnim>,
+    pub dir: str,
+    pub min_load: MinimumsLoad,
+    pub learned: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
+    pub apps: std.OrderedMap<str, gary_wm.types.Size>,
+}
+
+pub fn Frames.new(move dir: str) -> Frames {
+    Frames {
+        gate: gary_wm.frames.FrameWrites.new(),
+        in_flight: std.OrderedMap.new(),
+        latest: gary_wm.frames.LatestPasses.new(),
+        recovery: std.OrderedMap.new(),
+        unreadable: Set.new(),
+        skipped: Set.new(),
+        spring: gary_wm.frames.Spring.new(0.15, 0.9),
+        timeout: 1.0,
+        landed: std.OrderedMap.new(),
+        running: .None,
+        dir: move dir,
+        min_load: .Unstarted,
+        learned: std.OrderedMap.new(),
+        apps: std.OrderedMap.new(),
+    }
+}
+
+pub fn Frames.is_animating(f: Frames, id: gary_wm.types.WindowId) -> bool {
+    match f.running {
+        .Some(r) => r.entries.contains(id),
+        .None => false,
+    }
+}
+
+pub fn Frames.has_in_flight_workspace_job(f: Frames, id: gary_wm.types.WindowId) -> bool {
+    let found = false
+    f.in_flight.for_each { _req, pass =>
+        if !found {
+            if pass.kind is .Workspace(_) {
+                if !pass.gone.contains(id) {
+                    for i in 0..pass.jobs.len() {
+                        if pass.jobs[i].id == id {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn Frames.reachable_target(f: Frames, id: gary_wm.types.WindowId, target: gary_wm.types.Rect) -> gary_wm.types.Rect {
+    match f.learned.get_cloned(id) {
+        .Some(min_sz) => gary_wm.types.Rect { origin: target.origin, size: target.size.grown_to(min_sz) },
+        .None => target,
+    }
+}
+
+pub fn Frames.is_resting(
+    f: Frames,
+    id: gary_wm.types.WindowId,
+    start: gary_wm.types.Rect,
+    target: gary_wm.types.Rect,
+) -> bool {
+    if start.is_close(target, 1.0) {
+        return true
+    }
+    match f.landed.get_cloned(id) {
+        .Some(pair) => pair.0 == target && start.is_close(pair.1, 1.0),
+        .None => false,
+    }
+}
+
+pub fn Frames.min_path(f: Frames, file: str) -> str {
+    let end = f.dir.len()
+    let bs: [u8] = f.dir
+    while end > 0 && bs[end - 1] == '/' {
+        end -= 1
+    }
+    let trimmed: view str = f.dir[0..end]
+    "$trimmed/$file"
+}
+
+pub fn Frames.grow_min(mut f: Frames, move app: str, min: gary_wm.types.Size) -> bool {
+    let g = match f.apps.get_cloned(app) {
+        .Some(k) => gary_wm.types.Size.new(
+            if min.width > k.width { min.width } else { k.width },
+            if min.height > k.height { min.height } else { k.height },
+        ),
+        .None => min,
+    }
+    let changed = f.apps.get_cloned(app) != .Some(g)
+    if changed {
+        f.apps.insert(move app, g)
+    }
+    changed
+}
+
+pub fn Frames.recover_frame(
+    mut f: Frames,
+    workspace: gary_wm.config.WorkspaceNumber,
+    id: gary_wm.types.WindowId,
+    tile: gary_wm.types.Rect,
+    frame: Option<gary_wm.types.Rect>,
+    busy: bool,
+) -> bool {
+    let has_ws_pass = false
+    f.in_flight.for_each { _req, p =>
+        if p.kind == .Workspace(workspace) {
+            has_ws_pass = true
+        }
+    }
+    let eligible = !busy && !f.is_animating(id) && !has_ws_pass
+    let resting = match frame {
+        .Some(fr) => f.is_resting(id, fr, tile),
+        .None => false,
+    }
+    let rec = f.recovery.get_cloned(id) ?? gary_wm.frames.FrameRecovery.new()
+    let should = rec.should_reapply(tile, gary_wm.frames.RecoveryContext { resting: resting, eligible: eligible })
+    f.recovery.insert(id, move rec)
+    should
+}
+
+pub fn take_arrived_finishes(
+    entries: std.OrderedMap<gary_wm.types.WindowId, AnimEntry>,
+    mut finishes: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite>,
+) -> Vec<PendingWrite> {
+    let moving: Set<gary_wm.config.WorkspaceNumber> = Set.new()
+    entries.for_each { _wid, e =>
+        let _ = moving.insert(e.key)
+    }
+    let keys = finishes.keys()
+    keys.sort()
+    let out: Vec<PendingWrite> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !moving.contains(k) {
+            if finishes.remove(k) is .Some(pw) {
+                out.push(move pw)
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_minimums(apps: std.OrderedMap<str, gary_wm.types.Size>) -> Option<Vec<u8>> {
+    let keys = apps.keys()
+    keys.sort()
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte('{')
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if apps.get_cloned(k) is .Some(sz) {
+            if !(sz.width.is_finite() && sz.height.is_finite()) {
+                return .None
+            }
+            if i > 0 { buf.push_byte(',') }
+            std.json.push_str(mut buf, k)
+            buf.push_str(":[")
+            buf.push_str(gary_wm.config.config_number(sz.width))
+            buf.push_byte(',')
+            buf.push_str(gary_wm.config.config_number(sz.height))
+            buf.push_byte(']')
+        }
+    }
+    buf.push_byte('}')
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn decode_minimums(bytes: [u8]) -> std.OrderedMap<str, gary_wm.types.Size> {
+    let out: std.OrderedMap<str, gary_wm.types.Size> = std.OrderedMap.new()
+    let c = std.json.Cursor.new(bytes)
+    let is_obj = try { c.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return out
+    }
+    loop () {
+        let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let app = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let elem = f.value
+        let is_arr = try { elem.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr {
+            continue
+        }
+        let w_cur = try { elem.next_elem()? } catch { std.json.Bad { .. } => continue }
+        let .Some(wc) = w_cur else { continue }
+        let w = try { wc.as_f64()? } catch { std.json.Bad { .. } => continue }
+        let h_cur = try { elem.next_elem()? } catch { std.json.Bad { .. } => continue }
+        let .Some(hc) = h_cur else { continue }
+        let h = try { hc.as_f64()? } catch { std.json.Bad { .. } => continue }
+        let extra = try { elem.next_elem()? } catch { std.json.Bad { .. } => continue }
+        if extra.is_some() {
+            continue
+        }
+        if w.is_finite() && h.is_finite() && w >= 0.0 && w <= gary_wm.layout.MAX_POINTS && h >= 0.0 && h <= gary_wm.layout.MAX_POINTS {
+            out.insert(move app, gary_wm.types.Size.new(w, h))
+        }
+    }
+    out
+}

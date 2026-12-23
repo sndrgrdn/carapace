@@ -1,0 +1,647 @@
+namespace gary_wm.core
+
+@derive(std.Eq, std.Show)
+pub struct WindowEntry {
+    pub id: gary_wm.types.WindowId,
+    pub pid: gary_wm.types.Pid,
+    pub app: str,
+    pub frame: gary_wm.types.Rect,
+}
+
+pub fn window_list(
+    only: Option<[gary_wm.types.WindowId]>,
+    known: Option<view WindowTable>,
+) -> Vec<WindowEntry> needs { Observe } {
+    window_list_opts(only, known, true)
+}
+
+priv fn window_list_opts(
+    only: Option<[gary_wm.types.WindowId]>,
+    known: Option<view WindowTable>,
+    need_names: bool,
+) -> Vec<WindowEntry> needs { Observe } {
+    if only is .Some(ids) {
+        if ids.is_empty() {
+            return []
+        }
+    }
+    let dock = Apps.dock_pid()
+    let own = Apps.own_pid()
+    let names: std.OrderedMap<gary_wm.types.Pid, str> = std.OrderedMap.new()
+    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    let out: Vec<WindowEntry> = []
+    for i in 0..listed.len() {
+        let w = listed[i]
+        if only is .Some(ids) {
+            let found = for j in 0..ids.len() {
+                if ids[j] == w.id { break true }
+            } else {
+                false
+            }
+            if !found { continue }
+        }
+        if w.level != 0 || !(w.alpha > 0.0) || Option.Some(w.pid) == dock || w.pid == own {
+            continue
+        }
+        if !(w.frame.width() > 40.0 && w.frame.height() > 40.0) {
+            continue
+        }
+        let ordered = match known {
+            .Some(t) => match t.get(w.id) {
+                .Some(win) => win.ordered_in,
+                .None => {
+                    let info = try { WindowServer.window(w.id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                    match info { .Some(inf) => inf.ordered_in, .None => false }
+                }
+            },
+            .None => {
+                let info = try { WindowServer.window(w.id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                match info { .Some(inf) => inf.ordered_in, .None => false }
+            }
+        }
+        if !ordered {
+            continue
+        }
+        let app: str = if !need_names {
+            ""
+        } else {
+            let from_known: Option<str> = match known {
+                .Some(t) => match t.get(w.id) {
+                    .Some(win) => win.app_name.clone(),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            match move from_known {
+                .Some(n) => move n,
+                .None => match names.get_cloned(w.pid) {
+                    .Some(n) => move n,
+                    .None => {
+                        let fetched = match Apps.app(w.pid) {
+                            .Some(a) => a.name ?? "",
+                            .None => "",
+                        }
+                        names.insert(w.pid, fetched.clone())
+                        move fetched
+                    }
+                },
+            }
+        }
+        out.push(WindowEntry { id: w.id, pid: w.pid, app: move app, frame: w.frame })
+    }
+    out
+}
+
+priv fn matches_mon(
+    ds: [DisplayInfo],
+    foc: Option<DisplayInfo>,
+    mons: gary_wm.config.NonEmpty<gary_wm.commands.MonitorSpec>,
+    i: u64,
+) -> bool {
+    let slice = mons.as_slice()
+    for j in 0..slice.len() {
+        match slice[j] {
+            .All => return true,
+            .Focused => {
+                if i < ds.len() {
+                    if foc is .Some(f) {
+                        if f.uuid == ds[i].uuid { return true }
+                    }
+                }
+            }
+            .Number(n) => {
+                if n.value >= 1 && (n.value - 1).to_u64() == i {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn Wm.ensure_displays(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.displays.displays().is_empty() {
+        wm.reconcile_displays(mut fx)
+    }
+}
+
+pub fn Wm.cmd_list_workspaces(
+    mut wm: Wm,
+    q: gary_wm.commands.WorkspaceQuery,
+    mut fx: Vec<Effect>,
+) -> str needs { Observe } {
+    wm.ensure_displays(mut fx)
+    let ds = wm.displays.displays()
+    let foc = wm.focused_display()
+    let started = wm.lifecycle.started()
+    let occ: Set<gary_wm.config.WorkspaceNumber> = Set.new()
+    if q.occupancy.is_some() {
+        let known: Option<view WindowTable> = if started { .Some(wm.coordinator.table) } else { .None }
+        let wins = window_list_opts(.None, known, false)
+        for i in 0..wins.len() {
+            let wid = wins[i].id
+            let sp: Option<gary_wm.types.SpaceId> = if started {
+                match wm.coordinator.table.get(wid) {
+                    .Some(x) if x.space.is_some() => x.space,
+                    _ => {
+                        let info = try { WindowServer.window(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                        match info { .Some(inf) => inf.space, .None => .None }
+                    }
+                }
+            } else {
+                let info = try { WindowServer.window(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                match info { .Some(inf) => inf.space, .None => .None }
+            }
+            if !wm.is_excluded_native_space(sp) {
+                if wm.virtual_ws.workspace_of(wid) is .Some(ws) {
+                    let _ = occ.insert(ws)
+                }
+            }
+        }
+    }
+    let rows: Vec<(u64, gary_wm.config.WorkspaceNumber, bool, bool)> = Vec.with_capacity(wm.virtual_ws.workspaces().len())
+    wm.virtual_ws.workspaces().for_each { n, disp_uuid =>
+        let idx: Option<u64> = for i in 0..ds.len() {
+            if ds[i].uuid == disp_uuid { break .Some(i) }
+        } else { .None }
+        if idx is .Some(i) {
+            if matches_mon(ds, foc, q.monitors, i) {
+                let d = ds[i]
+                let vis = wm.virtual_ws.is_workspace_visible(n)
+                let skip_vis = match (q.visibility, vis) {
+                    (.Some(.Visible), false) | (.Some(.Hidden), true) => true,
+                    _ => false,
+                }
+                let skip_occ = match (q.occupancy, occ.contains(n)) {
+                    (.Some(.Empty), true) | (.Some(.Occupied), false) => true,
+                    _ => false,
+                }
+                if !skip_vis && !skip_occ {
+                    let is_foc = match foc {
+                        .Some(f) => f.uuid == d.uuid,
+                        .None => false,
+                    }
+                    rows.push((i, n, vis, is_foc))
+                }
+            }
+        }
+    }
+    q.format.render_with(rows.len(), { r, v, mut buf =>
+        let (i, n, vis, is_foc) = rows[r]
+        let d = ds[i]
+        match v {
+            .MonitorId => buf.push_u64(i + 1u64),
+            .MonitorName => buf.push_str(d.name),
+            .MonitorIsMain => buf.push_str(if d.main { "true" } else { "false" }),
+            .Workspace => buf.push_u64(n.value),
+            .WorkspaceIsVisible => buf.push_str(if vis { "true" } else { "false" }),
+            .WorkspaceIsFocused => buf.push_str(if vis && is_foc { "true" } else { "false" }),
+            .WorkspaceLayout => {
+                if started && wm.coordinator.workspaces.contains(n) {
+                    buf.push_str("dwindle")
+                }
+            }
+        }
+    })
+}
+
+pub fn Wm.cmd_list_monitors(
+    mut wm: Wm,
+    q: gary_wm.commands.MonitorQuery,
+    mut fx: Vec<Effect>,
+) -> str needs { Observe } {
+    wm.ensure_displays(mut fx)
+    let foc = wm.focused_display()
+    let ds = wm.displays.displays()
+    let rows: Vec<Map<gary_wm.commands.MonitorVariable, str>> = []
+    for i in 0..ds.len() {
+        let d = ds[i]
+        let is_foc = match foc {
+            .Some(f) => f.uuid == d.uuid,
+            .None => false,
+        }
+        let ok = match q.focus {
+            .None => true,
+            .Some(.Focused) => is_foc,
+            .Some(.Unfocused) => !is_foc,
+        }
+        if !ok { continue }
+        let m: Map<gary_wm.commands.MonitorVariable, str> = Map.new()
+        if q.format.uses(.MonitorId) { m.insert(.MonitorId, "${i + 1}") }
+        if q.format.uses(.MonitorName) { m.insert(.MonitorName, d.name.clone()) }
+        if q.format.uses(.MonitorIsMain) { m.insert(.MonitorIsMain, if d.main { "true" } else { "false" }) }
+        rows.push(move m)
+    }
+    q.format.render(rows.view_of())
+}
+
+pub fn Wm.cmd_list_windows(
+    mut wm: Wm,
+    move q: gary_wm.commands.WindowQuery,
+    mut fx: Vec<Effect>,
+) -> Result<Reply, TitleQuery> needs { Observe } {
+    wm.ensure_displays(mut fx)
+    let ds = wm.displays.displays()
+    let foc_d = wm.focused_display()
+    let is_focused_only = q.windows == .Focused
+    let only_vec: Vec<gary_wm.types.WindowId> = []
+    if is_focused_only {
+        if wm.focused_window_id() is .Some(fid) {
+            only_vec.push(fid)
+        }
+    }
+    let use_title = q.format.uses(.WindowTitle)
+    let use_bundle = q.format.uses(.AppBundleId)
+    let use_app = q.format.uses(.AppName)
+    let need_app = q.app_bundle_id.is_some() || use_bundle
+    let need_layout = q.format.uses(.WindowIsFloating)
+        || q.format.uses(.WindowIsFullscreen)
+        || q.format.uses(.WindowParentContainerLayout)
+        || q.format.uses(.WindowLayout)
+    let started = wm.lifecycle.started()
+    let known: Option<view WindowTable> = if started { .Some(wm.coordinator.table) } else { .None }
+    let entries = if is_focused_only {
+        window_list_opts(.Some(only_vec.view_of()), known, use_app)
+    } else {
+        window_list_opts(.None, known, use_app)
+    }
+    let apps: std.OrderedMap<gary_wm.types.Pid, Option<AppInfo>> = std.OrderedMap.new()
+    let keyed: Vec<(u64, u64, gary_wm.types.WindowId, gary_wm.types.Pid, Map<gary_wm.commands.WindowVariable, str>)> = []
+    for wi in 0..entries.len() {
+        let w = entries[wi]
+        let win_space: Option<gary_wm.types.SpaceId> = if started {
+            match wm.coordinator.table.get(w.id) {
+                .Some(x) if x.space.is_some() => x.space,
+                _ => {
+                    let info = try { WindowServer.window(w.id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                    match info { .Some(inf) => inf.space, .None => .None }
+                }
+            }
+        } else {
+            let info = try { WindowServer.window(w.id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+            match info { .Some(inf) => inf.space, .None => .None }
+        }
+        let excluded = wm.is_excluded_native_space(win_space)
+        let n: Option<gary_wm.config.WorkspaceNumber> = if excluded { .None } else { wm.virtual_ws.workspace_of(w.id) }
+        let disp_idx: Option<u64> = match n {
+            .Some(ws) => match wm.virtual_ws.display_of(ws) {
+                .Some(u) => {
+                    let found: Option<u64> = .None
+                    for i in 0..ds.len() { if ds[i].uuid == u { found = .Some(i); break } }
+                    found
+                }
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let disp_idx: Option<u64> = match disp_idx {
+            .Some(i) => .Some(i),
+            .None => {
+                let pt = gary_wm.types.Point.new(w.frame.mid_x(), w.frame.mid_y())
+                let found: Option<u64> = .None
+                for i in 0..ds.len() { if ds[i].frame.contains_point(pt) { found = .Some(i); break } }
+                found
+            }
+        }
+        let disp_idx: Option<u64> = match disp_idx {
+            .Some(i) => .Some(i),
+            .None => match win_space {
+                .Some(sp) => {
+                    let found: Option<u64> = .None
+                    for i in 0..ds.len() {
+                        for j in 0..ds[i].spaces.len() {
+                            if ds[i].spaces[j].id == sp { found = .Some(i); break }
+                        }
+                        if found.is_some() { break }
+                    }
+                    found
+                }
+                .None => .None,
+            },
+        }
+        let Some(i) = disp_idx else { continue }
+        let d = ds[i]
+        if !is_focused_only && !matches_mon(ds, foc_d, q.monitors, i) {
+            continue
+        }
+        let is_foc = match foc_d {
+            .Some(x) => x.uuid == d.uuid,
+            .None => false,
+        }
+        let vis = match n {
+            .Some(ws) => wm.virtual_ws.is_workspace_visible(ws),
+            .None => false,
+        }
+        let wanted = match q.workspaces {
+            .Any => true,
+            .Only(specs) => {
+                let s = specs.as_slice()
+                for j in 0..s.len() {
+                    let ok = match s[j] {
+                        .Focused => is_foc && vis,
+                        .Visible => vis,
+                        .Number(k) => match n {
+                            .Some(wn) => wn.value.to_i64() == k.value,
+                            .None => false,
+                        },
+                    }
+                    if ok { break true }
+                } else {
+                    false
+                }
+            }
+        }
+        if !wanted { continue }
+        let app_info: Option<AppInfo> = if need_app {
+            match apps.get_cloned(w.pid) {
+                .Some(cached) => move cached,
+                .None => {
+                    let fetched = Apps.app(w.pid)
+                    apps.insert(w.pid, fetched.clone())
+                    move fetched
+                }
+            }
+        } else {
+            .None
+        }
+        let bundle: Option<str> = match app_info {
+            .Some(a) => a.bundle_id.clone(),
+            .None => .None,
+        }
+        if q.app_bundle_id is .Some(want) {
+            let matched = match bundle {
+                .Some(b) => gary_wm.types.text_equal(b, want),
+                .None => false,
+            }
+            if !matched { continue }
+        }
+        let m: Map<gary_wm.commands.WindowVariable, str> = Map.new()
+        if q.format.uses(.MonitorId) { m.insert(.MonitorId, "${i + 1}") }
+        if q.format.uses(.MonitorName) { m.insert(.MonitorName, d.name.clone()) }
+        if q.format.uses(.MonitorIsMain) { m.insert(.MonitorIsMain, if d.main { "true" } else { "false" }) }
+        if n is .Some(wn) {
+            if q.format.uses(.Workspace) { m.insert(.Workspace, "${wn.value}") }
+            if q.format.uses(.WorkspaceIsVisible) { m.insert(.WorkspaceIsVisible, if vis { "true" } else { "false" }) }
+            if q.format.uses(.WorkspaceIsFocused) { m.insert(.WorkspaceIsFocused, if vis && is_foc { "true" } else { "false" }) }
+            if q.format.uses(.WorkspaceLayout) {
+                let lay = if started && wm.coordinator.workspaces.contains(wn) { "dwindle" } else { "" }
+                m.insert(.WorkspaceLayout, lay)
+            }
+        }
+        if q.format.uses(.WindowId) { m.insert(.WindowId, "${w.id.value}") }
+        if use_title { m.insert(.WindowTitle, "") }
+        if need_layout {
+            let layout: str = if wm.is_native_fullscreen_window(win_space) {
+                "fullscreen"
+            } else if started {
+                wm.coordinator.layout_name(w.id)
+            } else {
+                "floating"
+            }
+            if q.format.uses(.WindowIsFloating) {
+                m.insert(.WindowIsFloating, if gary_wm.types.text_equal(layout, "floating") { "true" } else { "false" })
+            }
+            if q.format.uses(.WindowIsFullscreen) {
+                m.insert(.WindowIsFullscreen, if gary_wm.types.text_equal(layout, "fullscreen") { "true" } else { "false" })
+            }
+            if q.format.uses(.WindowParentContainerLayout) { m.insert(.WindowParentContainerLayout, layout.clone()) }
+            if q.format.uses(.WindowLayout) { m.insert(.WindowLayout, move layout) }
+        }
+        if use_app {
+            let aname: str = match app_info {
+                .Some(a) => a.name ?? w.app.clone(),
+                .None => w.app.clone(),
+            }
+            m.insert(.AppName, move aname)
+        }
+        if use_bundle {
+            m.insert(.AppBundleId, bundle ?? "")
+        }
+        if q.format.uses(.AppPid) { m.insert(.AppPid, "${w.pid.value}") }
+        let ws_key = match n {
+            .Some(wn) => wn.value,
+            .None => 18446744073709551615u64,
+        }
+        keyed.push((i, ws_key, w.id, w.pid, move m))
+    }
+    if is_focused_only && keyed.is_empty() {
+        return .Ok(.Error("no window is focused"))
+    }
+    keyed.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { .Less } else { .Greater }
+        } else if a.1 != b.1 {
+            if a.1 < b.1 { .Less } else { .Greater }
+        } else if a.2.value < b.2.value {
+            .Less
+        } else if a.2.value > b.2.value {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    if !(use_title && started) || keyed.is_empty() {
+        let rows: Vec<Map<gary_wm.commands.WindowVariable, str>> = Vec.with_capacity(keyed.len())
+        for item in move keyed { rows.push(move item.4) }
+        return .Ok(.Ok(q.format.render(rows.view_of())))
+    }
+    let pending: std.OrderedMap<RequestId, u64> = std.OrderedMap.new()
+    let values: Vec<Map<gary_wm.commands.WindowVariable, str>> = Vec.with_capacity(keyed.len())
+    let idx: u64 = 0
+    for item in move keyed {
+        let wid = item.2
+        let pid = item.3
+        let id = RequestId.new(wm.tokens.issue())
+        pending.insert(id, idx)
+        values.push(move item.4)
+        wm.req(.Commands, .Ax(AxRequest { id: id, pid: pid, window: wid, op: .ReadTitle }), mut fx)
+        idx += 1
+    }
+    .Err(TitleQuery { format: move q.format, rows: move values, pending: move pending })
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut buf, s)
+    let encoded = try { buf.into_str()? } catch { std.Malformed { .. } => "\"\"" }
+    out.push(encoded)
+}
+
+priv fn push_json_f64_array(mut out: str, nums: [f64]) {
+    out.push("[")
+    for i in 0..nums.len() {
+        if i > 0 { out.push(",") }
+        let n = nums[i]
+        if n.is_nan() || n.is_infinite() {
+            out.push("null")
+        } else {
+            out.push("$n")
+        }
+    }
+    out.push("]")
+}
+
+priv fn push_json_frame(mut out: str, r: gary_wm.types.Rect) {
+    let x = r.min_x()
+    let y = r.min_y()
+    let w = r.width()
+    let h = r.height()
+    if r.is_null() || !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        out.push("[]")
+    } else {
+        push_json_f64_array(mut out, [x, y, w, h])
+    }
+}
+
+pub fn Wm.debug_state(wm: Wm) -> str needs { Observe } {
+    let out = "{"
+    out.push("\"enabled\":")
+    out.push(if wm.enablement.is_enabled() { "true" } else { "false" })
+    out.push(",\"focused\":")
+    let foc_raw = match WindowServer.focused_window() { .Some(w) => w.value, .None => 0 }
+    out.push("$foc_raw")
+
+    out.push(",\"displays\":[")
+    let ds = wm.displays.displays()
+    for i in 0..ds.len() {
+        if i > 0 { out.push(",") }
+        let d = ds[i]
+        let st = wm.virtual_ws.display_state(d.uuid) ?? DisplayWorkspaceState.default()
+        let act = match st.active() { .Some(n) => n.value, .None => 0 }
+        out.push("{\"uuid\":")
+        push_json_str(mut out, d.uuid.raw)
+        out.push(",\"active-workspace\":$act,\"fullscreen\":")
+        out.push(if st.is_fullscreen() { "true" } else { "false" })
+        out.push(",\"visible-area\":")
+        push_json_frame(mut out, d.visible_area)
+        out.push("}")
+    }
+    out.push("]")
+
+    out.push(",\"workspaces\":{")
+    let first_ws = true
+    wm.virtual_ws.workspaces().for_each { n, u =>
+        if !first_ws { out.push(",") }
+        first_ws = false
+        push_json_str(mut out, "${n.value}")
+        out.push(":")
+        push_json_str(mut out, u.raw)
+    }
+    out.push("}")
+
+    out.push(",\"trees\":[")
+    let first_tree = true
+    wm.coordinator.workspaces.for_each { ws_num, ws =>
+        if !first_tree { out.push(",") }
+        first_tree = false
+        let disp_str = match wm.virtual_ws.display_of(ws_num) { .Some(u) => u.raw.clone(), .None => "" }
+        let mode_str = if ws.root().mode() == .Accordion { "accordion" } else { "tiles" }
+        let wins = ws.windows()
+        let f_raw = match ws.focused() { .Some(w) => w.value, .None => 0 }
+        let fs_raw = match ws.fullscreen() { .Some(w) => w.value, .None => 0 }
+        out.push("{\"display\":")
+        push_json_str(mut out, disp_str)
+        out.push(",\"workspace\":${ws_num.value},\"mode\":")
+        push_json_str(mut out, mode_str)
+        out.push(",\"windows\":[")
+        for i in 0..wins.len() {
+            if i > 0 { out.push(",") }
+            out.push("${wins[i].value}")
+        }
+        out.push("],\"focused\":$f_raw,\"fullscreen\":$fs_raw,\"expected\":{")
+        let lay = ws.layout()
+        let first_exp = true
+        lay.frames.for_each { wid, f =>
+            if !first_exp { out.push(",") }
+            first_exp = false
+            push_json_str(mut out, "${wid.value}")
+            out.push(":")
+            push_json_frame(mut out, f)
+        }
+        out.push("}}")
+    }
+    out.push("]")
+
+    out.push(",\"placements\":[")
+    let first_p = true
+    wm.coordinator.tracked.for_each { wid, t =>
+        if t.placement() is .Some(p) {
+            if !first_p { out.push(",") }
+            first_p = false
+            let disp_str = match p.workspace {
+                .Some(ws) => match wm.virtual_ws.display_of(ws) { .Some(u) => u.raw.clone(), .None => "" },
+                .None => "",
+            }
+            let ws_raw = match p.workspace { .Some(n) => n.value, .None => 0 }
+            out.push("{\"id\":${wid.value},\"floating\":")
+            out.push(if p.floating { "true" } else { "false" })
+            out.push(",\"display\":")
+            push_json_str(mut out, disp_str)
+            out.push(",\"workspace\":$ws_raw}")
+        }
+    }
+    out.push("]")
+
+    out.push(",\"parked\":[")
+    let parked = wm.park_table.active_placements()
+    for i in 0..parked.len() {
+        if i > 0 { out.push(",") }
+        out.push("${parked[i].0.value}")
+    }
+    out.push("]")
+
+    out.push(",\"animating\":[")
+    if wm.frames.running is .Some(r) {
+        let first_a = true
+        r.entries.for_each { wid, _e =>
+            if !first_a { out.push(",") }
+            first_a = false
+            out.push("${wid.value}")
+        }
+    }
+    out.push("]")
+
+    let drag_raw = match wm.drag.dragging() { .Some(w) => w.value, .None => 0 }
+    out.push(",\"dragging\":$drag_raw")
+
+    out.push(",\"minimum-sizes\":{")
+    let first_m = true
+    wm.frames.learned.for_each { wid, s =>
+        if !first_m { out.push(",") }
+        first_m = false
+        push_json_str(mut out, "${wid.value}")
+        out.push(":")
+        push_json_f64_array(mut out, [s.width, s.height])
+    }
+    out.push("}")
+
+    out.push(",\"windows\":[")
+    let first_w = true
+    wm.coordinator.table.windows.for_each { wid, w =>
+        if !first_w { out.push(",") }
+        first_w = false
+        let live = try { WindowServer.window(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+        let ws_raw = match wm.virtual_ws.workspace_of(wid) { .Some(n) => n.value, .None => 0 }
+        let app_hidden = match Apps.app(w.pid) { .Some(a) => a.hidden, .None => false }
+        out.push("{\"id\":${wid.value},\"pid\":${w.pid.value},\"app\":")
+        push_json_str(mut out, w.app_name ?? "")
+        out.push(",\"bundle-id\":")
+        push_json_str(mut out, w.bundle_id ?? "")
+        out.push(",\"frame\":")
+        push_json_frame(mut out, w.frame)
+        out.push(",\"workspace\":$ws_raw,\"normal\":")
+        out.push(if w.is_normal() { "true" } else { "false" })
+        out.push(",\"minimized\":")
+        out.push(if w.minimized { "true" } else { "false" })
+        out.push(",\"hidden\":")
+        out.push(if app_hidden { "true" } else { "false" })
+        out.push(",\"live-frame\":")
+        match live {
+            .Some(inf) => push_json_frame(mut out, inf.frame),
+            .None => out.push("[]"),
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}

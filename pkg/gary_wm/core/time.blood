@@ -1,0 +1,111 @@
+namespace gary_wm.core
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub struct Instant {
+    priv nanos_value: u64,
+}
+
+pub const Instant.ZERO: Instant = Instant { nanos_value: 0 }
+
+@inline(always)
+pub fn Instant.from_nanos(nanos: u64) -> Instant {
+    Instant { nanos_value: nanos }
+}
+
+@inline(always)
+pub fn Instant.from_millis(millis: u64) -> Instant {
+    Instant { nanos_value: millis.saturating_mul(1_000_000) }
+}
+
+@inline(always)
+pub fn Instant.from_secs(secs: u64) -> Instant {
+    Instant { nanos_value: secs.saturating_mul(1_000_000_000) }
+}
+
+@inline(always)
+pub fn Instant.as_nanos(t: Instant) -> u64 {
+    t.nanos_value
+}
+
+@inline(always)
+pub fn Instant.saturating_add(t: Instant, duration: std.time.Duration) -> Instant {
+    Instant { nanos_value: t.nanos_value.saturating_add(duration_nanos(duration)) }
+}
+
+@inline(always)
+pub fn Instant.saturating_since(t: Instant, earlier: Instant) -> std.time.Duration {
+    let diff = t.nanos_value.saturating_sub(earlier.nanos_value)
+    if diff > std.i64.MAX.to_u64() {
+        std.time.Duration { ns: std.i64.MAX }
+    } else {
+        std.time.Duration { ns: diff.to_i64() }
+    }
+}
+
+@inline(always)
+pub fn Instant.checked_since(t: Instant, earlier: Instant) -> Option<std.time.Duration> {
+    if t.nanos_value < earlier.nanos_value {
+        .None
+    } else {
+        .Some(t.saturating_since(earlier))
+    }
+}
+
+@inline(always)
+pub fn Instant.as_secs_f64(t: Instant) -> f64 {
+    t.nanos_value.to_f64() / 1_000_000_000.0
+}
+
+impl std.Show for Instant {
+    fn show(t: Instant, mut s: str) {
+        let millis = t.nanos_value / 1_000_000
+        let secs = millis / 1000
+        let rem = millis % 1000
+        let pad = if rem < 10 {
+            "00"
+        } else if rem < 100 {
+            "0"
+        } else {
+            ""
+        }
+        s.push("$secs.$pad${rem}s")
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct WallTime {
+    priv micros_value: i64,
+}
+
+pub const WallTime.EPOCH: WallTime = WallTime { micros_value: 0 }
+
+@inline(always)
+pub fn WallTime.from_micros(micros: i64) -> WallTime {
+    WallTime { micros_value: micros }
+}
+
+@inline(always)
+pub fn WallTime.as_micros(w: WallTime) -> i64 {
+    w.micros_value
+}
+
+@inline(always)
+pub fn WallTime.as_secs_f64(w: WallTime) -> f64 {
+    w.micros_value.to_f64() / 1_000_000.0
+}
+
+@inline(always)
+pub fn WallTime.saturating_add(w: WallTime, duration: std.time.Duration) -> WallTime {
+    let micros = if duration.ns <= 0 { 0i64 } else { duration.ns / 1000 }
+    WallTime { micros_value: w.micros_value.saturating_add(micros) }
+}
+
+@inline(always)
+pub fn duration_nanos(duration: std.time.Duration) -> u64 {
+    if duration.ns <= 0 { 0 } else { duration.ns.to_u64() }
+}
+
+@inline(always)
+pub fn duration_secs_f64(duration: std.time.Duration) -> f64 {
+    duration.ns.to_f64() / 1_000_000_000.0
+}

@@ -1,0 +1,1056 @@
+namespace gary_wm.core
+
+pub const QUITTING_REPLY: str = "gary-wm is quitting"
+
+@derive(std.Copy, std.Eq, std.Ord, std.Show)
+pub enum BusyOwner {
+    Reload,
+    Restore,
+    CommandRun,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ReplyTo {
+    Command(CommandId),
+    Binding(str),
+    Hook(str),
+    Menu(str),
+    Rule,
+}
+
+@derive(std.Eq)
+pub struct Outgoing {
+    pub to: ReplyTo,
+    pub reply: Reply,
+}
+
+@derive(std.Eq)
+pub struct TitleQuery {
+    pub format: gary_wm.commands.Format<gary_wm.commands.WindowVariable>,
+    pub rows: Vec<Map<gary_wm.commands.WindowVariable, str>>,
+    pub pending: std.OrderedMap<RequestId, u64>,
+}
+
+pub fn TitleQuery.owns_request(tq: TitleQuery, id: RequestId) -> bool {
+    tq.pending.contains(id)
+}
+
+pub fn TitleQuery.check_invariants(tq: TitleQuery) -> bool {
+    if tq.pending.is_empty() {
+        return false
+    }
+    let rows_len = tq.rows.len()
+    let ok = true
+    tq.pending.for_each { _id, row =>
+        if row >= rows_len {
+            ok = false
+        }
+    }
+    ok
+}
+
+@derive(std.Eq)
+pub enum Blocker {
+    Reload { request: RequestId, reply_to: ReplyTo },
+    Restore { reply_to: Option<ReplyTo> },
+    CommandRun { reply_to: ReplyTo, titles: TitleQuery },
+}
+
+@inline(always)
+pub fn Blocker.owner(b: Blocker) -> BusyOwner {
+    match b {
+        .Reload { .. } => .Reload,
+        .Restore { .. } => .Restore,
+        .CommandRun { .. } => .CommandRun,
+    }
+}
+
+pub fn Blocker.reply_to(b: Blocker) -> Option<ReplyTo> {
+    match b {
+        .Reload { reply_to, .. } => .Some(reply_to.clone()),
+        .CommandRun { reply_to, .. } => .Some(reply_to.clone()),
+        .Restore { reply_to } => reply_to.clone(),
+    }
+}
+
+pub enum Phase {
+    Idle,
+    Busy {
+        blocker: Blocker,
+        queued: std.VecDeque<Input>,
+        replies: Vec<Outgoing>,
+    },
+}
+
+@inline(always)
+pub fn Phase.is_busy(p: Phase) -> bool {
+    match p {
+        .Idle => false,
+        .Busy { .. } => true,
+    }
+}
+
+@inline(always)
+pub fn Phase.owner(p: Phase) -> Option<BusyOwner> {
+    match p {
+        .Idle => .None,
+        .Busy { blocker, .. } => .Some(blocker.owner()),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Show)
+pub enum Owner {
+    Reload,
+    Coordinator,
+    Frames,
+    Recovery,
+    Focus,
+    Commands,
+    Ui,
+    Borders,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct CoversKey {
+    pub started: bool,
+    pub quitting: bool,
+    pub tiling_on: bool,
+    pub paused: bool,
+    pub park_rev: u64,
+    pub displays_rev: u64,
+    pub dark_mode: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum GaryThemeAuthority {
+    Disk,
+    Live { preview: bool },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum GaryInsetsAuthority {
+    Disk,
+    Live,
+}
+
+@derive(std.Eq)
+pub struct CommandLine {
+    pub line: str,
+    pub origin: CommandOrigin,
+    pub to: ReplyTo,
+    pub env: std.OrderedMap<str, str>,
+    pub depth: u32,
+}
+
+@derive(std.Eq)
+pub struct Commands {
+    pub spawns: Set<RequestId>,
+}
+
+pub fn Commands.new() -> Commands {
+    Commands { spawns: Set.new() }
+}
+
+pub fn Commands.owns_spawn(c: Commands, id: RequestId) -> bool {
+    c.spawns.contains(id)
+}
+
+@derive(std.Eq)
+pub struct Chain {
+    pub requests: std.OrderedMap<RequestId, u32>,
+    pub timers: std.OrderedMap<TimerId, u32>,
+    pub focus: Option<(gary_wm.types.WindowId, u32)>,
+    pub runs: u32,
+    pub flood_said: bool,
+}
+
+pub fn Chain.new() -> Chain {
+    Chain {
+        requests: std.OrderedMap.new(),
+        timers: std.OrderedMap.new(),
+        focus: .None,
+        runs: 0,
+        flood_said: false,
+    }
+}
+
+pub fn Chain.depth_of(mut ch: Chain, event: Event) -> u32 {
+    match event {
+        .Completed(c) => ch.requests.remove(c.id()) ?? 0,
+        .Timer(id) => ch.timers.remove(id) ?? 0,
+        _ => 0,
+    }
+}
+
+pub fn Chain.record(mut ch: Chain, effects: [Effect], depth: u32) {
+    for i in 0..effects.len() {
+        let e = effects[i]
+        if e is .Request(r) {
+            if depth > 0 {
+                if r.answer_id() is .Some(id) {
+                    if !ch.requests.contains(id) {
+                        ch.requests.insert(id, depth)
+                    }
+                }
+            }
+        }
+        if e is .Timer(t) {
+            match t {
+                .Arm { id, .. } => {
+                    if depth > 0 && !ch.timers.contains(id) {
+                        ch.timers.insert(id, depth)
+                    }
+                }
+                .Cancel(id) => {
+                    let _ = ch.timers.remove(id)
+                }
+            }
+        }
+    }
+}
+
+pub fn Chain.focus_changed(mut ch: Chain, focused: Option<gary_wm.types.WindowId>) -> u32 {
+    match ch.focus {
+        .Some(pair) if focused == .Some(pair.0) => {
+            ch.focus = .None
+            pair.1
+        }
+        _ => 0,
+    }
+}
+
+pub struct Wm {
+    pub config: gary_wm.config.Config,
+    pub disk_gary_palette: Option<gary_wm.config.GaryPalette>,
+    pub disk_gary_insets: Option<gary_wm.config.GaryInsets>,
+    pub gary_theme_authority: GaryThemeAuthority,
+    pub gary_insets_authority: GaryInsetsAuthority,
+    pub config_error: Option<gary_wm.config.Error>,
+    pub config_path: str,
+    pub socket_path: str,
+    pub subscribed: bool,
+    pub tokens: Tokens,
+    pub now: Instant,
+    pub wall: WallTime,
+    pub last_wall: Option<WallTime>,
+    pub sleep_wake: SleepWake,
+    pub logout_guard: LogoutGuard,
+    pub phase: Phase,
+    pub lifecycle: Lifecycle,
+    pub onboarding: Onboarding,
+    pub enablement: Enablement,
+    pub lines: std.VecDeque<CommandLine>,
+    pub depth: u32,
+    pub draining: bool,
+    pub in_command: bool,
+    pub chain: Chain,
+    pub requests: std.OrderedMap<RequestId, Owner>,
+    pub outbox: Vec<Outgoing>,
+    pub virtual_ws: VirtualWorkspaces,
+    pub park_table: ParkTable,
+    pub pre_park_frames: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect>,
+    pub covers: Vec<CoverPlacement>,
+    pub covers_displays_rev: u64,
+    pub covers_key: Option<CoversKey>,
+    pub modal_rescue: ModalRescue,
+    pub close_watch: CloseWatch,
+    pub hotkeys: Hotkeys,
+    pub swipe: SwipeRecognizer,
+    pub swipe_tap_on: bool,
+    pub swipe_transition: SwipeTransition,
+    pub screen_capture_prompted: bool,
+    pub display_link_active: bool,
+    pub frames: Frames,
+    pub recovery: Recovery,
+    pub displays: DisplayModel,
+    pub coordinator: Coordinator,
+    pub classifier: Classifier,
+    pub focus: FocusTracker,
+    pub drag: Drag,
+    pub ui: Ui,
+    pub borders: Borders,
+    pub theme: Theme,
+    pub hooks: Hooks,
+    pub follower: Follower,
+    pub direct: DirectSwitch,
+    pub commands: Commands,
+}
+
+pub fn Wm.new() -> Wm {
+    Wm {
+        config: gary_wm.config.Config.default(),
+        disk_gary_palette: .None,
+        disk_gary_insets: .None,
+        gary_theme_authority: .Disk,
+        gary_insets_authority: .Disk,
+        config_error: .None,
+        config_path: "",
+        socket_path: "",
+        subscribed: true,
+        tokens: Tokens.new(),
+        now: Instant.ZERO,
+        wall: WallTime.EPOCH,
+        last_wall: .None,
+        sleep_wake: SleepWake.new(),
+        logout_guard: LogoutGuard.new(),
+        phase: .Idle,
+        lifecycle: .Launching,
+        onboarding: .Closed,
+        enablement: Enablement.default(),
+        lines: std.VecDeque.new(),
+        depth: 0,
+        draining: false,
+        in_command: false,
+        chain: Chain.new(),
+        requests: std.OrderedMap.new(),
+        outbox: [],
+        virtual_ws: VirtualWorkspaces.new(),
+        park_table: ParkTable.new(),
+        pre_park_frames: std.OrderedMap.new(),
+        covers: [],
+        covers_displays_rev: 0,
+        covers_key: .None,
+        modal_rescue: ModalRescue.new(),
+        close_watch: CloseWatch.new(),
+        hotkeys: Hotkeys.new(),
+        swipe: SwipeRecognizer.default(),
+        swipe_tap_on: false,
+        swipe_transition: SwipeTransition.new(),
+        screen_capture_prompted: false,
+        display_link_active: false,
+        frames: Frames.new(""),
+        recovery: Recovery.new("", WallTime.EPOCH),
+        displays: DisplayModel.new(),
+        coordinator: Coordinator.new(),
+        classifier: Classifier.new(),
+        focus: FocusTracker.new(),
+        drag: Drag.new(),
+        ui: Ui.new(),
+        borders: Borders.new(),
+        theme: Theme.new(),
+        hooks: Hooks.new(),
+        follower: Follower.new(),
+        direct: DirectSwitch.new(),
+        commands: Commands.new(),
+    }
+}
+
+pub fn log_effect(level: Level, move message: str) -> Effect {
+    .Log(LogLine.plain(level, move message))
+}
+
+priv fn send_outgoing(move replies: Vec<Outgoing>, mut fx: Vec<Effect>) {
+    for item in move replies {
+        match (move item.to, move item.reply) {
+            (.Command(id), reply) => fx.push(.Reply { id: id, reply: move reply }),
+            (.Binding(c), .Error(t)) => fx.push(log_effect(.Warning, "$c: $t")),
+            (.Rule, .Error(t)) => fx.push(log_effect(.Warning, "rule: $t")),
+            (.Menu(c), reply) => {
+                let mfx = menu_reply(c, reply)
+                for e in move mfx { fx.push(move e) }
+            }
+            (.Hook(c), .Error(t)) => fx.push(log_effect(.Warning, "hook $c: $t")),
+            (.Binding(_) | .Rule | .Hook(_), .Ok(_) | .Stream(_) | .Closed) => {}
+        }
+    }
+}
+
+priv fn pending_flush_all_hidden(wm: Wm) -> bool {
+    let all_hidden = true
+    wm.coordinator.pending_flush.for_each { ws, _mode =>
+        if all_hidden {
+            if !wm.coordinator.workspaces.contains(ws) || wm.virtual_ws.is_workspace_visible(ws) {
+                all_hidden = false
+            }
+        }
+    }
+    all_hidden
+}
+
+pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
+    let fx: Vec<Effect> = []
+    if wm.lifecycle == .Gone {
+        if input.event is .Command { id, .. } {
+            fx.push(.Reply { id: id, reply: .Closed })
+        }
+        return fx
+    }
+    let prev_claim = wm.focus.claimed(wm.now)
+    if input.now > wm.now {
+        wm.now = input.now
+    }
+    if wm.last_wall is .Some(prev_wall) {
+        wm.sleep_wake.note_time_gap(prev_wall, input.wall, wm.now)
+    }
+    wm.last_wall = .Some(input.wall)
+    wm.wall = input.wall
+    let was_burst = wm.logout_guard.state() != .Normal
+    wm.logout_guard.expire(wm.now)
+    if was_burst && wm.logout_guard.state() == .Normal {
+        wm.recovery_resume_after_logout_burst(mut fx)
+    }
+    if input.event is .DisplayFrame { .. } {
+        if wm.lifecycle == .Running
+            && !wm.phase.is_busy()
+            && fx.is_empty()
+            && wm.lines.is_empty()
+            && wm.frames.running.is_none()
+            && !wm.swipe_transition.needs_display_link()
+            && !wm.swipe_transition.is_pre_committing()
+            && !wm.display_link_active
+            && pending_flush_all_hidden(wm)
+            && wm.focus.claimed(wm.now) == prev_claim
+        {
+            return fx
+        }
+    }
+
+    wm.chain.runs = 0
+    wm.chain.flood_said = false
+    provide {
+        CachedWindowServer(),
+        CachedDisplays(),
+        CachedPointer(),
+        CachedApps(),
+        CachedSettings(),
+        CachedAxQuery(),
+    } {
+        wm.step_body(move input.event, prev_claim, mut fx)
+    }
+
+    let claim = wm.focus.claimed(wm.now)
+    let stale_reqs: Vec<RequestId> = []
+    wm.chain.requests.for_each { id, _d =>
+        if !wm.requests.contains(id) {
+            stale_reqs.push(id)
+        }
+    }
+    for id in stale_reqs {
+        let _ = wm.chain.requests.remove(id)
+    }
+    if wm.chain.focus is .Some(pair) {
+        if claim != .Some(pair.0) || !wm.coordinator.table.contains(pair.0) {
+            wm.chain.focus = .None
+        }
+    }
+    fx
+}
+
+priv fn Wm.step_body(
+    mut wm: Wm,
+    move first_event: Event,
+    prev_claim: Option<gary_wm.types.WindowId>,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    let work: std.VecDeque<Event> = std.VecDeque.new()
+    work.push_back(move first_event)
+
+    while work.pop_front() is .Some(event) {
+        if wm.lifecycle == .Gone {
+            break
+        }
+        if wm.phase.is_busy() && !wm.answers(event) {
+            if !(event is .DisplayFrame { .. }) {
+                let cur_phase = std.mem.replace(mut wm.phase, .Idle)
+                if move cur_phase is .Busy { blocker, queued, replies } {
+                    let q = move queued
+                    q.push_back(Input { now: wm.now, wall: wm.wall, event: move event })
+                    wm.phase = .Busy { blocker: move blocker, queued: move q, replies: move replies }
+                }
+            }
+            continue
+        }
+        let is_display_frame = match event { .DisplayFrame { .. } => true, _ => false }
+        let was_swipe_active = !wm.swipe_transition.is_idle()
+        let depth = wm.chain.depth_of(event)
+        let outer_depth = wm.depth
+        wm.depth = depth
+        let fx_start = fx.len()
+        wm.dispatch(move event, mut fx, mut work)
+        if depth > 0 && fx.len() > fx_start {
+            let slice = fx.view_of()
+            wm.chain.record(slice[fx_start..fx.len()], depth)
+        }
+        wm.depth = outer_depth
+
+        let check_workspaces = !is_display_frame
+            || was_swipe_active
+            || !wm.swipe_transition.is_idle()
+            || !work.is_empty()
+            || wm.focus.claimed(wm.now) != prev_claim
+        wm.settle(mut fx, mut work, check_workspaces)
+    }
+}
+
+priv fn Wm.answers(wm: Wm, event: Event) -> bool {
+    let .Busy { blocker, .. } = wm.phase else { return true }
+    match blocker {
+        .Restore { .. } => wm.recovery.accepts(event),
+        .Reload { request, .. } => match event {
+            .Completed(c) => c.id() == request,
+            _ => false,
+        },
+        .CommandRun { titles, .. } => match event {
+            .Completed(c) => titles.owns_request(c.id()),
+            _ => false,
+        },
+    }
+}
+
+pub fn Wm.enter_blocker(mut wm: Wm, move blocker: Blocker) {
+    if wm.phase is .Idle {
+        wm.phase = .Busy { blocker: move blocker, queued: std.VecDeque.new(), replies: [] }
+    }
+}
+
+pub fn Wm.enter_restore_blocker(mut wm: Wm, move reply: Option<ReplyTo>) {
+    let cur = std.mem.replace(mut wm.phase, .Idle)
+    match move cur {
+        .Idle => {
+            wm.phase = .Busy { blocker: .Restore { reply_to: move reply }, queued: std.VecDeque.new(), replies: [] }
+        }
+        .Busy { blocker: .Restore { reply_to }, queued, replies } => {
+            let next_reply: Option<ReplyTo> = match reply {
+                .Some(r) => .Some(r.clone()),
+                .None => reply_to.clone(),
+            }
+            wm.phase = .Busy { blocker: .Restore { reply_to: move next_reply }, queued: move queued, replies: move replies }
+        }
+        other => {
+            wm.phase = move other
+        }
+    }
+}
+
+pub fn Wm.release_busy_state(
+    mut wm: Wm,
+    move replies: Vec<Outgoing>,
+    move queued: std.VecDeque<Input>,
+    mut work: std.VecDeque<Event>,
+) {
+    let existing = std.mem.take(mut wm.outbox)
+    wm.outbox = move replies
+    for item in move existing {
+        wm.outbox.push(move item)
+    }
+    let q = move queued
+    while q.pop_back() is .Some(inp) {
+        work.push_front(move inp.event)
+    }
+}
+
+priv fn Wm.settle(
+    mut wm: Wm,
+    mut fx: Vec<Effect>,
+    mut work: std.VecDeque<Event>,
+    check_workspaces: bool,
+) needs { Observe } {
+    wm.resume_lines(mut fx)
+    if wm.lifecycle == .Starting {
+        wm.lifecycle = .Running
+        wm.hooks_start(mut fx)
+        wm.hotkeys_step(.Refresh, mut fx)
+        wm.ui_start(mut fx)
+        fx.push(log_effect(.Info, "app: status item up, listening on ${wm.socket_path}"))
+        fx.push(log_effect(.Info, "STATUS:READY"))
+        wm.onboarding.on_trusted(mut fx)
+    }
+    while wm.recovery.take_finished() is .Some(summary) {
+        let text = "$summary; gary-wm is disabled, `gary-wm enable on` tiles again"
+        let is_restore_busy = match wm.phase {
+            .Busy { blocker: .Restore { .. }, .. } => true,
+            _ => false,
+        }
+        if is_restore_busy {
+            let cur = std.mem.replace(mut wm.phase, .Idle)
+            if move cur is .Busy { blocker: .Restore { reply_to }, queued, replies } {
+                wm.release_busy_state(move replies, move queued, mut work)
+                if move reply_to is .Some(to) {
+                    wm.outbox.push(Outgoing { to: move to, reply: .Ok(move text) })
+                }
+                wm.resume_lines(mut fx)
+            }
+        }
+    }
+    wm.flush(mut fx)
+    wm.swipe_check_pre_commit_done(mut fx)
+    wm.sync_display_link(mut fx)
+    wm.sync_covers(mut fx)
+    wm.borders_flush(mut fx)
+    if check_workspaces {
+        wm.hooks_sync_workspaces(mut fx)
+    }
+    let outbox = std.mem.take(mut wm.outbox)
+    let cur = std.mem.replace(mut wm.phase, .Idle)
+    match move cur {
+        .Idle => send_outgoing(move outbox, mut fx),
+        .Busy { blocker, queued, replies } => {
+            let r = move replies
+            for item in move outbox {
+                r.push(move item)
+            }
+            wm.phase = .Busy { blocker: move blocker, queued: move queued, replies: move r }
+        }
+    }
+    if !wm.phase.is_busy() && (wm.lifecycle is .Quitting(_)) {
+        while work.pop_front() is .Some(ev) {
+            if ev is .Command { id, .. } {
+                fx.push(.Reply { id: id, reply: .Error(QUITTING_REPLY) })
+            }
+        }
+        wm.lifecycle = .Gone
+        fx.push(.Exit)
+    }
+}
+
+priv fn Wm.dispatch(
+    mut wm: Wm,
+    move event: Event,
+    mut fx: Vec<Effect>,
+    mut work: std.VecDeque<Event>,
+) needs { Observe } {
+    let started = wm.lifecycle.started()
+    match move event {
+        .Launched(info) => {
+            if wm.lifecycle == .Launching {
+                wm.config_path = move info.config_path
+                wm.socket_path = move info.socket_path
+                wm.subscribed = info.window_server_events
+                wm.frames = Frames.new(move info.support_directory)
+                wm.recovery = Recovery.new(move info.journal_path, wm.wall)
+                let _ = wm.theme_step(.Launched(info.appearance), mut fx)
+                let _ = wm.apply_config(move info.config, mut fx)
+                if wm.theme is .Unstarted { .. } {
+                    let e = wm.theme_config()
+                    let _ = wm.theme_step(move e, mut fx)
+                }
+                wm.check_trust(mut fx)
+                if !wm.lifecycle.started() {
+                    wm.onboarding.on_untrusted(mut fx)
+                }
+            }
+        }
+        .TerminateRequested(_) => wm.terminate(mut fx),
+        .Timer(id) => wm.handle_timer(id, mut fx),
+        .Completed(c) => wm.handle_completed(move c, mut fx, mut work),
+        .Command { id, origin, line } => {
+            if wm.lifecycle.takes_commands() {
+                match origin {
+                    .Socket | .Binding | .Menu => wm.reset_logout_guard(mut fx),
+                    .Hook | .Rule => {}
+                }
+                wm.run_line(line, origin, .Command(id), std.OrderedMap.new(), mut fx)
+            } else {
+                fx.push(.Reply { id: id, reply: .Closed })
+            }
+        }
+        .HotkeyMatched { commands } => {
+            if started && wm.lifecycle.takes_commands() {
+                wm.reset_logout_guard(mut fx)
+                wm.run_binding(move commands, mut fx, mut work)
+            }
+        }
+        .CloseHint(kind) => {
+            if started {
+                wm.close_watch_hint(kind, mut fx)
+            }
+        }
+        .Onboarding(a) => {
+            if wm.lifecycle != .Launching {
+                wm.onboarding.on_action(a, mut fx)
+            }
+        }
+        .ConfigChanged(load) => {
+            if wm.lifecycle != .Launching {
+                let _ = wm.apply_config(move load, mut fx)
+            }
+        }
+        .GaryTheme { palette, preview } => wm.apply_gary_theme(move palette, preview, mut fx),
+        .GaryInsets(insets) => wm.apply_gary_insets(move insets, mut fx),
+        .GaryBusDisconnected => wm.handle_gary_bus_disconnected(mut fx),
+        .Appearance(s) => { let _ = wm.theme_step(.Appearance(s), mut fx) }
+        .SocketFailed(why) => fx.push(log_effect(.Warning, "socket: $why")),
+        .NotificationsDropped { dropped } => {
+            fx.push(log_effect(.Warning, "events: $dropped WindowServer notifications dropped, re-reading"))
+            if started {
+                if !wm.sleep_wake.is_layout_suspended() {
+                    wm.reconcile_displays(mut fx)
+                }
+                wm.coord_reconcile(mut fx)
+            }
+        }
+        .WindowServer(sky) => {
+            if started {
+                if !wm.sleep_wake.is_layout_suspended() {
+                    match sky.kind {
+                        .SpaceChange | .SpaceCreated | .SpaceDestroyed => wm.reconcile_displays(mut fx),
+                        _ => {}
+                    }
+                }
+                wm.coord_window_server(sky, mut fx)
+            }
+        }
+        .AppHidden(pid) => {
+            if started {
+                wm.follow_app_gone(pid)
+                wm.coord_reconcile(mut fx)
+            }
+        }
+        .AppUnhidden(_) => {
+            if started {
+                let _ = wm.park_table.step(wm.now, .AppUnhidden)
+                wm.coord_reconcile(mut fx)
+            }
+        }
+        .AppLaunched(_) => {}
+        .AppTerminated(pid) => {
+            if started {
+                if wm.logout_guard.note_app_terminated(wm.now, pid) {
+                    wm.recovery_cancel_pending_save(mut fx)
+                }
+                wm.follow_app_gone(pid)
+                fx.push(.Request(.Frames(.Forget(pid))))
+            }
+        }
+        .ActiveSpaceChanged => {
+            if started {
+                if !wm.sleep_wake.is_layout_suspended() {
+                    wm.reconcile_displays(mut fx)
+                }
+                wm.recovery_record(mut fx)
+            }
+        }
+        .ScreenParametersChanged => {
+            if started {
+                wm.swipe_transition_abort(mut fx)
+                if !wm.sleep_wake.is_layout_suspended() {
+                    wm.reconcile_displays(mut fx)
+                }
+                wm.frames_screens_changed(mut fx)
+                wm.swipe_capture_wallpapers(mut fx)
+            }
+        }
+        .Power(ev) => {
+            if wm.lifecycle == .Running {
+                wm.handle_power(ev, mut fx)
+            }
+        }
+        .DisplayFrame { timestamp, duration } => {
+            wm.frames_display_frame(timestamp, duration, mut fx)
+            wm.swipe_transition_tick(timestamp, mut fx)
+        }
+        .AppActivated(pid) => {
+            if started {
+                if wm.coordinator.overview_active() {
+                    wm.coord_reconcile(mut fx)
+                }
+                wm.follow_activated(pid, mut fx)
+            }
+        }
+        .TapStarted { running } => wm.hotkeys_step(.TapStarted { running: running }, mut fx),
+        .SwipeFrame { device, touches } => {
+            if started {
+                wm.swipe_handle_frame(device, move touches, mut fx)
+            }
+        }
+        .SwipeTapDisabled => {
+            if started {
+                wm.swipe_reset(.TapReset, mut fx)
+            }
+        }
+        .WorkspaceCaptured { id, ok } => {
+            if started {
+                wm.swipe_transition_captured(id, ok, mut fx)
+            }
+        }
+        .AppSwitcherCommitted => {
+            if started {
+                wm.gate_switcher()
+            }
+        }
+        .LeftMouseUp { at } => {
+            if started {
+                wm.gate_mouse_up(at)
+                wm.close_watch_mouse_up(at, mut fx)
+            }
+        }
+        .MenuOpened => {
+            if started {
+                wm.ui_menu_opened(mut fx)
+            }
+        }
+        .MenuChosen(id) => {
+            if started {
+                wm.reset_logout_guard(mut fx)
+                match wm.ui.choose(id) {
+                    .Err(line) => fx.push(.Log(move line)),
+                    .Ok(.Run(lines)) => {
+                        let ls: Vec<CommandLine> = Vec.with_capacity(lines.len())
+                        for line in move lines {
+                            ls.push(CommandLine {
+                                to: .Menu(line.clone()),
+                                line: move line,
+                                origin: .Menu,
+                                env: std.OrderedMap.new(),
+                                depth: 0,
+                            })
+                        }
+                        wm.run_lines(move ls, mut fx)
+                    }
+                    .Ok(.Quit) => wm.terminate(mut fx),
+                }
+            }
+        }
+    }
+}
+
+priv fn Wm.handle_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    match id.kind {
+        .TrustPoll => {
+            if wm.lifecycle is .AwaitingTrust { poll } {
+                if poll == id.token {
+                    wm.check_trust(mut fx)
+                }
+            }
+        }
+        .MoveSettle(_) | .ClassifyRetry(_) | .TabRelease(_) | .OverviewSettle | .ParkRestoreRetry(_) => {
+            wm.coord_timer(id, mut fx)
+        }
+        .AnimatorWatchdog => wm.frames_timer(id, mut fx),
+        .JournalSave | .RestorePoll => wm.recovery_timer(id, mut fx),
+        .StatusRefresh => {
+            if wm.ui.refresh_token() == .Some(id.token) {
+                wm.hotkeys_step(.Refresh, mut fx)
+                wm.ui_timer(id, mut fx)
+            }
+        }
+        .TilerScan => {
+            if wm.ui.scan_token() == .Some(id.token) {
+                wm.ui_timer(id, mut fx)
+                if !wm.sleep_wake.is_layout_suspended() {
+                    wm.coord_reconcile_drift(mut fx)
+                    wm.probe_stalled_restores(mut fx)
+                    wm.probe_skipped_frames()
+                }
+            }
+        }
+        .BorderRefocus => wm.borders_timer(id, mut fx),
+        .DragPoll => wm.drag_timer(id, mut fx),
+        .FocusSync | .RefocusCheck => wm.focus_timer(id, mut fx),
+        .FollowGrace | .FollowPoll => wm.follow_timer(id, mut fx),
+        .HookFocus | .HookDisplayFocus => wm.hooks_timer(id, mut fx),
+        .WakeSettle => {
+            if wm.sleep_wake.matches_poll_timer(id.token) {
+                let _ = wm.sleep_wake.take_poll_timer()
+                wm.wake_settle_tick(mut fx)
+            }
+        }
+        .SwipeTimeout => wm.swipe_timer(id, mut fx),
+        .SwipeTransitionTimeout => wm.swipe_transition_timeout(id, mut fx),
+        .CloseWatch => wm.close_watch_timer(id, mut fx),
+        .Later => {
+            if wm.classifier.owns_later(id.token) {
+                wm.run_rule(id.token, mut fx)
+            }
+        }
+    }
+}
+
+priv fn Wm.handle_completed(
+    mut wm: Wm,
+    move c: Completion,
+    mut fx: Vec<Effect>,
+    mut work: std.VecDeque<Event>,
+) needs { Observe } {
+    let id = c.id()
+    let .Some(owner) = wm.requests.get_cloned(id) else { return }
+    if !c.is_partial() {
+        let _ = wm.requests.remove(id)
+    }
+    match owner {
+        .Reload => {
+            if move c is .ConfigLoaded { result, .. } {
+                wm.reloaded(id, move result, mut fx, mut work)
+            }
+        }
+        .Coordinator => wm.coord_completion(c, mut fx),
+        .Frames => wm.frames_completed(move c, mut fx),
+        .Recovery => wm.recovery_completed(move c, mut fx),
+        .Focus => {
+            if c is .Focused { id: fid, .. } {
+                let _ = wm.focus.requests.remove(fid)
+            }
+        }
+        .Commands => wm.command_completed(c, mut fx, mut work),
+        .Ui => {
+            if move c is .OtherTilers { id: oid, names } {
+                wm.ui_scanned(oid, move names, mut fx)
+            }
+        }
+        .Borders => {
+            if c is .BorderCreated { id: bid, border } {
+                wm.borders_created(bid, border, mut fx)
+            }
+        }
+    }
+}
+
+pub fn Wm.terminate(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let before = wm.lifecycle
+    wm.lifecycle.terminate()
+    if before != wm.lifecycle {
+        if wm.sleep_wake.take_poll_timer() is .Some(tok) {
+            cancel_timer(mut fx, .WakeSettle, tok)
+        }
+        wm.lines.clear()
+        wm.onboarding.close(mut fx)
+        wm.set_enabled(false, mut fx)
+        let _ = wm.theme_step(.Shutdown, mut fx)
+    }
+}
+
+pub fn Wm.set_enabled(mut wm: Wm, on: bool, mut fx: Vec<Effect>) needs { Observe } {
+    wm.set_enabled_with_restore_reply(on, .None, mut fx)
+}
+
+pub fn Wm.set_enabled_with_restore_reply(
+    mut wm: Wm,
+    on: bool,
+    move restore_reply: Option<ReplyTo>,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    let started = wm.lifecycle.started()
+    if on && started {
+        wm.recovery_resume(mut fx)
+    }
+    let was = wm.enablement.is_enabled()
+    if started {
+        wm.enablement.set(wm.now, on)
+    } else {
+        wm.enablement.set_before_start(on)
+    }
+    wm.propagate_enabled(was, mut fx)
+    if !on && started {
+        wm.recovery_restore_with_reply(move restore_reply, mut fx)
+    }
+}
+
+@inline(always)
+pub fn Wm.desired_write_state(wm: Wm) -> gary_wm.frames.WriteState {
+    if !wm.enablement.is_enabled() {
+        .Restoration
+    } else if wm.coordinator.overview_active() || wm.sleep_wake.is_layout_suspended() {
+        .Overview
+    } else {
+        .Layout
+    }
+}
+
+pub fn Wm.frames_sync_gate(mut wm: Wm, cancel: bool, mut fx: Vec<Effect>) {
+    wm.frames_update_gate(wm.desired_write_state(), cancel, mut fx)
+}
+
+pub fn Wm.propagate_enabled(mut wm: Wm, was: bool, mut fx: Vec<Effect>) needs { Observe } {
+    let on = wm.enablement.is_enabled()
+    wm.hotkeys_step(.Enabled(Enabled.from_bool(on)), mut fx)
+    wm.swipe_sync_tap(mut fx)
+    wm.frames_sync_gate(!on, mut fx)
+    if !wm.lifecycle.started() {
+        return
+    }
+    if !on {
+        wm.close_watch_reset(mut fx)
+        wm.swipe_transition_abort(mut fx)
+        wm.drag_cancel(mut fx)
+        wm.cancel_refocus(mut fx)
+        wm.cancel_all_park_restore_retries(mut fx)
+        wm.modal_rescue.clear(wm.now)
+    }
+    if on != was {
+        wm.update_borders(mut fx)
+        wm.coord_tiling_changed(mut fx)
+    }
+}
+
+@overflow(wrap)
+priv fn bump_covers_rev(mut wm: Wm) {
+    wm.covers_displays_rev = wm.covers_displays_rev + 1
+}
+
+priv fn Wm.check_trust(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.lifecycle.check_trust(mut wm.tokens, mut fx)
+    if wm.lifecycle == .Starting {
+        wm.displays_start()
+        bump_covers_rev(mut wm)
+        wm.follow_install()
+        wm.frames_start(mut fx)
+        wm.frames_config_changed()
+        let sub = wm.subscribed
+        wm.coord_seed(sub, mut fx)
+        wm.recovery_start(mut fx)
+        if wm.enablement.is_enabled() {
+            wm.recovery_resume(mut fx)
+        }
+        if sub {
+            wm.update_borders(mut fx)
+        }
+        if Settings.is_screen_locked() {
+            wm.handle_power(.ScreenLocked, mut fx)
+        }
+        wm.swipe_sync_config(mut fx)
+        wm.coord_start_tiling(mut fx)
+    }
+}
+
+@inline(always)
+pub fn Wm.tiling(wm: Wm) -> Tiling {
+    match wm.enablement {
+        .Enabled(.Launch) => Tiling.ON_AT_LAUNCH,
+        .Enabled(.At(since)) => .On { since: since },
+        .Disabled => .Off,
+    }
+}
+
+pub fn Wm.req(mut wm: Wm, owner: Owner, move r: Request, mut fx: Vec<Effect>) {
+    if r.answer_id() is .Some(id) {
+        if !wm.requests.contains(id) {
+            wm.requests.insert(id, owner)
+        }
+    }
+    fx.push(.Request(move r))
+}
+
+pub fn Wm.hotkeys_step(mut wm: Wm, event: HotkeysEvent, mut fx: Vec<Effect>) {
+    let emitted = wm.hotkeys.step(wm.config, event)
+    for e in move emitted { fx.push(move e) }
+    wm.ui_sync_timers(mut fx)
+}
+
+pub fn Wm.sync_display_link(mut wm: Wm, mut fx: Vec<Effect>) {
+    let frames_need = match wm.frames.running {
+        .Some(r) => r.link == .Started,
+        .None => false,
+    }
+    let wanted = frames_need || wm.swipe_transition.needs_display_link()
+    if wanted && !wm.display_link_active {
+        fx.push(.DisplayLink(.Start))
+        wm.display_link_active = true
+    } else if !wanted && wm.display_link_active {
+        fx.push(.DisplayLink(.Stop))
+        wm.display_link_active = false
+    }
+}
+
+pub fn Wm.drop_display_link(mut wm: Wm, mut fx: Vec<Effect>) {
+    fx.push(.DisplayLink(.Drop))
+    wm.display_link_active = false
+}
+
+@inline(always)
+pub fn Wm.layout_paused(wm: Wm) -> bool {
+    wm.coordinator.overview_active() || wm.sleep_wake.is_layout_suspended()
+}
+
+pub fn Wm.swipe_overlay_visible(wm: Wm) -> bool {
+    wm.swipe_transition.overlay_visible()
+}

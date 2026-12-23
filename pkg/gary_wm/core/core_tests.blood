@@ -1,0 +1,556 @@
+namespace gary_wm.core
+
+priv fn wid(raw: u32) -> gary_wm.types.WindowId {
+    gary_wm.types.WindowId.new(raw) ?? gary_wm.types.WindowId.MIN
+}
+
+priv fn pid(raw: i32) -> gary_wm.types.Pid {
+    gary_wm.types.Pid.new(raw) ?? gary_wm.types.Pid.ONE
+}
+
+priv fn ws(raw: u64) -> gary_wm.config.WorkspaceNumber {
+    gary_wm.config.WorkspaceNumber.new(raw) ?? gary_wm.config.WorkspaceNumber.ONE
+}
+
+priv fn make_display(uuid: str, id: u32, x: f64, y: f64, w: f64, h: f64, main: bool) -> DisplayInfo {
+    let sp = gary_wm.types.SpaceId.new(id.to_u64()) ?? gary_wm.types.SpaceId.MIN
+    DisplayInfo {
+        uuid: DisplayUuid.new(uuid.clone()),
+        id: id,
+        frame: gary_wm.types.Rect.new(x, y, w, h),
+        visible_area: gary_wm.types.Rect.new(x, y + 33.0, w, h - 103.0),
+        main: main,
+        spaces: [SpaceInfo { id: sp, kind: .User }],
+        current: .Some(sp),
+        name: "Display $id",
+        backing_scale: 2.0,
+    }
+}
+
+test "virtual_workspaces switch show-before-hide back-and-forth and hotplug orphan restore" {
+    let cfg = gary_wm.config.Config.parse("workspaces = 4\n[workspace-to-display]\n3 = 'secondary'\n4 = 'secondary'\n")?
+    let d1 = make_display("disp-1", 1, 0.0, 0.0, 1512.0, 982.0, true)
+    let d2 = make_display("disp-2", 2, 1512.0, 0.0, 1920.0, 1080.0, false)
+    let vws = VirtualWorkspaces.new()
+    let _ = vws.reconcile_displays([d1.clone(), d2.clone()], cfg)
+    assert vws.check_invariants() is .Ok(())
+    assert vws.display_of(ws(1)) == .Some(d1.uuid)
+    assert vws.display_of(ws(3)) == .Some(d2.uuid)
+
+    vws.assign_window(wid(10), ws(1))
+    vws.assign_window(wid(20), ws(2))
+    let out = vws.switch(ws(2))?
+    assert out.from == .Some(ws(1))
+    assert out.to == ws(2)
+    assert out.show.len() == 1 && out.show[0] == wid(20)
+    assert out.park.len() == 1 && out.park[0] == wid(10)
+    assert vws.last_focused_workspace() == .Some((ws(2), ws(1)))
+    assert vws.check_invariants() is .Ok(())
+
+    let delta_drop = vws.reconcile_displays([d1.clone()], cfg)
+    assert delta_drop.orphaned.contains(ws(3))
+    assert vws.display_of(ws(3)) == .Some(d1.uuid)
+    assert vws.check_invariants() is .Ok(())
+
+    let delta_back = vws.reconcile_displays([d1, d2.clone()], cfg)
+    assert delta_back.restored.contains(ws(3))
+    assert vws.display_of(ws(3)) == .Some(d2.uuid)
+    assert vws.check_invariants() is .Ok(())
+}
+
+test "parking geometry fixed-dock tie-breaking and 3-strike fight-back rehome" {
+    let d = make_display("disp-1", 1, 0.0, 0.0, 1512.0, 982.0, true)
+    let sz = gary_wm.types.Size.new(600.0, 400.0)
+    let plan = plan_park(sz, d, [d.clone()])
+    assert plan.corner == .TopRight || plan.corner == .TopLeft
+    assert is_parked_at(plan.frame, plan, d)
+
+    let pt = ParkTable.new()
+    let t0 = Instant.from_nanos(1_000_000_000)
+    let w = wid(42)
+    let a1 = pt.step(t0, .ParkRequested { window: w, planned: plan.clone(), display: d.uuid.clone() })
+    assert a1.len() == 1 && (a1[0] is .WritePark { .. })
+    let a2 = pt.step(t0.saturating_add(std.time.Duration { ns: 100_000_000 }), .ObservedFrame { window: w, frame: plan.frame, display: d.clone() })
+    assert a2.is_empty()
+    assert pt.state(w) is .Some(.Parked { .. })
+
+    let escaped = gary_wm.types.Rect.new(100.0, 100.0, 600.0, 400.0)
+    let f1 = pt.step(t0.saturating_add(std.time.Duration { ns: 200_000_000 }), .ObservedFrame { window: w, frame: escaped, display: d.clone() })
+    assert f1.len() == 1 && (f1[0] is .WritePark { .. })
+    let _ = pt.step(t0.saturating_add(std.time.Duration { ns: 250_000_000 }), .ObservedFrame { window: w, frame: plan.frame, display: d.clone() })
+    let f2 = pt.step(t0.saturating_add(std.time.Duration { ns: 300_000_000 }), .ObservedFrame { window: w, frame: escaped, display: d.clone() })
+    assert f2.len() == 1 && (f2[0] is .WritePark { .. })
+    let _ = pt.step(t0.saturating_add(std.time.Duration { ns: 350_000_000 }), .ObservedFrame { window: w, frame: plan.frame, display: d.clone() })
+    let f3 = pt.step(t0.saturating_add(std.time.Duration { ns: 400_000_000 }), .ObservedFrame { window: w, frame: escaped, display: d.clone() })
+    assert f3.len() == 1 && (f3[0] is .RehomeToVisible(_))
+    assert pt.check_invariants(Tokens.new()) is .Ok(())
+}
+
+test "sleep_wake suspend settle ax_canary and logout_guard burst" {
+    let sw = SleepWake.new()
+    let d = make_display("disp-1", 1, 0.0, 0.0, 1512.0, 982.0, true)
+    let t0 = Instant.from_nanos(1_000_000_000)
+    let a1 = sw.step_power(.WillSleep)
+    assert a1 == [.SuspendLayout]
+    assert sw.is_layout_suspended()
+    let a2 = sw.step_power(.ScreenLocked)
+    assert a2.is_empty()
+    let a3 = sw.step_power(.DidWake)
+    assert a3.is_empty()
+    assert sw.is_layout_suspended()
+    let a4 = sw.step_power(.ScreenUnlocked)
+    assert a4 == [.ArmWakePoll]
+    assert sw.is_layout_suspended()
+
+    let o1 = sw.step_wake_observation(t0, [d.clone()], WakeObservation { displays_asleep: false, ax_canary_ok: false })
+    assert o1 == [.ArmWakePoll]
+    let o2 = sw.step_wake_observation(t0, [d.clone()], WakeObservation { displays_asleep: false, ax_canary_ok: true })
+    assert o2 == [.ResumeAndReassertParked]
+    assert !sw.is_layout_suspended()
+    assert sw.retire_inaccessible_paused(t0)
+    assert sw.check_invariants(Tokens.new()) is .Ok(())
+
+    let lg = LogoutGuard.new()
+    assert !lg.note_app_terminated(t0, pid(10))
+    assert !lg.note_app_terminated(t0, pid(11))
+    assert lg.note_app_terminated(t0, pid(12))
+    assert lg.is_burst_active(t0)
+    lg.expire(t0.saturating_add(LOGOUT_BURST_WINDOW))
+    assert lg.state() == .Normal
+    assert lg.check_invariants() is .Ok(())
+}
+
+test "recovery journal codec roundtrip BOM salvage and underflow rejection" {
+    let entry = JournalEntry {
+        id: 77,
+        pid: 500,
+        bundle_id: .Some("com.example.app"),
+        first_seen: JournalDate.from_wall(WallTime.from_micros(1_800_000_000_000_000)),
+        frame: gary_wm.types.Rect.new(100.0, 120.0, 800.0, 600.0),
+        workspace: .Some(ws(2)),
+    }
+    let active: std.OrderedMap<str, gary_wm.config.WorkspaceNumber> = std.OrderedMap.new()
+    active.insert("display-0001", ws(2))
+    let jf = JournalFile {
+        pid: 123,
+        launched: JournalDate.from_wall(WallTime.from_micros(1_800_000_000_000_000)),
+        boot_session_uuid: .Some("boot-abc"),
+        active_workspaces: move active,
+        windows: [entry],
+    }
+    let encoded = encode_journal(jf) ?? []
+    assert !encoded.is_empty()
+    let decoded = decode_journal(encoded.view_of())
+    assert decoded is .Some(j) && j.windows.len() == 1 && j.windows[0].id == 77
+
+    let with_bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    for i in 0..encoded.len() { with_bom.push(encoded[i]) }
+    assert decode_journal(with_bom.view_of()) is .Some(_)
+
+    assert boot_session_matches(.Some("boot-1"), .Some("boot-1"))
+    assert !boot_session_matches(.Some("boot-1"), .Some("boot-2"))
+    assert corrupt_journal_path("/tmp/journal.json") == "/tmp/journal.corrupt.json"
+}
+
+test "notice json compact formatting" {
+    let n = Notice.from_pairs(.WorkspaceChanged, [("workspace", "2"), ("display", "1")]).initial()
+    let line = n.line()
+    assert line.contains("\"_event\":\"workspace-changed\"")
+    assert line.contains("\"workspace\":\"2\"")
+    assert line.contains("\"_initial\":\"true\"")
+}
+
+test "driver launch tile workspace switch park covers and commands" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 3\n[animations]\nenabled = false\n[borders]\nwidth = 2\n"))
+    d.world.apply(.GrantAccessibility)
+    d.world.apply(.LaunchApp(.Some("com.example.a")))
+    d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(50.0, 50.0, 500.0, 400.0)))
+    d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(600.0, 50.0, 500.0, 400.0)))
+    let _ = d.launch()
+    assert d.settle_ms(600) is .Ok(())
+
+    let wins = d.world.window_ids_sorted()
+    assert wins.len() == 2
+    assert d.wm.virtual_ws.workspace_of(wins[0]) == .Some(ws(1))
+    assert d.wm.virtual_ws.workspace_of(wins[1]) == .Some(ws(1))
+
+    let c_sw = d.command("workspace 2")
+    assert d.settle_ms(400) is .Ok(())
+    assert d.reply(c_sw) is .Some(.Ok(_))
+    assert d.wm.park_table.is_parked_or_settling(wins[0])
+    assert d.wm.park_table.is_parked_or_settling(wins[1])
+    assert !d.world.covers.is_empty()
+
+    let c_back = d.command("workspace-back-and-forth")
+    assert d.settle_ms(400) is .Ok(())
+    assert d.reply(c_back) is .Some(.Ok(_))
+    assert d.wm.virtual_ws.is_workspace_visible(ws(1))
+    assert !d.wm.park_table.is_parked_or_settling(wins[0])
+
+    let c_lw = d.command("list-windows --all --format %{window-id}:%{window-title}")
+    assert d.settle_ms(200) is .Ok(())
+    assert d.reply(c_lw) is .Some(.Ok(_))
+
+    let c_dbg = d.command("debug-state")
+    assert d.settle_ms(100) is .Ok(())
+    match d.reply(c_dbg) {
+        .Some(.Ok(body)) => assert body.contains("\"enabled\":true"),
+        _ => assert false,
+    }
+
+    let c_off = d.command("enable off")
+    assert d.settle_ms(600) is .Ok(())
+    assert d.reply(c_off) is .Some(.Ok(_))
+    assert !d.wm.enablement.is_enabled()
+
+    let c_on = d.command("enable on")
+    assert d.settle_ms(400) is .Ok(())
+    assert d.reply(c_on) is .Some(.Ok(_))
+    assert d.wm.enablement.is_enabled()
+}
+
+test "driver mission control overview pause and power sleep wake" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n"))
+    d.world.apply(.GrantAccessibility)
+    d.world.apply(.LaunchApp(.Some("com.example.a")))
+    d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(100.0, 100.0, 500.0, 400.0)))
+    let _ = d.launch()
+    assert d.settle_ms(600) is .Ok(())
+
+    d.world.apply(.MissionControl(true))
+    assert d.settle_ms(100) is .Ok(())
+    assert d.wm.coordinator.overview_active()
+    let c_blocked = d.command("workspace 2")
+    assert d.reply(c_blocked) is .Some(.Error(_))
+
+    d.world.apply(.MissionControl(false))
+    assert d.settle_ms(500) is .Ok(())
+    assert !d.wm.coordinator.overview_active()
+
+    let _ = d.input(.Power(.WillSleep))
+    assert d.wm.sleep_wake.is_layout_suspended()
+    let _ = d.input(.Power(.DidWake))
+    assert d.settle_ms(1200) is .Ok(())
+    assert !d.wm.sleep_wake.is_layout_suspended()
+}
+
+test "driver swipe switches workspaces and animated swipe overlay settles" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 3\n[animations]\nenabled = false\n[swipe]\nenabled = true\nanimate = true\n"))
+    d.world.apply(.GrantAccessibility)
+    d.world.apply(.GrantScreenCapture)
+    d.world.apply(.LaunchApp(.Some("com.example.a")))
+    d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(100.0, 100.0, 500.0, 400.0)))
+    let _ = d.launch()
+    assert d.settle_ms(600) is .Ok(())
+
+    let dev = SwipeDeviceId { raw: 1 }
+    let ids: [SwipeTouchId; 3] = [SwipeTouchId { raw: 201 }, SwipeTouchId { raw: 202 }, SwipeTouchId { raw: 203 }]
+    for step in 0..14 {
+        d.world.apply(.Advance(std.time.Duration { ns: 12_000_000 }))
+        let dx = -step.to_f64() * 0.015
+        let touches: Vec<SwipeTouch> = []
+        for i in 0..3 {
+            let x = 0.60 + dx
+            let cx = if x < 0.05 { 0.05 } else if x > 0.95 { 0.95 } else { x }
+            touches.push(SwipeTouch { id: ids[i], x: cx, y: 0.50 + i.to_f64() * 0.02, phase: .Active, resting: false })
+        }
+        let _ = d.input(.SwipeFrame { device: dev, touches: move touches })
+        while true {
+            let due_now = false
+            for j in 0..d.world.outbox.len() {
+                if d.world.outbox[j].due <= d.world.now { due_now = true; break }
+            }
+            if !due_now || !d.deliver() { break }
+        }
+        assert d.wm.check_invariants() is .Ok(())
+    }
+    assert d.wm.swipe_transition.overlay_visible()
+    d.world.apply(.Advance(std.time.Duration { ns: 12_000_000 }))
+    let ended: Vec<SwipeTouch> = [
+        SwipeTouch { id: ids[0], x: 0.35, y: 0.50, phase: .Ended, resting: false },
+        SwipeTouch { id: ids[1], x: 0.35, y: 0.52, phase: .Ended, resting: false },
+        SwipeTouch { id: ids[2], x: 0.35, y: 0.54, phase: .Ended, resting: false },
+    ]
+    let _ = d.input(.SwipeFrame { device: dev, touches: move ended })
+    assert d.settle_ms(500) is .Ok(())
+    assert d.wm.swipe_transition.is_idle()
+    assert d.wm.virtual_ws.is_workspace_visible(ws(2))
+}
+
+priv fn bump_cell(c: std.cell.Cell<u64>) -> u64 {
+    let next = c.get() + 1
+    c.set(next)
+    next
+}
+
+priv layer CountingWindowServer(win_frame: gary_wm.types.Rect): WindowServer {
+    let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn window_ids() -> Vec<gary_wm.types.WindowId> fails { ObserveError } {
+        let n = bump_cell(calls)
+        [wid(n.to_u32())]
+    }
+    fn window(id: gary_wm.types.WindowId) -> Option<WindowInfo> fails { ObserveError } {
+        let n = bump_cell(calls)
+        let f = gary_wm.types.Rect.new(win_frame.origin.x + n.to_f64(), win_frame.origin.y, win_frame.size.width, win_frame.size.height)
+        .Some(WindowInfo {
+            id: id,
+            pid: sim_pid(10),
+            level: 0,
+            frame: f,
+            space: .None,
+            ordered_in: true,
+            document: true,
+            visible: true,
+            minimized: false,
+            sticky: false,
+            parent: .None,
+            corner_radius: 10.0,
+        })
+    }
+    fn windows_batch(ids: [gary_wm.types.WindowId]) -> std.OrderedMap<gary_wm.types.WindowId, WindowInfo> fails { ObserveError } {
+        let n = bump_cell(calls)
+        let out: std.OrderedMap<gary_wm.types.WindowId, WindowInfo> = std.OrderedMap.new()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let f = gary_wm.types.Rect.new(win_frame.origin.x + n.to_f64(), win_frame.origin.y, win_frame.size.width, win_frame.size.height)
+            out.insert(id, WindowInfo {
+                id: id,
+                pid: sim_pid(10),
+                level: 0,
+                frame: f,
+                space: .None,
+                ordered_in: true,
+                document: true,
+                visible: true,
+                minimized: false,
+                sticky: false,
+                parent: .None,
+                corner_radius: 10.0,
+            })
+        }
+        out
+    }
+    fn window_frame(_id: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> fails { ObserveError } {
+        let n = bump_cell(calls)
+        .Some(gary_wm.types.Rect.new(win_frame.origin.x + n.to_f64(), win_frame.origin.y, win_frame.size.width, win_frame.size.height))
+    }
+    fn window_alpha(_id: gary_wm.types.WindowId) -> Option<f64> {
+        let n = bump_cell(calls)
+        .Some(n.to_f64())
+    }
+    fn window_list(_scope: ListScope) -> Vec<ListedWindow> fails { ObserveError } {
+        let n = bump_cell(calls)
+        [ListedWindow { id: wid(n.to_u32()), pid: sim_pid(10), level: 0, frame: win_frame, alpha: 1.0 }]
+    }
+    fn space_window_ids(_space: gary_wm.types.SpaceId, _include_minimized: bool) -> Vec<gary_wm.types.WindowId> fails { ObserveError } {
+        let n = bump_cell(calls)
+        [wid(n.to_u32())]
+    }
+    fn focused_window() -> Option<gary_wm.types.WindowId> {
+        let n = bump_cell(calls)
+        .Some(wid(n.to_u32()))
+    }
+    fn desktop_role_windows(_display_uuid: view str) -> Vec<gary_wm.types.WindowId> {
+        let n = bump_cell(calls)
+        [wid(n.to_u32())]
+    }
+    fn is_window_sticky(_w: gary_wm.types.WindowId) -> bool {
+        let n = bump_cell(calls)
+        n % 2 == 1
+    }
+}
+
+priv layer CountingDisplays(): Displays {
+    let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn displays() -> Vec<DisplayInfo> fails { ObserveError } {
+        let n = bump_cell(calls)
+        [DisplayInfo {
+            uuid: DisplayUuid.new("d-$n"),
+            id: n.to_u32(),
+            frame: gary_wm.types.Rect.new(0.0, 0.0, 1512.0, 982.0),
+            visible_area: gary_wm.types.Rect.new(0.0, 33.0, 1512.0, 949.0),
+            main: true,
+            spaces: [],
+            current: .None,
+            name: "Display",
+            backing_scale: 2.0,
+        }]
+    }
+    fn point_hits_dock(_at: gary_wm.types.Point) -> bool { false }
+    fn screen_sizes() -> Vec<gary_wm.types.Size> {
+        let n = bump_cell(calls)
+        [gary_wm.types.Size.new(n.to_f64(), 982.0)]
+    }
+    fn screen_refresh_interval() -> Option<std.time.Duration> {
+        let n = bump_cell(calls)
+        .Some(std.time.Duration { ns: n.to_i64() })
+    }
+    fn displays_asleep() -> bool {
+        let n = bump_cell(calls)
+        n % 2 == 1
+    }
+}
+
+test "cached observe deduplicates within one step and resets across steps" {
+    let base_rect = gary_wm.types.Rect.new(100.0, 50.0, 400.0, 300.0)
+    provide { CountingWindowServer(base_rect), CountingDisplays() } {
+        let first_step_focused: Option<gary_wm.types.WindowId> = .None
+        let first_step_display_id: u32 = 0
+        provide { CachedWindowServer(), CachedDisplays() } {
+            let f1 = WindowServer.focused_window()
+            let f2 = WindowServer.focused_window()
+            assert f1 == f2
+            first_step_focused = f1
+
+            let w1 = WindowServer.window(wid(1))?
+            let w2 = WindowServer.window(wid(1))?
+            assert w1 == w2
+            let wf = WindowServer.window_frame(wid(1))?
+            assert w1 is .Some(info) && wf == .Some(info.frame)
+
+            let batch = WindowServer.windows_batch([wid(1), wid(2)])?
+            assert batch.get_cloned(wid(1)) == w1
+            assert batch.get_cloned(wid(2)) is .Some(_)
+
+            let a1 = WindowServer.window_alpha(wid(1))
+            let a2 = WindowServer.window_alpha(wid(1))
+            assert a1 == a2
+
+            let d1 = Displays.displays()?
+            let d2 = Displays.displays()?
+            assert d1 == d2
+            first_step_display_id = d1[0].id
+        }
+
+        provide { CachedWindowServer(), CachedDisplays() } {
+            let f3 = WindowServer.focused_window()
+            assert f3 != first_step_focused
+            let d3 = Displays.displays()?
+            assert d3[0].id != first_step_display_id
+        }
+    }
+}
+
+test "240hz interactions: animated layout, borders, resize, workspace switch, and swipe" {
+    let dt_240: f64 = 1.0 / 240.0
+    let frame_240 = std.time.nanos(4_166_667u64)
+
+    let spring = gary_wm.frames.Spring.new(0.12, 1.0)
+    let anim = gary_wm.frames.FrameAnimation.new(
+        gary_wm.types.Rect.new(0.0, 0.0, 800.0, 1000.0),
+        gary_wm.types.Rect.new(864.0, 0.0, 864.0, 1000.0),
+    )
+    let prev_x: f64 = 0.0
+    let steps_to_settle: u64 = 0u64
+    let settled = false
+    for _ in 0u64..160u64 {
+        steps_to_settle += 1u64
+        let done = anim.step(spring, dt_240, 1.0)
+        let f = anim.frame()
+        assert f.origin.x.is_finite() && f.size.width.is_finite()
+        assert f.origin.x >= prev_x - 1.0
+        prev_x = f.origin.x
+        if done {
+            settled = true
+            break
+        }
+    }
+    assert settled
+    assert steps_to_settle > 10u64 && steps_to_settle < 140u64
+    assert anim.frame() == gary_wm.types.Rect.new(864.0, 0.0, 864.0, 1000.0)
+
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 3\n[animations]\nenabled = true\nduration-ms = 120\n[borders]\nenabled = true\nwidth = 2\n[swipe]\nenabled = true\nanimate = true\n"))
+    d.world.apply(.GrantAccessibility)
+    d.world.apply(.LaunchApp(.Some("com.test.alpha")))
+    d.world.apply(.LaunchApp(.Some("com.test.beta")))
+    for i in 0u64..4u64 {
+        d.world.apply(.OpenWindow(i % 2u64, gary_wm.types.Rect.new(100.0, 100.0, 600.0, 400.0)))
+    }
+    let _ = d.launch()
+    let _ = d.settle_ms(500)
+    assert d.wm.check_invariants().is_ok()
+
+    let cmds: Vec<str> = [
+        "move right",
+        "resize width +80",
+        "layout accordion",
+        "layout tiles",
+        "balance-sizes",
+        "fullscreen",
+        "fullscreen",
+        "workspace 2",
+        "workspace 1",
+    ]
+    for ci in 0u64..cmds.len() {
+        let id = d.command(cmds[ci])
+        for _ in 0u64..12u64 {
+            let ts = d.world.now.saturating_add(frame_240)
+            d.world.now = ts
+            let _ = provide {
+                SimClock(d.world),
+                SimWindowServer(d.world),
+                SimDisplays(d.world),
+                SimPointer(d.world),
+                SimApps(d.world),
+                SimSettings(d.world),
+                SimAxQuery(d.world),
+            } {
+                d.wm.step(Input {
+                    now: ts,
+                    wall: d.world.wall,
+                    event: .DisplayFrame { timestamp: ts, duration: frame_240 },
+                })
+            }
+            assert d.wm.check_invariants().is_ok()
+        }
+        let _ = d.settle_ms(250)
+        assert d.reply(id).is_some()
+        assert d.wm.check_invariants().is_ok()
+    }
+
+    let st = SwipeTransition.new()
+    let toks = Tokens.new()
+    let now = Instant.from_nanos(1_000_000_000u64)
+    let ws1 = gary_wm.config.WorkspaceNumber.ONE
+    let ws2 = gary_wm.config.WorkspaceNumber.new(2u64) ?? ws1
+    let session = SwipeSession {
+        display: DisplayUuid.new("display-1"),
+        viewport: gary_wm.types.Rect.new(0.0, 0.0, 1728.0, 1080.0),
+        scale: 2.0,
+        origin: ws1,
+        prev: .None,
+        next: .Some(ws2),
+        natural: true,
+    }
+    let cid = CaptureId { token: toks.issue() }
+    let _ = st.step(.Begin { now: now, session: session, capture_id: cid, dx: 0.02, velocity_x: 0.4 }, mut toks)
+    let _ = st.step(.CaptureFinished { now: now, id: cid, ok: true }, mut toks)
+    for step_i in 1u64..=48u64 {
+        now = now.saturating_add(frame_240)
+        let _ = st.step(.Move { dx: step_i.to_f64() * 0.01, velocity_x: 1.5 }, mut toks)
+        assert st.check_invariants(toks).is_ok()
+    }
+    now = now.saturating_add(frame_240)
+    let _ = st.step(.Release { now: now, dx: 0.5, velocity_x: 2.0 }, mut toks)
+    assert st.needs_display_link()
+    let swipe_settled = false
+    for _ in 0u64..240u64 {
+        now = now.saturating_add(frame_240)
+        let fx = st.step(.Tick { now: now }, mut toks)
+        assert st.check_invariants(toks).is_ok()
+        for fi in 0u64..fx.len() {
+            if fx[fi] is .StartPreCommit { .. } {
+                let _ = st.step(.PreCommitDone { now: now }, mut toks)
+            }
+        }
+        if st.is_idle() {
+            swipe_settled = true
+            break
+        }
+    }
+    assert swipe_settled
+}

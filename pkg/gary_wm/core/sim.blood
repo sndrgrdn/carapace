@@ -1,0 +1,1778 @@
+namespace gary_wm.core
+
+pub const SIM_DISPLAY_FRAME: std.time.Duration = std.time.Duration { ns: 16_666_667 }
+pub const SIM_START_APPEARANCE: AppearanceSample = AppearanceSample {
+    dark: false,
+    accent: gary_wm.config.Color { red: 0.0, green: 122.0 / 255.0, blue: 1.0, alpha: 1.0 },
+    increase_contrast: false,
+}
+priv const SIM_MS1: std.time.Duration = std.time.Duration { ns: 1_000_000 }
+priv const SIM_AX_LAT: std.time.Duration = std.time.Duration { ns: 5_000_000 }
+priv const SIM_AX_TO: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+priv fn sim_pid(raw: i32) -> gary_wm.types.Pid {
+    gary_wm.types.Pid.new(raw) ?? gary_wm.types.Pid.ONE
+}
+priv const SIM_CFG_PATH: str = "/Users/sim/.config/gary/wm.toml"
+
+@derive(std.Eq, std.Show)
+pub struct WorldConfig {
+    pub displays: Vec<gary_wm.types.Rect>,
+    pub dock: DockSettings,
+    pub trusted: bool,
+}
+
+pub fn WorldConfig.default() -> WorldConfig {
+    WorldConfig {
+        displays: [gary_wm.types.Rect.new(0.0, 0.0, 1512.0, 982.0)],
+        dock: DockSettings.default(),
+        trusted: true,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AxMode {
+    Responsive,
+    TimesOut,
+    Hangs,
+    DiesOnNextCall,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Fault {
+    AppAx(u64, AxMode),
+    RefusesResize(u64),
+    MinimumSize(u64, gary_wm.types.Size),
+    DropNextNotification,
+    RestartDock,
+    NoWindowServerEvents,
+    CoalesceNextAppearance,
+}
+
+@derive(std.Eq)
+pub enum Op {
+    ConnectDisplay(gary_wm.types.Rect),
+    DisconnectDisplay(u64),
+    LaunchApp(Option<str>),
+    QuitApp(u64),
+    HideApp(u64, bool),
+    ActivateApp(u64),
+    OpenWindow(u64, gary_wm.types.Rect),
+    CloseWindow(u64),
+    Minimize(u64, bool),
+    MoveWindow(u64, gary_wm.types.Rect),
+    SetWindowAlpha(u64, f64),
+    Fullscreen(u64, bool),
+    Advance(std.time.Duration),
+    GrantAccessibility,
+    GrantScreenCapture,
+    WriteConfig(str),
+    Inject(Fault),
+    SetDark(bool),
+    SetAccent(gary_wm.config.Color),
+    SetIncreaseContrast(bool),
+    MissionControl(bool),
+}
+
+@derive(std.Eq)
+priv struct SimDisplay {
+    pub id: u32,
+    pub frame: gary_wm.types.Rect,
+    pub main: bool,
+    pub spaces: Vec<gary_wm.types.SpaceId>,
+    pub current: gary_wm.types.SpaceId,
+    pub backing_scale: f64,
+}
+
+@derive(std.Eq)
+priv struct SimApp {
+    pub bundle_id: Option<str>,
+    pub name: str,
+    pub hidden: bool,
+    pub launched: WallTime,
+    pub regular: bool,
+    pub ax_mode: AxMode,
+}
+
+@derive(std.Eq)
+priv struct SimWindow {
+    pub pid: gary_wm.types.Pid,
+    pub level: i32,
+    pub frame: gary_wm.types.Rect,
+    pub min_size: gary_wm.types.Size,
+    pub refuses_resize: bool,
+    pub space: Option<gary_wm.types.SpaceId>,
+    pub visible: bool,
+    pub minimized: bool,
+    pub alpha: f64,
+}
+
+@derive(std.Copy, std.Eq)
+priv struct SimIds {
+    pub window: u32,
+    pub space: u64,
+    pub pid: i32,
+    pub display: u32,
+    pub border: u64,
+    pub seq: u64,
+}
+
+@derive(std.Copy, std.Eq)
+priv struct SimFlags {
+    pub drop_next_notification: bool,
+    pub window_server_events: bool,
+    pub coalesce_next_appearance: bool,
+    pub coalesced_appearance_pending: bool,
+    pub left_button_down: bool,
+}
+
+@derive(std.Eq)
+pub struct OutboxEntry {
+    pub seq: u64,
+    pub due: Instant,
+    pub is_timer: bool,
+    pub event: Event,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SimLink {
+    Stopped,
+    Running { last_frame: Option<Instant> },
+}
+
+pub fn SimLink.start(mut link: SimLink) {
+    if link == .Stopped {
+        link = .Running { last_frame: .None }
+    }
+}
+
+pub fn SimLink.next_frame(mut link: SimLink, now: Instant, next: Option<Instant>) -> Option<Instant> {
+    let .Running { last_frame } = link else { return .None }
+    let base = match last_frame {
+        .Some(l) => l.saturating_add(SIM_DISPLAY_FRAME),
+        .None => now,
+    }
+    let frame = if base > now { base } else { now }
+    let before_next = match next {
+        .Some(due) => due > frame,
+        .None => true,
+    }
+    if before_next {
+        link = .Running { last_frame: .Some(frame) }
+        .Some(frame)
+    } else {
+        .None
+    }
+}
+
+pub struct SimWorld {
+    pub now: Instant,
+    pub wall: WallTime,
+    pub own_pid: gary_wm.types.Pid,
+    pub boot_session_uuid: Option<str>,
+    pub displays_asleep: bool,
+    pub displays_empty: bool,
+    pub screen_locked: bool,
+    pub reduce_motion: bool,
+    pub ax_canary: bool,
+    pub inaccessible_windows: Set<gary_wm.types.WindowId>,
+    pub sticky_windows: Set<gary_wm.types.WindowId>,
+    pub minimize_disabled: Set<gary_wm.types.WindowId>,
+    pub non_rescuable_modals: Set<gary_wm.types.WindowId>,
+    pub subrole_overrides: std.OrderedMap<gary_wm.types.WindowId, str>,
+    pub desktop_windows: std.OrderedMap<DisplayUuid, Vec<gary_wm.types.WindowId>>,
+    pub fail_next_file_write: bool,
+    pub borders: std.OrderedMap<BorderHandle, (gary_wm.types.WindowId, Option<f64>)>,
+    pub border_requests: Vec<BorderRequest>,
+    pub placeholders: PlaceholderView,
+    pub covers: Vec<CoverPlacement>,
+    pub outbox: Vec<OutboxEntry>,
+    pub gate: gary_wm.frames.FrameWrites,
+    priv dock: DockSettings,
+    priv trusted: bool,
+    priv screen_capture_authorized: bool,
+    priv dock_pid: Option<gary_wm.types.Pid>,
+    priv ids: SimIds,
+    priv flags: SimFlags,
+    priv displays: std.OrderedMap<DisplayUuid, SimDisplay>,
+    priv spaces: std.OrderedMap<gary_wm.types.SpaceId, (DisplayUuid, SpaceKind)>,
+    priv apps: std.OrderedMap<gary_wm.types.Pid, SimApp>,
+    priv windows: std.OrderedMap<gary_wm.types.WindowId, SimWindow>,
+    priv stack: Vec<gary_wm.types.WindowId>,
+    priv front: Option<gary_wm.types.Pid>,
+    priv key: Option<gary_wm.types.WindowId>,
+    priv desktop_focused_pid: Option<gary_wm.types.Pid>,
+    priv key_focus_override: Option<gary_wm.types.Pid>,
+    priv files: std.OrderedMap<str, Vec<u8>>,
+    priv watched: Set<gary_wm.types.WindowId>,
+    priv passes: gary_wm.frames.LatestPasses,
+    priv appearance: Option<AppearanceSample>,
+    priv overview_window: Option<gary_wm.types.WindowId>,
+    priv show_desktop_window: Option<gary_wm.types.WindowId>,
+    priv cursor: gary_wm.types.Point,
+}
+
+priv fn bundle_app_name(bundle: Option<str>) -> str {
+    let Some(b) = bundle else { return "App" }
+    let parts = b.split(".")
+    if parts.is_empty() { "App" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn pad_display_id(id: u32) -> str {
+    if id < 10 { "display-000$id" }
+    else if id < 100 { "display-00$id" }
+    else if id < 1000 { "display-0$id" }
+    else { "display-$id" }
+}
+
+pub fn SimWorld.new(c: WorldConfig) -> SimWorld {
+    let w = SimWorld {
+        now: Instant.from_nanos(1_000_000_000),
+        wall: WallTime.from_micros(1_800_000_000_000_000),
+        own_pid: sim_pid(100),
+        boot_session_uuid: .Some("sim-boot-1"),
+        displays_asleep: false,
+        displays_empty: false,
+        screen_locked: false,
+        reduce_motion: false,
+        ax_canary: true,
+        inaccessible_windows: Set.new(),
+        sticky_windows: Set.new(),
+        minimize_disabled: Set.new(),
+        non_rescuable_modals: Set.new(),
+        subrole_overrides: std.OrderedMap.new(),
+        desktop_windows: std.OrderedMap.new(),
+        fail_next_file_write: false,
+        borders: std.OrderedMap.new(),
+        border_requests: [],
+        placeholders: .Hidden,
+        covers: [],
+        outbox: [],
+        gate: gary_wm.frames.FrameWrites.new(),
+        dock: c.dock,
+        trusted: c.trusted,
+        screen_capture_authorized: false,
+        dock_pid: .Some(sim_pid(101)),
+        ids: SimIds { window: 1000, space: 1, pid: 500, display: 1, border: 1, seq: 0 },
+        flags: SimFlags {
+            drop_next_notification: false,
+            window_server_events: true,
+            coalesce_next_appearance: false,
+            coalesced_appearance_pending: false,
+            left_button_down: false,
+        },
+        displays: std.OrderedMap.new(),
+        spaces: std.OrderedMap.new(),
+        apps: std.OrderedMap.new(),
+        windows: std.OrderedMap.new(),
+        stack: [],
+        front: .None,
+        key: .None,
+        desktop_focused_pid: .None,
+        key_focus_override: .None,
+        files: std.OrderedMap.new(),
+        watched: Set.new(),
+        passes: gary_wm.frames.LatestPasses.new(),
+        appearance: .None,
+        overview_window: .None,
+        show_desktop_window: .None,
+        cursor: gary_wm.types.Point.ZERO,
+    }
+    let sys_apps: [(gary_wm.types.Pid, str, str); 3] = [
+        (sim_pid(100), "com.sndrgrdn.gary-wm", "Gary WM"),
+        (sim_pid(101), "com.apple.dock", "Dock"),
+        (sim_pid(102), "com.apple.WindowManager", "WindowManager"),
+    ]
+    for i in 0..sys_apps.len() {
+        w.apps.insert(
+            sys_apps[i].0,
+            SimApp {
+                bundle_id: .Some(sys_apps[i].1.clone()),
+                name: sys_apps[i].2.clone(),
+                hidden: false,
+                launched: w.wall,
+                regular: false,
+                ax_mode: .Responsive,
+            },
+        )
+    }
+    let frames = if c.displays.is_empty() { WorldConfig.default().displays } else { c.displays.clone() }
+    for i in 0..frames.len() {
+        w.add_display(frames[i], i == 0)
+    }
+    w
+}
+
+pub fn SimWorld.window_ids_sorted(w: SimWorld) -> Vec<gary_wm.types.WindowId> {
+    let out: Vec<gary_wm.types.WindowId> = []
+    w.windows.for_each { id, win =>
+        if w.apps.get_view(win.pid) is .Some(a) {
+            if a.regular { out.push(id) }
+        }
+    }
+    out
+}
+
+pub fn SimWorld.user_apps(w: SimWorld) -> Vec<gary_wm.types.Pid> {
+    let out: Vec<gary_wm.types.Pid> = []
+    w.apps.for_each { p, a =>
+        if a.regular { out.push(p) }
+    }
+    out
+}
+
+pub fn SimWorld.appearance_sample(w: SimWorld) -> AppearanceSample {
+    w.appearance ?? SIM_START_APPEARANCE
+}
+
+pub fn SimWorld.advance(mut w: SimWorld, by: std.time.Duration) {
+    w.now = w.now.saturating_add(by)
+    w.wall = w.wall.saturating_add(by)
+}
+
+pub fn SimWorld.set_pointer(mut w: SimWorld, left_button_down: bool, cursor: gary_wm.types.Point) {
+    w.flags.left_button_down = left_button_down
+    w.cursor = cursor
+}
+
+pub fn SimWorld.write_file(mut w: SimWorld, move path: str, move bytes: Vec<u8>) {
+    w.files.insert(move path, move bytes)
+}
+
+pub fn SimWorld.read_file(w: SimWorld, path: str) -> Option<Vec<u8>> {
+    w.files.get_cloned(path)
+}
+
+pub fn SimWorld.set_desktop_focused(mut w: SimWorld, pid: Option<gary_wm.types.Pid>) {
+    w.desktop_focused_pid = pid
+}
+
+pub fn SimWorld.set_key_focus_pid(mut w: SimWorld, pid: Option<gary_wm.types.Pid>) {
+    w.key_focus_override = pid
+}
+
+priv fn SimWorld.push_outbox(mut w: SimWorld, is_timer: bool, due: Instant, move event: Event) {
+    w.ids.seq += 1
+    w.outbox.push(OutboxEntry { seq: w.ids.seq, due: due, is_timer: is_timer, event: move event })
+}
+
+priv fn SimWorld.emit(mut w: SimWorld, delay: std.time.Duration, move ev: Event) {
+    w.push_outbox(false, w.now.saturating_add(delay), move ev)
+}
+
+priv fn SimWorld.done(mut w: SimWorld, delay: std.time.Duration, move c: Completion) {
+    w.emit(delay, .Completed(move c))
+}
+
+priv fn SimWorld.next_win(mut w: SimWorld) -> gary_wm.types.WindowId {
+    let v = w.ids.window
+    w.ids.window += 1
+    gary_wm.types.WindowId.new(v) ?? gary_wm.types.WindowId.MAX
+}
+
+priv fn SimWorld.next_space(mut w: SimWorld) -> gary_wm.types.SpaceId {
+    let v = w.ids.space
+    w.ids.space += 1
+    gary_wm.types.SpaceId.new(v) ?? gary_wm.types.SpaceId.MAX
+}
+
+priv fn SimWorld.next_pid(mut w: SimWorld) -> gary_wm.types.Pid {
+    let v = w.ids.pid
+    w.ids.pid += 1
+    gary_wm.types.Pid.new(v) ?? gary_wm.types.Pid.MAX
+}
+
+priv fn SimWorld.sky(
+    mut w: SimWorld,
+    kind: SkyKind,
+    window: Option<gary_wm.types.WindowId>,
+    pid: Option<gary_wm.types.Pid>,
+    space: Option<gary_wm.types.SpaceId>,
+) {
+    let watched_ok = !kind.watched() || match window {
+        .Some(wid) => w.watched.contains(wid),
+        .None => false,
+    }
+    if watched_ok && w.flags.window_server_events {
+        if w.flags.drop_next_notification {
+            w.flags.drop_next_notification = false
+        } else {
+            w.emit(SIM_MS1, .WindowServer(SkyEvent { kind: kind, window: window, pid: pid, space: space }))
+        }
+    }
+}
+
+priv fn SimWorld.ordered(w: SimWorld, win: SimWindow) -> bool {
+    if !(win.visible && !win.minimized) { return false }
+    match w.apps.get_view(win.pid) {
+        .Some(a) => !a.hidden,
+        .None => false,
+    }
+}
+
+priv fn SimWorld.space_visible(w: SimWorld, s: gary_wm.types.SpaceId) -> bool {
+    let Some(pair) = w.spaces.get_view(s) else { return false }
+    match w.displays.get_view(pair.0) {
+        .Some(d) => d.current == s,
+        .None => false,
+    }
+}
+
+priv fn SimWorld.main_disp(w: SimWorld) -> Option<DisplayUuid> {
+    let found: Option<DisplayUuid> = .None
+    let first: Option<DisplayUuid> = .None
+    w.displays.for_each { u, d =>
+        if first.is_none() { first = .Some(u.clone()) }
+        if found.is_none() && d.main { found = .Some(u.clone()) }
+    }
+    match found {
+        .Some(u) => .Some(move u),
+        .None => first,
+    }
+}
+
+priv fn SimWorld.front_win(w: SimWorld, pid: gary_wm.types.Pid) -> Option<gary_wm.types.WindowId> {
+    for i in 0..w.stack.len() {
+        let id = w.stack[i]
+        if w.windows.get_view(id) is .Some(win) {
+            if win.pid == pid && w.ordered(win) {
+                if win.space is .Some(s) {
+                    if w.space_visible(s) { return .Some(id) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn SimWorld.nth_win(w: SimWorld, i: u64) -> Option<gary_wm.types.WindowId> {
+    let ws: Vec<gary_wm.types.WindowId> = []
+    w.windows.for_each { id, win =>
+        if w.apps.get_view(win.pid) is .Some(a) {
+            if a.regular { ws.push(id) }
+        }
+    }
+    if ws.is_empty() { .None } else { .Some(ws[i % ws.len()]) }
+}
+
+priv fn SimWorld.nth_app(w: SimWorld, i: u64) -> Option<gary_wm.types.Pid> {
+    let apps = w.user_apps()
+    if apps.is_empty() { .None } else { .Some(apps[i % apps.len()]) }
+}
+
+priv fn SimWorld.nth_disp(w: SimWorld, i: u64) -> Option<DisplayUuid> {
+    let ks = w.displays.keys()
+    if ks.is_empty() { .None } else { .Some(ks[i % ks.len()].clone()) }
+}
+
+pub fn SimWorld.deliver_next(mut w: SimWorld) -> Option<Input> {
+    let best_idx: Option<u64> = .None
+    for i in 0..w.outbox.len() {
+        let p = w.outbox[i]
+        if p.due <= w.now {
+            match best_idx {
+                .None => { best_idx = .Some(i) }
+                .Some(bi) => {
+                    let b = w.outbox[bi]
+                    let better = if p.is_timer != b.is_timer {
+                        !p.is_timer
+                    } else if p.due != b.due {
+                        p.due < b.due
+                    } else {
+                        p.seq < b.seq
+                    }
+                    if better { best_idx = .Some(i) }
+                }
+            }
+        }
+    }
+    let Some(idx) = best_idx else { return .None }
+    let removed_opt: Option<OutboxEntry> = try { .Some(w.outbox.remove(idx)?) } catch { std.NotFound { .. } => .None }
+    let Some(removed) = removed_opt else { return .None }
+    .Some(Input { now: w.now, wall: w.wall, event: move removed.event })
+}
+
+pub fn SimWorld.apply(mut w: SimWorld, move op: Op) {
+    match move op {
+        .ConnectDisplay(f) => {
+            w.add_display(f, false)
+            w.emit(SIM_MS1, .ScreenParametersChanged)
+        }
+        .DisconnectDisplay(i) => {
+            if w.displays.len() >= 2 {
+                if w.nth_disp(i) is .Some(u) {
+                    if w.displays.remove(u) is .Some(gone) {
+                        if gone.main {
+                            let ks = w.displays.keys()
+                            if !ks.is_empty() {
+                                if w.displays.remove(ks[0]) is .Some(first) {
+                                    let f = move first
+                                    f.main = true
+                                    w.displays.insert(ks[0].clone(), move f)
+                                }
+                            }
+                        }
+                        if w.main_disp() is .Some(m) {
+                            for si in 0..gone.spaces.len() {
+                                let s = gone.spaces[si]
+                                if w.spaces.get_cloned(s) is .Some(pair) {
+                                    w.spaces.insert(s, (m.clone(), pair.1))
+                                }
+                            }
+                            if w.displays.remove(m) is .Some(md) {
+                                let main_d = move md
+                                for si in 0..gone.spaces.len() {
+                                    main_d.spaces.push(gone.spaces[si])
+                                }
+                                w.displays.insert(m, move main_d)
+                            }
+                        }
+                        w.emit(SIM_MS1, .ScreenParametersChanged)
+                    }
+                }
+            }
+        }
+        .LaunchApp(b) => {
+            let pid = w.next_pid()
+            let name = bundle_app_name(b)
+            w.apps.insert(
+                pid,
+                SimApp {
+                    bundle_id: move b,
+                    name: move name,
+                    hidden: false,
+                    launched: w.wall,
+                    regular: true,
+                    ax_mode: .Responsive,
+                },
+            )
+            w.emit(SIM_MS1, .AppLaunched(pid))
+            w.activate(pid, .None)
+        }
+        .QuitApp(i) => {
+            if w.nth_app(i) is .Some(p) { w.quit(p) }
+        }
+        .HideApp(i, h) => {
+            if w.nth_app(i) is .Some(p) { w.set_hidden(p, h) }
+        }
+        .ActivateApp(i) => {
+            if w.nth_app(i) is .Some(p) { w.activate(p, .None) }
+        }
+        .OpenWindow(i, frame) => {
+            let Some(p) = w.nth_app(i) else { return }
+            let pt = gary_wm.types.Point.new(frame.mid_x(), frame.mid_y())
+            let disp_u: Option<DisplayUuid> = .None
+            w.displays.for_each { u, d =>
+                if disp_u.is_none() && d.frame.contains_point(pt) {
+                    disp_u = .Some(u.clone())
+                }
+            }
+            let target_disp: Option<DisplayUuid> = match disp_u {
+                .Some(u) => .Some(move u),
+                .None => w.main_disp(),
+            }
+            let space: Option<gary_wm.types.SpaceId> = match target_disp {
+                .Some(du) => match w.displays.get_view(du) {
+                    .Some(d) => .Some(d.current),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let id = w.next_win()
+            w.windows.insert(
+                id,
+                SimWindow {
+                    pid: p,
+                    level: 0,
+                    frame: frame,
+                    min_size: gary_wm.types.Size.ZERO,
+                    refuses_resize: false,
+                    space: space,
+                    visible: true,
+                    minimized: false,
+                    alpha: 1.0,
+                },
+            )
+            let next_stack: Vec<gary_wm.types.WindowId> = [id]
+            for si in 0..w.stack.len() { next_stack.push(w.stack[si]) }
+            w.stack = move next_stack
+            w.sky(.WindowCreate, .Some(id), .Some(p), space)
+            w.activate(p, .Some(id))
+        }
+        .CloseWindow(i) => {
+            if w.nth_win(i) is .Some(id) { w.destroy_window(id) }
+        }
+        .Minimize(i, m) => {
+            if w.nth_win(i) is .Some(id) { w.set_win_vis(id, true, m) }
+        }
+        .MoveWindow(i, f) => {
+            if w.nth_win(i) is .Some(id) { let _ = w.set_frame(id, f) }
+        }
+        .SetWindowAlpha(i, alpha) => {
+            if w.nth_win(i) is .Some(id) { w.set_window_alpha(id, alpha) }
+        }
+        .Fullscreen(i, enter) => {
+            let Some(id) = w.nth_win(i) else { return }
+            let Some(win) = w.windows.get_cloned(id) else { return }
+            let Some(s) = win.space else { return }
+            let Some(pair) = w.spaces.get_cloned(s) else { return }
+            let disp = move pair.0
+            let kind = pair.1
+            if enter && kind == .User {
+                if w.create_space(disp, .Fullscreen) is .Some(full) {
+                    w.relocate(id, full)
+                    w.switch_space(disp, full, false)
+                }
+            } else if !enter && kind == .Fullscreen {
+                w.destroy_space(s)
+            }
+        }
+        .Advance(by) => w.advance(by),
+        .GrantAccessibility => { w.trusted = true }
+        .GrantScreenCapture => { w.screen_capture_authorized = true }
+        .WriteConfig(text) => {
+            w.files.insert(SIM_CFG_PATH.clone(), std.bytes.of_str(text))
+            let loaded = w.load_config()
+            w.emit(SIM_MS1, .ConfigChanged(move loaded))
+        }
+        .Inject(f) => w.inject(move f),
+        .SetDark(v) => {
+            let next = w.appearance_sample()
+            next.dark = v
+            w.apply_appearance(next)
+        }
+        .SetAccent(v) => {
+            let next = w.appearance_sample()
+            next.accent = v
+            w.apply_appearance(next)
+        }
+        .SetIncreaseContrast(v) => {
+            let next = w.appearance_sample()
+            next.increase_contrast = v
+            w.apply_appearance(next)
+        }
+        .MissionControl(open) => w.set_mission_control(open),
+    }
+}
+
+priv fn SimWorld.inject(mut w: SimWorld, move fault: Fault) {
+    match fault {
+        .AppAx(i, m) => {
+            if w.nth_app(i) is .Some(p) {
+                if w.apps.remove(p) is .Some(a) {
+                    let app = move a
+                    app.ax_mode = m
+                    w.apps.insert(p, move app)
+                }
+            }
+        }
+        .RefusesResize(i) => {
+            if w.nth_win(i) is .Some(id) {
+                if w.windows.get_cloned(id) is .Some(win) {
+                    let updated = win
+                    updated.refuses_resize = true
+                    w.windows.insert(id, updated)
+                }
+            }
+        }
+        .MinimumSize(i, s) => {
+            if w.nth_win(i) is .Some(id) {
+                if w.windows.get_cloned(id) is .Some(win) {
+                    let updated = win
+                    updated.min_size = s
+                    w.windows.insert(id, updated)
+                }
+            }
+        }
+        .DropNextNotification => { w.flags.drop_next_notification = true }
+        .RestartDock => {
+            let new_pid = w.next_pid()
+            let app: SimApp = match w.dock_pid {
+                .Some(o) => match w.apps.remove(o) {
+                    .Some(a) => move a,
+                    .None => SimApp {
+                        bundle_id: .Some("com.apple.dock"),
+                        name: "Dock",
+                        hidden: false,
+                        launched: w.wall,
+                        regular: false,
+                        ax_mode: .Responsive,
+                    },
+                },
+                .None => SimApp {
+                    bundle_id: .Some("com.apple.dock"),
+                    name: "Dock",
+                    hidden: false,
+                    launched: w.wall,
+                    regular: false,
+                    ax_mode: .Responsive,
+                },
+            }
+            w.apps.insert(new_pid, move app)
+            w.dock_pid = .Some(new_pid)
+        }
+        .NoWindowServerEvents => { w.flags.window_server_events = false }
+        .CoalesceNextAppearance => { w.flags.coalesce_next_appearance = true }
+    }
+}
+
+priv fn SimWorld.apply_appearance(mut w: SimWorld, after: AppearanceSample) {
+    if after != w.appearance_sample() {
+        w.appearance = .Some(after)
+        let pending = w.flags.coalesced_appearance_pending
+        w.flags.coalesced_appearance_pending = false
+        let coalesce = w.flags.coalesce_next_appearance
+        w.flags.coalesce_next_appearance = false
+        if pending || !coalesce {
+            w.emit(SIM_MS1, .Appearance(after))
+        } else {
+            w.flags.coalesced_appearance_pending = true
+        }
+    }
+}
+
+priv fn SimWorld.add_display(mut w: SimWorld, frame: gary_wm.types.Rect, main: bool) {
+    let id = w.ids.display
+    w.ids.display += 1
+    let uuid = DisplayUuid.new(pad_display_id(id))
+    let space = w.next_space()
+    w.spaces.insert(space, (uuid.clone(), .User))
+    w.displays.insert(
+        move uuid,
+        SimDisplay { id: id, frame: frame, main: main, spaces: [space], current: space, backing_scale: 2.0 },
+    )
+}
+
+priv fn SimWorld.create_space(mut w: SimWorld, display: DisplayUuid, kind: SpaceKind) -> Option<gary_wm.types.SpaceId> {
+    if !w.displays.contains(display) { return .None }
+    let id = w.next_space()
+    w.spaces.insert(id, (display.clone(), kind))
+    if w.displays.remove(display) is .Some(d) {
+        let disp = move d
+        disp.spaces.push(id)
+        w.displays.insert(display.clone(), move disp)
+    }
+    w.sky(.SpaceCreated, .None, .None, .Some(id))
+    .Some(id)
+}
+
+priv fn SimWorld.destroy_space(mut w: SimWorld, id: gary_wm.types.SpaceId) {
+    let Some(pair) = w.spaces.get_cloned(id) else { return }
+    let disp = move pair.0
+    let Some(d) = w.displays.get_cloned(disp) else { return }
+    let refuge_opt: Option<gary_wm.types.SpaceId> = .None
+    for i in 0..d.spaces.len() {
+        let s = d.spaces[i]
+        if s != id {
+            if w.spaces.get_view(s) is .Some(sp) {
+                if sp.1 == .User { refuge_opt = .Some(s); break }
+            }
+        }
+    }
+    let Some(refuge) = refuge_opt else { return }
+    if d.current == id {
+        w.switch_space(disp, refuge, false)
+    }
+    let to_move: Vec<gary_wm.types.WindowId> = []
+    w.windows.for_each { wid, win =>
+        if win.space == .Some(id) { to_move.push(wid) }
+    }
+    for i in 0..to_move.len() {
+        w.relocate(to_move[i], refuge)
+    }
+    let _ = w.spaces.remove(id)
+    if w.displays.remove(disp) is .Some(cur_d) {
+        let next_d = move cur_d
+        let kept: Vec<gary_wm.types.SpaceId> = []
+        for i in 0..next_d.spaces.len() {
+            if next_d.spaces[i] != id { kept.push(next_d.spaces[i]) }
+        }
+        next_d.spaces = move kept
+        w.displays.insert(disp.clone(), move next_d)
+    }
+    w.sky(.SpaceDestroyed, .None, .None, .Some(id))
+}
+
+priv fn SimWorld.switch_space(mut w: SimWorld, display: DisplayUuid, target: gary_wm.types.SpaceId, focus: bool) {
+    let Some(d) = w.displays.remove(display) else { return }
+    if d.current == target {
+        w.displays.insert(display.clone(), move d)
+        return
+    }
+    let next_d = move d
+    next_d.current = target
+    w.displays.insert(display.clone(), move next_d)
+    w.sky(.SpaceChange, .None, .None, .None)
+    w.emit(SIM_MS1, .ActiveSpaceChanged)
+    if !focus { return }
+    let front_has = match w.front {
+        .Some(p) => {
+            let found = false
+            w.windows.for_each { _wid, win =>
+                if !found && win.pid == p && win.space == .Some(target) && w.ordered(win) { found = true }
+            }
+            found
+        }
+        .None => false,
+    }
+    if !front_has {
+        for i in 0..w.stack.len() {
+            let wid = w.stack[i]
+            if w.windows.get_cloned(wid) is .Some(win) {
+                if win.space == .Some(target) && w.ordered(win) {
+                    if w.apps.get_view(win.pid) is .Some(a) {
+                        if a.regular {
+                            w.activate(win.pid, .Some(wid))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn SimWorld.quit(mut w: SimWorld, pid: gary_wm.types.Pid) {
+    let wins: Vec<gary_wm.types.WindowId> = []
+    w.windows.for_each { id, win =>
+        if win.pid == pid { wins.push(id) }
+    }
+    for i in 0..wins.len() { w.destroy_window(wins[i]) }
+    let _ = w.apps.remove(pid)
+    if w.front == .Some(pid) {
+        w.front = .None
+        w.key = .None
+    }
+    w.emit(SIM_MS1, .AppTerminated(pid))
+}
+
+priv fn SimWorld.set_hidden(mut w: SimWorld, pid: gary_wm.types.Pid, hidden: bool) {
+    let Some(a) = w.apps.remove(pid) else { return }
+    if a.hidden == hidden {
+        w.apps.insert(pid, move a)
+        return
+    }
+    let app = move a
+    app.hidden = hidden
+    w.apps.insert(pid, move app)
+    let kind: SkyKind = if hidden { .WindowHide } else { .WindowUnhide }
+    let wins: Vec<gary_wm.types.WindowId> = []
+    w.windows.for_each { id, win =>
+        if win.pid == pid && win.visible && !win.minimized { wins.push(id) }
+    }
+    for i in 0..wins.len() {
+        w.sky(kind, .Some(wins[i]), .Some(pid), .None)
+    }
+    if hidden && w.front == .Some(pid) {
+        w.front = .None
+        w.key = .None
+    }
+    w.emit(SIM_MS1, if hidden { .AppHidden(pid) } else { .AppUnhidden(pid) })
+}
+
+priv fn SimWorld.activate(mut w: SimWorld, pid: gary_wm.types.Pid, window: Option<gary_wm.types.WindowId>) {
+    if !w.apps.contains(pid) { return }
+    w.set_hidden(pid, false)
+    let target: Option<gary_wm.types.WindowId> = match window {
+        .Some(id) => .Some(id),
+        .None => match w.front_win(pid) {
+            .Some(id) => .Some(id),
+            .None => {
+                let found: Option<gary_wm.types.WindowId> = .None
+                for i in 0..w.stack.len() {
+                    let id = w.stack[i]
+                    if w.windows.get_view(id) is .Some(win) {
+                        if win.pid == pid && w.ordered(win) { found = .Some(id); break }
+                    }
+                }
+                found
+            }
+        },
+    }
+    if target is .Some(id) {
+        if w.windows.get_cloned(id) is .Some(win) {
+            if win.space is .Some(s) {
+                if w.dock.auto_swoosh && !w.space_visible(s) {
+                    if w.spaces.get_cloned(s) is .Some(pair) {
+                        w.switch_space(pair.0, s, false)
+                    }
+                }
+            }
+        }
+        w.raise_win(id)
+    }
+    w.key = target
+    if w.front != .Some(pid) {
+        w.front = .Some(pid)
+        w.sky(.FrontApp, .None, .Some(pid), .None)
+        w.emit(SIM_MS1, .AppActivated(pid))
+    }
+}
+
+priv fn SimWorld.destroy_window(mut w: SimWorld, id: gary_wm.types.WindowId) {
+    let Some(win) = w.windows.remove(id) else { return }
+    let next_stack: Vec<gary_wm.types.WindowId> = []
+    for i in 0..w.stack.len() {
+        if w.stack[i] != id { next_stack.push(w.stack[i]) }
+    }
+    w.stack = move next_stack
+    w.sky(.WindowClose, .Some(id), .None, .None)
+    w.sky(.WindowDestroy, .Some(id), .None, win.space)
+    let _ = w.watched.remove(id)
+    if w.key == .Some(id) {
+        w.key = match w.front {
+            .Some(p) => w.front_win(p),
+            .None => .None,
+        }
+    }
+}
+
+priv fn SimWorld.set_win_vis(mut w: SimWorld, id: gary_wm.types.WindowId, is_min: bool, val: bool) {
+    let Some(win) = w.windows.get_cloned(id) else { return }
+    let cur = if is_min { win.minimized } else { win.visible }
+    if cur == val { return }
+    let updated = win
+    if is_min { updated.minimized = val } else { updated.visible = val }
+    let pid = updated.pid
+    w.windows.insert(id, move updated)
+    let hidden = if is_min { val } else { !val }
+    w.sky(if hidden { .WindowHide } else { .WindowUnhide }, .Some(id), .Some(pid), .None)
+    if hidden && w.key == .Some(id) {
+        w.key = match w.front {
+            .Some(p) => w.front_win(p),
+            .None => .None,
+        }
+    }
+}
+
+priv fn SimWorld.raise_win(mut w: SimWorld, window: gary_wm.types.WindowId) {
+    if !w.stack.is_empty() && w.stack[0] == window { return }
+    let next: Vec<gary_wm.types.WindowId> = [window]
+    for i in 0..w.stack.len() {
+        if w.stack[i] != window { next.push(w.stack[i]) }
+    }
+    w.stack = move next
+    let pid: Option<gary_wm.types.Pid> = match w.windows.get_view(window) {
+        .Some(win) => .Some(win.pid),
+        .None => .None,
+    }
+    w.sky(.WindowReorder, .Some(window), pid, .None)
+}
+
+priv fn SimWorld.set_frame(mut w: SimWorld, id: gary_wm.types.WindowId, frame: gary_wm.types.Rect) -> Option<gary_wm.types.Rect> {
+    let Some(win) = w.windows.get_cloned(id) else { return .None }
+    let sz = if win.refuses_resize {
+        win.frame.size
+    } else {
+        gary_wm.types.Size.new(frame.width(), frame.height()).grown_to(win.min_size)
+    }
+    let landed = gary_wm.types.Rect.new(frame.min_x(), frame.min_y(), sz.width, sz.height)
+    let old = win.frame
+    let pid = win.pid
+    let updated = win
+    updated.frame = landed
+    w.windows.insert(id, updated)
+    if old.origin != landed.origin {
+        w.sky(.WindowMove, .Some(id), .None, .None)
+    }
+    if old.size != landed.size {
+        w.sky(.WindowResize, .Some(id), .Some(pid), .None)
+    }
+    .Some(landed)
+}
+
+priv fn SimWorld.relocate(mut w: SimWorld, id: gary_wm.types.WindowId, to: gary_wm.types.SpaceId) {
+    let Some(win) = w.windows.get_cloned(id) else { return }
+    let old = win.space
+    let pid = win.pid
+    if old != .Some(to) {
+        let updated = win
+        updated.space = .Some(to)
+        w.windows.insert(id, updated)
+        if old is .Some(o) {
+            w.sky(.WindowDestroy, .Some(id), .Some(pid), .Some(o))
+        }
+        w.sky(.WindowCreate, .Some(id), .Some(pid), .Some(to))
+    }
+}
+
+pub fn SimWorld.set_window_frame_raw(mut w: SimWorld, id: gary_wm.types.WindowId, frame: gary_wm.types.Rect) {
+    if w.windows.get_cloned(id) is .Some(win) {
+        let u = win
+        u.frame = frame
+        w.windows.insert(id, u)
+    }
+}
+
+pub fn SimWorld.set_window_alpha(mut w: SimWorld, id: gary_wm.types.WindowId, alpha: f64) {
+    if w.windows.get_cloned(id) is .Some(win) {
+        let u = win
+        u.alpha = alpha
+        w.windows.insert(id, u)
+    }
+}
+
+pub fn SimWorld.set_mission_control(mut w: SimWorld, open: bool) {
+    if open {
+        match w.overview_window {
+            .Some(id) => {
+                if w.windows.get_cloned(id) is .Some(win) {
+                    if !win.visible {
+                        let u = win
+                        u.visible = true
+                        w.windows.insert(id, u)
+                        w.sky(.WindowUnhide, .Some(id), .Some(sim_pid(102)), .None)
+                    }
+                }
+            }
+            .None => {
+                if w.main_disp() is .Some(du) {
+                    if w.displays.get_view(du) is .Some(d) {
+                        let frame = d.frame
+                        let id = w.next_win()
+                        w.overview_window = .Some(id)
+                        w.windows.insert(
+                            id,
+                            SimWindow {
+                                pid: sim_pid(102),
+                                level: OVERVIEW_LEVEL,
+                                frame: frame,
+                                min_size: gary_wm.types.Size.ZERO,
+                                refuses_resize: false,
+                                space: .None,
+                                visible: true,
+                                minimized: false,
+                                alpha: 1.0,
+                            },
+                        )
+                        w.sky(.WindowCreate, .Some(id), .Some(sim_pid(102)), .None)
+                    }
+                }
+            }
+        }
+    } else if w.overview_window is .Some(id) {
+        if w.windows.get_cloned(id) is .Some(win) {
+            if win.visible {
+                let u = win
+                u.visible = false
+                w.windows.insert(id, u)
+                w.sky(.WindowHide, .Some(id), .Some(sim_pid(102)), .None)
+            }
+        }
+    }
+}
+
+pub fn SimWorld.load_config(mut w: SimWorld) -> Result<gary_wm.config.Config, gary_wm.config.Error> {
+    if !w.files.contains(SIM_CFG_PATH) {
+        w.files.insert(SIM_CFG_PATH.clone(), std.bytes.of_str(gary_wm.config.DEFAULT_TOML))
+    }
+    let raw = w.files.get_cloned(SIM_CFG_PATH) ?? []
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => gary_wm.config.DEFAULT_TOML }
+    try { .Ok(gary_wm.config.Config.parse(text)?) } catch { e => .Err(move e) }
+}
+
+pub fn SimWorld.launch_info(mut w: SimWorld) -> LaunchInfo {
+    LaunchInfo {
+        config_path: SIM_CFG_PATH,
+        socket_path: "/tmp/sim/gary-wm.sock",
+        config: w.load_config(),
+        support_directory: "/Users/sim/Library/Application Support/gary-wm",
+        journal_path: "/Users/sim/Library/Application Support/gary-wm/journal.json",
+        window_server_events: w.flags.window_server_events,
+        appearance: w.appearance_sample(),
+    }
+}
+
+priv fn SimWorld.ax_call(mut w: SimWorld, pid: gary_wm.types.Pid) -> Result<std.time.Duration, (std.time.Duration, AxError)> {
+    let mode_opt: Option<AxMode> = match w.apps.get_view(pid) {
+        .Some(a) => .Some(a.ax_mode),
+        .None => .None,
+    }
+    match mode_opt {
+        .None => .Err((SIM_AX_LAT, .AppGone)),
+        .Some(.Responsive) => .Ok(SIM_AX_LAT),
+        .Some(.TimesOut | .Hangs) => .Err((SIM_AX_TO, .Timeout)),
+        .Some(.DiesOnNextCall) => {
+            w.quit(pid)
+            .Err((SIM_AX_LAT, .AppGone))
+        }
+    }
+}
+
+priv fn SimWorld.ax_ok(w: SimWorld, pid: gary_wm.types.Pid) -> bool {
+    if !w.trusted { return false }
+    match w.apps.get_view(pid) {
+        .Some(a) => a.ax_mode == .Responsive || a.ax_mode == .DiesOnNextCall,
+        .None => false,
+    }
+}
+
+pub fn SimWorld.perform(mut w: SimWorld, effect: Effect) {
+    match effect {
+        .Request(r) => w.submit(r),
+        .Timer(.Arm { id, after }) => {
+            w.push_outbox(true, w.now.saturating_add(after), .Timer(id))
+        }
+        .Timer(.Cancel(id)) => {
+            let kept: Vec<OutboxEntry> = []
+            let prev = std.mem.take(mut w.outbox)
+            for item in move prev {
+                if !(item.is_timer && item.event == .Timer(id)) {
+                    kept.push(move item)
+                }
+            }
+            w.outbox = move kept
+        }
+        .FrameGate(g) => { w.gate = g }
+        .FramePasses(p) => { w.passes = p.clone() }
+        .WatchWindows(ws) => {
+            let s: Set<gary_wm.types.WindowId> = Set.new()
+            for i in 0..ws.len() { let _ = s.insert(ws[i]) }
+            w.watched = move s
+        }
+        .Covers(c) => { w.covers = c.clone() }
+        .Placeholders(view) => { w.placeholders = view }
+        .CaptureWorkspace { id, .. } => {
+            w.push_outbox(
+                false,
+                w.now.saturating_add(std.time.Duration { ns: 8_000_000 }),
+                .WorkspaceCaptured { id: id, ok: w.screen_capture_authorized },
+            )
+        }
+        .Exit => {
+            let kept: Vec<OutboxEntry> = []
+            let prev = std.mem.take(mut w.outbox)
+            for item in move prev {
+                if !item.is_timer { kept.push(move item) }
+            }
+            w.outbox = move kept
+        }
+        _ => {}
+    }
+}
+
+priv fn SimWorld.submit(mut w: SimWorld, req: Request) {
+    match req {
+        .Ax(r) => {
+            match w.ax_call(r.pid) {
+                .Err(pair) => w.done(pair.0, .Ax { id: r.id, result: .Err(pair.1) }),
+                .Ok(d) => {
+                    let res: Result<AxReply, AxError> = match w.windows.get_cloned(r.window) {
+                        .Some(x) if x.pid == r.pid => match r.op {
+                            .Classify => {
+                                let sub = w.subrole_overrides.get_cloned(r.window) ?? "AXStandardWindow"
+                                .Ok(.Snapshot(AxSnapshot {
+                                    subrole: .Some(move sub),
+                                    resizable: !x.refuses_resize,
+                                    fullscreen_button: .Some(true),
+                                    close_button: .Some(true),
+                                }))
+                            }
+                            .ReadTitle => .Ok(.Title(.Some("Window ${r.window.value}"))),
+                            .SetPosition(at) => {
+                                match w.set_frame(r.window, gary_wm.types.Rect.new(at.x, at.y, x.frame.width(), x.frame.height())) {
+                                    .Some(_) => .Ok(.Done),
+                                    .None => .Err(.NoElement),
+                                }
+                            }
+                        },
+                        _ => .Err(.NoElement),
+                    }
+                    w.done(d, .Ax { id: r.id, result: move res })
+                }
+            }
+        }
+        .Focus(.Window { id, pid, window, .. }) => {
+            let is_desktop = false
+            w.desktop_windows.for_each { _du, ws =>
+                for i in 0..ws.len() {
+                    if ws[i] == window { is_desktop = true }
+                }
+            }
+            match w.ax_call(pid) {
+                .Err(pair) => w.done(pair.0, .Focused { id: id, error: .Some(pair.1) }),
+                .Ok(d) => {
+                    if is_desktop {
+                        w.front = .Some(pid)
+                        w.key = .None
+                        w.desktop_focused_pid = .Some(pid)
+                        w.done(d, .Focused { id: id, error: .None })
+                    } else if w.windows.get_cloned(window) is .Some(win) {
+                        if win.pid == pid && !win.minimized {
+                            w.set_win_vis(window, false, true)
+                            w.activate(pid, .Some(window))
+                            w.done(d, .Focused { id: id, error: .None })
+                        } else {
+                            w.done(d, .Focused { id: id, error: .Some(.NoElement) })
+                        }
+                    } else {
+                        w.done(d, .Focused { id: id, error: .Some(.NoElement) })
+                    }
+                }
+            }
+        }
+        .Focus(.Activate(pid)) => w.activate(pid, .None),
+        .Focus(.Raise(plan)) => {
+            let on_screen = w.sim_window_list(.OnScreen)
+            let on_ids: Vec<gary_wm.types.WindowId> = Vec.with_capacity(on_screen.len())
+            for i in 0..on_screen.len() { on_ids.push(on_screen[i].id) }
+            let focused = w.key
+            let focused_owner: Option<gary_wm.types.Pid> = match focused {
+                .Some(f) => match w.windows.get_view(f) {
+                    .Some(win) => .Some(win.pid),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let turn = Turn { on_screen: move on_ids, focused: focused, focused_owner: focused_owner }
+            let to_raise = raise_at_turn(plan, w.gate, w.passes, { => turn.clone() })
+            for i in 0..to_raise.len() {
+                let pid = to_raise[i].0
+                let wid = to_raise[i].1
+                let resp = match w.apps.get_view(pid) {
+                    .Some(a) => a.ax_mode == .Responsive,
+                    .None => false,
+                }
+                let not_min = match w.windows.get_view(wid) {
+                    .Some(win) => !win.minimized,
+                    .None => false,
+                }
+                if resp && not_min {
+                    w.raise_win(wid)
+                }
+            }
+        }
+        .Frames(.Apply(p)) => w.frame_pass(p),
+        .Frames(.Step { permit, jobs }) => {
+            if w.gate.allows(permit) {
+                for i in 0..jobs.len() {
+                    let j = jobs[i]
+                    let resp = match w.apps.get_view(j.pid) {
+                        .Some(a) => a.ax_mode == .Responsive,
+                        .None => false,
+                    }
+                    let same_pid = match w.windows.get_view(j.id) {
+                        .Some(win) => win.pid == j.pid,
+                        .None => false,
+                    }
+                    if resp && same_pid {
+                        let _ = w.set_frame(j.id, j.frame)
+                    }
+                }
+            }
+        }
+        .LoadConfig(id) => {
+            let result = w.load_config()
+            w.done(SIM_MS1, .ConfigLoaded { id: id, result: move result })
+        }
+        .Border(b) => {
+            w.border_requests.push(b)
+            match b {
+                .Create { id, window, .. } => {
+                    let border: Option<CreatedBorder> = if w.windows.contains(window) {
+                        let win = w.next_win()
+                        let handle = BorderHandle { raw: w.ids.border }
+                        w.ids.border += 1
+                        w.borders.insert(handle, (window, .None))
+                        .Some(CreatedBorder { handle: handle, window: win })
+                    } else {
+                        .None
+                    }
+                    w.done(SIM_MS1, .BorderCreated { id: id, border: border })
+                }
+                .Draw { border, width, .. } | .Restyle { border, width, .. } | .Place { border, width, .. } => {
+                    if w.borders.get_cloned(border) is .Some(entry) {
+                        w.borders.insert(border, (entry.0, .Some(width)))
+                    }
+                }
+                .Follow { border, width, .. } => {
+                    if w.borders.get_cloned(border) is .Some(entry) {
+                        if entry.1.is_some() {
+                            w.borders.insert(border, (entry.0, .Some(width)))
+                        }
+                    }
+                }
+                .Hide(b_handle) => {
+                    if w.borders.get_cloned(b_handle) is .Some(entry) {
+                        w.borders.insert(b_handle, (entry.0, .None))
+                    }
+                }
+                .Destroy(b_handle) => {
+                    let _ = w.borders.remove(b_handle)
+                }
+            }
+        }
+        .Spawn(s) => {
+            let child = w.next_pid()
+            w.done(SIM_MS1, .Spawned { id: s.id, result: .Ok(child) })
+        }
+        .File(f) => {
+            let result: Result<FileReply, FileError> = match f.op {
+                .Read => match w.files.get_cloned(f.path) {
+                    .Some(b) => .Ok(.Contents(move b)),
+                    .None => .Err(.NotFound),
+                },
+                .Write(b) => {
+                    if w.fail_next_file_write {
+                        w.fail_next_file_write = false
+                        .Err(.Io("simulated disk write failure"))
+                    } else {
+                        w.files.insert(f.path.clone(), b.clone())
+                        .Ok(.Done)
+                    }
+                }
+                .Remove => {
+                    let _ = w.files.remove(f.path)
+                    .Ok(.Done)
+                }
+            }
+            w.done(SIM_MS1, .File { id: f.id, result: move result })
+        }
+        .Scan(.OtherTilers(id)) => {
+            w.done(SIM_MS1, .OtherTilers { id: id, names: [] })
+        }
+        _ => {}
+    }
+}
+
+priv fn SimWorld.frame_pass(mut w: SimWorld, pass: FramePass) {
+    let by_pid: std.OrderedMap<gary_wm.types.Pid, (std.time.Duration, Vec<gary_wm.frames.FrameResult>)> = std.OrderedMap.new()
+    let results: Vec<gary_wm.frames.FrameResult> = Vec.with_capacity(pass.jobs.len())
+    for i in 0..pass.jobs.len() {
+        let job = pass.jobs[i]
+        let cur: Option<(gary_wm.types.Rect, gary_wm.types.Size)> = match w.windows.get_cloned(job.id) {
+            .Some(win) if win.pid == job.pid => .Some((win.frame, win.min_size)),
+            _ => .None,
+        }
+        let target: gary_wm.types.Rect = match cur {
+            .Some(pair) => {
+                let s = gary_wm.types.Size.new(job.frame.width(), job.frame.height()).grown_to(pair.1)
+                gary_wm.types.Rect.new(job.frame.min_x(), job.frame.min_y(), s.width, s.height)
+            }
+            .None => job.frame,
+        }
+        let (got, attempts, done_d): (Option<gary_wm.types.Rect>, gary_wm.frames.Attempts, std.time.Duration) =
+            if !w.gate.allows(pass.permit) {
+                let g: Option<gary_wm.types.Rect> = match cur { .Some(pair) => .Some(pair.0), .None => .None }
+                (g, .Skipped, std.time.Duration { ns: 0 })
+            } else {
+                match w.ax_call(job.pid) {
+                    .Ok(d) => match cur {
+                        .None => (.None, .Skipped, d),
+                        .Some(pair) if pair.0 == target => (.Some(pair.0), .Skipped, d),
+                        .Some(_) => {
+                            let g = w.set_frame(job.id, job.frame)
+                            let close = match g {
+                                .Some(x) => x.is_close(target, 2.0),
+                                .None => false,
+                            }
+                            let a: gary_wm.frames.Attempts = if close { .Written } else { .Retried }
+                            (g, a, d)
+                        }
+                    },
+                    .Err(pair) => match pair.1 {
+                        .Timeout => {
+                            let g: Option<gary_wm.types.Rect> = match cur { .Some(cp) => .Some(cp.0), .None => .None }
+                            (g, .Skipped, pair.0)
+                        }
+                        _ => (.None, .Skipped, std.time.Duration { ns: 0 }),
+                    },
+                }
+            }
+        let res = gary_wm.frames.FrameResult { job: job.clone(), target: target, got: got, attempts: attempts }
+        let entry = by_pid.get_cloned(job.pid) ?? (std.time.Duration { ns: 0 }, [])
+        let next_d = if done_d > entry.0 { done_d } else { entry.0 }
+        let vec = move entry.1
+        vec.push(res.clone())
+        by_pid.insert(job.pid, (next_d, move vec))
+        results.push(move res)
+    }
+    let slowest = std.time.Duration { ns: 0 }
+    let procs: Vec<(std.time.Duration, Vec<gary_wm.frames.FrameResult>)> = []
+    by_pid.for_each { _pid, pair =>
+        if pair.0 > slowest { slowest = pair.0 }
+        procs.push((pair.0, pair.1.clone()))
+    }
+    if pass.progress == .PerProcess {
+        procs.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        for p in move procs {
+            w.done(p.0, .FrameProgress { id: pass.id, results: move p.1 })
+        }
+    }
+    let minimums: Vec<(gary_wm.types.WindowId, Option<gary_wm.types.Size>)> = Vec.with_capacity(pass.jobs.len())
+    for i in 0..pass.jobs.len() {
+        let j = pass.jobs[i]
+        let min_opt: Option<gary_wm.types.Size> = match w.windows.get_cloned(j.id) {
+            .Some(win) if win.min_size.width > j.frame.width() || win.min_size.height > j.frame.height() => {
+                .Some(win.min_size)
+            }
+            _ => .None,
+        }
+        minimums.push((j.id, min_opt))
+    }
+    w.done(slowest, .FramePass { id: pass.id, results: move results, minimums: move minimums })
+}
+
+priv fn SimWorld.sim_window_list(w: SimWorld, scope: ListScope) -> Vec<ListedWindow> {
+    let out: Vec<ListedWindow> = []
+    for i in 0..w.stack.len() {
+        let id = w.stack[i]
+        if w.windows.get_view(id) is .Some(win) {
+            let vis = match win.space {
+                .Some(s) => w.space_visible(s),
+                .None => false,
+            }
+            if scope == .All || (w.ordered(win) && vis) {
+                out.push(ListedWindow { id: id, pid: win.pid, level: win.level, frame: win.frame, alpha: win.alpha })
+            }
+        }
+    }
+    out
+}
+
+pub fn SimWorld.sim_displays(w: SimWorld) -> Vec<DisplayInfo> {
+    if w.displays_empty { return [] }
+    let out: Vec<DisplayInfo> = []
+    w.displays.for_each { uuid, d =>
+        let b: f64 = if !d.main { 0.0 } else if w.dock.autohide { 4.0 } else { 70.0 }
+        let t: f64 = if d.main || w.dock.separate_spaces { 33.0 } else { 0.0 }
+        let vh = d.frame.height() - t - b
+        let spaces: Vec<SpaceInfo> = []
+        for i in 0..d.spaces.len() {
+            let sid = d.spaces[i]
+            if w.spaces.get_view(sid) is .Some(pair) {
+                spaces.push(SpaceInfo { id: sid, kind: pair.1 })
+            }
+        }
+        out.push(DisplayInfo {
+            uuid: uuid.clone(),
+            id: d.id,
+            frame: d.frame,
+            visible_area: gary_wm.types.Rect.new(
+                d.frame.min_x(),
+                d.frame.min_y() + t,
+                d.frame.width(),
+                if vh > 0.0 { vh } else { 0.0 },
+            ),
+            main: d.main,
+            spaces: move spaces,
+            current: .Some(d.current),
+            name: "Display ${d.id}",
+            backing_scale: d.backing_scale,
+        })
+    }
+    out
+}
+
+pub fn SimWorld.window_info(world: SimWorld, id: gary_wm.types.WindowId) -> Option<WindowInfo> {
+    if world.inaccessible_windows.contains(id) { return .None }
+    let Some(win) = world.windows.get_view(id) else { return .None }
+    let o = world.ordered(win)
+    .Some(WindowInfo {
+        id: id,
+        pid: win.pid,
+        level: win.level,
+        frame: win.frame,
+        space: if !win.minimized { win.space } else { .None },
+        ordered_in: o,
+        document: win.level == 0,
+        visible: o,
+        minimized: win.minimized,
+        sticky: world.sticky_windows.contains(id),
+        parent: .None,
+        corner_radius: 10.0,
+    })
+}
+
+pub layer SimClock(world: view SimWorld): Clock {
+    fn now() -> Instant { world.now }
+    fn wall() -> WallTime { world.wall }
+}
+
+pub layer SimWindowServer(world: view SimWorld): WindowServer {
+    fn window_ids() -> Vec<gary_wm.types.WindowId> fails { ObserveError } {
+        let out: Vec<gary_wm.types.WindowId> = []
+        world.windows.for_each { id, _w =>
+            if !world.inaccessible_windows.contains(id) { out.push(id) }
+        }
+        out
+    }
+    fn window(id: gary_wm.types.WindowId) -> Option<WindowInfo> fails { ObserveError } {
+        world.window_info(id)
+    }
+    fn windows_batch(ids: [gary_wm.types.WindowId]) -> std.OrderedMap<gary_wm.types.WindowId, WindowInfo> fails { ObserveError } {
+        let out: std.OrderedMap<gary_wm.types.WindowId, WindowInfo> = std.OrderedMap.new()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if world.window_info(id) is .Some(info) {
+                out.insert(id, info)
+            }
+        }
+        out
+    }
+    fn window_frame(id: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> fails { ObserveError } {
+        if world.inaccessible_windows.contains(id) { return .None }
+        match world.windows.get_view(id) {
+            .Some(win) => .Some(win.frame),
+            .None => .None,
+        }
+    }
+    fn window_alpha(id: gary_wm.types.WindowId) -> Option<f64> {
+        if world.inaccessible_windows.contains(id) { return .None }
+        match world.windows.get_cloned(id) {
+            .Some(win) => .Some(win.alpha),
+            .None => .None,
+        }
+    }
+    fn window_list(scope: ListScope) -> Vec<ListedWindow> fails { ObserveError } {
+        world.sim_window_list(scope)
+    }
+    fn space_window_ids(space: gary_wm.types.SpaceId, include_minimized: bool) -> Vec<gary_wm.types.WindowId> fails { ObserveError } {
+        if !world.spaces.contains(space) { fail ObserveError.Gone }
+        let out: Vec<gary_wm.types.WindowId> = []
+        for i in 0..world.stack.len() {
+            let id = world.stack[i]
+            if world.windows.get_cloned(id) is .Some(win) {
+                if win.space == .Some(space) && (include_minimized || !win.minimized) {
+                    out.push(id)
+                }
+            }
+        }
+        out
+    }
+    fn focused_window() -> Option<gary_wm.types.WindowId> { world.key }
+    fn desktop_role_windows(display_uuid: view str) -> Vec<gary_wm.types.WindowId> {
+        world.desktop_windows.get_cloned(DisplayUuid.new(display_uuid.to_owned())) ?? []
+    }
+    fn is_window_sticky(w: gary_wm.types.WindowId) -> bool { world.sticky_windows.contains(w) }
+}
+
+pub layer SimDisplays(world: view SimWorld): Displays {
+    fn displays() -> Vec<DisplayInfo> fails { ObserveError } {
+        world.sim_displays()
+    }
+    fn point_hits_dock(at: gary_wm.types.Point) -> bool {
+        if world.dock.autohide || world.dock_pid.is_none() { return false }
+        let Some(m) = world.main_disp() else { return false }
+        match world.displays.get_view(m) {
+            .Some(d) => d.frame.contains_point(at) && at.y >= d.frame.max_y() - 70.0,
+            .None => false,
+        }
+    }
+    fn screen_sizes() -> Vec<gary_wm.types.Size> {
+        let out: Vec<gary_wm.types.Size> = []
+        world.displays.for_each { _u, d => out.push(d.frame.size) }
+        out
+    }
+    fn screen_refresh_interval() -> Option<std.time.Duration> {
+        if world.displays.is_empty() { .None } else { .Some(SIM_DISPLAY_FRAME) }
+    }
+    fn displays_asleep() -> bool { world.displays_asleep }
+}
+
+pub layer SimPointer(world: view SimWorld): Pointer {
+    fn cursor() -> gary_wm.types.Point { world.cursor }
+    fn left_button_down() -> bool { world.flags.left_button_down }
+    fn input_counters() -> InputCounters { InputCounters { counts: [0, 0, 0, 0, 0, 0, 0, 0], dragged: false } }
+}
+
+pub layer SimApps(world: view SimWorld): Apps {
+    fn frontmost() -> Option<gary_wm.types.Pid> { world.front }
+    fn key_focus_pid() -> Option<gary_wm.types.Pid> { world.key_focus_override }
+    fn app(pid: gary_wm.types.Pid) -> Option<AppInfo> {
+        let Some(a) = world.apps.get_view(pid) else { return .None }
+        .Some(AppInfo {
+            pid: pid,
+            bundle_id: a.bundle_id.clone(),
+            name: .Some(a.name.clone()),
+            hidden: a.hidden,
+            terminated: false,
+            launched: .Some(a.launched),
+        })
+    }
+    fn dock_pid() -> Option<gary_wm.types.Pid> { world.dock_pid }
+    fn running_apps(bundle: view str) -> Vec<gary_wm.types.Pid> {
+        let found: Vec<(WallTime, gary_wm.types.Pid)> = []
+        world.apps.for_each { p, a =>
+            if a.bundle_id is .Some(b) {
+                if gary_wm.types.text_equal(b, bundle) { found.push((a.launched, p)) }
+            }
+        }
+        found.sort_by { a, b =>
+            if a.0 != b.0 {
+                if a.0 < b.0 { .Less } else { .Greater }
+            } else if a.1.value < b.1.value { .Less }
+            else if a.1.value > b.1.value { .Greater }
+            else { .Equal }
+        }
+        let out: Vec<gary_wm.types.Pid> = Vec.with_capacity(found.len())
+        for i in 0..found.len() { out.push(found[i].1) }
+        out
+    }
+    fn own_pid() -> gary_wm.types.Pid { world.own_pid }
+    fn is_process_alive(pid: gary_wm.types.Pid) -> bool { world.apps.contains(pid) }
+}
+
+pub layer SimSettings(world: view SimWorld): Settings {
+    fn dock() -> DockSettings { world.dock }
+    fn reduce_motion() -> bool { world.reduce_motion }
+    fn boot_session_uuid() -> Option<str> { world.boot_session_uuid.clone() }
+    fn is_screen_locked() -> bool { world.screen_locked }
+    fn screen_capture_authorized() -> bool { world.screen_capture_authorized }
+}
+
+pub layer SimAxQuery(world: view SimWorld): AxQuery {
+    fn trusted() -> bool { world.trusted }
+    fn keyboard_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>> {
+        if world.ax_ok(pid) {
+            .Known(if world.front == .Some(pid) { world.key } else { world.front_win(pid) })
+        } else {
+            .Unknown
+        }
+    }
+    fn main_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>> {
+        if world.ax_ok(pid) { .Known(world.front_win(pid)) } else { .Unknown }
+    }
+    fn is_desktop_focused(pid: gary_wm.types.Pid) -> bool {
+        world.ax_ok(pid) && world.desktop_focused_pid == .Some(pid)
+    }
+    fn ax_canary() -> bool { world.trusted && world.ax_canary }
+    fn is_minimize_disabled(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool {
+        world.ax_ok(pid) && world.minimize_disabled.contains(w)
+    }
+    fn is_rescuable_modal(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool {
+        world.ax_ok(pid) && !world.non_rescuable_modals.contains(w)
+    }
+}
+
+pub struct Driver {
+    pub world: SimWorld,
+    pub wm: Wm,
+    pub effects: Vec<Effect>,
+    pub replies: std.OrderedMap<CommandId, Vec<Reply>>,
+    pub logs: Vec<LogLine>,
+    pub exits: u64,
+    priv commands: Tokens,
+    priv link: SimLink,
+}
+
+pub fn Driver.new(config: WorldConfig) -> Driver {
+    Driver {
+        world: SimWorld.new(config),
+        wm: Wm.new(),
+        effects: [],
+        replies: std.OrderedMap.new(),
+        logs: [],
+        exits: 0,
+        commands: Tokens.new(),
+        link: .Stopped,
+    }
+}
+
+pub fn Driver.input(mut d: Driver, move event: Event) -> Vec<Effect> {
+    let now = d.world.now
+    let wall = d.world.wall
+    d.step(Input { now: now, wall: wall, event: move event })
+}
+
+pub fn Driver.step(mut d: Driver, move input: Input) -> Vec<Effect> {
+    let world_view = d.world
+    let wm = std.mem.replace(mut d.wm, Wm.new())
+    let effects = provide {
+        SimClock(world_view),
+        SimWindowServer(world_view),
+        SimDisplays(world_view),
+        SimPointer(world_view),
+        SimApps(world_view),
+        SimSettings(world_view),
+        SimAxQuery(world_view),
+    } {
+        wm.step(move input)
+    }
+    d.wm = move wm
+    for i in 0..effects.len() {
+        let effect = effects[i]
+        d.world.perform(effect)
+        match effect {
+            .Reply { id, reply } => {
+                let list = d.replies.get_cloned(id) ?? []
+                list.push(reply.clone())
+                d.replies.insert(id, move list)
+            }
+            .Log(line) => d.logs.push(line.clone()),
+            .Exit => { d.exits += 1 }
+            .DisplayLink(.Start) => d.link.start(),
+            .DisplayLink(.Stop | .Drop) => { d.link = .Stopped }
+            _ => {}
+        }
+        d.effects.push(effect.clone())
+    }
+    effects
+}
+
+pub fn Driver.launch(mut d: Driver) -> Vec<Effect> {
+    let info = d.world.launch_info()
+    d.input(.Launched(move info))
+}
+
+pub fn Driver.command(mut d: Driver, line: str) -> CommandId {
+    d.command_from(.Socket, line)
+}
+
+pub fn Driver.command_from(mut d: Driver, origin: CommandOrigin, line: str) -> CommandId {
+    let id = CommandId { token: d.commands.issue() }
+    let _ = d.input(.Command { id: id, origin: origin, line: line.clone() })
+    id
+}
+
+pub fn Driver.deliver(mut d: Driver) -> bool {
+    let now = d.world.now
+    let next: Option<Instant> = .None
+    for i in 0..d.world.outbox.len() {
+        let due = d.world.outbox[i].due
+        next = match next {
+            .Some(cur) if cur <= due => .Some(cur),
+            _ => .Some(due),
+        }
+    }
+    if d.link.next_frame(now, next) is .Some(frame) {
+        d.world.advance(frame.saturating_since(now))
+        let _ = d.input(.DisplayFrame { timestamp: frame, duration: SIM_DISPLAY_FRAME })
+        return true
+    }
+    let Some(due) = next else { return false }
+    if due > now {
+        d.world.advance(due.saturating_since(now))
+    }
+    match d.world.deliver_next() {
+        .Some(inp) => {
+            let _ = d.step(move inp)
+            true
+        }
+        .None => !d.world.outbox.is_empty(),
+    }
+}
+
+pub fn Driver.run(mut d: Driver, limit: u64) -> u64 {
+    let count: u64 = 0
+    while count < limit && d.deliver() {
+        count += 1
+    }
+    count
+}
+
+pub fn Driver.settle_ms(mut d: Driver, ms: u64) -> Result<(), gary_wm.types.InvariantViolation> {
+    let until = d.world.now.saturating_add(std.time.Duration { ns: ms.to_i64() * 1_000_000 })
+    while d.world.now < until && d.deliver() {
+        d.wm.check_invariants()?
+    }
+    d.wm.check_invariants()
+}
+
+pub fn Driver.reply(d: Driver, id: CommandId) -> Option<Reply> {
+    match d.replies.get_view(id) {
+        .Some(list) if list.len() == 1 => .Some(list[0].clone()),
+        _ => .None,
+    }
+}

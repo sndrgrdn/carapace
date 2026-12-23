@@ -1,0 +1,338 @@
+namespace gary_wm.core
+
+pub const PARK_SLIVER: f64 = 2.0
+pub const COVER_WIDTH: f64 = 3.0
+pub const COVER_HEIGHT: f64 = 64.0
+pub const PARK_CONFIRM_TOLERANCE: f64 = 2.0
+priv const PARK_MAX_COORD: f64 = 1.0e12
+priv const FIXED_DOCK_THRESHOLD: f64 = 4.0
+
+priv fn f64_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn f64_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn is_finite_rect(r: gary_wm.types.Rect) -> bool {
+    if r.is_null() {
+        return false
+    }
+    let s = r.standardized()
+    s.origin.x.is_finite()
+        && s.origin.y.is_finite()
+        && s.size.width.is_finite()
+        && s.size.height.is_finite()
+        && s.size.width >= 0.0
+        && s.size.height >= 0.0
+        && s.max_x().is_finite()
+        && s.max_y().is_finite()
+}
+
+priv fn sanitize_extent(v: f64) -> f64 {
+    if v.is_finite() { f64_min(f64_abs(v), PARK_MAX_COORD) } else { 0.0 }
+}
+
+priv fn sanitize_rect(r: gary_wm.types.Rect) -> gary_wm.types.Rect {
+    if !is_finite_rect(r) {
+        return gary_wm.types.Rect.ZERO
+    }
+    let s = r.standardized()
+    gary_wm.types.Rect.new(
+        f64_clamp(s.origin.x, -PARK_MAX_COORD, PARK_MAX_COORD),
+        f64_clamp(s.origin.y, -PARK_MAX_COORD, PARK_MAX_COORD),
+        f64_min(s.size.width, PARK_MAX_COORD),
+        f64_min(s.size.height, PARK_MAX_COORD),
+    )
+}
+
+priv fn intersection_area(a: gary_wm.types.Rect, b: gary_wm.types.Rect) -> f64 {
+    if a.is_null() || b.is_null() {
+        return 0.0
+    }
+    let inter = a.intersection(b)
+    if inter.is_empty() {
+        return 0.0
+    }
+    let w = inter.width()
+    let h = inter.height()
+    if w.is_nan() || h.is_nan() {
+        return std.f64.INFINITY
+    }
+    let area = w * h
+    if area.is_nan() { std.f64.INFINITY } else { f64_max(area, 0.0) }
+}
+
+priv fn candidate_frame(corner: ParkingCorner, vis: gary_wm.types.Rect, w: f64, h: f64) -> gary_wm.types.Rect {
+    let sliver_x = f64_min(f64_min(w, PARK_SLIVER), vis.width())
+    let sliver_y = f64_min(f64_min(h, PARK_SLIVER), vis.height())
+    match corner {
+        .BottomRight => gary_wm.types.Rect.new(vis.max_x() - sliver_x, vis.max_y() - sliver_y, w, h),
+        .BottomLeft => gary_wm.types.Rect.new(vis.min_x() - w + sliver_x, vis.max_y() - sliver_y, w, h),
+        .TopRight => gary_wm.types.Rect.new(vis.max_x() - sliver_x, vis.min_y(), w, h),
+        .TopLeft => gary_wm.types.Rect.new(vis.min_x() - w + sliver_x, vis.min_y(), w, h),
+        .BottomEdge => {
+            let x = vis.min_x() + f64_max((vis.width() - w) * 0.5, 0.0)
+            gary_wm.types.Rect.new(x, vis.max_y() - sliver_y, w, h)
+        }
+    }
+}
+
+priv fn swept_rect(candidate: gary_wm.types.Rect, vis: gary_wm.types.Rect, h: f64) -> gary_wm.types.Rect {
+    let held_y = vis.min_y() + f64_max(vis.height() - h, 0.0)
+    let top = f64_min(held_y, candidate.min_y())
+    let bottom = candidate.max_y()
+    let swept_h = f64_max(bottom - top, 0.0)
+    gary_wm.types.Rect.new(candidate.min_x(), top, candidate.width(), swept_h)
+}
+
+@derive(std.Copy, std.Eq)
+priv struct FixedDockEdges {
+    left: bool,
+    right: bool,
+    bottom: bool,
+}
+
+priv fn fixed_dock_edges(display: DisplayInfo) -> FixedDockEdges {
+    if !is_finite_rect(display.frame) || !is_finite_rect(display.visible_area) {
+        return FixedDockEdges { left: false, right: false, bottom: false }
+    }
+    let frame = sanitize_rect(display.frame)
+    let vis = sanitize_rect(display.visible_area)
+    FixedDockEdges {
+        left: (vis.min_x() - frame.min_x()) > FIXED_DOCK_THRESHOLD,
+        right: (frame.max_x() - vis.max_x()) > FIXED_DOCK_THRESHOLD,
+        bottom: (frame.max_y() - vis.max_y()) > FIXED_DOCK_THRESHOLD,
+    }
+}
+
+priv fn touches_fixed_dock(corner: ParkingCorner, dock: FixedDockEdges) -> bool {
+    match corner {
+        .BottomRight => dock.bottom || dock.right,
+        .BottomLeft => dock.bottom || dock.left,
+        .TopRight => dock.right,
+        .TopLeft => dock.left,
+        .BottomEdge => dock.bottom,
+    }
+}
+
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    if a.is_nan() && b.is_nan() {
+        .Equal
+    } else if a.is_nan() {
+        .Greater
+    } else if b.is_nan() {
+        .Less
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn plan_park(
+    size: gary_wm.types.Size,
+    display: DisplayInfo,
+    all_displays: [DisplayInfo],
+) -> ParkedPlacement {
+    let vis = sanitize_rect(display.visible_area)
+    let w = sanitize_extent(size.width)
+    let h = sanitize_extent(size.height)
+    let dock = fixed_dock_edges(display)
+
+    let others: std.OrderedMap<DisplayUuid, gary_wm.types.Rect> = std.OrderedMap.new()
+    for i in 0..all_displays.len() {
+        let other = all_displays[i]
+        if other.uuid == display.uuid {
+            continue
+        }
+        if !others.contains(other.uuid) {
+            others.insert(other.uuid.clone(), sanitize_rect(other.frame))
+        }
+    }
+
+    let best: Option<(ParkedPlacement, bool)> = .None
+    for i in 0..ParkingCorner.ALL.len() {
+        let corner = ParkingCorner.ALL[i]
+        let frame = candidate_frame(corner, vis, w, h)
+        let swept = swept_rect(frame, vis, h)
+        let bleed: f64 = 0.0
+        others.for_each { _u, other_frame =>
+            bleed += intersection_area(swept, other_frame)
+        }
+        let placement = ParkedPlacement { corner: corner, frame: frame, swept: swept, bleed_area: bleed }
+        let dock_hit = touches_fixed_dock(corner, dock)
+        let replace = match best {
+            .None => true,
+            .Some(pair) => {
+                let cur = pair.0
+                let cur_dock_hit = pair.1
+                match cmp_f64_total(placement.bleed_area, cur.bleed_area) {
+                    .Less => true,
+                    .Equal => !dock_hit && cur_dock_hit,
+                    .Greater => false,
+                }
+            }
+        }
+        if replace {
+            best = .Some((placement, dock_hit))
+        }
+    }
+    match best {
+        .Some(pair) => pair.0,
+        .None => ParkedPlacement {
+            corner: .BottomRight,
+            frame: gary_wm.types.Rect.ZERO,
+            swept: gary_wm.types.Rect.ZERO,
+            bleed_area: 0.0,
+        },
+    }
+}
+
+priv fn horizontal_overlap(a: gary_wm.types.Rect, b: gary_wm.types.Rect) -> f64 {
+    let a0 = a.min_x()
+    let a1 = a.max_x()
+    let b0 = b.min_x()
+    let b1 = b.max_x()
+    if a0.is_nan() || a1.is_nan() || b0.is_nan() || b1.is_nan() {
+        return std.f64.INFINITY
+    }
+    let left = f64_max(a0, b0)
+    let right = f64_min(a1, b1)
+    let overlap = right - left
+    if overlap.is_nan() { std.f64.INFINITY } else { f64_max(overlap, 0.0) }
+}
+
+pub fn is_parked_at(
+    actual: gary_wm.types.Rect,
+    planned: ParkedPlacement,
+    display: DisplayInfo,
+) -> bool {
+    if !is_finite_rect(actual) || !is_finite_rect(planned.frame) {
+        return false
+    }
+    if actual.is_close(planned.frame, PARK_CONFIRM_TOLERANCE) {
+        return true
+    }
+    if !is_finite_rect(display.visible_area) {
+        return false
+    }
+    let vis = display.visible_area.standardized()
+    let act = actual.standardized()
+    let plan = planned.frame.standardized()
+    match planned.corner {
+        .BottomRight | .TopRight => {
+            act.min_y() <= plan.min_y()
+                && act.min_y() >= vis.min_y()
+                && horizontal_overlap(act, vis) <= PARK_SLIVER + PARK_CONFIRM_TOLERANCE
+                && f64_abs(act.min_x() - plan.min_x()) <= PARK_CONFIRM_TOLERANCE
+        }
+        .BottomLeft | .TopLeft => {
+            act.min_y() <= plan.min_y()
+                && act.min_y() >= vis.min_y()
+                && horizontal_overlap(act, vis) <= PARK_SLIVER + PARK_CONFIRM_TOLERANCE
+                && f64_abs(act.max_x() - plan.max_x()) <= PARK_CONFIRM_TOLERANCE
+        }
+        .BottomEdge => {
+            let min_y_floor = f64_max(plan.min_y() - COVER_HEIGHT, vis.min_y())
+            act.min_y() >= min_y_floor
+                && act.min_y() <= plan.min_y() + PARK_CONFIRM_TOLERANCE
+                && f64_abs(act.min_x() - plan.min_x()) <= PARK_CONFIRM_TOLERANCE
+        }
+    }
+}
+
+priv fn cover_rect_for(vis: gary_wm.types.Rect, placement: ParkedPlacement) -> gary_wm.types.Rect {
+    let w = f64_min(COVER_WIDTH, vis.width())
+    let h = f64_min(COVER_HEIGHT, vis.height())
+    match placement.corner {
+        .BottomRight => gary_wm.types.Rect.new(vis.max_x() - w, vis.max_y() - h, w, h),
+        .BottomLeft => gary_wm.types.Rect.new(vis.min_x(), vis.max_y() - h, w, h),
+        .TopRight => gary_wm.types.Rect.new(vis.max_x() - w, vis.min_y(), w, h),
+        .TopLeft => gary_wm.types.Rect.new(vis.min_x(), vis.min_y(), w, h),
+        .BottomEdge => {
+            let strip_h = f64_min(COVER_WIDTH, vis.height())
+            let frame = sanitize_rect(placement.frame)
+            let left = f64_max(frame.min_x(), vis.min_x())
+            let right = f64_min(frame.max_x(), vis.max_x())
+            if right > left {
+                gary_wm.types.Rect.new(left, vis.max_y() - strip_h, right - left, strip_h)
+            } else {
+                let strip_w = f64_min(COVER_HEIGHT, vis.width())
+                let x = vis.min_x() + (vis.width() - strip_w) * 0.5
+                gary_wm.types.Rect.new(x, vis.max_y() - strip_h, strip_w, strip_h)
+            }
+        }
+    }
+}
+
+pub fn active_cover_rects(
+    placements: [(DisplayInfo, ParkedPlacement)],
+) -> std.OrderedMap<(DisplayUuid, ParkingCorner), gary_wm.types.Rect> {
+    let covers: std.OrderedMap<(DisplayUuid, ParkingCorner), gary_wm.types.Rect> = std.OrderedMap.new()
+    for i in 0..placements.len() {
+        let display = placements[i].0
+        let placement = placements[i].1
+        let vis = sanitize_rect(display.visible_area)
+        if vis.is_empty() {
+            continue
+        }
+        let rect = cover_rect_for(vis, placement)
+        let key = (display.uuid.clone(), placement.corner)
+        match covers.get_cloned(key.clone()) {
+            .Some(existing) => {
+                if placement.corner == .BottomEdge {
+                    covers.insert(move key, existing.union(rect))
+                }
+            }
+            .None => {
+                covers.insert(move key, rect)
+            }
+        }
+    }
+    covers
+}
+
+pub fn order_back_to_front(
+    windows: [gary_wm.types.WindowId],
+    front_to_back: [gary_wm.types.WindowId],
+) -> Vec<gary_wm.types.WindowId> {
+    let unique: Set<gary_wm.types.WindowId> = Set.new()
+    for i in 0..windows.len() {
+        unique.insert(windows[i])
+    }
+    let rank: Map<gary_wm.types.WindowId, u64> = Map.new()
+    for idx in 0..front_to_back.len() {
+        let wid = front_to_back[idx]
+        if unique.contains(wid) && !rank.contains(wid) {
+            rank.insert(wid, idx)
+        }
+    }
+    let items = unique.items_view()
+    let ordered: Vec<gary_wm.types.WindowId> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        ordered.push(items[i])
+    }
+    ordered.sort_by { a, b =>
+        match (rank.lookup(a), rank.lookup(b)) {
+            (.Some(ra), .Some(rb)) => {
+                if rb < ra { .Less } else if rb > ra { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            (.None, .Some(_)) => .Less,
+            (.Some(_), .None) => .Greater,
+            (.None, .None) => if a < b { .Less } else if a > b { .Greater } else { .Equal },
+        }
+    }
+    ordered
+}

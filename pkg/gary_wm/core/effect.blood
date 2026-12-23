@@ -1,0 +1,230 @@
+namespace gary_wm.core
+
+@derive(std.Eq, std.Show)
+pub struct CoverPlacement {
+    pub display: DisplayUuid,
+    pub corner: ParkingCorner,
+    pub frame: gary_wm.types.Rect,
+    pub scale: f64,
+    pub dark: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Show)
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Stamp {
+    Plain,
+    TimeOfDay,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LogLine {
+    pub level: Level,
+    pub message: str,
+    pub stamp: Stamp,
+}
+
+pub fn LogLine.plain(level: Level, move message: str) -> LogLine {
+    LogLine { level: level, message: move message, stamp: .Plain }
+}
+
+pub fn LogLine.stamped(level: Level, move message: str) -> LogLine {
+    LogLine { level: level, message: move message, stamp: .TimeOfDay }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Verdict {
+    Pass,
+    Swallow,
+}
+
+@derive(std.Eq, std.Show)
+pub enum StatusView {
+    Hidden,
+    Shown { title: str, appears_disabled: bool },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum PlaceholderView {
+    Hidden,
+    Shown {
+        home: gary_wm.types.Rect,
+        target: Option<gary_wm.types.Rect>,
+        below: gary_wm.types.WindowId,
+        radius: f64,
+    },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum LinkCommand {
+    Start,
+    Stop,
+    Drop,
+}
+
+@derive(std.Eq)
+pub struct Stream {
+    pub events: gary_wm.commands.Subscribed,
+    pub initial: Vec<Notice>,
+}
+
+@derive(std.Eq)
+pub enum Reply {
+    Ok(str),
+    Error(str),
+    Closed,
+    Stream(Stream),
+}
+
+pub fn Reply.is_ok(r: Reply) -> bool {
+    match r {
+        .Ok(_) | .Stream(_) => true,
+        .Error(_) | .Closed => false,
+    }
+}
+
+pub fn Reply.text(r: Reply) -> view str from { r } {
+    match r {
+        .Ok(text) => text,
+        .Error(text) => text,
+        .Closed | .Stream(_) => "",
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum OnboardingView {
+    Closed,
+    Accessibility,
+}
+
+@derive(std.Eq)
+pub struct MenuItem {
+    pub id: MenuItemId,
+    pub title: str,
+    pub enabled: bool,
+    pub checked: bool,
+    pub tool_tip: Option<str>,
+    pub key: Option<gary_wm.config.KeyCombo>,
+}
+
+@derive(std.Eq)
+pub enum MenuEntry {
+    Separator,
+    Label(str),
+    Item(MenuItem),
+    Submenu { title: str, entries: Vec<MenuEntry> },
+}
+
+@derive(std.Eq)
+pub struct MenuModel {
+    pub entries: Vec<MenuEntry>,
+}
+
+pub fn MenuModel.empty() -> MenuModel {
+    MenuModel { entries: [] }
+}
+
+@derive(std.Eq)
+pub enum SwipeOverlayCommand {
+    Show {
+        display: DisplayUuid,
+        viewport: gary_wm.types.Rect,
+        scale: f64,
+        origin: gary_wm.config.WorkspaceNumber,
+        prev: Option<gary_wm.config.WorkspaceNumber>,
+        next: Option<gary_wm.config.WorkspaceNumber>,
+        offset: f64,
+    },
+    Update {
+        offset: f64,
+    },
+    Hide,
+}
+
+@derive(std.Eq)
+pub enum Effect {
+    Request(Request),
+    Timer(TimerCommand),
+    Log(LogLine),
+    StartHotkeyTap,
+    Hotkeys(KeymapCommand),
+    SwipeTap(bool),
+    SwipeOverlay(SwipeOverlayCommand),
+    CaptureWorkspace {
+        id: CaptureId,
+        display: DisplayUuid,
+        viewport: gary_wm.types.Rect,
+        scale: f64,
+        workspace: gary_wm.config.WorkspaceNumber,
+    },
+    CaptureWallpaper {
+        display: DisplayUuid,
+        display_id: u32,
+        display_frame: gary_wm.types.Rect,
+        viewport: gary_wm.types.Rect,
+        scale: f64,
+    },
+    RequestScreenCaptureAccess,
+    WatchWindows(Vec<gary_wm.types.WindowId>),
+    Status(StatusView),
+    Menu(MenuModel),
+    Placeholders(PlaceholderView),
+    Covers(Vec<CoverPlacement>),
+    DisplayLink(LinkCommand),
+    Reply {
+        id: CommandId,
+        reply: Reply,
+    },
+    FrameGate(gary_wm.frames.FrameWrites),
+    FramePasses(gary_wm.frames.LatestPasses),
+    Onboarding(OnboardingView),
+    Open(str),
+    LoginItem(bool),
+    Beep,
+    Exit,
+    Notice(Notice),
+}
+
+pub fn arm_timer(
+    mut tokens: Tokens,
+    mut fx: Vec<Effect>,
+    kind: TimerKind,
+    after: std.time.Duration,
+) -> Token {
+    let token = tokens.issue()
+    fx.push(.Timer(.Arm { id: TimerId { kind: kind, token: token }, after: after }))
+    token
+}
+
+pub fn cancel_timer(
+    mut fx: Vec<Effect>,
+    kind: TimerKind,
+    token: Token,
+) {
+    fx.push(.Timer(.Cancel(TimerId { kind: kind, token: token })))
+}
+
+pub fn raise_effect(
+    layout: gary_wm.layout.Layout,
+    pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid>,
+    front: Option<gary_wm.types.WindowId>,
+    pass: gary_wm.frames.PassId,
+    permit: gary_wm.frames.Permit,
+) -> Option<Effect> {
+    if !layout.has_overlaps() {
+        return .None
+    }
+    .Some(.Request(.Focus(.Raise(RaisePlan {
+        pass: pass,
+        permit: permit,
+        frames: layout.frames.clone(),
+        order: layout.order.clone(),
+        pids: pids.clone(),
+        front: front,
+    }))))
+}

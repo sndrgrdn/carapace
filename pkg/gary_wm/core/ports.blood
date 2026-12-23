@@ -1,0 +1,417 @@
+namespace gary_wm.core
+
+@derive(std.Copy, std.Eq)
+pub enum ObserveError {
+    Unavailable,
+    Gone,
+}
+
+impl std.Show for ObserveError {
+    fn show(e: ObserveError, mut s: str) {
+        match e {
+            .Unavailable => s.push("WindowServer is unavailable"),
+            .Gone => s.push("the object no longer exists"),
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq)
+pub enum AxError {
+    Timeout,
+    AppGone,
+    NoElement,
+    InvalidElement,
+    NotSettable,
+    NotTrusted,
+    Superseded,
+    Failed(i32),
+}
+
+impl std.Show for AxError {
+    fn show(e: AxError, mut s: str) {
+        match e {
+            .Timeout => s.push("the app did not answer in time"),
+            .AppGone => s.push("the app quit"),
+            .NoElement => s.push("no accessibility element for the window"),
+            .InvalidElement => s.push("the accessibility element is invalid"),
+            .NotSettable => s.push("the attribute is not settable"),
+            .NotTrusted => s.push("accessibility is not trusted"),
+            .Superseded => s.push("superseded by a newer request"),
+            .Failed(c) => s.push("accessibility error $c"),
+        }
+    }
+}
+
+@derive(std.Eq)
+pub enum FileError {
+    NotFound,
+    Io(str),
+}
+
+impl std.Show for FileError {
+    fn show(e: FileError, mut s: str) {
+        match e {
+            .NotFound => s.push("no such file"),
+            .Io(m) => s.push("I/O error: $m"),
+        }
+    }
+}
+
+@derive(std.Eq)
+pub enum SpawnError {
+    Failed(str),
+}
+
+impl std.Show for SpawnError {
+    fn show(e: SpawnError, mut s: str) {
+        match e {
+            .Failed(m) => s.push("could not start the process: $m"),
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AxAnswer<T> {
+    Known(T),
+    Unknown,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ListScope {
+    OnScreen,
+    All,
+}
+
+pub service Clock {
+    fn now() -> Instant
+    fn wall() -> WallTime
+}
+
+pub service WindowServer {
+    fn window_ids() -> Vec<gary_wm.types.WindowId> fails { ObserveError }
+    fn window(id: gary_wm.types.WindowId) -> Option<WindowInfo> fails { ObserveError }
+    fn windows_batch(ids: [gary_wm.types.WindowId]) -> std.OrderedMap<gary_wm.types.WindowId, WindowInfo> fails { ObserveError }
+    fn window_frame(id: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> fails { ObserveError }
+    fn window_alpha(id: gary_wm.types.WindowId) -> Option<f64>
+    fn window_list(scope: ListScope) -> Vec<ListedWindow> fails { ObserveError }
+    fn space_window_ids(space: gary_wm.types.SpaceId, include_minimized: bool) -> Vec<gary_wm.types.WindowId> fails { ObserveError }
+    fn focused_window() -> Option<gary_wm.types.WindowId>
+    fn desktop_role_windows(display_uuid: view str) -> Vec<gary_wm.types.WindowId>
+    fn is_window_sticky(w: gary_wm.types.WindowId) -> bool
+}
+
+pub service Displays {
+    fn displays() -> Vec<DisplayInfo> fails { ObserveError }
+    fn point_hits_dock(at: gary_wm.types.Point) -> bool
+    fn screen_sizes() -> Vec<gary_wm.types.Size>
+    fn screen_refresh_interval() -> Option<std.time.Duration>
+    fn displays_asleep() -> bool
+}
+
+pub service Pointer {
+    fn cursor() -> gary_wm.types.Point
+    fn left_button_down() -> bool
+    fn input_counters() -> InputCounters
+}
+
+pub service Apps {
+    fn frontmost() -> Option<gary_wm.types.Pid>
+    fn key_focus_pid() -> Option<gary_wm.types.Pid>
+    fn app(pid: gary_wm.types.Pid) -> Option<AppInfo>
+    fn dock_pid() -> Option<gary_wm.types.Pid>
+    fn running_apps(bundle_id: view str) -> Vec<gary_wm.types.Pid>
+    fn own_pid() -> gary_wm.types.Pid
+    fn is_process_alive(pid: gary_wm.types.Pid) -> bool
+}
+
+pub service Settings {
+    fn dock() -> DockSettings
+    fn reduce_motion() -> bool
+    fn boot_session_uuid() -> Option<str>
+    fn is_screen_locked() -> bool
+    fn screen_capture_authorized() -> bool
+}
+
+pub service AxQuery {
+    fn trusted() -> bool
+    fn keyboard_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>>
+    fn main_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>>
+    fn is_desktop_focused(pid: gary_wm.types.Pid) -> bool
+    fn ax_canary() -> bool
+    fn is_minimize_disabled(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool
+    fn is_rescuable_modal(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool
+}
+
+pub bundle Observe = { Clock, WindowServer, Displays, Pointer, Apps, Settings, AxQuery }
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct RequestId {
+    pub token: Token,
+}
+
+@inline(always)
+pub fn RequestId.new(token: Token) -> RequestId {
+    RequestId { token: token }
+}
+
+@derive(std.Eq, std.Show)
+pub struct RaisePlan {
+    pub pass: gary_wm.frames.PassId,
+    pub permit: gary_wm.frames.Permit,
+    pub frames: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect>,
+    pub order: Vec<gary_wm.types.WindowId>,
+    pub pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid>,
+    pub front: Option<gary_wm.types.WindowId>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Turn {
+    pub on_screen: Vec<gary_wm.types.WindowId>,
+    pub focused: Option<gary_wm.types.WindowId>,
+    pub focused_owner: Option<gary_wm.types.Pid>,
+}
+
+pub fn Turn.empty() -> Turn {
+    Turn { on_screen: [], focused: .None, focused_owner: .None }
+}
+
+pub fn raise_at_turn(
+    plan: RaisePlan,
+    writes: gary_wm.frames.FrameWrites,
+    passes: gary_wm.frames.LatestPasses,
+    read: () -> Turn,
+) -> Vec<(gary_wm.types.Pid, gary_wm.types.WindowId)> {
+    if !writes.allows(plan.permit) || !passes.is_latest(plan.pass, plan.order) {
+        return []
+    }
+    let turn = read()
+    let layout = gary_wm.layout.Layout.new(plan.frames.clone(), plan.order.clone())
+    let ids = layout.raises(turn.on_screen)
+    if ids.is_empty() {
+        return []
+    }
+    if plan.front is .Some(front) {
+        if plan.pids.get_view(front) is .Some(pid) {
+            let last_is_front = ids[ids.len() - 1] == front
+            let has_same_pid = for id in ids {
+                if plan.pids.get_view(id) == .Some(pid) {
+                    break true
+                }
+            } else { false }
+            if !last_is_front && has_same_pid {
+                let filtered: Vec<gary_wm.types.WindowId> = []
+                for id in ids {
+                    if id != front {
+                        filtered.push(id)
+                    }
+                }
+                filtered.push(front)
+                ids = move filtered
+            }
+        }
+    }
+    if turn.focused is .Some(focused) {
+        if plan.front != .Some(focused) {
+            let interferes = for id in ids {
+                if plan.pids.get_cloned(id) is .Some(pid) {
+                    if turn.focused_owner == .Some(pid) {
+                        break true
+                    }
+                }
+            } else { false }
+            if interferes {
+                return []
+            }
+        }
+    }
+    let out: Vec<(gary_wm.types.Pid, gary_wm.types.WindowId)> = []
+    for id in ids {
+        if plan.pids.get_cloned(id) is .Some(pid) {
+            out.push((pid, id))
+        }
+    }
+    out
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct AxRequest {
+    pub id: RequestId,
+    pub pid: gary_wm.types.Pid,
+    pub window: gary_wm.types.WindowId,
+    pub op: AxOp,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AxOp {
+    Classify,
+    ReadTitle,
+    SetPosition(gary_wm.types.Point),
+}
+
+@derive(std.Eq, std.Show)
+pub struct AxSnapshot {
+    pub subrole: Option<str>,
+    pub resizable: bool,
+    pub fullscreen_button: Option<bool>,
+    pub close_button: Option<bool>,
+}
+
+pub fn AxSnapshot.default() -> AxSnapshot {
+    AxSnapshot {
+        subrole: .None,
+        resizable: false,
+        fullscreen_button: .None,
+        close_button: .None,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum AxReply {
+    Snapshot(AxSnapshot),
+    Title(Option<str>),
+    Done,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FocusRequest {
+    Window { id: RequestId, pid: gary_wm.types.Pid, window: gary_wm.types.WindowId, same_app: bool },
+    Activate(gary_wm.types.Pid),
+    Raise(RaisePlan),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Progress {
+    Silent,
+    PerProcess,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FramePass {
+    pub id: RequestId,
+    pub permit: gary_wm.frames.Permit,
+    pub jobs: Vec<gary_wm.frames.FrameJob>,
+    pub progress: Progress,
+    pub focus_first: Option<gary_wm.types.Pid>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FrameRequest {
+    Apply(FramePass),
+    Step { permit: gary_wm.frames.Permit, jobs: Vec<gary_wm.frames.FrameJob> },
+    Forget(gary_wm.types.Pid),
+    ForgetWindow(gary_wm.types.WindowId),
+    ForgetMinimums,
+    Cancel,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct BorderHandle {
+    pub raw: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum BorderRequest {
+    Create {
+        id: RequestId,
+        window: gary_wm.types.WindowId,
+        scale: f64,
+    },
+    Draw {
+        border: BorderHandle,
+        target: gary_wm.types.WindowId,
+        frame: gary_wm.types.Rect,
+        corner_radius: i32,
+        color: gary_wm.config.Color,
+        width: f64,
+        order: gary_wm.config.BorderOrder,
+    },
+    Restyle {
+        border: BorderHandle,
+        frame: gary_wm.types.Rect,
+        corner_radius: i32,
+        color: gary_wm.config.Color,
+        width: f64,
+    },
+    Place {
+        border: BorderHandle,
+        target: gary_wm.types.WindowId,
+        frame: gary_wm.types.Rect,
+        width: f64,
+        order: gary_wm.config.BorderOrder,
+    },
+    Follow {
+        border: BorderHandle,
+        frame: gary_wm.types.Rect,
+        width: f64,
+    },
+    Hide(BorderHandle),
+    Destroy(BorderHandle),
+}
+
+@derive(std.Eq, std.Show)
+pub struct SpawnRequest {
+    pub id: RequestId,
+    pub command: str,
+    pub env: std.OrderedMap<str, str>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FileOp {
+    Read,
+    Write(Vec<u8>),
+    Remove,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileRequest {
+    pub id: RequestId,
+    pub path: str,
+    pub op: FileOp,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FileReply {
+    Contents(Vec<u8>),
+    Done,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ScanRequest {
+    OtherTilers(RequestId),
+}
+
+@derive(std.Eq, std.Show)
+pub enum Request {
+    Ax(AxRequest),
+    Focus(FocusRequest),
+    Frames(FrameRequest),
+    Border(BorderRequest),
+    Spawn(SpawnRequest),
+    File(FileRequest),
+    Scan(ScanRequest),
+    LoadConfig(RequestId),
+}
+
+pub fn Request.answer_id(req: Request) -> Option<RequestId> {
+    match req {
+        .Ax(r) => .Some(r.id),
+        .Focus(f) => match f {
+            .Window { id, .. } => .Some(id),
+            .Activate(_) | .Raise(_) => .None,
+        },
+        .Frames(f) => match f {
+            .Apply(pass) => .Some(pass.id),
+            .Step { .. } | .Forget(_) | .ForgetWindow(_) | .ForgetMinimums | .Cancel => .None,
+        },
+        .Border(b) => match b {
+            .Create { id, .. } => .Some(id),
+            .Draw { .. } | .Restyle { .. } | .Place { .. } | .Follow { .. } | .Hide(_) | .Destroy(_) => .None,
+        },
+        .Spawn(s) => .Some(s.id),
+        .File(f) => .Some(f.id),
+        .Scan(s) => match s {
+            .OtherTilers(id) => .Some(id),
+        },
+        .LoadConfig(id) => .Some(id),
+    }
+}

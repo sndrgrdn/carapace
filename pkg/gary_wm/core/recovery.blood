@@ -1,0 +1,221 @@
+namespace gary_wm.core
+
+pub const JOURNAL_SAVE_DELAY: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+pub const PAUSE_ANSWER_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+pub const QUIT_ANSWER_TIMEOUT: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+pub fn window_journal_identity(w: Window) -> (u32, i32, JournalDate) {
+    (w.id.get(), w.pid.get(), JournalDate.from_wall(w.first_seen_wall))
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum RecoveryMode {
+    Paused,
+    Recording,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum RecoveryPhase {
+    Unstarted(RecoveryMode),
+    Loading { read: RequestId, mode: RecoveryMode },
+    LoadingForRestore { read: RequestId, mode: RecoveryMode },
+    Started(RecoveryMode),
+}
+
+@derive(std.Eq, std.Show)
+pub struct RestoreRun {
+    pub total: u64,
+    pub live: Vec<JournalEntry>,
+    pub problems: std.OrderedMap<gary_wm.types.WindowId, gary_wm.frames.RestoreProblem>,
+    pub results: std.OrderedMap<gary_wm.types.WindowId, gary_wm.frames.FrameResult>,
+    pub timeout: std.time.Duration,
+}
+
+@derive(std.Eq, std.Show)
+pub enum RestoreState {
+    Idle,
+    AwaitingJournal,
+    Writing { run: RestoreRun, pass: RequestId, deadline: Token },
+    Finished(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Recovery {
+    pub path: str,
+    pub launched: JournalDate,
+    pub phase: RecoveryPhase,
+    pub save: Option<Token>,
+    pub pending_writes: Set<RequestId>,
+    pub last_write_error: Option<FileError>,
+    pub entries: std.OrderedMap<gary_wm.types.WindowId, JournalEntry>,
+    pub carried: Set<gary_wm.types.WindowId>,
+    pub failed: gary_wm.frames.FailedRestores,
+    pub restore: RestoreState,
+}
+
+pub fn Recovery.new(move path: str, launched: WallTime) -> Recovery {
+    Recovery {
+        path: move path,
+        launched: JournalDate.from_wall(launched),
+        phase: .Unstarted(.Paused),
+        save: .None,
+        pending_writes: Set.new(),
+        last_write_error: .None,
+        entries: std.OrderedMap.new(),
+        carried: Set.new(),
+        failed: gary_wm.frames.FailedRestores.new(),
+        restore: .Idle,
+    }
+}
+
+pub fn Recovery.loading(r: Recovery) -> Option<RequestId> {
+    match r.phase {
+        .Loading { read, .. } | .LoadingForRestore { read, .. } => .Some(read),
+        .Unstarted(_) | .Started(_) => .None,
+    }
+}
+
+pub fn Recovery.recoverable(r: Recovery) -> u64 {
+    r.carried.len()
+}
+
+pub fn Recovery.mode(r: Recovery) -> Option<RecoveryMode> {
+    match r.phase {
+        .Started(m) => .Some(m),
+        _ => .None,
+    }
+}
+
+pub fn Recovery.take_finished(mut r: Recovery) -> Option<str> {
+    let cur = std.mem.replace(mut r.restore, .Idle)
+    match move cur {
+        .Finished(s) => .Some(move s),
+        other => {
+            r.restore = move other
+            .None
+        }
+    }
+}
+
+pub fn Recovery.is_restoring(r: Recovery) -> bool {
+    r.restore != .Idle
+}
+
+pub fn Recovery.restore_pass(r: Recovery) -> Option<RequestId> {
+    match r.restore {
+        .Writing { pass, .. } => .Some(pass),
+        _ => .None,
+    }
+}
+
+pub fn Recovery.accepts(r: Recovery, event: Event) -> bool {
+    match event {
+        .Timer(id) => {
+            if id.kind == .RestorePoll {
+                match r.restore {
+                    .Writing { deadline, .. } => deadline == id.token,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        .Completed(.FramePass { id, .. }) | .Completed(.FrameProgress { id, .. }) => {
+            r.restore_pass() == .Some(id)
+        }
+        .Completed(.File { id, .. }) => r.loading() == .Some(id),
+        _ => false,
+    }
+}
+
+pub fn Recovery.drop_entries(
+    mut r: Recovery,
+    keep: |gary_wm.types.WindowId, JournalEntry| -> bool,
+) -> bool {
+    let before = r.entries.len()
+    let to_remove: Vec<gary_wm.types.WindowId> = []
+    r.entries.for_each { id, e =>
+        if !keep(id, e) {
+            to_remove.push(id)
+        }
+    }
+    for id in to_remove {
+        let _ = r.entries.remove(id)
+        let _ = r.carried.remove(id)
+    }
+    r.entries.len() != before
+}
+
+pub fn Recovery.record_entries_into(
+    mut r: Recovery,
+    windows: WindowTable,
+    skip: |gary_wm.types.WindowId| -> bool,
+) -> bool {
+    if r.phase != .Started(.Recording) {
+        return false
+    }
+    let changed = r.drop_entries { id, e =>
+        match windows.get(id) {
+            .Some(w) => window_journal_identity(w) == e.identity(),
+            .None => false,
+        }
+    }
+    let all_wins = windows.values_sorted()
+    for i in 0..all_wins.len() {
+        let w = all_wins[i]
+        if w.is_normal() && !skip(w.id) && !r.entries.contains(w.id) {
+            r.entries.insert(w.id, JournalEntry {
+                id: w.id.get(),
+                pid: w.pid.get(),
+                bundle_id: w.bundle_id.clone(),
+                first_seen: JournalDate.from_wall(w.first_seen_wall),
+                frame: w.frame,
+                workspace: .None,
+            })
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn Recovery.record_into(
+    mut r: Recovery,
+    windows: WindowTable,
+    skip: |gary_wm.types.WindowId| -> bool,
+    mut tokens: Tokens,
+    mut fx: Vec<Effect>,
+) {
+    if r.record_entries_into(windows, skip) && r.save.is_none() {
+        r.save = .Some(arm_timer(mut tokens, mut fx, .JournalSave, JOURNAL_SAVE_DELAY))
+    }
+}
+
+pub fn observe_window_position(id: gary_wm.types.WindowId) -> gary_wm.frames.WindowPosition needs { WindowServer } {
+    let info_opt = try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+    match info_opt {
+        .Some(i) => gary_wm.frames.WindowPosition.new(i.frame),
+        .None => gary_wm.frames.WindowPosition.new(gary_wm.types.Rect.ZERO),
+    }
+}
+
+priv fn axis_overlaps(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {
+    if a0 == a1 && b0 == b1 {
+        a0 == b0
+    } else if a0 == a1 {
+        !(a0 < b0 || a0 >= b1)
+    } else if b0 == b1 {
+        !(b0 < a0 || b0 >= a1)
+    } else {
+        !(a1 <= b0 || b1 <= a0)
+    }
+}
+
+pub fn rects_intersect(a: gary_wm.types.Rect, b: gary_wm.types.Rect) -> bool {
+    if a.is_null() || b.is_null() {
+        return false
+    }
+    let sa = a.standardized()
+    let sb = b.standardized()
+    axis_overlaps(sa.min_x(), sa.max_x(), sb.min_x(), sb.max_x())
+        && axis_overlaps(sa.min_y(), sa.max_y(), sb.min_y(), sb.max_y())
+}

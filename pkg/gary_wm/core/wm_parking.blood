@@ -1,0 +1,835 @@
+namespace gary_wm.core
+
+priv const PIP_AGENT_BUNDLE: str = "com.apple.pipagent"
+priv const FIREFOX_BUNDLE: str = "org.mozilla.firefox"
+priv const ZEN_BROWSER_BUNDLE: str = "app.zen-browser.zen"
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum UnparkResume {
+    Any,
+    ParkedOrPausedRestore,
+    PausedRestoreOnly,
+}
+
+pub fn park_cancel_emitted_timers(actions: [ParkAction], mut fx: Vec<Effect>) {
+    for i in 0..actions.len() {
+        if actions[i] is .CancelRestoreTimer { window, token } {
+            cancel_timer(mut fx, .ParkRestoreRetry(window), token)
+        }
+    }
+}
+
+pub fn clamp_to_display(frame: gary_wm.types.Rect, vis: gary_wm.types.Rect) -> gary_wm.types.Rect {
+    let max_x_lo = vis.max_x() - frame.width()
+    let hi_x = if max_x_lo > vis.min_x() { max_x_lo } else { vis.min_x() }
+    let x = if frame.min_x() < vis.min_x() {
+        vis.min_x()
+    } else if frame.min_x() > hi_x {
+        hi_x
+    } else {
+        frame.min_x()
+    }
+    let max_y_lo = vis.max_y() - frame.height()
+    let hi_y = if max_y_lo > vis.min_y() { max_y_lo } else { vis.min_y() }
+    let y = if frame.min_y() < vis.min_y() {
+        vis.min_y()
+    } else if frame.min_y() > hi_y {
+        hi_y
+    } else {
+        frame.min_y()
+    }
+    gary_wm.types.Rect.new(x, y, frame.width(), frame.height())
+}
+
+pub fn clamp_into_display(frame: gary_wm.types.Rect, display: DisplayInfo) -> gary_wm.types.Rect {
+    if !frame.is_null() && !frame.intersection(display.frame).is_empty() {
+        frame
+    } else {
+        clamp_to_display(frame, display.visible_area)
+    }
+}
+
+pub fn restore_frame_on_display(
+    saved: Option<gary_wm.types.Rect>,
+    fallback: gary_wm.types.Rect,
+    display: DisplayInfo,
+) -> gary_wm.types.Rect {
+    match saved {
+        .Some(r) if !r.is_null() => clamp_into_display(r, display),
+        _ => clamp_to_display(fallback, display.visible_area),
+    }
+}
+
+pub fn Wm.is_sticky_or_pip(wm: Wm, w: Window) -> bool needs { AxQuery } {
+    if w.sticky {
+        return true
+    }
+    let Some(b) = w.bundle_id else { return false }
+    if gary_wm.types.text_equal(b, PIP_AGENT_BUNDLE) {
+        return true
+    }
+    (gary_wm.types.text_equal(b, FIREFOX_BUNDLE) || gary_wm.types.text_equal(b, ZEN_BROWSER_BUNDLE))
+        && AxQuery.is_minimize_disabled(w.pid, w.id)
+}
+
+pub fn Wm.begin_unpark(
+    mut wm: Wm,
+    window: gary_wm.types.WindowId,
+    target: gary_wm.types.Rect,
+    mut fx: Vec<Effect>,
+) -> Option<gary_wm.types.Rect> {
+    let restore_target: Option<gary_wm.types.Rect> = .None
+    let actions = wm.park_table.step(wm.now, .UnparkRequested { window: window, target: target })
+    for i in 0..actions.len() {
+        match actions[i] {
+            .CancelRestoreTimer { window: w, token } => cancel_timer(mut fx, .ParkRestoreRetry(w), token),
+            .WriteRestore { window: w, target: t } => {
+                wm.arm_park_restore_retry(w, mut fx)
+                wm.modal_rescue.note_restored(wm.now, w)
+                restore_target = .Some(t)
+            }
+            .WritePark { .. } | .RetryRestore { .. } | .Abandoned { .. } | .RehomeToVisible(_) => {}
+        }
+    }
+    restore_target
+}
+
+pub fn Wm.pending_unpark_resume(
+    wm: Wm,
+    wid: gary_wm.types.WindowId,
+    mode: UnparkResume,
+) -> Option<Option<gary_wm.types.Rect>> {
+    match wm.park_table.state(wid) {
+        .Some(.Settling { .. } | .Parked { .. }) => {
+            if mode == .Any || mode == .ParkedOrPausedRestore { .Some(.None) } else { .None }
+        }
+        .Some(.Restoring { target, retry_timer, .. }) => {
+            let eligible = match mode {
+                .Any => true,
+                .ParkedOrPausedRestore | .PausedRestoreOnly => retry_timer.is_none(),
+            }
+            if eligible {
+                .Some(if !target.is_null() { .Some(target) } else { .None })
+            } else {
+                .None
+            }
+        }
+        .Some(.RestoreStalled { target }) => {
+            .Some(if !target.is_null() { .Some(target) } else { .None })
+        }
+        .Some(.Exempt) | .None => {
+            if mode == .Any && wm.pre_park_frames.contains(wid) { .Some(.None) } else { .None }
+        }
+    }
+}
+
+pub fn Wm.resume_unpark_target(
+    mut wm: Wm,
+    wid: gary_wm.types.WindowId,
+    fallback_frame: gary_wm.types.Rect,
+    display: Option<DisplayInfo>,
+    mode: UnparkResume,
+    mut fx: Vec<Effect>,
+) -> Option<gary_wm.types.Rect> {
+    let Some(pending_target) = wm.pending_unpark_resume(wid, mode) else { return .None }
+    let saved: Option<gary_wm.types.Rect> = match wm.pre_park_frames.remove(wid) {
+        .Some(r) if !r.is_null() => .Some(r),
+        _ => pending_target,
+    }
+    let target = match display {
+        .Some(d) => restore_frame_on_display(saved, fallback_frame, d),
+        .None => saved ?? fallback_frame,
+    }
+    wm.begin_unpark(wid, target, mut fx)
+}
+
+pub fn Wm.arm_park_restore_retry(mut wm: Wm, window: gary_wm.types.WindowId, mut fx: Vec<Effect>) {
+    if wm.park_table.clear_restore_timer(window) is .Some(tok) {
+        cancel_timer(mut fx, .ParkRestoreRetry(window), tok)
+    }
+    if !wm.layout_paused() && (wm.park_table.state(window) is .Some(.Restoring { .. })) {
+        let tok = arm_timer(mut wm.tokens, mut fx, .ParkRestoreRetry(window), RESTORE_RETRY_INTERVAL)
+        let _ = wm.park_table.set_restore_timer(window, tok)
+    }
+}
+
+pub fn Wm.cancel_all_park_restore_retries(mut wm: Wm, mut fx: Vec<Effect>) {
+    let timers = wm.park_table.take_all_restore_timers()
+    for i in 0..timers.len() {
+        cancel_timer(mut fx, .ParkRestoreRetry(timers[i].0), timers[i].1)
+    }
+}
+
+pub fn Wm.park_restore_retry_tick(
+    mut wm: Wm,
+    window: gary_wm.types.WindowId,
+    tok: Token,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.park_table.restore_timer(window) != .Some(tok) {
+        return
+    }
+    if !wm.tiling().is_on() || wm.layout_paused() {
+        let _ = wm.park_table.clear_restore_timer(window)
+        return
+    }
+    let actions = wm.park_table.step(wm.now, .RestoreTick { window: window, token: tok })
+    for i in 0..actions.len() {
+        match actions[i] {
+            .RetryRestore { window: w, target } => {
+                wm.arm_park_restore_retry(w, mut fx)
+                wm.submit_park_jobs([(w, target)], mut fx)
+            }
+            .Abandoned { window: w } => {
+                fx.push(.Log(LogLine.stamped(
+                    .Warning,
+                    "park: window ${w.value} did not confirm restore after retries; abandoning Restoring state",
+                )))
+            }
+            .CancelRestoreTimer { window: w, token } => cancel_timer(mut fx, .ParkRestoreRetry(w), token),
+            .WritePark { .. } | .WriteRestore { .. } | .RehomeToVisible(_) => {}
+        }
+    }
+}
+
+pub fn Wm.carry_floats_with_workspaces(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() {
+        return
+    }
+    let reclamp_jobs: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
+    let vis = wm.virtual_ws.visible_window_ids()
+    for i in 0..vis.len() {
+        let wid = vis[i]
+        if wm.coordinator.is_floating(wid) != .Some(true) || wm.park_table.is_parked_or_settling(wid) {
+            continue
+        }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !w.is_normal() || wm.is_excluded_native_space(w.space) || w.frame.is_null() {
+            continue
+        }
+        let Some(ws) = wm.virtual_ws.workspace_of(wid) else { continue }
+        let Some(disp) = wm.workspace_display(ws) else { continue }
+        if wm.display_suspended(disp.uuid) || disp.visible_area.is_empty() {
+            continue
+        }
+        let clamped = clamp_to_display(w.frame, disp.visible_area)
+        if !clamped.is_close(w.frame, 1.0) {
+            reclamp_jobs.push((wid, clamped))
+        }
+    }
+    if !reclamp_jobs.is_empty() {
+        wm.submit_park_jobs(move reclamp_jobs, mut fx)
+    }
+}
+
+pub fn Wm.capture_pre_park_frame(wm: Wm, wid: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> {
+    match wm.park_table.state(wid) {
+        .Some(.Restoring { target, .. } | .RestoreStalled { target }) if !target.is_null() => .Some(target),
+        .Some(.Settling { .. } | .Parked { .. }) => .None,
+        _ => match wm.coordinator.table.get(wid) {
+            .Some(w) if !w.frame.is_null() => .Some(w.frame),
+            _ => .None,
+        },
+    }
+}
+
+pub fn Wm.show_workspace_windows(
+    mut wm: Wm,
+    ws_num: gary_wm.config.WorkspaceNumber,
+    windows: [gary_wm.types.WindowId],
+    display: DisplayInfo,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() || wm.display_suspended(display.uuid) {
+        return
+    }
+    if wm.coordinator.workspaces.contains(ws_num) {
+        let autohide = Settings.dock().autohide
+        wm.coord_fit_workspace(ws_num, display, autohide, mut fx)
+        wm.coordinator.mark_flush(ws_num, .Snap)
+        wm.flush_workspace(ws_num, mut fx)
+    }
+    let restore_jobs: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
+    for i in 0..windows.len() {
+        let wid = windows[i]
+        if wm.coordinator.workspace_of(wid) == .Some(ws_num) {
+            continue
+        }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !w.is_normal() || wm.is_excluded_native_space(w.space) {
+            continue
+        }
+        if wm.resume_unpark_target(wid, w.frame, .Some(display.clone()), .Any, mut fx) is .Some(target) {
+            restore_jobs.push((wid, target))
+        }
+    }
+    if !restore_jobs.is_empty() {
+        wm.submit_park_jobs(move restore_jobs, mut fx)
+    }
+}
+
+pub fn Wm.show_parked_visible_workspaces(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() {
+        return
+    }
+    let visible: Vec<(gary_wm.config.WorkspaceNumber, DisplayInfo)> = []
+    wm.virtual_ws.displays().for_each { uuid, s =>
+        if !s.is_suspended() {
+            if s.active() is .Some(ws) {
+                if wm.displays.display(uuid) is .Some(d) {
+                    visible.push((ws, move d))
+                }
+            }
+        }
+    }
+    for i in 0..visible.len() {
+        let ws = visible[i].0
+        let display = visible[i].1.clone()
+        let wins = wm.virtual_ws.windows_on(ws)
+        let any_pending = for j in 0..wins.len() {
+            if wm.pending_unpark_resume(wins[j], .Any).is_some() { break true }
+        } else {
+            false
+        }
+        if any_pending {
+            wm.show_workspace_windows(ws, wins.view_of(), display, mut fx)
+        }
+    }
+    let tracked = wm.park_table.tracked_windows()
+    let sticky_jobs: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
+    for i in 0..tracked.len() {
+        let wid = tracked[i]
+        if wm.pending_unpark_resume(wid, .ParkedOrPausedRestore).is_none() {
+            continue
+        }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !wm.is_sticky_or_pip(w) {
+            continue
+        }
+        let disp: Option<DisplayInfo> = match wm.virtual_ws.workspace_of(wid) {
+            .Some(ws) => match wm.workspace_display(ws) {
+                .Some(d) => .Some(move d),
+                .None => wm.displays.main_or_first(),
+            },
+            .None => wm.displays.main_or_first(),
+        }
+        if wm.resume_unpark_target(wid, w.frame, disp, .ParkedOrPausedRestore, mut fx) is .Some(target) {
+            sticky_jobs.push((wid, target))
+        }
+    }
+    if !sticky_jobs.is_empty() {
+        wm.submit_park_jobs(move sticky_jobs, mut fx)
+    }
+}
+
+pub fn Wm.probe_stalled_restores(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() {
+        return
+    }
+    let stalled = wm.park_table.stalled_restores()
+    if stalled.is_empty() {
+        return
+    }
+    let jobs: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
+    for i in 0..stalled.len() {
+        let wid = stalled[i].0
+        let stalled_target = stalled[i].1
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !w.is_normal() || wm.is_excluded_native_space(w.space) {
+            continue
+        }
+        let sticky = wm.is_sticky_or_pip(w)
+        if !sticky && !wm.virtual_ws.is_window_visible(wid) {
+            continue
+        }
+        let ws = wm.virtual_ws.workspace_of(wid)
+        let disp: Option<DisplayInfo> = match ws {
+            .Some(n) => match wm.workspace_display(n) {
+                .Some(d) => .Some(move d),
+                .None => wm.displays.main_or_first(),
+            },
+            .None => wm.displays.main_or_first(),
+        }
+        let Some(d) = disp else { continue }
+        if wm.display_suspended(d.uuid) {
+            continue
+        }
+        let live_raw = try { WindowServer.window_frame(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+        let live_frame: Option<gary_wm.types.Rect> = match live_raw {
+            .Some(f) if !f.is_null() => .Some(f),
+            _ => .None,
+        }
+        if live_frame is .Some(live) {
+            wm.coordinator.table.note_observed_frame(wid, live)
+        }
+        let tree_frame: Option<gary_wm.types.Rect> = match ws {
+            .Some(n) => wm.coordinator.workspace_layout_frame(n, wid),
+            .None => .None,
+        }
+        let target = match tree_frame {
+            .Some(r) => r,
+            .None => restore_frame_on_display(.Some(stalled_target), live_frame ?? w.frame, d),
+        }
+        let actions = wm.park_table.step(wm.now, .RetryStalled { window: wid, target: target })
+        if live_frame is .Some(live) {
+            if !target.is_null() && live.is_close(target, RESTORE_CONFIRM_TOLERANCE) {
+                wm.park_observed_frame(wid, live, mut fx)
+                continue
+            }
+        }
+        for j in 0..actions.len() {
+            if actions[j] is .RetryRestore { window, target: t } {
+                jobs.push((window, t))
+            }
+        }
+    }
+    if !jobs.is_empty() {
+        wm.submit_park_jobs(move jobs, mut fx)
+    }
+}
+
+pub fn Wm.park_workspace_windows(
+    mut wm: Wm,
+    windows: [gary_wm.types.WindowId],
+    display: DisplayInfo,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if windows.is_empty() || wm.display_suspended(display.uuid) {
+        return
+    }
+    wm.park_workspaces_batch([(windows.to_vec(), display.clone())], false, mut fx)
+}
+
+pub fn Wm.park_hidden_workspaces(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.park_hidden_workspaces_with_mode(false, mut fx)
+}
+
+pub fn Wm.park_hidden_workspaces_reassert(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.park_hidden_workspaces_with_mode(true, mut fx)
+}
+
+priv fn Wm.park_hidden_workspaces_with_mode(mut wm: Wm, reassert: bool, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.recovery.mode().is_none() || wm.layout_paused() {
+        return
+    }
+    let batches: Vec<(Vec<gary_wm.types.WindowId>, DisplayInfo)> = []
+    wm.virtual_ws.workspaces().for_each { ws, _disp =>
+        if !wm.virtual_ws.is_workspace_visible(ws) {
+            if wm.workspace_display(ws) is .Some(display) {
+                if !wm.display_suspended(display.uuid) {
+                    let wins = wm.virtual_ws.windows_on(ws)
+                    if !wins.is_empty() {
+                        batches.push((move wins, move display))
+                    }
+                }
+            }
+        }
+    }
+    if !batches.is_empty() {
+        wm.park_workspaces_batch(move batches, reassert, mut fx)
+    }
+}
+
+pub fn Wm.park_workspaces_batch(
+    mut wm: Wm,
+    move batches: Vec<(Vec<gary_wm.types.WindowId>, DisplayInfo)>,
+    reassert: bool,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if !wm.tiling().is_on() || wm.recovery.mode().is_none() || wm.layout_paused() {
+        return
+    }
+    let filtered: Vec<(Vec<gary_wm.types.WindowId>, DisplayInfo)> = []
+    for batch in move batches {
+        let windows = move batch.0
+        let display = move batch.1
+        if wm.display_suspended(display.uuid) {
+            continue
+        }
+        let candidates: Vec<gary_wm.types.WindowId> = []
+        for i in 0..windows.len() {
+            let wid = windows[i]
+            if !wm.park_table.is_exempt(wid) {
+                if wm.coordinator.table.get(wid) is .Some(w) {
+                    if w.is_normal() && !wm.is_excluded_native_space(w.space) && !wm.is_sticky_or_pip(w) {
+                        candidates.push(wid)
+                    }
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            filtered.push((move candidates, move display))
+        }
+    }
+    if filtered.is_empty() {
+        return
+    }
+    if wm.drag.dragging() is .Some(dragging) {
+        let hits = false
+        for i in 0..filtered.len() {
+            let c = filtered[i].0
+            for j in 0..c.len() {
+                if c[j] == dragging { hits = true; break }
+            }
+            if hits { break }
+        }
+        if hits {
+            wm.drag_cancel(mut fx)
+        }
+    }
+    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    let server_frames: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect> = std.OrderedMap.new()
+    let front_to_back: Vec<gary_wm.types.WindowId> = Vec.with_capacity(listed.len())
+    for i in 0..listed.len() {
+        server_frames.insert(listed[i].id, listed[i].frame)
+        front_to_back.push(listed[i].id)
+    }
+    let all_displays = wm.displays.displays()
+    let planned_batches: Vec<Vec<(gary_wm.types.WindowId, gary_wm.types.Pid, DisplayUuid, ParkedPlacement)>> = []
+    let any_new_park = false
+
+    for i in 0..filtered.len() {
+        let candidates = filtered[i].0
+        let display = filtered[i].1.clone()
+        let ordered = order_back_to_front(candidates.view_of(), front_to_back.view_of())
+        let batch_items: Vec<(gary_wm.types.WindowId, gary_wm.types.Pid, DisplayUuid, ParkedPlacement)> = []
+        for j in 0..ordered.len() {
+            let wid = ordered[j]
+            let Some(w) = wm.coordinator.table.get(wid) else { continue }
+            let w_pid = w.pid
+            let w_frame = w.frame
+            if wm.capture_pre_park_frame(wid) is .Some(pre) {
+                if !wm.pre_park_frames.contains(wid) {
+                    wm.pre_park_frames.insert(wid, pre)
+                }
+            }
+            let known = match wm.pre_park_frames.get_cloned(wid) {
+                .Some(r) => r.size,
+                .None => w_frame.size,
+            }
+            let live_opt: Option<gary_wm.types.Rect> = match server_frames.get_cloned(wid) {
+                .Some(f) if !f.is_null() => .Some(f),
+                _ => {
+                    let wf = try { WindowServer.window_frame(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+                    match wf {
+                        .Some(f) if !f.is_null() => .Some(f),
+                        _ => .None,
+                    }
+                }
+            }
+            let live_frame = live_opt ?? w_frame
+            let max_w = gary_wm.types.swift_max(live_frame.size.width, gary_wm.types.swift_max(known.width, w_frame.size.width))
+            let max_h = gary_wm.types.swift_max(live_frame.size.height, gary_wm.types.swift_max(known.height, w_frame.size.height))
+            let planned = plan_park(gary_wm.types.Size.new(max_w, max_h), display, all_displays)
+            let has_in_flight_park = false
+            wm.frames.in_flight.for_each { _rid, p =>
+                if !has_in_flight_park
+                    && p.kind == .Parking
+                    && wm.frames.gate.allows(p.permit)
+                    && !p.gone.contains(wid)
+                {
+                    for k in 0..p.jobs.len() {
+                        if p.jobs[k].id == wid { has_in_flight_park = true; break }
+                    }
+                }
+            }
+            let already_at_target = !reassert && match wm.park_table.state(wid) {
+                .Some(.Settling { planned: cur, display: cur_disp, .. }) => {
+                    cur_disp == display.uuid
+                        && cur == planned
+                        && (is_parked_at(live_frame, planned, display) || has_in_flight_park)
+                }
+                .Some(.Parked { planned: cur, display: cur_disp, .. }) => {
+                    cur_disp == display.uuid && cur == planned && is_parked_at(live_frame, planned, display)
+                }
+                _ => false,
+            }
+            if already_at_target {
+                continue
+            }
+            any_new_park = true
+            batch_items.push((wid, w_pid, display.uuid.clone(), planned))
+        }
+        if !batch_items.is_empty() {
+            planned_batches.push(move batch_items)
+        }
+    }
+    if !any_new_park {
+        return
+    }
+    wm.recovery_flush_before_park(mut fx)
+    for batch_items in move planned_batches {
+        let park_jobs: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
+        for item in move batch_items {
+            let wid = item.0
+            let w_pid = item.1
+            let disp_uuid = move item.2
+            let planned = item.3
+            let actions = wm.park_table.step(wm.now, .ParkRequested { window: wid, planned: planned, display: move disp_uuid })
+            for j in 0..actions.len() {
+                match actions[j] {
+                    .CancelRestoreTimer { window, token } => cancel_timer(mut fx, .ParkRestoreRetry(window), token),
+                    .WritePark { window, planned: pl } => {
+                        wm.frames_stop_window_anim(window, mut fx)
+                        wm.follow_note_parked(w_pid)
+                        wm.borders_mark_window(window)
+                        park_jobs.push((window, pl.frame))
+                    }
+                    .WriteRestore { .. } | .RetryRestore { .. } | .Abandoned { .. } | .RehomeToVisible(_) => {}
+                }
+            }
+        }
+        if !park_jobs.is_empty() {
+            wm.submit_park_jobs(move park_jobs, mut fx)
+        }
+    }
+}
+
+pub fn Wm.submit_park_jobs(
+    mut wm: Wm,
+    move entries: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)>,
+    mut fx: Vec<Effect>,
+) {
+    if entries.is_empty() {
+        return
+    }
+    let order: Vec<gary_wm.types.WindowId> = Vec.with_capacity(entries.len())
+    let frames: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect> = std.OrderedMap.new()
+    let pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid> = std.OrderedMap.new()
+    for i in 0..entries.len() {
+        let id = entries[i].0
+        let frame = entries[i].1
+        if wm.coordinator.table.get(id) is .Some(w) {
+            order.push(id)
+            frames.insert(id, frame)
+            pids.insert(id, w.pid)
+        }
+    }
+    if !order.is_empty() {
+        let _ = wm.frames_submit(.Parking, gary_wm.layout.Layout.new(move frames, move order), move pids, .None, mut fx)
+    }
+}
+
+pub fn Wm.park_observed_frame(
+    mut wm: Wm,
+    id: gary_wm.types.WindowId,
+    frame: gary_wm.types.Rect,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    let Some(state) = wm.park_table.state(id) else { return }
+    let display: Option<DisplayInfo> = match wm.park_table.park_display(id) {
+        .Some(u) => wm.displays.display(u),
+        .None => .None,
+    }
+    let display: Option<DisplayInfo> = match move display {
+        .Some(d) => .Some(move d),
+        .None => match wm.virtual_ws.workspace_of(id) {
+            .Some(ws) => wm.workspace_display(ws),
+            .None => .None,
+        },
+    }
+    let display: Option<DisplayInfo> = match move display {
+        .Some(d) => .Some(move d),
+        .None => match wm.displays.display_containing(frame) {
+            .Some(d) => .Some(move d),
+            .None => wm.displays.main_or_first(),
+        },
+    }
+    let Some(d) = display else { return }
+    if (state is .Settling { .. } || state is .Parked { .. })
+        && (!wm.tiling().is_on() || wm.layout_paused() || wm.display_suspended(d.uuid))
+    {
+        return
+    }
+    let actions = wm.park_table.step(wm.now, .ObservedFrame { window: id, frame: frame, display: move d })
+    for i in 0..actions.len() {
+        match actions[i] {
+            .CancelRestoreTimer { window, token } => cancel_timer(mut fx, .ParkRestoreRetry(window), token),
+            .WritePark { window, planned } => wm.submit_park_jobs([(window, planned.frame)], mut fx),
+            .WriteRestore { window, target } | .RetryRestore { window, target } => {
+                wm.submit_park_jobs([(window, target)], mut fx)
+            }
+            .Abandoned { .. } => {}
+            .RehomeToVisible(window) => wm.rehome_resisting_window(window, mut fx),
+        }
+    }
+}
+
+priv fn Wm.rehome_resisting_window(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    let target: Option<gary_wm.config.WorkspaceNumber> = match wm.virtual_ws.workspace_of(id) {
+        .Some(ws) => match wm.virtual_ws.display_of(ws) {
+            .Some(disp) => wm.active_workspace_on(disp),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let target: Option<gary_wm.config.WorkspaceNumber> = match target {
+        .Some(t) => .Some(t),
+        .None => match wm.virtual_ws.focused_workspace() {
+            .Some(ws) if wm.virtual_ws.is_workspace_visible(ws) => .Some(ws),
+            _ => .None,
+        },
+    }
+    let Some(t) = target else { return }
+    let saved = wm.pre_park_frames.remove(id)
+    wm.frames_stop_window_anim(id, mut fx)
+    let moved = wm.virtual_ws.workspace_of(id) != .Some(t)
+    if moved {
+        let _ = wm.try_move_window(id, t)
+    }
+    if wm.coordinator.tracked.get_cloned(id) is .Some(.Tiling(.Tiled { workspace, departing, tabs })) {
+        if workspace != t {
+            let _ = wm.migrate_tiled_window(id, workspace, t, departing, tabs, true, mut fx)
+        } else {
+            wm.coordinator.mark_flush(t, .Snap)
+            wm.flush_workspace(t, mut fx)
+        }
+    } else if wm.workspace_display(t) is .Some(disp) {
+        if !wm.display_suspended(disp.uuid) {
+            if wm.coordinator.table.get(id) is .Some(w) {
+                if w.is_normal() && !wm.is_excluded_native_space(w.space) {
+                    let restore = restore_frame_on_display(saved, w.frame, disp)
+                    wm.submit_park_jobs([(id, restore)], mut fx)
+                }
+            }
+        }
+    }
+    if moved {
+        fx.push(.Log(LogLine.stamped(
+            .Info,
+            "park: window ${id.value} resisted parking; re-homed to visible workspace ${t.value}",
+        )))
+    }
+    wm.borders_mark_window(id)
+}
+
+pub fn Wm.sync_covers(mut wm: Wm, mut fx: Vec<Effect>) {
+    let started = wm.lifecycle.started()
+    let quitting = wm.lifecycle is .Quitting(_) || wm.lifecycle == .Gone
+    let tiling_on = wm.tiling().is_on()
+    let paused = wm.layout_paused()
+    let dark_mode = wm.theme.is_dark() ?? true
+    let key = CoversKey {
+        started: started,
+        quitting: quitting,
+        tiling_on: tiling_on,
+        paused: paused,
+        park_rev: wm.park_table.revision(),
+        displays_rev: wm.covers_displays_rev,
+        dark_mode: dark_mode,
+    }
+    if wm.covers_key == .Some(key) {
+        return
+    }
+    wm.covers_key = .Some(key)
+    let desired: Vec<CoverPlacement> = if !started || quitting || !tiling_on || paused {
+        []
+    } else {
+        let pairs: Vec<(DisplayInfo, ParkedPlacement)> = []
+        let active = wm.park_table.active_placements()
+        for i in 0..active.len() {
+            let wid = active[i].0
+            let placement = active[i].1
+            let disp: Option<DisplayInfo> = match wm.park_table.park_display(wid) {
+                .Some(u) => wm.displays.display(u),
+                .None => .None,
+            }
+            let disp: Option<DisplayInfo> = match move disp {
+                .Some(d) => .Some(move d),
+                .None => match wm.virtual_ws.workspace_of(wid) {
+                    .Some(ws) => wm.workspace_display(ws),
+                    .None => wm.displays.main_or_first(),
+                },
+            }
+            if disp is .Some(d) {
+                if !wm.display_suspended(d.uuid) {
+                    pairs.push((move d, placement))
+                }
+            }
+        }
+        let rects = active_cover_rects(pairs.view_of())
+        let out: Vec<CoverPlacement> = []
+        rects.for_each { k, frame =>
+            let scale = match wm.displays.display(k.0) {
+                .Some(d) => d.backing_scale,
+                .None => 2.0,
+            }
+            out.push(CoverPlacement {
+                display: k.0.clone(),
+                corner: k.1,
+                frame: frame,
+                scale: scale,
+                dark: dark_mode,
+            })
+        }
+        move out
+    }
+    if desired != wm.covers {
+        wm.covers = desired.clone()
+        fx.push(.Covers(move desired))
+    }
+}
+
+pub fn Wm.rescue_offscreen_modals(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() || wm.park_table.is_empty() {
+        return
+    }
+    let active = wm.park_table.active_placements()
+    if active.is_empty() {
+        return
+    }
+    if wm.coordinator.rescue_pid_hint is .Some(hint_pid) {
+        let has_for_pid = for i in 0..active.len() {
+            if wm.coordinator.table.get(active[i].0) is .Some(w) {
+                if w.pid == hint_pid { break true }
+            }
+        } else {
+            false
+        }
+        if !has_for_pid {
+            return
+        }
+    }
+    let parked_windows: Set<gary_wm.types.WindowId> = Set.new()
+    let parked_pids: Set<gary_wm.types.Pid> = Set.new()
+    for i in 0..active.len() {
+        let wid = active[i].0
+        let _ = parked_windows.insert(wid)
+        if wm.coordinator.table.get(wid) is .Some(w) {
+            let _ = parked_pids.insert(w.pid)
+        }
+    }
+    if parked_pids.is_empty() {
+        return
+    }
+    let active_display: Option<DisplayInfo> = match wm.displays.focused_display(wm.virtual_ws, .Window(wm.focus.last_focused())) {
+        .Some(d) => .Some(move d),
+        .None => wm.displays.main_or_first(),
+    }
+    let Some(ad) = active_display else { return }
+    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => return }
+    let rescued = wm.modal_rescue.scan(
+        wm.now,
+        wm.displays.displays(),
+        ad,
+        parked_pids,
+        parked_windows,
+        listed.view_of(),
+    )
+    for i in 0..rescued.len() {
+        let pid = rescued[i].0
+        let window = rescued[i].1
+        let pt = rescued[i].2
+        if !AxQuery.is_rescuable_modal(pid, window) {
+            continue
+        }
+        let id = RequestId.new(wm.tokens.issue())
+        wm.req(.Coordinator, .Ax(AxRequest { id: id, pid: pid, window: window, op: .SetPosition(pt) }), mut fx)
+        let x_i = if pt.x.is_nan() { 0 } else { pt.x.to_i32() }
+        let y_i = if pt.y.is_nan() { 0 } else { pt.y.to_i32() }
+        fx.push(.Log(LogLine.stamped(
+            .Info,
+            "modal-rescue: moved off-screen modal ${window.value} of pid ${pid.value} to ($x_i, $y_i)",
+        )))
+    }
+}

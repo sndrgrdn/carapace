@@ -1,0 +1,129 @@
+namespace gary_wm.core
+
+pub const TRUST_POLL: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+pub const ACCESSIBILITY_SETTINGS: str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Started {
+    Never,
+    Yes,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Lifecycle {
+    Launching,
+    AwaitingTrust { poll: Token },
+    Starting,
+    Running,
+    Quitting(Started),
+    Gone,
+}
+
+pub fn Lifecycle.check_trust(
+    mut lc: Lifecycle,
+    mut tokens: Tokens,
+    mut fx: Vec<Effect>,
+) needs { AxQuery } {
+    if AxQuery.trusted() {
+        lc = .Starting
+    } else {
+        lc = .AwaitingTrust { poll: arm_timer(mut tokens, mut fx, .TrustPoll, TRUST_POLL) }
+    }
+}
+
+pub fn Lifecycle.terminate(mut lc: Lifecycle) {
+    match lc {
+        .Launching | .AwaitingTrust { .. } => { lc = .Quitting(.Never) }
+        .Starting | .Running => { lc = .Quitting(.Yes) }
+        .Quitting(_) | .Gone => {}
+    }
+}
+
+@inline(always)
+pub fn Lifecycle.started(lc: Lifecycle) -> bool {
+    match lc {
+        .Starting | .Running | .Quitting(.Yes) => true,
+        .Launching | .AwaitingTrust { .. } | .Quitting(.Never) | .Gone => false,
+    }
+}
+
+@inline(always)
+pub fn Lifecycle.takes_commands(lc: Lifecycle) -> bool {
+    match lc {
+        .AwaitingTrust { .. } | .Starting | .Running | .Quitting(_) => true,
+        .Launching | .Gone => false,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Since {
+    Launch,
+    At(Instant),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Enablement {
+    Enabled(Since),
+    Disabled,
+}
+
+pub fn Enablement.default() -> Enablement {
+    .Enabled(.Launch)
+}
+
+pub fn Enablement.set(mut e: Enablement, now: Instant, on: bool) {
+    match (e, on) {
+        (.Enabled(s), true) => { e = .Enabled(s) }
+        (.Disabled, true) => { e = .Enabled(.At(now)) }
+        (_, false) => { e = .Disabled }
+    }
+}
+
+pub fn Enablement.set_before_start(mut e: Enablement, on: bool) {
+    e = if on { .Enabled(.Launch) } else { .Disabled }
+}
+
+@inline(always)
+pub fn Enablement.is_enabled(e: Enablement) -> bool {
+    match e {
+        .Enabled(_) => true,
+        .Disabled => false,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Onboarding {
+    Closed,
+    Accessibility,
+}
+
+pub fn Onboarding.close(mut ob: Onboarding, mut fx: Vec<Effect>) {
+    if ob != .Closed {
+        ob = .Closed
+        fx.push(.Onboarding(.Closed))
+    }
+}
+
+pub fn Onboarding.on_untrusted(mut ob: Onboarding, mut fx: Vec<Effect>) {
+    if ob == .Closed {
+        ob = .Accessibility
+        fx.push(.Onboarding(.Accessibility))
+    }
+}
+
+pub fn Onboarding.on_trusted(mut ob: Onboarding, mut fx: Vec<Effect>) {
+    ob.close(mut fx)
+}
+
+pub fn Onboarding.on_action(mut ob: Onboarding, action: OnboardingAction, mut fx: Vec<Effect>) {
+    match (ob, action) {
+        (.Accessibility, .OpenAccessibilitySettings) => {
+            fx.push(.Open(ACCESSIBILITY_SETTINGS))
+        }
+        (.Accessibility, .WindowClosed) => {
+            ob = .Closed
+        }
+        (.Closed, .OpenAccessibilitySettings | .WindowClosed) => {}
+    }
+}

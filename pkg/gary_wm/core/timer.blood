@@ -1,0 +1,91 @@
+namespace gary_wm.core
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub struct Token {
+    priv raw: u64,
+}
+
+@inline(always)
+pub fn Token.new(raw: u64) -> Option<Token> {
+    if raw == 0 { .None } else { .Some(Token { raw: raw }) }
+}
+
+@inline(always)
+pub fn Token.get(t: Token) -> u64 {
+    t.raw
+}
+
+impl std.Show for Token {
+    fn show(t: Token, mut s: str) {
+        s.push("#${t.raw}")
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Tokens {
+    priv next: u64,
+}
+
+pub fn Tokens.new() -> Tokens {
+    Tokens { next: 1 }
+}
+
+pub fn Tokens.issue(mut t: Tokens) -> Token {
+    let token = Token { raw: t.next }
+    if t.next < std.u64.MAX {
+        t.next += 1
+    }
+    token
+}
+
+pub fn Tokens.issued(t: Tokens, token: Token) -> bool {
+    token.raw < t.next || t.next == std.u64.MAX
+}
+
+pub fn Tokens.check_invariants(t: Tokens) -> Result<(), gary_wm.types.InvariantViolation> {
+    if t.next >= 1 {
+        .Ok(())
+    } else {
+        .Err(gary_wm.types.InvariantViolation.new("Tokens", "next token is zero"))
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum TimerKind {
+    Later,
+    TrustPoll,
+    MoveSettle(gary_wm.types.WindowId),
+    ClassifyRetry(gary_wm.types.WindowId),
+    TabRelease(gary_wm.types.WindowId),
+    DragPoll,
+    FocusSync,
+    RefocusCheck,
+    FollowGrace,
+    FollowPoll,
+    AnimatorWatchdog,
+    BorderRefocus,
+    HookFocus,
+    HookDisplayFocus,
+    JournalSave,
+    RestorePoll,
+    StatusRefresh,
+    TilerScan,
+    WakeSettle,
+    OverviewSettle,
+    ParkRestoreRetry(gary_wm.types.WindowId),
+    SwipeTimeout,
+    SwipeTransitionTimeout,
+    CloseWatch,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct TimerId {
+    pub kind: TimerKind,
+    pub token: Token,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum TimerCommand {
+    Arm { id: TimerId, after: std.time.Duration },
+    Cancel(TimerId),
+}

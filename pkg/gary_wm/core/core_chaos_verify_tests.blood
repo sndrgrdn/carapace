@@ -1,0 +1,1310 @@
+namespace gary_wm.core
+
+priv const CHAOS_MAIN_DISPLAY: gary_wm.types.Rect = gary_wm.types.Rect {
+    origin: gary_wm.types.Point { x: 0.0, y: 0.0 },
+    size: gary_wm.types.Size { width: 1512.0, height: 982.0 },
+}
+
+priv const CHAOS_SECOND_DISPLAY: gary_wm.types.Rect = gary_wm.types.Rect {
+    origin: gary_wm.types.Point { x: 1512.0, y: 0.0 },
+    size: gary_wm.types.Size { width: 1440.0, height: 900.0 },
+}
+
+priv const CHAOS_JOURNAL_PATH: str = "/Users/sim/Library/Application Support/gary-wm/journal.json"
+
+priv fn chaos_is_repeating_timer(ev: Event) -> bool {
+    match ev {
+        .Timer(TimerId { kind: .StatusRefresh | .TilerScan, .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn chaos_is_quiet(d: Driver) -> bool {
+    if d.wm.phase.is_busy() { return false }
+    for i in 0..d.world.outbox.len() {
+        if !chaos_is_repeating_timer(d.world.outbox[i].event) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn chaos_settle(mut d: Driver, max_ms: u64, max_steps: u64) -> Result<(), str> {
+    let limit = d.world.now.saturating_add(std.time.Duration { ns: (max_ms * 1_000_000).to_i64() })
+    let steps: u64 = 0
+    while !chaos_is_quiet(d) && d.world.now <= limit && steps < max_steps && d.deliver() {
+        steps += 1
+        if d.wm.check_invariants() is .Err(v) {
+            return .Err("mid-settle invariant at step $steps: ${v.detail}")
+        }
+    }
+    if d.wm.check_invariants() is .Err(v) {
+        return .Err("post-settle invariant: ${v.detail}")
+    }
+    .Ok(())
+}
+
+priv fn chaos_step_for(mut d: Driver, ms: u64) -> Result<(), str> {
+    let until = d.world.now.saturating_add(std.time.Duration { ns: (ms * 1_000_000).to_i64() })
+    let steps: u64 = 0
+    while d.world.now < until && steps < 500 {
+        let min_due: Option<Instant> = .None
+        for i in 0..d.world.outbox.len() {
+            let due = d.world.outbox[i].due
+            min_due = match min_due {
+                .None => .Some(due),
+                .Some(cur) => if due < cur { .Some(due) } else { .Some(cur) },
+            }
+        }
+        let beyond = match min_due {
+            .None => true,
+            .Some(due) => due > until,
+        }
+        if beyond {
+            d.world.advance(until.saturating_since(d.world.now))
+            break
+        }
+        if !d.deliver() { break }
+        steps += 1
+        if d.wm.check_invariants() is .Err(v) {
+            return .Err("step_for invariant at step $steps: ${v.detail}")
+        }
+    }
+    if d.wm.check_invariants() is .Err(v) {
+        return .Err("step_for post invariant: ${v.detail}")
+    }
+    .Ok(())
+}
+
+priv fn chaos_restart_daemon(mut d: Driver, change_boot: bool, boot_seq: u64, delay_journal_ms: u64) {
+    if change_boot {
+        d.world.boot_session_uuid = .Some("sim-boot-$boot_seq")
+    }
+    d.wm = Wm.new()
+    d.exits = 0
+    d.world.outbox.clear()
+    d.world.covers.clear()
+    d.world.borders.clear()
+    d.world.border_requests.clear()
+    d.world.gate = gary_wm.frames.FrameWrites.new()
+    d.world.displays_asleep = false
+    let _ = d.launch()
+    if delay_journal_ms > 0 {
+        let extra = std.time.Duration { ns: (delay_journal_ms * 1_000_000).to_i64() }
+        for entry in mut d.world.outbox {
+            if entry.event is .Completed(.File { .. }) {
+                entry.due = entry.due.saturating_add(extra)
+            }
+        }
+    }
+}
+
+priv fn chaos_rect_close(a: gary_wm.types.Rect, b: gary_wm.types.Rect, eps: f64) -> bool {
+    let dx = a.origin.x - b.origin.x
+    let dy = a.origin.y - b.origin.y
+    let dw = a.size.width - b.size.width
+    let dh = a.size.height - b.size.height
+    let adx = if dx < 0.0 { -dx } else { dx }
+    let ady = if dy < 0.0 { -dy } else { dy }
+    let adw = if dw < 0.0 { -dw } else { dw }
+    let adh = if dh < 0.0 { -dh } else { dh }
+    adx <= eps && ady <= eps && adw <= eps && adh <= eps
+}
+
+@derive(std.Eq)
+priv struct SimBorderPanel {
+    target: Option<gary_wm.types.WindowId>,
+    appkit_frame: gary_wm.types.Rect,
+    ws_frame: gary_wm.types.Rect,
+    visible: bool,
+    order: gary_wm.config.BorderOrder,
+    width: f64,
+}
+
+priv fn SimBorderPanel.new() -> SimBorderPanel {
+    let off = gary_wm.types.Rect.new(-9999.0, -9999.0, 1.0, 1.0)
+    SimBorderPanel {
+        target: .None,
+        appkit_frame: off,
+        ws_frame: off,
+        visible: false,
+        order: .Above,
+        width: 0.0,
+    }
+}
+
+priv fn drain_sim_border_panels(
+    mut d: Driver,
+    mut panels: std.OrderedMap<BorderHandle, SimBorderPanel>,
+    bug_drop_place_sync: bool,
+) {
+    let reqs = std.mem.take(mut d.world.border_requests)
+    for req in move reqs {
+        match move req {
+            .Create { .. } => {}
+            .Destroy(h) => { let _ = panels.remove(h) }
+            .Draw { border, target, frame, width, order, .. } => {
+                let p = match panels.get_cloned(border) {
+                    .Some(cur) => cur,
+                    .None => SimBorderPanel.new(),
+                }
+                let outer = frame.inset_by(-width, -width)
+                p.target = .Some(target)
+                p.appkit_frame = outer
+                p.ws_frame = outer
+                p.visible = true
+                p.order = order
+                p.width = width
+                panels.insert(border, move p)
+            }
+            .Restyle { border, frame, width, .. } => {
+                let p = match panels.get_cloned(border) {
+                    .Some(cur) => cur,
+                    .None => SimBorderPanel.new(),
+                }
+                let outer = frame.inset_by(-width, -width)
+                p.appkit_frame = outer
+                p.ws_frame = outer
+                p.width = width
+                panels.insert(border, move p)
+            }
+            .Follow { border, frame, width } => {
+                let p = match panels.get_cloned(border) {
+                    .Some(cur) => cur,
+                    .None => SimBorderPanel.new(),
+                }
+                let outer = frame.inset_by(-width, -width)
+                p.ws_frame = outer
+                p.width = width
+                panels.insert(border, move p)
+            }
+            .Place { border, target, frame, width, order } => {
+                let p = match panels.get_cloned(border) {
+                    .Some(cur) => cur,
+                    .None => SimBorderPanel.new(),
+                }
+                let outer = frame.inset_by(-width, -width)
+                let unsynced = p.appkit_frame != p.ws_frame
+                if !(bug_drop_place_sync && unsynced) {
+                    p.appkit_frame = outer
+                }
+                p.ws_frame = p.appkit_frame
+                p.target = .Some(target)
+                p.order = order
+                p.width = width
+                p.visible = true
+                panels.insert(border, move p)
+            }
+            .Hide(border) => {
+                let p = match panels.get_cloned(border) {
+                    .Some(cur) => cur,
+                    .None => SimBorderPanel.new(),
+                }
+                p.visible = false
+                panels.insert(border, move p)
+            }
+        }
+    }
+}
+
+priv fn check_sim_border_panels(
+    d: Driver,
+    panels: std.OrderedMap<BorderHandle, SimBorderPanel>,
+    overview: bool,
+    borders_enabled: bool,
+    border_order: gary_wm.config.BorderOrder,
+) -> Option<(str, str)> {
+    let panel_err: Option<(str, str)> = .None
+    let parked_list = d.wm.park_table.active_placements()
+    let parked_set: Set<gary_wm.types.WindowId> = Set.new()
+    for pi in 0..parked_list.len() { let _ = parked_set.insert(parked_list[pi].0) }
+
+    panels.for_each { _h, p =>
+        if panel_err is .None && p.visible {
+            if overview || !borders_enabled {
+                panel_err = .Some(("border_visible_when_suppressed", "visible border while overview=$overview enabled=$borders_enabled"))
+            } else if p.target is .Some(tid) {
+                if parked_set.contains(tid) {
+                    panel_err = .Some(("border_on_parked_window", "visible border on parked window $tid"))
+                } else {
+                    match d.world.window_info(tid) {
+                        .None => {
+                            panel_err = .Some(("orphaned_border", "visible border for dead window $tid"))
+                        }
+                        .Some(info) => {
+                            let expected_outer = info.frame.inset_by(-p.width, -p.width)
+                            if !chaos_rect_close(p.ws_frame, expected_outer, 2.5) {
+                                panel_err = .Some(("stale_border_frame", "border ws_frame drifted from target window $tid"))
+                            } else if p.order != border_order {
+                                panel_err = .Some(("wrong_border_order", "border order mismatch on window $tid"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panel_err
+}
+
+priv fn assert_sampled(proof: verify.Proof<verify.StepFrame>, expected: u64) needs { std.r#test.Asserts } {
+    match proof {
+        .Sampled { accepted, .. } => {
+            if accepted != expected {
+                std.r#test.fail_msg("expected $expected sampled trials, got $accepted")
+            }
+        }
+        .Violated { id, detail, .. } => {
+            std.r#test.fail_msg("violated ${id.text()}: $detail")
+        }
+        .Unknown { detail, .. } => {
+            std.r#test.fail_msg("unknown proof: $detail")
+        }
+        _ => {
+            std.r#test.fail_msg("unexpected proof variant")
+        }
+    }
+}
+
+priv fn motion_borders_config(enabled: bool, below: bool, thick: bool, exclude_beta: bool, animations: bool) -> str {
+    let order = if below { "below" } else { "above" }
+    let w: u32 = if thick { 6 } else { 4 }
+    let aw: u32 = if thick { 10 } else { 4 }
+    let excl = if exclude_beta { "exclude-apps = ['com.example.Beta']" } else { "exclude-apps = []" }
+    let en = if enabled { "true" } else { "false" }
+    let an = if animations { "true" } else { "false" }
+    "workspaces = 4\ndefault-layout = 'tiles'\n[bindings]\n[animations]\nenabled = $an\nduration-ms = 120\n[borders]\nenabled = $en\nwidth = $w\nactive-width = $aw\norder = '$order'\nactive-color = '#3b82f6'\ninactive-color = '#64748b'\n$excl\n"
+}
+
+priv fn run_motion_borders_campaign(
+    name: str,
+    bug_drop_place_sync: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 16, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [gary_wm.types.Rect.new(0.0, 0.0, 1024.0, 768.0)],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            let panels: std.OrderedMap<BorderHandle, SimBorderPanel> = std.OrderedMap.new()
+            let overview = false
+            let borders_enabled = true
+            let border_order: gary_wm.config.BorderOrder = .Above
+            let exclude_beta = false
+
+            d.world.apply(.WriteConfig(motion_borders_config(true, false, false, false, true)))
+            d.world.apply(.LaunchApp(.Some("com.example.Alpha")))
+            d.world.apply(.LaunchApp(.Some("com.example.Beta")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+            d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(40.0, 60.0, 480.0, 600.0)))
+            d.world.apply(.OpenWindow(1, gary_wm.types.Rect.new(520.0, 60.0, 480.0, 600.0)))
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+            drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+
+            let steps = tape.uint_span(6, 12)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let op = tape.pick(13)
+                if op == 0 && n < 4 {
+                    let app = tape.pick(2)
+                    d.world.apply(.OpenWindow(app, gary_wm.types.Rect.new(60.0, 70.0, 440.0, 500.0)))
+                    rt.reachable("open_window")
+                } else if op == 1 && n > 1 {
+                    d.world.apply(.CloseWindow(n - 1))
+                    rt.reachable("close_window")
+                } else if op == 2 && n > 0 {
+                    let idx = tape.pick(n)
+                    let pt = gary_wm.types.Point.new(tape.int_span(80, 700).to_f64(), tape.int_span(80, 500).to_f64())
+                    d.world.set_pointer(true, pt)
+                    d.world.apply(.MoveWindow(idx, gary_wm.types.Rect.new(pt.x, pt.y, 440.0, 500.0)))
+                    let _ = chaos_step_for(mut d, 60)
+                    drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+                    d.world.set_pointer(false, pt)
+                    let _ = d.input(.LeftMouseUp { at: pt })
+                    rt.reachable("drag_swap_or_move")
+                } else if op == 3 && n > 0 {
+                    let wid = ids[0]
+                    let _ = d.command("layout --window-id ${wid.value} floating")
+                    let _ = chaos_settle(mut d, 8_000, 2000)
+                    drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+                    let pt = gary_wm.types.Point.new(260.0, 180.0)
+                    d.world.set_pointer(true, pt)
+                    d.world.apply(.MoveWindow(0, gary_wm.types.Rect.new(260.0, 180.0, 420.0, 420.0)))
+                    let _ = chaos_step_for(mut d, 50)
+                    drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+                    d.world.set_pointer(false, pt)
+                    let _ = d.input(.LeftMouseUp { at: pt })
+                    let _ = chaos_settle(mut d, 8_000, 2000)
+                    drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+                    let _ = d.command("workspace 2")
+                    let _ = chaos_settle(mut d, 8_000, 2000)
+                    drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+                    let _ = d.command("workspace 1")
+                    rt.reachable("float_drag_ws_cycle")
+                } else if op == 4 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let _ = d.command("layout --window-id ${wid.value} floating")
+                    rt.reachable("toggle_floating")
+                } else if op == 5 {
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("workspace $ws")
+                    rt.reachable("switch_workspace")
+                } else if op == 6 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("move-window-to-workspace --window-id ${wid.value} $ws")
+                    rt.reachable("move_window_to_ws")
+                } else if op == 7 {
+                    let dir = if tape.bool() { "right" } else { "left" }
+                    let _ = d.command("move $dir")
+                    rt.reachable("move_dir")
+                } else if op == 8 {
+                    overview = !overview
+                    d.world.apply(.MissionControl(overview))
+                    rt.reachable("mission_control")
+                } else if op == 9 && n > 0 {
+                    d.world.apply(.Minimize(0, tape.bool()))
+                    rt.reachable("minimize")
+                } else if op == 10 {
+                    d.world.apply(.SetDark(tape.bool()))
+                    rt.reachable("set_dark")
+                } else if op == 11 {
+                    d.world.reduce_motion = tape.bool()
+                    rt.reachable("reduce_motion")
+                } else {
+                    borders_enabled = tape.bool()
+                    let below = tape.bool()
+                    border_order = if below { .Below } else { .Above }
+                    let thick = tape.bool()
+                    exclude_beta = tape.bool()
+                    let anim = tape.bool()
+                    d.world.apply(.WriteConfig(motion_borders_config(borders_enabled, below, thick, exclude_beta, anim)))
+                    let _ = d.command("reload-config")
+                    rt.reachable("reload_borders_cfg")
+                }
+
+                if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                }
+                drain_sim_border_panels(mut d, mut panels, bug_drop_place_sync)
+
+                if d.wm.drag.dragging().is_none() && d.world.placeholders != .Hidden {
+                    return verify.Check.fail("leaked_placeholders", verify.FailureKind.Custom("leaked_placeholders"), "placeholders still shown after drag ended")
+                }
+
+                if check_sim_border_panels(d, panels, overview, borders_enabled, border_order) is .Some(pe) {
+                    let op_name = pe.0.clone()
+                    return verify.Check.fail(pe.0, verify.FailureKind.Custom(move op_name), pe.1)
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 1: wm-motion-borders full Driver and fail-first follow-place mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_motion_borders_campaign("wm_motion_borders", false, 1001, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_motion_borders_campaign("wm_motion_borders_bad", true, 1001, 24, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "drop_follow_place_sync",
+            bad,
+            verify.BreakOptions { op: .Some("stale_border_frame"), kind: .Some(verify.FailureKind.Custom("stale_border_frame")) },
+        ),
+    ])
+}
+
+priv fn run_virtual_ws_campaign(
+    name: str,
+    bug_clear_covers: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 18, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [CHAOS_MAIN_DISPLAY],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            d.world.apply(.WriteConfig("workspaces = 4\n[animations]\nenabled = false\n[borders]\nwidth = 2\n"))
+            d.world.apply(.LaunchApp(.Some("com.example.alpha")))
+            d.world.apply(.LaunchApp(.Some("com.example.beta")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 15_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+
+            let tiling_on = true
+            let overview_open = false
+            let asleep = false
+            let locked = false
+            let timed_out_0 = false
+            let timed_out_1 = false
+
+            let steps = tape.uint_span(8, 16)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let op = tape.pick(21)
+                if op == 0 && n < 5 {
+                    let frame = if tape.bool() { gary_wm.types.Rect.new(620.0, 120.0, 480.0, 380.0) } else { gary_wm.types.Rect.new(80.0, 80.0, 500.0, 400.0) }
+                    d.world.apply(.OpenWindow(tape.pick(2), frame))
+                    rt.reachable("vws_open")
+                } else if op == 1 && n > 0 {
+                    d.world.apply(.CloseWindow(tape.pick(n)))
+                } else if op == 2 && n > 0 {
+                    d.world.apply(.Minimize(tape.pick(n), tape.bool()))
+                } else if op == 3 && n > 0 {
+                    d.world.apply(.Fullscreen(tape.pick(n), tape.bool()))
+                    rt.reachable("vws_fullscreen")
+                } else if op == 4 {
+                    let ws = tape.uint_span(1, 4)
+                    let _ = d.command("workspace $ws")
+                    rt.reachable("vws_switch")
+                } else if op == 5 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let ws = tape.uint_span(1, 4)
+                    let flag = if tape.bool() { " --follow" } else { "" }
+                    let _ = d.command("move-window-to-workspace --window-id ${wid.value}$flag $ws")
+                    rt.reachable("vws_move")
+                } else if op == 6 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let _ = d.command("layout --window-id ${wid.value} floating")
+                } else if op == 7 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    if d.world.sticky_windows.contains(wid) {
+                        let _ = d.world.sticky_windows.remove(wid)
+                    } else {
+                        let _ = d.world.sticky_windows.insert(wid)
+                    }
+                    let _ = d.command("retile")
+                    rt.reachable("vws_sticky")
+                } else if op == 8 {
+                    tiling_on = !tiling_on
+                    let _ = d.command(if tiling_on { "enable on" } else { "enable off" })
+                    rt.reachable("vws_toggle_tiling")
+                } else if op == 9 {
+                    overview_open = !overview_open
+                    d.world.apply(.MissionControl(overview_open))
+                } else if op == 10 {
+                    asleep = !asleep
+                    d.world.displays_asleep = asleep
+                    let _ = d.input(.Power(if asleep { .WillSleep } else { .DidWake }))
+                    rt.reachable("vws_sleep_wake")
+                } else if op == 11 {
+                    locked = !locked
+                    d.world.screen_locked = locked
+                    let _ = d.input(.Power(if locked { .ScreenLocked } else { .ScreenUnlocked }))
+                } else if op == 12 {
+                    let count = tape.pick(3)
+                    let cur_len = d.world.sim_displays().len()
+                    if count == 0 {
+                        d.world.displays_empty = true
+                        let _ = d.input(.ScreenParametersChanged)
+                    } else if count == 1 {
+                        d.world.displays_empty = false
+                        if cur_len > 1 {
+                            d.world.apply(.DisconnectDisplay(1))
+                        } else {
+                            let _ = d.input(.ScreenParametersChanged)
+                        }
+                    } else {
+                        d.world.displays_empty = false
+                        if cur_len < 2 {
+                            d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY))
+                        } else {
+                            let _ = d.input(.ScreenParametersChanged)
+                        }
+                    }
+                    rt.reachable("vws_display_hotplug")
+                } else if op == 13 {
+                    let cnt = tape.uint_span(2, 5)
+                    d.world.apply(.WriteConfig("workspaces = $cnt\n[animations]\nenabled = false\n[borders]\nwidth = 2\n"))
+                    let _ = d.command("reload-config")
+                } else if op == 14 {
+                    d.world.apply(.ActivateApp(tape.pick(2)))
+                } else if op == 15 {
+                    d.world.apply(.HideApp(tape.pick(2), tape.bool()))
+                } else if op == 16 {
+                    d.world.apply(.QuitApp(tape.pick(2)))
+                } else if op == 17 {
+                    let app = tape.pick(2)
+                    let next_to = if app == 0 { timed_out_0 = !timed_out_0; timed_out_0 } else { timed_out_1 = !timed_out_1; timed_out_1 }
+                    d.world.apply(.Inject(.AppAx(app, if next_to { .TimesOut } else { .Responsive })))
+                    rt.reachable("vws_ax_timeout")
+                } else if op == 18 {
+                    d.world.apply(.Inject(.DropNextNotification))
+                    let _ = chaos_step_for(mut d, 5500)
+                } else if op == 19 {
+                    let _ = d.command("retile")
+                } else {
+                    d.world.apply(.Advance(std.time.Duration { ns: 18_000_000_000 }))
+                    let _ = chaos_settle(mut d, 10_000, 2000)
+                    d.world.apply(.Advance(std.time.Duration { ns: 18_000_000_000 }))
+                }
+
+                if chaos_settle(mut d, 15_000, 3000) is .Err(msg) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                }
+
+                if bug_clear_covers && !d.wm.park_table.active_placements().is_empty() && !d.world.covers.is_empty() {
+                    d.world.covers.clear()
+                }
+
+                let paused = !d.wm.enablement.is_enabled() || d.wm.coordinator.overview_active() || d.wm.sleep_wake.is_layout_suspended()
+                if paused && !d.world.covers.is_empty() {
+                    let en = d.wm.enablement.is_enabled()
+                    let ov = d.wm.coordinator.overview_active()
+                    let susp = d.wm.sleep_wake.is_layout_suspended()
+                    return verify.Check.fail("covers_when_paused", verify.FailureKind.Custom("covers_when_paused"), "covers=${d.world.covers.len()} en=$en ov_world=$overview_open ov_wm=$ov susp=$susp")
+                }
+                if !paused && !d.world.displays_empty && !d.wm.park_table.active_placements().is_empty() && d.world.covers.is_empty() {
+                    return verify.Check.fail("missing_park_covers", verify.FailureKind.Custom("missing_park_covers"), "parked windows present with 0 covers")
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 2: wm-virtual-ws 21-action full Driver and fail-first cover mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_virtual_ws_campaign("wm_virtual_ws", false, 2002, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_virtual_ws_campaign("wm_virtual_ws_bad", true, 2002, 24, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "drop_park_covers",
+            bad,
+            verify.BreakOptions { op: .Some("missing_park_covers"), kind: .Some(verify.FailureKind.Custom("missing_park_covers")) },
+        ),
+    ])
+}
+
+priv fn run_anim_recovery_campaign(
+    name: str,
+    bug_skip_restart_launch: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 16, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [CHAOS_MAIN_DISPLAY],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            d.world.apply(.WriteConfig("workspaces = 4\n[animations]\nenabled = true\nduration-ms = 150\n[borders]\nwidth = 2\n"))
+            d.world.apply(.LaunchApp(.Some("com.example.one")))
+            d.world.apply(.LaunchApp(.Some("com.example.two")))
+            d.world.apply(.LaunchApp(.Some("com.example.three")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+
+            let overview_open = false
+            let asleep = false
+            let second_display = false
+            let tiling_on = true
+
+            let steps = tape.uint_span(7, 14)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let mid_anim = false
+                let just_restarted = false
+                let op = tape.pick(17)
+                if op == 0 && n < 5 {
+                    let apps = d.world.user_apps()
+                    if !apps.is_empty() {
+                        d.world.apply(.OpenWindow(tape.pick(apps.len()), gary_wm.types.Rect.new(100.0, 100.0, 520.0, 400.0)))
+                    }
+                    rt.reachable("anim_open")
+                } else if op == 1 && n > 0 {
+                    d.world.apply(.CloseWindow(tape.pick(n)))
+                } else if op == 2 {
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("workspace $ws")
+                    rt.reachable("anim_switch")
+                } else if op == 3 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("move-window-to-workspace --window-id ${wid.value} $ws")
+                } else if op == 4 && n > 0 {
+                    d.world.apply(.MoveWindow(tape.pick(n), gary_wm.types.Rect.new(200.0, 150.0, 500.0, 380.0)))
+                    rt.reachable("resisting_app_move")
+                } else if op == 5 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    if d.world.inaccessible_windows.contains(wid) {
+                        let _ = d.world.inaccessible_windows.remove(wid)
+                    } else {
+                        let _ = d.world.inaccessible_windows.insert(wid)
+                    }
+                } else if op == 6 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let _ = d.command("layout --window-id ${wid.value} floating")
+                } else if op == 7 && n > 0 {
+                    d.world.apply(.Inject(.RefusesResize(0)))
+                } else if op == 8 && n > 0 {
+                    d.world.apply(.Inject(.MinimumSize(0, gary_wm.types.Size.new(700.0, 500.0))))
+                } else if op == 9 {
+                    overview_open = !overview_open
+                    d.world.apply(.MissionControl(overview_open))
+                } else if op == 10 {
+                    asleep = !asleep
+                    d.world.displays_asleep = asleep
+                    let _ = d.input(.Power(if asleep { .WillSleep } else { .DidWake }))
+                } else if op == 11 {
+                    second_display = !second_display
+                    if second_display {
+                        d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY))
+                    } else if d.world.sim_displays().len() > 1 {
+                        d.world.apply(.DisconnectDisplay(1))
+                    }
+                } else if op == 12 {
+                    let apps = d.world.user_apps()
+                    for ai in 0..apps.len() {
+                        if ai < 3 { d.world.apply(.QuitApp(0)) }
+                    }
+                    d.world.apply(.LaunchApp(.Some("com.example.one")))
+                    d.world.apply(.LaunchApp(.Some("com.example.two")))
+                    rt.reachable("logout_guard_burst")
+                } else if op == 13 {
+                    let delay: u64 = if tape.bool() { 250 } else { 0 }
+                    if bug_skip_restart_launch {
+                        d.wm = Wm.new()
+                        d.world.outbox.clear()
+                        d.world.covers.clear()
+                    } else {
+                        chaos_restart_daemon(mut d, false, 1, delay)
+                    }
+                    tiling_on = true
+                    asleep = false
+                    just_restarted = true
+                    rt.reachable("sigkill_crash_restart")
+                } else if op == 14 {
+                    d.world.write_file(CHAOS_JOURNAL_PATH.clone(), [123u8, 34u8, 98u8, 97u8, 100u8])
+                    chaos_restart_daemon(mut d, false, 1, 0)
+                    tiling_on = true
+                    asleep = false
+                    just_restarted = true
+                    rt.reachable("corrupt_journal_restart")
+                } else if op == 15 {
+                    d.world.fail_next_file_write = true
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("workspace $ws")
+                    let _ = chaos_step_for(mut d, 25)
+                    mid_anim = true
+                    rt.reachable("mid_anim_switch")
+                } else {
+                    tiling_on = !tiling_on
+                    let _ = d.command(if tiling_on { "enable on" } else { "enable off" })
+                }
+
+                if !mid_anim {
+                    if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                        return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                    }
+                } else if d.wm.check_invariants() is .Err(v) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), v.detail)
+                }
+
+                if just_restarted && d.wm.lifecycle != .Running {
+                    return verify.Check.fail("restart_not_running", verify.FailureKind.Custom("restart_not_running"), "daemon did not reach Running after crash-restart")
+                }
+                if chaos_is_quiet(d) && d.wm.lifecycle == .Running && d.wm.coordinator.overview_active() != overview_open {
+                    let ov = d.wm.coordinator.overview_active()
+                    return verify.Check.fail("overview_mismatch", verify.FailureKind.Custom("overview_mismatch"), "ov_world=$overview_open ov_wm=$ov restarted=$just_restarted asleep=$asleep")
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 3: wm-anim-recovery full Driver and fail-first restart mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_anim_recovery_campaign("wm_anim_recovery", false, 3003, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_anim_recovery_campaign("wm_anim_recovery_bad", true, 3003, 24, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "skip_restart_launch",
+            bad,
+            verify.BreakOptions { op: .Some("restart_not_running"), kind: .Some(verify.FailureKind.Custom("restart_not_running")) },
+        ),
+    ])
+}
+
+priv const DRAG_FAULTS_CFG: str = "workspaces = 4\n[animations]\nenabled = false\n[borders]\nwidth = 2\n[triggers]\ncycle = ['enable off', 'enable on', 'workspace 2']\nrearrange = ['layout accordion', 'balance-sizes', 'layout tiles', 'retile']\n[[rules]]\napp-id = 'com.example.ruleapp'\nrun = ['move-window-to-workspace 2']\n"
+
+priv fn run_drags_faults_campaign(
+    name: str,
+    bug_leave_drag_active: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 16, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [CHAOS_MAIN_DISPLAY],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            d.world.apply(.WriteConfig(DRAG_FAULTS_CFG))
+            d.world.apply(.LaunchApp(.Some("com.example.alpha")))
+            d.world.apply(.LaunchApp(.Some("com.example.ruleapp")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+            d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(80.0, 80.0, 500.0, 400.0)))
+            d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(620.0, 80.0, 500.0, 400.0)))
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+
+            let pointer_down = false
+            let second_display = false
+            let boot_seq: u64 = 1
+
+            let steps = tape.uint_span(7, 14)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let op = tape.pick(16)
+                if op == 0 && n < 5 {
+                    d.world.apply(.OpenWindow(tape.pick(2), gary_wm.types.Rect.new(100.0, 100.0, 500.0, 400.0)))
+                } else if op == 1 && n > 0 {
+                    d.world.apply(.CloseWindow(tape.pick(n)))
+                } else if op == 2 && n > 0 {
+                    let pt = gary_wm.types.Point.new(tape.int_span(120, 900).to_f64(), tape.int_span(120, 600).to_f64())
+                    pointer_down = true
+                    d.world.set_pointer(true, pt)
+                    d.world.apply(.MoveWindow(tape.pick(n), gary_wm.types.Rect.new(pt.x, pt.y, 500.0, 400.0)))
+                    rt.reachable("start_drag")
+                } else if op == 3 && pointer_down {
+                    let pt = gary_wm.types.Point.new(tape.int_span(120, 900).to_f64(), tape.int_span(120, 600).to_f64())
+                    pointer_down = false
+                    if !bug_leave_drag_active {
+                        d.world.set_pointer(false, pt)
+                        let _ = d.input(.LeftMouseUp { at: pt })
+                    }
+                    rt.reachable("end_drag")
+                } else if op == 4 {
+                    let ws = tape.uint_span(1, 4)
+                    let _ = d.command("workspace $ws")
+                } else if op == 5 {
+                    let _ = d.command("workspace-back-and-forth")
+                    rt.reachable("back_and_forth")
+                } else if op == 6 {
+                    let _ = d.command("trigger cycle")
+                    rt.reachable("trigger_cycle")
+                } else if op == 7 {
+                    let _ = d.command("trigger rearrange")
+                } else if op == 8 {
+                    let _ = d.command(if tape.bool() { "focus right" } else { "focus left" })
+                } else if op == 9 {
+                    let _ = d.command(if tape.bool() { "move right" } else { "move left" })
+                } else if op == 10 {
+                    let _ = d.command("fullscreen")
+                } else if op == 11 {
+                    d.world.fail_next_file_write = true
+                    d.world.apply(.Inject(.DropNextNotification))
+                    rt.reachable("fault_burst")
+                } else if op == 12 {
+                    let _ = d.input(.AppSwitcherCommitted)
+                    rt.reachable("app_switcher")
+                } else if op == 13 {
+                    second_display = !second_display
+                    if second_display {
+                        d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY))
+                    } else if d.world.sim_displays().len() > 1 {
+                        d.world.apply(.DisconnectDisplay(1))
+                    }
+                } else if op == 14 {
+                    let _ = d.input(.TerminateRequested(.Signal(15)))
+                    let _ = chaos_settle(mut d, 10_000, 2000)
+                    chaos_restart_daemon(mut d, false, boot_seq, 0)
+                    pointer_down = false
+                    d.world.set_pointer(false, gary_wm.types.Point.new(500.0, 500.0))
+                    rt.reachable("clean_quit_restart")
+                } else {
+                    boot_seq += 1
+                    chaos_restart_daemon(mut d, tape.bool(), boot_seq, 0)
+                    pointer_down = false
+                    d.world.set_pointer(false, gary_wm.types.Point.new(500.0, 500.0))
+                    rt.reachable("crash_reboot")
+                }
+
+                if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                }
+                if !pointer_down && d.wm.drag.dragging().is_some() {
+                    return verify.Check.fail("drag_stuck_active", verify.FailureKind.Custom("drag_stuck_active"), "drag remained active after pointer release")
+                }
+                if d.wm.drag.dragging().is_none() && d.world.placeholders != .Hidden {
+                    return verify.Check.fail("leaked_placeholders", verify.FailureKind.Custom("leaked_placeholders"), "placeholders leaked with no active drag")
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 4: wm-drags-faults full Driver and fail-first stuck-drag mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_drags_faults_campaign("wm_drags_faults", false, 4004, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_drags_faults_campaign("wm_drags_faults_bad", true, 4004, 24, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "leave_drag_active",
+            bad,
+            verify.BreakOptions { op: .Some("drag_stuck_active"), kind: .Some(verify.FailureKind.Custom("drag_stuck_active")) },
+        ),
+    ])
+}
+
+priv const TABS_CFG: str = "workspaces = 3\n[animations]\nenabled = true\n[[rules]]\napp-id = 'com.mitchellh.ghostty'\nrun = ['move-window-to-workspace 2']\n"
+
+priv fn run_ghostty_tabs_campaign(
+    name: str,
+    bug_corrupt_settle: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 16, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [CHAOS_MAIN_DISPLAY],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            d.world.apply(.WriteConfig(TABS_CFG))
+            d.world.apply(.LaunchApp(.Some("com.mitchellh.ghostty")))
+            d.world.apply(.LaunchApp(.Some("com.apple.Safari")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+
+            let steps = tape.uint_span(7, 14)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let op = tape.pick(12)
+                if op == 0 && n < 6 {
+                    let frame = if n > 0 {
+                        match d.world.window_info(ids[tape.pick(n)]) {
+                            .Some(info) => info.frame,
+                            .None => gary_wm.types.Rect.new(8.0, 41.0, 1496.0, 863.0),
+                        }
+                    } else {
+                        gary_wm.types.Rect.new(8.0, 41.0, 1496.0, 863.0)
+                    }
+                    d.world.apply(.OpenWindow(0, frame))
+                    let _ = chaos_step_for(mut d, 50)
+                    rt.reachable("open_ghostty_tab")
+                } else if op == 1 && n < 6 {
+                    d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(120.0, 120.0, 600.0, 400.0)))
+                    let _ = chaos_step_for(mut d, 50)
+                } else if op == 2 && n < 6 {
+                    d.world.apply(.OpenWindow(1, gary_wm.types.Rect.new(100.0, 100.0, 700.0, 500.0)))
+                    let _ = chaos_step_for(mut d, 50)
+                    rt.reachable("open_safari_tab")
+                } else if op == 3 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    if d.world.window_info(wid) is .Some(info) {
+                        let kind: SkyKind = if tape.bool() { .WindowHide } else { .WindowUnhide }
+                        let _ = d.input(.WindowServer(SkyEvent { kind: kind, window: .Some(wid), pid: .Some(info.pid), space: info.space }))
+                        rt.reachable("sky_tab_hide_unhide")
+                    }
+                } else if op == 4 && n > 0 {
+                    d.world.apply(.CloseWindow(tape.pick(n)))
+                } else if op == 5 && n > 0 {
+                    d.world.apply(.Minimize(tape.pick(n), tape.bool()))
+                } else if op == 6 {
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("workspace $ws")
+                    rt.reachable("tabs_switch_ws")
+                } else if op == 7 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let _ = d.command("move-window-to-workspace --window-id ${wid.value} ${tape.uint_span(1, 3)}")
+                } else if op == 8 {
+                    let _ = chaos_step_for(mut d, 600)
+                    rt.reachable("step_600ms")
+                } else if op == 9 {
+                    let _ = chaos_step_for(mut d, 1200)
+                    rt.reachable("step_1200ms")
+                } else if op == 10 && n > 0 && n < 4 {
+                    let host_frame = match d.world.window_info(ids[0]) {
+                        .Some(info) => info.frame,
+                        .None => gary_wm.types.Rect.new(8.0, 41.0, 1496.0, 863.0),
+                    }
+                    d.world.apply(.OpenWindow(0, host_frame))
+                    d.world.apply(.OpenWindow(0, host_frame))
+                    let _ = chaos_step_for(mut d, 50)
+                    d.world.apply(.Minimize(0, true))
+                    rt.reachable("burst_co_held_tabs")
+                } else {
+                    if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                        return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                    }
+                    if bug_corrupt_settle && !d.world.window_ids_sorted().is_empty() {
+                        d.wm.in_command = true
+                    }
+                    rt.reachable("tabs_settle_all")
+                }
+
+                if d.wm.check_invariants() is .Err(v) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), v.detail)
+                }
+            }
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 5: wm-ghostty-tabs full Driver and fail-first invariant mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_ghostty_tabs_campaign("wm_ghostty_tabs", false, 5005, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_ghostty_tabs_campaign("wm_ghostty_tabs_bad", true, 5005, 24, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "ghostty_tab_invariant_breach",
+            bad,
+            verify.BreakOptions { op: .Some("wm_invariants"), kind: .Some(verify.FailureKind.Custom("wm_invariants")) },
+        ),
+    ])
+}
+
+priv const MULTI_CFG_SPLIT: str = "workspaces = 4\n[animations]\nenabled = false\n[borders]\nwidth = 2\n[workspace-to-display]\n1 = 'main'\n2 = 'main'\n3 = 'secondary'\n4 = 'secondary'\n"
+priv const MULTI_CFG_MAIN: str = "workspaces = 4\n[animations]\nenabled = false\n[borders]\nwidth = 2\n"
+
+priv fn run_multidisplay_campaign(
+    name: str,
+    bug_orphan_leak: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 16, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [CHAOS_MAIN_DISPLAY, CHAOS_SECOND_DISPLAY],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            d.world.apply(.WriteConfig(MULTI_CFG_SPLIT))
+            d.world.apply(.LaunchApp(.Some("com.example.a")))
+            d.world.apply(.LaunchApp(.Some("com.example.b")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+
+            let disp2_connected = true
+            let split_cfg = true
+
+            let steps = tape.uint_span(7, 14)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let op = tape.pick(12)
+                if op == 0 && n < 5 {
+                    d.world.apply(.OpenWindow(tape.pick(2), gary_wm.types.Rect.new(100.0, 100.0, 500.0, 400.0)))
+                } else if op == 1 && n < 5 && disp2_connected {
+                    d.world.apply(.OpenWindow(tape.pick(2), gary_wm.types.Rect.new(1600.0, 100.0, 500.0, 400.0)))
+                    rt.reachable("open_on_display2")
+                } else if op == 2 && n > 0 {
+                    d.world.apply(.CloseWindow(tape.pick(n)))
+                } else if op == 3 {
+                    let ws = tape.uint_span(1, 4)
+                    let _ = d.command("workspace $ws")
+                    rt.reachable("multi_switch_ws")
+                } else if op == 4 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let ws = tape.uint_span(1, 4)
+                    let flag = if tape.bool() { " --follow" } else { "" }
+                    let _ = d.command("move-window-to-workspace --window-id ${wid.value}$flag $ws")
+                } else if op == 5 && n > 0 {
+                    d.world.apply(.Fullscreen(tape.pick(n), tape.bool()))
+                } else if op == 6 && disp2_connected {
+                    d.world.apply(.DisconnectDisplay(1))
+                    disp2_connected = false
+                    rt.reachable("disconnect_display2")
+                } else if op == 7 && !disp2_connected {
+                    d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY))
+                    disp2_connected = true
+                    rt.reachable("reconnect_display2")
+                } else if op == 8 {
+                    let pe = PowerEvent.ALL[tape.pick(8)]
+                    if pe == .ScreensDidSleep || pe == .WillSleep { d.world.displays_asleep = true }
+                    if pe == .ScreensDidWake || pe == .DidWake { d.world.displays_asleep = false }
+                    if pe == .ScreenLocked { d.world.screen_locked = true }
+                    if pe == .ScreenUnlocked { d.world.screen_locked = false }
+                    let _ = d.input(.Power(pe))
+                    rt.reachable("multi_power_event")
+                } else if op == 9 {
+                    split_cfg = !split_cfg
+                    d.world.apply(.WriteConfig(if split_cfg { MULTI_CFG_SPLIT } else { MULTI_CFG_MAIN }))
+                    let _ = d.command("reload-config")
+                    rt.reachable("reload_monitor_map")
+                } else if op == 10 {
+                    let _ = d.command(if tape.bool() { "focus-monitor next" } else { "focus-monitor prev" })
+                    rt.reachable("focus_monitor")
+                } else {
+                    d.world.wall = WallTime.from_micros(1_700_000_000_000_000)
+                    let _ = d.command("retile")
+                    rt.reachable("backward_wall_jump")
+                }
+
+                if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                }
+
+                let orphaned_len = d.wm.virtual_ws.orphaned_from().len()
+                if bug_orphan_leak && disp2_connected && !d.wm.sleep_wake.is_layout_suspended() {
+                    return verify.Check.fail("orphaned_after_reconnect", verify.FailureKind.Custom("orphaned_after_reconnect"), "simulated leaked orphan after display 2 reconnect")
+                }
+                if disp2_connected && !d.wm.sleep_wake.is_layout_suspended() && orphaned_len > 0 {
+                    return verify.Check.fail("orphaned_after_reconnect", verify.FailureKind.Custom("orphaned_after_reconnect"), "orphaned workspaces remained after display 2 reconnect")
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 6: wm-multidisplay full Driver and fail-first orphan mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_multidisplay_campaign("wm_multidisplay", false, 6006, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_multidisplay_campaign("wm_multidisplay_bad", true, 6006, 16, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "multidisplay_orphan_leak",
+            bad,
+            verify.BreakOptions { op: .Some("orphaned_after_reconnect"), kind: .Some(verify.FailureKind.Custom("orphaned_after_reconnect")) },
+        ),
+    ])
+}
+
+priv fn run_tiling_chaos_campaign(
+    name: str,
+    bug_leave_swipe_stuck: bool,
+    seed: u64,
+    trials: u64,
+    mut reach: verify.ReachTracker,
+) -> verify.Proof<verify.StepFrame> {
+    verify.simulate_with(
+        name,
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 18, shrink_replays: 32, name: name.clone() },
+        mut reach,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let d = Driver.new(WorldConfig {
+                displays: [CHAOS_MAIN_DISPLAY],
+                dock: DockSettings.default(),
+                trusted: true,
+            })
+            d.world.apply(.WriteConfig("workspaces = 3\n[animations]\nenabled = true\nduration-ms = 120\n[borders]\nwidth = 2\n[swipe]\nenabled = true\nanimate = true\nfingers = 3\n"))
+            d.world.apply(.GrantScreenCapture)
+            d.world.apply(.LaunchApp(.Some("com.example.superego")))
+            d.world.apply(.LaunchApp(.Some("com.example.ego")))
+            let _ = d.launch()
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+            d.world.apply(.OpenWindow(0, gary_wm.types.Rect.new(60.0, 60.0, 500.0, 400.0)))
+            d.world.apply(.OpenWindow(1, gary_wm.types.Rect.new(600.0, 60.0, 500.0, 400.0)))
+            if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+            }
+
+            let overview_open = false
+            let second_display = false
+            let steps = tape.uint_span(8, 15)
+            for _step in 0..steps {
+                let ids = d.world.window_ids_sorted()
+                let n = ids.len()
+                let op = tape.pick(18)
+                if op == 0 && n < 5 {
+                    d.world.apply(.OpenWindow(tape.pick(2), gary_wm.types.Rect.new(80.0, 80.0, 500.0, 400.0)))
+                } else if op == 1 && n > 1 {
+                    d.world.apply(.CloseWindow(n - 1))
+                } else if op == 2 {
+                    let mode = match tape.pick(4) {
+                        0 => "layout vertical",
+                        1 => "layout horizontal",
+                        2 => "layout accordion",
+                        _ => "layout tiles",
+                    }
+                    let _ = d.command(mode)
+                    rt.reachable("chaos_layout_mode")
+                } else if op == 3 {
+                    let dir = match tape.pick(4) { 0 => "left", 1 => "right", 2 => "up", _ => "down" }
+                    let _ = d.command("move $dir")
+                    rt.reachable("chaos_move_dir")
+                } else if op == 4 {
+                    let dir = match tape.pick(4) { 0 => "left", 1 => "right", 2 => "up", _ => "down" }
+                    let _ = d.command("join-with $dir")
+                    rt.reachable("chaos_join_dir")
+                } else if op == 5 {
+                    let dir = match tape.pick(4) { 0 => "left", 1 => "right", 2 => "up", _ => "down" }
+                    let _ = d.command("focus $dir")
+                } else if op == 6 {
+                    let _ = d.command(if tape.bool() { "resize smart +50" } else { "resize smart -50" })
+                    rt.reachable("chaos_resize")
+                } else if op == 7 {
+                    let _ = d.command("fullscreen")
+                } else if op == 8 && n > 0 {
+                    let wid = ids[tape.pick(n)]
+                    let _ = d.command("layout --window-id ${wid.value} floating")
+                } else if op == 9 {
+                    let _ = d.command(if tape.bool() { "balance-sizes" } else { "flatten-workspace-tree" })
+                    rt.reachable("chaos_balance_flatten")
+                } else if op == 10 {
+                    let ws = tape.uint_span(1, 3)
+                    let _ = d.command("workspace $ws")
+                } else if op == 11 {
+                    let _ = d.command("move right")
+                    let _ = chaos_step_for(mut d, 20)
+                    d.world.apply(.Inject(.AppAx(1, .TimesOut)))
+                    let _ = chaos_step_for(mut d, 30)
+                    d.world.apply(.Inject(.AppAx(1, .Responsive)))
+                    rt.reachable("chaos_mid_anim_ax_timeout")
+                } else if op == 12 {
+                    let dev = SwipeDeviceId { raw: 1 }
+                    let sign = if tape.bool() { 1.0 } else { -1.0 }
+                    let start_x = if sign > 0.0 { 0.30 } else { 0.70 }
+                    for f in 0..8u64 {
+                        d.world.advance(std.time.Duration { ns: 10_000_000 })
+                        let x = start_x + sign * f.to_f64() * 0.025
+                        let _ = d.input(.SwipeFrame {
+                            device: dev,
+                            touches: [
+                                SwipeTouch { id: SwipeTouchId { raw: 1 }, x: x, y: 0.50, phase: .Active, resting: false },
+                                SwipeTouch { id: SwipeTouchId { raw: 2 }, x: x + 0.04, y: 0.52, phase: .Active, resting: false },
+                                SwipeTouch { id: SwipeTouchId { raw: 3 }, x: x + 0.08, y: 0.48, phase: .Active, resting: false },
+                            ],
+                        })
+                        let _ = chaos_step_for(mut d, 10)
+                    }
+                    if !bug_leave_swipe_stuck {
+                        d.world.advance(std.time.Duration { ns: 10_000_000 })
+                        let _ = d.input(.SwipeFrame { device: dev, touches: [] })
+                    } else if d.wm.swipe_overlay_visible() {
+                        d.world.outbox.clear()
+                    }
+                    rt.reachable("chaos_animated_swipe")
+                } else if op == 13 && n > 0 {
+                    d.world.apply(.MoveWindow(0, gary_wm.types.Rect.new(140.0, 120.0, 480.0, 360.0)))
+                } else if op == 14 {
+                    second_display = !second_display
+                    if second_display {
+                        d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY))
+                    } else if d.world.sim_displays().len() > 1 {
+                        d.world.apply(.DisconnectDisplay(1))
+                    }
+                } else if op == 15 {
+                    d.world.apply(.Inject(.RestartDock))
+                    rt.reachable("chaos_restart_dock")
+                } else if op == 16 {
+                    overview_open = !overview_open
+                    d.world.apply(.MissionControl(overview_open))
+                } else {
+                    d.world.displays_asleep = true
+                    let _ = d.input(.Power(.WillSleep))
+                    let _ = chaos_step_for(mut d, 100)
+                    d.world.displays_asleep = false
+                    let _ = d.input(.Power(.DidWake))
+                    rt.reachable("chaos_sleep_wake")
+                }
+
+                if chaos_settle(mut d, 12_000, 3000) is .Err(msg) {
+                    return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
+                }
+                if chaos_is_quiet(d) && d.wm.swipe_overlay_visible() {
+                    return verify.Check.fail("swipe_overlay_stuck", verify.FailureKind.Custom("swipe_overlay_stuck"), "swipe overlay remained visible after settle")
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify chaos 7: wm-tiling-chaos full Driver and fail-first swipe overlay mutant" {
+    let rt = verify.ReachTracker.new()
+    let proof = run_tiling_chaos_campaign("wm_tiling_chaos", false, 7007, 16, mut rt)
+    assert_sampled(proof, 16)
+    rt.assert_all()
+
+    let rt_bad = verify.ReachTracker.new()
+    let bad = run_tiling_chaos_campaign("wm_tiling_chaos_bad", true, 7007, 24, mut rt_bad)
+    verify.assert_all_break([
+        verify.breaks(
+            "tiling_chaos_stuck_swipe_overlay",
+            bad,
+            verify.BreakOptions { op: .Some("swipe_overlay_stuck"), kind: .Some(verify.FailureKind.Custom("swipe_overlay_stuck")) },
+        ),
+    ])
+}

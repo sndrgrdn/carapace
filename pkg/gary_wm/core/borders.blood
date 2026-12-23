@@ -1,0 +1,143 @@
+namespace gary_wm.core
+
+pub const BORDER_REFOCUS_DELAY: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct BorderLook {
+    pub size: gary_wm.types.Size,
+    pub corner_radius: i32,
+    pub color: gary_wm.config.Color,
+    pub width: f64,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum BorderWindow {
+    Uncreated,
+    Creating { request: RequestId, scale: f64 },
+    Failed { scale: f64 },
+    Hidden { border: CreatedBorder, scale: f64, drawn: Option<BorderLook> },
+    Shown { border: CreatedBorder, scale: f64, drawn: BorderLook },
+}
+
+@inline(always)
+pub fn BorderWindow.scale(b: BorderWindow) -> f64 {
+    match b {
+        .Uncreated => 0.0,
+        .Creating { scale, .. } | .Failed { scale } | .Hidden { scale, .. } | .Shown { scale, .. } => scale,
+    }
+}
+
+pub fn BorderWindow.hide(mut b: BorderWindow, mut fx: Vec<Effect>) {
+    if b is .Shown { border, scale, drawn } {
+        b = .Hidden { border: border, scale: scale, drawn: .Some(drawn) }
+        fx.push(.Request(.Border(.Hide(border.handle))))
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct BorderPending {
+    pub refocus: bool,
+    pub all: bool,
+    pub ids: Set<gary_wm.types.WindowId>,
+    pub moved: Set<gary_wm.types.WindowId>,
+}
+
+pub fn BorderPending.empty() -> BorderPending {
+    BorderPending {
+        refocus: false,
+        all: false,
+        ids: Set.new(),
+        moved: Set.new(),
+    }
+}
+
+pub fn BorderPending.is_empty(p: BorderPending) -> bool {
+    !p.refocus && !p.all && p.ids.is_empty() && p.moved.is_empty()
+}
+
+@derive(std.Eq)
+pub struct ActiveBorders {
+    pub config: gary_wm.config.Borders,
+    pub borders: std.OrderedMap<gary_wm.types.WindowId, BorderWindow>,
+    pub focused: Option<gary_wm.types.WindowId>,
+    pub visible: Set<gary_wm.config.WorkspaceNumber>,
+    pub pending: BorderPending,
+    pub refocus: Option<Token>,
+}
+
+@derive(std.Eq)
+pub struct Borders {
+    pub active: Option<ActiveBorders>,
+    pub orphans: Set<RequestId>,
+}
+
+pub fn Borders.new() -> Borders {
+    Borders { active: .None, orphans: Set.new() }
+}
+
+pub fn expanded_border_rect(frame: gary_wm.types.Rect, width: f64) -> gary_wm.types.Rect {
+    let pad = if width > 0.0 { width } else { 0.0 }
+    gary_wm.types.Rect.new(
+        frame.min_x() - pad,
+        frame.min_y() - pad,
+        frame.width() + 2.0 * pad,
+        frame.height() + 2.0 * pad,
+    )
+}
+
+pub fn destroy_border(b: BorderWindow, mut orphans: Set<RequestId>, mut fx: Vec<Effect>) {
+    match b {
+        .Hidden { border, .. } | .Shown { border, .. } => {
+            fx.push(.Request(.Border(.Destroy(border.handle))))
+        }
+        .Creating { request, .. } => {
+            let _ = orphans.insert(request)
+        }
+        .Uncreated | .Failed { .. } => {}
+    }
+}
+
+pub fn drop_border(mut borders: Borders, mut fx: Vec<Effect>, id: gary_wm.types.WindowId) {
+    let cur = std.mem.replace(mut borders.active, .None)
+    if move cur is .Some(a) {
+        let active = move a
+        if active.borders.remove(id) is .Some(b) {
+            destroy_border(b, mut borders.orphans, mut fx)
+        }
+        borders.active = .Some(move active)
+    }
+}
+
+pub fn visible_workspaces_set(virtual_ws: VirtualWorkspaces) -> Set<gary_wm.config.WorkspaceNumber> {
+    let out: Set<gary_wm.config.WorkspaceNumber> = Set.new()
+    virtual_ws.displays().for_each { _disp, state =>
+        if !state.is_suspended() {
+            if state.active() is .Some(ws) {
+                let _ = out.insert(ws)
+            }
+        }
+    }
+    out
+}
+
+pub fn border_backing_scale(
+    cached: [DisplayInfo],
+    frame: gary_wm.types.Rect,
+) -> f64 needs { Displays } {
+    let owned: Vec<DisplayInfo> = if cached.is_empty() {
+        try { Displays.displays()? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    } else {
+        []
+    }
+    let ds: [DisplayInfo] = if cached.is_empty() { owned } else { cached }
+    let .Some(primary) = main_or_first_display(ds) else { return 2.0 }
+    let x = frame.mid_x()
+    let y = frame.mid_y()
+    for i in 0..ds.len() {
+        let d = ds[i]
+        if d.frame.min_x() <= x && x < d.frame.max_x() && d.frame.min_y() < y && y <= d.frame.max_y() {
+            return d.backing_scale
+        }
+    }
+    primary.backing_scale
+}

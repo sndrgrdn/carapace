@@ -1,0 +1,310 @@
+namespace gary_wm.core
+
+pub const SOCKET_ONLY: str = "subscribe works only over the socket"
+pub const NO_COMMANDS_BOUND: str = "no commands bound"
+
+pub fn Wm.apply_config(
+    mut wm: Wm,
+    move load: Result<gary_wm.config.Config, gary_wm.config.Error>,
+    mut fx: Vec<Effect>,
+) -> Vec<str> needs { Observe } {
+    let warnings: Vec<str> = []
+    match move load {
+        .Ok(cfg) => {
+            let next_cfg = move cfg
+            let live_theme = wm.gary_theme_authority is .Live { preview: true }
+            let live_insets = wm.gary_insets_authority == .Live
+            let started = wm.lifecycle.started()
+            if !live_theme && !live_insets && started && wm.config_error.is_none() && next_cfg == wm.config {
+                if wm.disk_gary_palette.is_none() {
+                    wm.disk_gary_palette = .Some(next_cfg.gary_palette.clone())
+                }
+                if wm.disk_gary_insets.is_none() {
+                    wm.disk_gary_insets = .Some(next_cfg.gary_insets.clone())
+                }
+                return warnings
+            }
+            wm.disk_gary_palette = .Some(next_cfg.gary_palette.clone())
+            wm.disk_gary_insets = .Some(next_cfg.gary_insets.clone())
+            if live_theme {
+                next_cfg.gary_palette = wm.config.gary_palette.clone()
+            }
+            if live_insets {
+                next_cfg.gary_insets = wm.config.gary_insets.clone()
+            }
+            let unchanged = started && wm.config_error.is_none() && next_cfg == wm.config
+            let previous = std.mem.replace(mut wm.config, move next_cfg)
+            wm.config_error = .None
+            if unchanged {
+                return warnings
+            }
+            let e = wm.theme_config()
+            let theme = wm.theme_input(move e, mut fx)
+            wm.hotkeys_step(.ConfigApplied, mut fx)
+            wm.swipe_sync_config(mut fx)
+            if started {
+                let ws_plan_changed = wm.config.workspaces != previous.workspaces
+                    || wm.config.workspace_displays != previous.workspace_displays
+                let _ = wm.coord_update_config(previous, mut fx)
+                wm.update_borders(mut fx)
+                wm.frames_config_changed()
+                if ws_plan_changed {
+                    wm.reconcile_virtual_workspaces(mut fx)
+                }
+            }
+            if theme.change is .Some(change) {
+                wm.hooks_theme_changed(change, mut fx)
+            }
+            warnings = move theme.warnings
+            if !started || wm.config.start_at_login != previous.start_at_login {
+                fx.push(.LoginItem(wm.config.start_at_login))
+            }
+            if started {
+                if !previous.status_item && wm.config.status_item {
+                    wm.ui_status_item_enabled(mut fx)
+                }
+                wm.ui_refresh(mut fx)
+            }
+        }
+        .Err(error) => {
+            fx.push(log_effect(.Warning, "config: $error, keeping the previous config"))
+            wm.config_error = .Some(move error)
+        }
+    }
+    let enabled = wm.enablement.is_enabled()
+    wm.propagate_enabled(enabled, mut fx)
+    warnings
+}
+
+priv fn Wm.set_gary_palette(
+    mut wm: Wm,
+    move palette: gary_wm.config.GaryPalette,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.config.gary_palette == palette {
+        return
+    }
+    wm.config.gary_palette = move palette
+    let ev = wm.theme_config()
+    let _ = wm.theme_step(move ev, mut fx)
+}
+
+priv fn Wm.set_gary_insets(
+    mut wm: Wm,
+    move insets: gary_wm.config.GaryInsets,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.config.gary_insets == insets {
+        return
+    }
+    let previous = wm.config.clone()
+    wm.config.gary_insets = move insets
+    if wm.lifecycle.started() {
+        let _ = wm.coord_update_config(previous, mut fx)
+    }
+}
+
+pub fn Wm.apply_gary_theme(
+    mut wm: Wm,
+    move palette: gary_wm.config.GaryPalette,
+    preview: bool,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    wm.gary_theme_authority = .Live { preview: preview }
+    wm.set_gary_palette(move palette, mut fx)
+}
+
+pub fn Wm.apply_gary_insets(
+    mut wm: Wm,
+    move insets: gary_wm.config.GaryInsets,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    wm.gary_insets_authority = .Live
+    wm.set_gary_insets(move insets, mut fx)
+}
+
+pub fn Wm.handle_gary_bus_disconnected(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.gary_theme_authority = .Disk
+    wm.gary_insets_authority = .Disk
+    if wm.disk_gary_palette is .Some(disk_palette) {
+        wm.set_gary_palette(disk_palette.clone(), mut fx)
+    }
+    if wm.disk_gary_insets is .Some(disk_insets) {
+        wm.set_gary_insets(disk_insets.clone(), mut fx)
+    }
+}
+
+pub fn Wm.start_reload(mut wm: Wm, move to: ReplyTo, mut fx: Vec<Effect>) {
+    if !wm.phase.is_busy() {
+        let id = RequestId { token: wm.tokens.issue() }
+        wm.enter_blocker(.Reload { request: id, reply_to: move to })
+        wm.req(.Reload, .LoadConfig(id), mut fx)
+    }
+}
+
+pub fn Wm.reloaded(
+    mut wm: Wm,
+    id: RequestId,
+    move load: Result<gary_wm.config.Config, gary_wm.config.Error>,
+    mut fx: Vec<Effect>,
+    mut work: std.VecDeque<Event>,
+) needs { Observe } {
+    let matches_reload = match wm.phase {
+        .Busy { blocker: .Reload { request, .. }, .. } => request == id,
+        _ => false,
+    }
+    if !matches_reload {
+        return
+    }
+    let cur = std.mem.replace(mut wm.phase, .Idle)
+    let .Busy { blocker: .Reload { reply_to, .. }, queued, replies } = move cur else { return }
+    wm.release_busy_state(move replies, move queued, mut work)
+    let is_ok = load.is_ok()
+    let err_str: str = match load {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+    let warnings = wm.apply_config(move load, mut fx)
+    let reply: Reply = if is_ok {
+        let text = "reloaded ${wm.config_path}"
+        for i in 0..warnings.len() {
+            text.push("\n")
+            text.push(warnings[i])
+        }
+        .Ok(move text)
+    } else {
+        .Error("config: $err_str")
+    }
+    wm.outbox.push(Outgoing { to: move reply_to, reply: move reply })
+}
+
+pub fn Wm.look(wm: Wm) -> gary_wm.config.Borders {
+    match wm.theme.resolved() {
+        .Some(r) => r.onto(wm.config.borders),
+        .None => wm.config.borders.clone(),
+    }
+}
+
+priv fn Wm.theme_input(mut wm: Wm, move event: ThemeEvent, mut fx: Vec<Effect>) -> ThemeOutput {
+    let out = wm.theme.step(move event)
+    for i in 0..out.warnings.len() {
+        fx.push(log_effect(.Warning, out.warnings[i].clone()))
+    }
+    out
+}
+
+pub fn Wm.theme_step(mut wm: Wm, move event: ThemeEvent, mut fx: Vec<Effect>) -> ThemeOutput needs { Observe } {
+    let before = wm.look()
+    let out = wm.theme_input(move event, mut fx)
+    let look = wm.look()
+    if look != before {
+        wm.borders_redraw(move look, mut fx)
+    }
+    if out.change is .Some(change) {
+        wm.hooks_theme_changed(change, mut fx)
+    }
+    out
+}
+
+pub fn Wm.theme_config(wm: Wm) -> ThemeEvent {
+    .Config(ThemeConfig {
+        borders: wm.config.borders.clone(),
+        base: wm.config.border_specs.clone(),
+        themes: wm.config.themes.clone(),
+        selection: wm.config.theme.clone(),
+        gary_palette: wm.config.gary_palette.clone(),
+    })
+}
+
+pub fn Wm.theme_command(
+    mut wm: Wm,
+    move cmd: gary_wm.commands.ThemeCommand,
+    move to: ReplyTo,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    let out = wm.theme_step(.Command(move cmd), mut fx)
+    let reply: Reply = match move out.reply {
+        .Some(r) => move r,
+        .None => .Error("theme: no answer"),
+    }
+    wm.outbox.push(Outgoing { to: move to, reply: move reply })
+}
+
+pub fn Wm.list_themes(mut wm: Wm, json: bool, move to: ReplyTo) {
+    let names = wm.config.themes.names()
+    let text: str = if json {
+        let buf = std.bytes.Bytes.with_capacity(64)
+        buf.push_byte('[')
+        for i in 0..names.len() {
+            if i > 0 { buf.push_byte(',') }
+            std.json.push_str(mut buf, names[i].as_str().to_owned())
+        }
+        buf.push_byte(']')
+        try { buf.into_str()? } catch { std.Malformed { .. } => "[]" }
+    } else {
+        let strs: Vec<str> = Vec.with_capacity(names.len())
+        for i in 0..names.len() {
+            strs.push(names[i].as_str().to_owned())
+        }
+        std.text.join(strs, "\n")
+    }
+    wm.outbox.push(Outgoing { to: move to, reply: .Ok(move text) })
+}
+
+pub fn Wm.snapshot(wm: Wm, events: gary_wm.commands.Subscribed) -> Vec<Notice> {
+    let theme = wm.theme.reported()
+    wm.hooks.snapshot(events, wm.displays.displays(), theme)
+}
+
+pub fn Wm.subscribe(mut wm: Wm, sub: gary_wm.commands.Subscription, origin: CommandOrigin, move to: ReplyTo) {
+    let reply: Reply = match origin {
+        .Socket => .Stream(Stream {
+            events: sub.events.clone(),
+            initial: if sub.send_initial { wm.snapshot(sub.events) } else { [] },
+        }),
+        _ => .Error(SOCKET_ONLY),
+    }
+    wm.outbox.push(Outgoing { to: move to, reply: move reply })
+}
+
+pub fn Wm.run_trigger(
+    mut wm: Wm,
+    name: gary_wm.config.TriggerName,
+    pairs: [(gary_wm.config.TriggerKey, str)],
+    move to: ReplyTo,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.depth >= TRIGGER_CHAIN_LIMIT {
+        wm.outbox.push(Outgoing {
+            to: move to,
+            reply: .Error("trigger $name: more than $TRIGGER_CHAIN_LIMIT triggers deep; not run"),
+        })
+        return
+    }
+    let run = trigger_run(wm.config.triggers, name, pairs)
+    let len = Notice.of(run).line().len()
+    if len > NOTICE_LINE_LIMIT {
+        wm.outbox.push(Outgoing {
+            to: move to,
+            reply: .Error("trigger $name: its notice would be a $len-byte line, longer than the $NOTICE_LINE_LIMIT bytes a stream line may be; not run"),
+        })
+        return
+    }
+    if wm.chain.runs < TRIGGER_STEP_LIMIT {
+        wm.chain.runs += 1
+    } else {
+        let was_said = wm.chain.flood_said
+        wm.chain.flood_said = true
+        let is_cmd = match to { .Command(_) => true, _ => false }
+        if !was_said || is_cmd {
+            wm.outbox.push(Outgoing {
+                to: move to,
+                reply: .Error("trigger $name: more than $TRIGGER_STEP_LIMIT triggers in one step; not run"),
+            })
+        }
+        return
+    }
+    let reply_str = if run.commands.is_empty() { NO_COMMANDS_BOUND } else { "" }
+    wm.outbox.push(Outgoing { to: move to, reply: .Ok(reply_str) })
+    wm.emit_hook_runs([move run], wm.depth.saturating_add(1), mut fx)
+}

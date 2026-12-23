@@ -1,0 +1,1082 @@
+namespace gary_wm.core
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DisplayWorkspaces {
+    Empty,
+    Single(gary_wm.config.WorkspaceNumber),
+    Pair { active: gary_wm.config.WorkspaceNumber, previous: gary_wm.config.WorkspaceNumber },
+}
+
+@inline(always)
+pub fn DisplayWorkspaces.active(dw: DisplayWorkspaces) -> Option<gary_wm.config.WorkspaceNumber> {
+    match dw {
+        .Empty => .None,
+        .Single(ws) => .Some(ws),
+        .Pair { active, .. } => .Some(active),
+    }
+}
+
+@inline(always)
+pub fn DisplayWorkspaces.previous(dw: DisplayWorkspaces) -> Option<gary_wm.config.WorkspaceNumber> {
+    match dw {
+        .Empty | .Single(_) => .None,
+        .Pair { previous, .. } => .Some(previous),
+    }
+}
+
+pub fn DisplayWorkspaces.from_parts(
+    active: Option<gary_wm.config.WorkspaceNumber>,
+    previous: Option<gary_wm.config.WorkspaceNumber>,
+) -> DisplayWorkspaces {
+    match (active, previous) {
+        (.None, _) => .Empty,
+        (.Some(a), .Some(p)) if a.get() != p.get() => .Pair { active: a, previous: p },
+        (.Some(a), _) => .Single(a),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DisplaySuspension {
+    None,
+    Fullscreen,
+    NonPrimarySpace,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct DisplayWorkspaceState {
+    pub workspaces: DisplayWorkspaces,
+    pub suspension: DisplaySuspension,
+}
+
+pub fn DisplayWorkspaceState.default() -> DisplayWorkspaceState {
+    DisplayWorkspaceState {
+        workspaces: .Empty,
+        suspension: .None,
+    }
+}
+
+@inline(always)
+pub fn DisplayWorkspaceState.active(s: DisplayWorkspaceState) -> Option<gary_wm.config.WorkspaceNumber> {
+    s.workspaces.active()
+}
+
+@inline(always)
+pub fn DisplayWorkspaceState.previous(s: DisplayWorkspaceState) -> Option<gary_wm.config.WorkspaceNumber> {
+    s.workspaces.previous()
+}
+
+@inline(always)
+pub fn DisplayWorkspaceState.is_suspended(s: DisplayWorkspaceState) -> bool {
+    s.suspension != .None
+}
+
+@inline(always)
+pub fn DisplayWorkspaceState.is_fullscreen(s: DisplayWorkspaceState) -> bool {
+    s.suspension == .Fullscreen
+}
+
+@inline(always)
+pub fn DisplayWorkspaceState.is_non_primary_space(s: DisplayWorkspaceState) -> bool {
+    s.suspension == .NonPrimarySpace
+}
+
+@derive(std.Eq)
+pub enum SwitchError {
+    UnknownWorkspace(gary_wm.config.WorkspaceNumber),
+    DisplayInFullscreen(DisplayUuid),
+    DisplayOnOtherSpace(DisplayUuid),
+    NoPreviousWorkspace,
+}
+
+impl std.Show for SwitchError {
+    fn show(e: SwitchError, mut s: str) {
+        match e {
+            .UnknownWorkspace(ws) => s.push("unknown workspace $ws"),
+            .DisplayInFullscreen(disp) => s.push("display $disp is currently in native fullscreen"),
+            .DisplayOnOtherSpace(disp) => s.push("display $disp is on another native Desktop Space"),
+            .NoPreviousWorkspace => s.push("no previous workspace to switch back to"),
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct SwitchOutcome {
+    pub display: DisplayUuid,
+    pub from: Option<gary_wm.config.WorkspaceNumber>,
+    pub to: gary_wm.config.WorkspaceNumber,
+    pub show: Vec<gary_wm.types.WindowId>,
+    pub park: Vec<gary_wm.types.WindowId>,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct MoveOutcome {
+    pub window: gary_wm.types.WindowId,
+    pub from: Option<gary_wm.config.WorkspaceNumber>,
+    pub to: gary_wm.config.WorkspaceNumber,
+    pub was_visible: bool,
+    pub now_visible: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReconcileDelta {
+    pub reassigned: std.OrderedMap<gary_wm.config.WorkspaceNumber, (Option<DisplayUuid>, DisplayUuid)>,
+    pub newly_visible: Set<gary_wm.config.WorkspaceNumber>,
+    pub newly_hidden: Set<gary_wm.config.WorkspaceNumber>,
+    pub orphaned: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid>,
+    pub restored: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid>,
+    pub migrated_windows: std.OrderedMap<gary_wm.types.WindowId, (gary_wm.config.WorkspaceNumber, gary_wm.config.WorkspaceNumber)>,
+}
+
+pub fn ReconcileDelta.empty() -> ReconcileDelta {
+    ReconcileDelta {
+        reassigned: std.OrderedMap.new(),
+        newly_visible: Set.new(),
+        newly_hidden: Set.new(),
+        orphaned: std.OrderedMap.new(),
+        restored: std.OrderedMap.new(),
+        migrated_windows: std.OrderedMap.new(),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv enum FocusHistory {
+    Empty,
+    Single(gary_wm.config.WorkspaceNumber),
+    Pair { current: gary_wm.config.WorkspaceNumber, previous: gary_wm.config.WorkspaceNumber },
+}
+
+@derive(std.Eq, std.Show)
+pub struct VirtualWorkspacesSnapshot {
+    priv inner: VirtualWorkspaces,
+}
+
+@derive(std.Eq, std.Show)
+pub struct VirtualWorkspaces {
+    priv workspace_count_value: u64,
+    priv workspaces_map: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid>,
+    priv orphaned_map: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid>,
+    priv displays_map: std.OrderedMap<DisplayUuid, DisplayWorkspaceState>,
+    priv home_spaces_map: std.OrderedMap<DisplayUuid, gary_wm.types.SpaceId>,
+    priv membership: Vec<(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)>,
+    priv focus: FocusHistory,
+}
+
+priv fn resolve_home_space(
+    prev_home: Option<gary_wm.types.SpaceId>,
+    display: DisplayInfo,
+) -> Option<gary_wm.types.SpaceId> {
+    if prev_home is .Some(sid) {
+        let valid = for s in display.spaces {
+            if s.id == sid && s.kind == .User {
+                break true
+            }
+        } else { false }
+        if valid {
+            return .Some(sid)
+        }
+    }
+    if display.current is .Some(cur) {
+        let valid = for s in display.spaces {
+            if s.id == cur && s.kind == .User {
+                break true
+            }
+        } else { false }
+        if valid {
+            return .Some(cur)
+        }
+    }
+    for s in display.spaces {
+        if s.kind == .User {
+            return .Some(s.id)
+        }
+    }
+    .None
+}
+
+priv fn compute_display_suspension(
+    display: DisplayInfo,
+    home_space: Option<gary_wm.types.SpaceId>,
+) -> DisplaySuspension {
+    let .Some(cur) = display.current else {
+        return .None
+    }
+    let cur_kind: Option<SpaceKind> = for s in display.spaces {
+        if s.id == cur {
+            break .Some(s.kind)
+        }
+    } else { .None }
+    match cur_kind {
+        .Some(.Fullscreen) => .Fullscreen,
+        .Some(.User) => match home_space {
+            .Some(h) if h != cur => .NonPrimarySpace,
+            _ => .None,
+        },
+        .Some(.System) | .None => .None,
+    }
+}
+
+priv fn dedup_displays(displays: [DisplayInfo]) -> Vec<DisplayInfo> {
+    let seen: Set<DisplayUuid> = Set.new()
+    let out: Vec<DisplayInfo> = Vec.with_capacity(displays.len())
+    for i in 0..displays.len() {
+        let d = displays[i]
+        if seen.insert(d.uuid.clone()) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn to_plan_displays(displays: [DisplayInfo]) -> Vec<gary_wm.config.PlanDisplay> {
+    let count = displays.len()
+    let out: Vec<gary_wm.config.PlanDisplay> = Vec.with_capacity(count)
+    for i in 0..count {
+        let d = displays[i]
+        out.push(gary_wm.config.PlanDisplay {
+            uuid: d.uuid.as_str().to_owned(),
+            monitor: gary_wm.config.Monitor.new(d.name.clone(), d.main, count),
+        })
+    }
+    out
+}
+
+priv fn membership_find(
+    entries: [(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)],
+    window: gary_wm.types.WindowId,
+) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = entries[mid].0
+        if k == window {
+            return .Some(mid)
+        } else if k < window {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn membership_insert(
+    mut entries: Vec<(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)>,
+    window: gary_wm.types.WindowId,
+    workspace: gary_wm.config.WorkspaceNumber,
+) -> Option<gary_wm.config.WorkspaceNumber> {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = entries[mid].0
+        if k == window {
+            let prev = entries[mid].1
+            entries[mid] = (window, workspace)
+            return .Some(prev)
+        } else if k < window {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    entries.push((window, workspace))
+    let i = entries.len() - 1
+    while i > lo {
+        entries[i] = entries[i - 1]
+        i -= 1
+    }
+    entries[lo] = (window, workspace)
+    .None
+}
+
+priv fn membership_remove(
+    mut entries: Vec<(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)>,
+    window: gary_wm.types.WindowId,
+) -> Option<gary_wm.config.WorkspaceNumber> {
+    let .Some(idx) = membership_find(entries, window) else {
+        return .None
+    }
+    let prev = entries[idx].1
+    let last = entries.len() - 1
+    let i = idx
+    while i < last {
+        entries[i] = entries[i + 1]
+        i += 1
+    }
+    let _ = try { entries.pop()? } catch { NotFound { .. } => (window, prev) }
+    .Some(prev)
+}
+
+pub fn VirtualWorkspaces.new() -> VirtualWorkspaces {
+    VirtualWorkspaces {
+        workspace_count_value: 0,
+        workspaces_map: std.OrderedMap.new(),
+        orphaned_map: std.OrderedMap.new(),
+        displays_map: std.OrderedMap.new(),
+        home_spaces_map: std.OrderedMap.new(),
+        membership: [],
+        focus: .Empty,
+    }
+}
+
+@inline(always)
+pub fn VirtualWorkspaces.workspace_count(v: VirtualWorkspaces) -> u64 {
+    v.workspace_count_value
+}
+
+pub fn VirtualWorkspaces.workspaces(v: VirtualWorkspaces) -> view std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid> from { v } {
+    v.workspaces_map
+}
+
+pub fn VirtualWorkspaces.orphaned_from(v: VirtualWorkspaces) -> view std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid> from { v } {
+    v.orphaned_map
+}
+
+pub fn VirtualWorkspaces.displays(v: VirtualWorkspaces) -> view std.OrderedMap<DisplayUuid, DisplayWorkspaceState> from { v } {
+    v.displays_map
+}
+
+pub fn VirtualWorkspaces.home_space(v: VirtualWorkspaces, display: DisplayUuid) -> Option<gary_wm.types.SpaceId> {
+    v.home_spaces_map.get_cloned(display)
+}
+
+pub fn VirtualWorkspaces.display_of(v: VirtualWorkspaces, ws: gary_wm.config.WorkspaceNumber) -> Option<view DisplayUuid> from { v } {
+    v.workspaces_map.get_view(ws)
+}
+
+pub fn VirtualWorkspaces.display_state(v: VirtualWorkspaces, display: DisplayUuid) -> Option<DisplayWorkspaceState> {
+    v.displays_map.get_cloned(display)
+}
+
+pub fn VirtualWorkspaces.workspace_of(v: VirtualWorkspaces, window: gary_wm.types.WindowId) -> Option<gary_wm.config.WorkspaceNumber> {
+    match membership_find(v.membership, window) {
+        .Some(idx) => .Some(v.membership[idx].1),
+        .None => .None,
+    }
+}
+
+pub fn VirtualWorkspaces.workspaces_on(v: VirtualWorkspaces, display: DisplayUuid) -> Vec<gary_wm.config.WorkspaceNumber> {
+    let out: Vec<gary_wm.config.WorkspaceNumber> = []
+    v.workspaces_map.for_each { ws, d =>
+        if d == display {
+            out.push(ws)
+        }
+    }
+    out.sort()
+    out
+}
+
+@inline(always)
+pub fn VirtualWorkspaces.last_focused_workspace(
+    v: VirtualWorkspaces,
+) -> Option<(gary_wm.config.WorkspaceNumber, gary_wm.config.WorkspaceNumber)> {
+    match v.focus {
+        .Pair { current, previous } => .Some((current, previous)),
+        .Empty | .Single(_) => .None,
+    }
+}
+
+@inline(always)
+pub fn VirtualWorkspaces.focused_workspace(v: VirtualWorkspaces) -> Option<gary_wm.config.WorkspaceNumber> {
+    match v.focus {
+        .Empty => .None,
+        .Single(ws) => .Some(ws),
+        .Pair { current, .. } => .Some(current),
+    }
+}
+
+pub fn VirtualWorkspaces.is_active_workspace(v: VirtualWorkspaces, ws: gary_wm.config.WorkspaceNumber) -> bool {
+    let .Some(disp) = v.workspaces_map.get_view(ws) else {
+        return false
+    }
+    match v.displays_map.get_view(disp) {
+        .Some(state) => state.active() == .Some(ws),
+        .None => false,
+    }
+}
+
+pub fn VirtualWorkspaces.is_workspace_visible(v: VirtualWorkspaces, ws: gary_wm.config.WorkspaceNumber) -> bool {
+    let .Some(disp) = v.workspaces_map.get_view(ws) else {
+        return false
+    }
+    match v.displays_map.get_view(disp) {
+        .Some(state) => !state.is_suspended() && state.active() == .Some(ws),
+        .None => false,
+    }
+}
+
+pub fn VirtualWorkspaces.is_window_visible(v: VirtualWorkspaces, window: gary_wm.types.WindowId) -> bool {
+    match v.workspace_of(window) {
+        .Some(ws) => v.is_workspace_visible(ws),
+        .None => false,
+    }
+}
+
+pub fn VirtualWorkspaces.windows_on(v: VirtualWorkspaces, ws: gary_wm.config.WorkspaceNumber) -> Vec<gary_wm.types.WindowId> {
+    let out: Vec<gary_wm.types.WindowId> = []
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        if entry.1 == ws {
+            out.push(entry.0)
+        }
+    }
+    out
+}
+
+pub fn VirtualWorkspaces.for_each_window(v: VirtualWorkspaces, f: |gary_wm.types.WindowId| -> ()) {
+    for i in 0..v.membership.len() {
+        f(v.membership[i].0)
+    }
+}
+
+pub fn VirtualWorkspaces.managed_windows(v: VirtualWorkspaces) -> Vec<gary_wm.types.WindowId> {
+    let out: Vec<gary_wm.types.WindowId> = Vec.with_capacity(v.membership.len())
+    for i in 0..v.membership.len() {
+        out.push(v.membership[i].0)
+    }
+    out
+}
+
+pub fn VirtualWorkspaces.visible_window_ids(v: VirtualWorkspaces) -> Vec<gary_wm.types.WindowId> {
+    let out: Vec<gary_wm.types.WindowId> = []
+    for i in 0..v.membership.len() {
+        if v.is_workspace_visible(v.membership[i].1) {
+            out.push(v.membership[i].0)
+        }
+    }
+    out
+}
+
+pub fn VirtualWorkspaces.for_each_visible_window(v: VirtualWorkspaces, f: |gary_wm.types.WindowId| -> ()) {
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        if v.is_workspace_visible(entry.1) {
+            f(entry.0)
+        }
+    }
+}
+
+pub fn VirtualWorkspaces.for_each_parked_window(v: VirtualWorkspaces, f: |gary_wm.types.WindowId| -> ()) {
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        if !v.is_workspace_visible(entry.1) {
+            f(entry.0)
+        }
+    }
+}
+
+pub fn VirtualWorkspaces.visible_windows(v: VirtualWorkspaces) -> Set<gary_wm.types.WindowId> {
+    let out: Set<gary_wm.types.WindowId> = Set.new()
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        if v.is_workspace_visible(entry.1) {
+            out.insert(entry.0)
+        }
+    }
+    out
+}
+
+pub fn VirtualWorkspaces.parked_windows(v: VirtualWorkspaces) -> Set<gary_wm.types.WindowId> {
+    let out: Set<gary_wm.types.WindowId> = Set.new()
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        if !v.is_workspace_visible(entry.1) {
+            out.insert(entry.0)
+        }
+    }
+    out
+}
+
+pub fn VirtualWorkspaces.snapshot(v: VirtualWorkspaces) -> VirtualWorkspacesSnapshot {
+    VirtualWorkspacesSnapshot { inner: v.clone() }
+}
+
+pub fn VirtualWorkspaces.restore_snapshot(mut v: VirtualWorkspaces, move snap: VirtualWorkspacesSnapshot) {
+    v = move snap.inner
+}
+
+priv fn default_focus_workspace(
+    v: VirtualWorkspaces,
+    unique: [DisplayInfo],
+) -> Option<gary_wm.config.WorkspaceNumber> {
+    let main_disp: Option<DisplayUuid> = for i in 0..unique.len() {
+        if unique[i].main {
+            break .Some(unique[i].uuid.clone())
+        }
+    } else {
+        if unique.len() > 0 { .Some(unique[0].uuid.clone()) } else { .None }
+    }
+    if main_disp is .Some(uuid) {
+        if v.displays_map.get_view(uuid) is .Some(state) {
+            if state.active() is .Some(ws) {
+                return .Some(ws)
+            }
+        }
+    }
+    let found: Option<gary_wm.config.WorkspaceNumber> = .None
+    v.displays_map.for_each { _disp, state =>
+        if found is .None {
+            if state.active() is .Some(ws) {
+                found = .Some(ws)
+            }
+        }
+    }
+    found
+}
+
+priv fn resolve_active_focus(
+    v: VirtualWorkspaces,
+    ws: gary_wm.config.WorkspaceNumber,
+    old_workspaces: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid>,
+    unique: [DisplayInfo],
+) -> Option<gary_wm.config.WorkspaceNumber> {
+    if v.is_active_workspace(ws) {
+        return .Some(ws)
+    }
+    if old_workspaces.get_view(ws) is .Some(d) {
+        if v.displays_map.get_view(d) is .Some(state) {
+            if state.active() is .Some(active_ws) {
+                return .Some(active_ws)
+            }
+        }
+    }
+    default_focus_workspace(v, unique)
+}
+
+priv fn reconcile_focus(
+    mut v: VirtualWorkspaces,
+    unique: [DisplayInfo],
+    old_workspaces: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid>,
+) {
+    match v.focus {
+        .Empty => {
+            v.focus = match default_focus_workspace(v, unique) {
+                .Some(ws) => .Single(ws),
+                .None => .Empty,
+            }
+        }
+        .Single(cur) => {
+            v.focus = match resolve_active_focus(v, cur, old_workspaces, unique) {
+                .Some(ws) => .Single(ws),
+                .None => .Empty,
+            }
+        }
+        .Pair { current, previous } => {
+            match resolve_active_focus(v, current, old_workspaces, unique) {
+                .None => { v.focus = .Empty }
+                .Some(new_cur) => {
+                    if v.workspaces_map.contains(previous) && previous != new_cur {
+                        v.focus = .Pair { current: new_cur, previous: previous }
+                    } else {
+                        v.focus = .Single(new_cur)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn record_focus_transition(
+    mut v: VirtualWorkspaces,
+    from_display_active: Option<gary_wm.config.WorkspaceNumber>,
+    target: gary_wm.config.WorkspaceNumber,
+) {
+    match v.focus {
+        .Empty => {
+            match from_display_active {
+                .Some(prev) if prev != target => {
+                    v.focus = .Pair { current: target, previous: prev }
+                }
+                _ => { v.focus = .Single(target) }
+            }
+        }
+        .Single(cur) => {
+            if cur != target {
+                v.focus = .Pair { current: target, previous: cur }
+            }
+        }
+        .Pair { current, previous } => {
+            if current != target {
+                v.focus = .Pair { current: target, previous: current }
+            } else {
+                v.focus = .Pair { current: current, previous: previous }
+            }
+        }
+    }
+}
+
+pub fn VirtualWorkspaces.reconcile_displays(
+    mut v: VirtualWorkspaces,
+    displays: [DisplayInfo],
+    config: gary_wm.config.Config,
+) -> ReconcileDelta {
+    let delta = ReconcileDelta.empty()
+    let old_visible = visible_workspaces_set(v)
+    let old_workspaces = v.workspaces_map.clone()
+    let old_displays = v.displays_map.clone()
+    let old_orphaned = v.orphaned_map.clone()
+
+    let unique = dedup_displays(displays)
+    v.workspace_count_value = config.workspaces.get()
+
+    if unique.is_empty() {
+        v.workspaces_map.clear()
+        let kept_orphaned: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new()
+        v.orphaned_map.for_each { ws, disp =>
+            if ws.get() <= v.workspace_count_value {
+                kept_orphaned.insert(ws, disp.clone())
+            }
+        }
+        v.orphaned_map = move kept_orphaned
+        v.displays_map.clear()
+        v.focus = .Empty
+        for i in 0..v.membership.len() {
+            let entry = v.membership[i]
+            if entry.1.get() > v.workspace_count_value {
+                let from = entry.1
+                v.membership[i] = (entry.0, gary_wm.config.WorkspaceNumber.ONE)
+                delta.migrated_windows.insert(entry.0, (from, gary_wm.config.WorkspaceNumber.ONE))
+            }
+        }
+        delta.newly_hidden = move old_visible
+        return delta
+    }
+
+    let connected: Set<DisplayUuid> = Set.new()
+    for i in 0..unique.len() {
+        connected.insert(unique[i].uuid.clone())
+    }
+    let plan = gary_wm.config.WorkspacePlan.from_config(config)
+    let plan_displays = to_plan_displays(unique)
+    let homes = plan.homes(plan_displays)
+
+    let new_workspaces: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new()
+    let new_orphaned: std.OrderedMap<gary_wm.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new()
+
+    let all_ws = config.workspaces.through()
+    for i in 0..all_ws.len() {
+        let ws = all_ws[i]
+        let .Some(planned_raw) = homes.get_cloned(ws) else {
+            continue
+        }
+        let planned_disp = DisplayUuid.new(move planned_raw)
+        let assigned = match old_orphaned.get_cloned(ws) {
+            .Some(orig) => {
+                if connected.contains(orig) {
+                    if planned_disp == orig {
+                        delta.restored.insert(ws, orig.clone())
+                        orig
+                    } else {
+                        planned_disp.clone()
+                    }
+                } else {
+                    new_orphaned.insert(ws, orig)
+                    planned_disp.clone()
+                }
+            }
+            .None => {
+                if old_workspaces.get_cloned(ws) is .Some(old_disp) {
+                    if old_disp != planned_disp && !connected.contains(old_disp) {
+                        new_orphaned.insert(ws, old_disp.clone())
+                        delta.orphaned.insert(ws, old_disp)
+                    }
+                }
+                planned_disp.clone()
+            }
+        }
+        let prev_disp = old_workspaces.get_cloned(ws)
+        if prev_disp != .Some(assigned.clone()) {
+            delta.reassigned.insert(ws, (prev_disp, assigned.clone()))
+        }
+        new_workspaces.insert(ws, move assigned)
+    }
+
+    let new_displays: std.OrderedMap<DisplayUuid, DisplayWorkspaceState> = std.OrderedMap.new()
+    let new_home_spaces: std.OrderedMap<DisplayUuid, gary_wm.types.SpaceId> = std.OrderedMap.new()
+    for i in 0..unique.len() {
+        let d = unique[i]
+        let assigned_ws: Vec<gary_wm.config.WorkspaceNumber> = []
+        new_workspaces.for_each { ws, disp =>
+            if disp == d.uuid {
+                assigned_ws.push(ws)
+            }
+        }
+        assigned_ws.sort()
+        let old_state = old_displays.get_cloned(d.uuid) ?? DisplayWorkspaceState.default()
+        let active: Option<gary_wm.config.WorkspaceNumber> = match old_state.active() {
+            .Some(ws) if assigned_ws.contains(ws) => .Some(ws),
+            _ => if assigned_ws.len() > 0 { .Some(assigned_ws[0]) } else { .None },
+        }
+        let previous: Option<gary_wm.config.WorkspaceNumber> = match old_state.previous() {
+            .Some(ws) if assigned_ws.contains(ws) => .Some(ws),
+            _ => .None,
+        }
+        let workspaces = DisplayWorkspaces.from_parts(active, previous)
+        let home_space = resolve_home_space(v.home_spaces_map.get_cloned(d.uuid), d)
+        if home_space is .Some(h) {
+            new_home_spaces.insert(d.uuid.clone(), h)
+        }
+        let suspension = compute_display_suspension(d, home_space)
+        new_displays.insert(d.uuid.clone(), DisplayWorkspaceState { workspaces: workspaces, suspension: suspension })
+    }
+
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        let wid = entry.0
+        let ws = entry.1
+        if !new_workspaces.contains(ws) {
+            let from = ws
+            let target = match old_workspaces.get_view(from) {
+                .Some(d) => match new_displays.get_view(d) {
+                    .Some(st) => st.active() ?? gary_wm.config.WorkspaceNumber.ONE,
+                    .None => gary_wm.config.WorkspaceNumber.ONE,
+                },
+                .None => gary_wm.config.WorkspaceNumber.ONE,
+            }
+            v.membership[i] = (wid, target)
+            delta.migrated_windows.insert(wid, (from, target))
+        }
+    }
+
+    v.workspaces_map = move new_workspaces
+    v.orphaned_map = move new_orphaned
+    v.displays_map = move new_displays
+    v.home_spaces_map = move new_home_spaces
+    reconcile_focus(mut v, unique, old_workspaces)
+
+    let new_visible = visible_workspaces_set(v)
+    let new_vis_items = new_visible.items_view()
+    for i in 0..new_vis_items.len() {
+        let ws = new_vis_items[i]
+        if !old_visible.contains(ws) {
+            delta.newly_visible.insert(ws)
+        }
+    }
+    let old_vis_items = old_visible.items_view()
+    for i in 0..old_vis_items.len() {
+        let ws = old_vis_items[i]
+        if !new_visible.contains(ws) {
+            delta.newly_hidden.insert(ws)
+        }
+    }
+    delta
+}
+
+pub fn VirtualWorkspaces.switch(
+    mut v: VirtualWorkspaces,
+    target: gary_wm.config.WorkspaceNumber,
+) -> SwitchOutcome fails { SwitchError } {
+    let .Some(display) = v.workspaces_map.get_cloned(target) else {
+        fail SwitchError.UnknownWorkspace(target)
+    }
+    let .Some(state) = v.displays_map.get_cloned(display) else {
+        fail SwitchError.UnknownWorkspace(target)
+    }
+    match state.suspension {
+        .Fullscreen => fail SwitchError.DisplayInFullscreen(display),
+        .NonPrimarySpace => fail SwitchError.DisplayOnOtherSpace(display),
+        .None => {}
+    }
+    let from = state.active()
+    if from == .Some(target) {
+        record_focus_transition(mut v, from, target)
+        return SwitchOutcome { display: move display, from: from, to: target, show: [], park: [] }
+    }
+    let next_state = DisplayWorkspaceState {
+        workspaces: DisplayWorkspaces.from_parts(.Some(target), from),
+        suspension: state.suspension,
+    }
+    v.displays_map.insert(display.clone(), next_state)
+    record_focus_transition(mut v, from, target)
+    let show = v.windows_on(target)
+    let park: Vec<gary_wm.types.WindowId> = match from {
+        .Some(prev) => v.windows_on(prev),
+        .None => [],
+    }
+    SwitchOutcome { display: move display, from: from, to: target, show: move show, park: move park }
+}
+
+pub fn VirtualWorkspaces.step_on_display(
+    v: VirtualWorkspaces,
+    display: DisplayUuid,
+    forward: bool,
+) -> Option<gary_wm.config.WorkspaceNumber> {
+    let .Some(state) = v.displays_map.get_view(display) else {
+        return .None
+    }
+    let .Some(active) = state.active() else {
+        return .None
+    }
+    let assigned = v.workspaces_on(display)
+    let pos: Option<u64> = for i in 0..assigned.len() {
+        if assigned[i] == active {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(idx) = pos else {
+        return .None
+    }
+    if forward {
+        if idx + 1 < assigned.len() { .Some(assigned[idx + 1]) } else { .None }
+    } else {
+        if idx > 0 { .Some(assigned[idx - 1]) } else { .None }
+    }
+}
+
+pub fn VirtualWorkspaces.back_and_forth(
+    mut v: VirtualWorkspaces,
+) -> SwitchOutcome fails { SwitchError } {
+    match v.focus {
+        .Pair { previous, .. } => v.switch(previous)?,
+        .Empty | .Single(_) => fail SwitchError.NoPreviousWorkspace,
+    }
+}
+
+pub fn VirtualWorkspaces.assign_window(
+    mut v: VirtualWorkspaces,
+    window: gary_wm.types.WindowId,
+    workspace: gary_wm.config.WorkspaceNumber,
+) -> bool {
+    if !v.workspaces_map.contains(workspace) {
+        return false
+    }
+    let _ = membership_insert(mut v.membership, window, workspace)
+    true
+}
+
+pub fn VirtualWorkspaces.move_window(
+    mut v: VirtualWorkspaces,
+    window: gary_wm.types.WindowId,
+    to: gary_wm.config.WorkspaceNumber,
+) -> MoveOutcome fails { SwitchError } {
+    if !v.workspaces_map.contains(to) {
+        fail SwitchError.UnknownWorkspace(to)
+    }
+    let was_visible = v.is_window_visible(window)
+    let from = membership_insert(mut v.membership, window, to)
+    let now_visible = v.is_window_visible(window)
+    MoveOutcome { window: window, from: from, to: to, was_visible: was_visible, now_visible: now_visible }
+}
+
+pub fn VirtualWorkspaces.remove_window(
+    mut v: VirtualWorkspaces,
+    window: gary_wm.types.WindowId,
+) -> Option<gary_wm.config.WorkspaceNumber> {
+    membership_remove(mut v.membership, window)
+}
+
+pub fn VirtualWorkspaces.check_invariants(
+    v: VirtualWorkspaces,
+) -> Result<(), gary_wm.types.InvariantViolation> {
+    if v.displays_map.is_empty() {
+        if !v.workspaces_map.is_empty() {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "workspaces is non-empty while displays is empty",
+            ))
+        }
+        let orphan_bad: Option<str> = .None
+        v.orphaned_map.for_each { ws, _disp =>
+            if orphan_bad is .None && ws.get() > v.workspace_count_value {
+                orphan_bad = .Some("orphaned_from references workspace $ws > workspace_count (${v.workspace_count_value})")
+            }
+        }
+        if orphan_bad is .Some(msg) {
+            return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", move msg))
+        }
+        if v.focus != .Empty {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "focus history is non-empty while displays is empty",
+            ))
+        }
+        for i in 0..v.membership.len() {
+            let entry = v.membership[i]
+            if entry.1.get() > v.workspace_count_value {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "VirtualWorkspaces",
+                    "window ${entry.0} belongs to workspace ${entry.1} > workspace_count (${v.workspace_count_value})",
+                ))
+            }
+        }
+        return .Ok(())
+    }
+
+    if v.workspaces_map.len() != v.workspace_count_value {
+        return .Err(gary_wm.types.InvariantViolation.new(
+            "VirtualWorkspaces",
+            "workspaces has ${v.workspaces_map.len()} entries, expected ${v.workspace_count_value}",
+        ))
+    }
+
+    for n in 1..=v.workspace_count_value {
+        let .Some(ws) = gary_wm.config.WorkspaceNumber.new(n) else {
+            continue
+        }
+        let .Some(disp) = v.workspaces_map.get_view(ws) else {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "missing assignment for workspace $ws",
+            ))
+        }
+        if !v.displays_map.contains(disp) {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "workspace $ws points to disconnected display $disp",
+            ))
+        }
+    }
+
+    let disp_err: Option<str> = .None
+    let ws_entries = v.workspaces_map.entries()
+    v.displays_map.for_each { disp_uuid, state =>
+        if disp_err is .None {
+            let has_ws = for i in 0..ws_entries.len() {
+                if ws_entries[i].1 == disp_uuid {
+                    break true
+                }
+            } else { false }
+            match state.workspaces {
+                .Empty => {
+                    if has_ws {
+                        disp_err = .Some("display $disp_uuid has assigned workspaces but active is None")
+                    }
+                }
+                .Single(active) => {
+                    let active_matches = for i in 0..ws_entries.len() {
+                        if ws_entries[i].0 == active && ws_entries[i].1 == disp_uuid {
+                            break true
+                        }
+                    } else { false }
+                    if !has_ws {
+                        disp_err = .Some("display $disp_uuid has no assigned workspaces but active is $active")
+                    } else if !active_matches {
+                        disp_err = .Some("display $disp_uuid active workspace $active is not assigned to it")
+                    }
+                }
+                .Pair { active, previous } => {
+                    let active_matches = for i in 0..ws_entries.len() {
+                        if ws_entries[i].0 == active && ws_entries[i].1 == disp_uuid {
+                            break true
+                        }
+                    } else { false }
+                    let prev_matches = for i in 0..ws_entries.len() {
+                        if ws_entries[i].0 == previous && ws_entries[i].1 == disp_uuid {
+                            break true
+                        }
+                    } else { false }
+                    if !has_ws {
+                        disp_err = .Some("display $disp_uuid has no assigned workspaces but active is $active")
+                    } else if active == previous {
+                        disp_err = .Some("display $disp_uuid has active == previous ($previous)")
+                    } else if !active_matches {
+                        disp_err = .Some("display $disp_uuid active workspace $active is not assigned to it")
+                    } else if !prev_matches {
+                        disp_err = .Some("display $disp_uuid previous workspace $previous is not assigned to it")
+                    }
+                }
+            }
+        }
+    }
+    if disp_err is .Some(msg) {
+        return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", move msg))
+    }
+
+    let home_err: Option<str> = .None
+    v.home_spaces_map.for_each { disp_uuid, _sid =>
+        if home_err is .None && !v.displays_map.contains(disp_uuid) {
+            home_err = .Some("home_spaces references disconnected display $disp_uuid")
+        }
+    }
+    if home_err is .Some(msg) {
+        return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", move msg))
+    }
+
+    for i in 0..v.membership.len() {
+        let entry = v.membership[i]
+        if i > 0 && v.membership[i - 1].0 >= entry.0 {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "membership is not strictly sorted by WindowId",
+            ))
+        }
+        if !v.workspaces_map.contains(entry.1) {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "window ${entry.0} belongs to unknown workspace ${entry.1}",
+            ))
+        }
+    }
+
+    let orphan_err: Option<str> = .None
+    v.orphaned_map.for_each { ws, orig =>
+        if orphan_err is .None {
+            if !v.workspaces_map.contains(ws) {
+                orphan_err = .Some("orphaned_from references unknown workspace $ws")
+            } else if v.displays_map.contains(orig) {
+                orphan_err = .Some("orphaned_from[$ws] names connected display $orig")
+            } else if v.workspaces_map.get_view(ws) == .Some(orig) {
+                orphan_err = .Some("orphaned_from[$ws] names display $orig which currently holds $ws")
+            }
+        }
+    }
+    if orphan_err is .Some(msg) {
+        return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", move msg))
+    }
+
+    let any_active = false
+    v.displays_map.for_each { _disp, st =>
+        if st.active().is_some() {
+            any_active = true
+        }
+    }
+    if any_active {
+        let .Some(cur) = v.focused_workspace() else {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "displays have active workspaces but focused_workspace is None",
+            ))
+        }
+        if !v.is_active_workspace(cur) {
+            return .Err(gary_wm.types.InvariantViolation.new(
+                "VirtualWorkspaces",
+                "focused workspace $cur is not active on its hosting display",
+            ))
+        }
+    }
+
+    match v.focus {
+        .Empty => {}
+        .Single(cur) => {
+            if !v.is_active_workspace(cur) {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "VirtualWorkspaces",
+                    "focused workspace $cur is not active on its hosting display",
+                ))
+            }
+        }
+        .Pair { current, previous } => {
+            if current == previous {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "VirtualWorkspaces",
+                    "focus history has current == previous ($current)",
+                ))
+            }
+            if !v.is_active_workspace(current) {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "VirtualWorkspaces",
+                    "focused workspace $current is not active on its hosting display",
+                ))
+            }
+            if !v.workspaces_map.contains(previous) {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "VirtualWorkspaces",
+                    "previous focused workspace $previous does not exist",
+                ))
+            }
+        }
+    }
+
+    .Ok(())
+}
