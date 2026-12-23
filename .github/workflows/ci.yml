@@ -39,6 +39,8 @@ jobs:
           sw_vers
           uname -m
           blood --version
+      - name: Fetch Blood packages
+        run: blood pkg fetch
       - name: Check, lint, test, and bundle tests
         run: scripts/check
       - name: Release build and otool-check
