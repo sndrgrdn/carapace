@@ -25,7 +25,16 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Cache Blood toolchain
+        id: blood-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/${{ env.BLOOD_VERSION }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+
       - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-toolchain-cache.outputs.cache-hit != 'true'
         run: |
           install_dir="$HOME/.blood/${BLOOD_VERSION}"
           mkdir -p "$install_dir"
@@ -33,16 +42,42 @@ jobs:
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o "$tarball"
           printf '%s  %s\n' "$BLOOD_MACOS_ARM64_SHA256" "$tarball" | shasum -a 256 -c -
           tar -xzf "$tarball" -C "$install_dir"
-          echo "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages and global cache
+        id: blood-pkgs-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood/pkgs
+            ~/.cache/blood
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Cache Blood workspace store
+        uses: actions/cache@v4
+        with:
+          path: .blood/store-main
+          key: blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock', 'pkg/**/package.blood', 'apps/**/package.blood', 'pkg/**/*.blood', 'pkg/**/*.m', 'apps/**/*.blood') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
       - name: Versions
         run: |
           sw_vers
           uname -m
           blood --version
+
       - name: Fetch Blood packages
+        if: steps.blood-pkgs-cache.outputs.cache-hit != 'true'
         run: blood pkg fetch
+
       - name: Check, lint, test, and bundle tests
         run: scripts/check
+
       - name: Release build and otool-check
         run: |
           mkdir -p build
@@ -53,7 +88,9 @@ jobs:
             if [ -n "$bad" ]; then echo "disallowed dylib in $bin: $bad"; exit 1; fi
           done
           echo "ok: otool-check (system libraries only)"
+
       - name: macOS ASan
         run: blood test --asan pkg/gary_wm/macos
+
       - name: macOS UBSan
         run: blood test --ubsan pkg/gary_wm/macos
