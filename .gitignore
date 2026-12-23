@@ -11,3 +11,8 @@ docs/.jekyll-metadata
 /.tools/
 # The VM scripts' key pair, known hosts, logs and reports (scripts/vm/lib.sh).
 /tmp/vm/
+
+# Blood toolchain
+.blood/
+*.o
+*.obj

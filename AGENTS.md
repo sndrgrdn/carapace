@@ -1,153 +1,39 @@
-# Gary WM Contributor Guide
+# Gary WM (Blood)
 
-This file is the engineering contract for Gary WM (`gary-wm`), a tiling window manager for macOS
-that leaves System Integrity Protection on. `README.md` and `docs/` describe user behaviour.
+Blood-native macOS tiling window manager port of `/Users/sander/Developer/gary-wm`, built on Blood `0.0.19`, `pkg/verify`, `pkg/toml`, `pkg/regex`, and `pkg/gary_wm/macos` (`native/*.m` ARC C23). Leaves System Integrity Protection (SIP) enabled.
 
-## Scope
+## Read the domain first
 
-Gary WM (`GaryWM.app`, `com.sndrgrdn.gary-wm`) is a tiling window manager built for the Gary
-ecosystem. It runs on macOS 27 and later, on Apple Silicon only.
+- Read [`docs/architecture/blood-architecture.md`](docs/architecture/blood-architecture.md) for the workspace layout, package DAG, capability boundaries, state machines, `pkg/verify` plan, and `@budget` targets.
+- Read [`docs/parity-matrix.md`](docs/parity-matrix.md) for 1-to-1 feature parity requirements against `/Users/sander/Developer/gary-wm`.
+- Use canonical vocabulary from [`GLOSSARY.md`](GLOSSARY.md). Avoid every `_Avoid_` term.
+- Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 
-The code and its Tear models (`tools/tear-models/`) are the specification: each behaviour is stated
-by the test or model beside it. Legacy config keys listed in `gary_wm_config::REMOVED_KEYS` still
-load with one deprecation warning per key, and removed commands answer as unknown commands.
+## Reference sources (read-only)
 
-## Layout
+- **Rust Gary WM oracle:** `/Users/sander/Developer/gary-wm` (behavior, edge cases, config schema, macOS quirks, regression tests). Do NOT modify `/Users/sander/Developer/gary-wm`.
+- **Blood reference repo:** `/Users/sander/Developer/gary-blood` (Blood `0.0.19` workspace, ARC C23 `native/*.m`, `pkg/verify`, `@budget`, `justfile` conventions). Do NOT modify `/Users/sander/Developer/gary-blood`.
+- **Anomaly Blood checkouts:** `/Users/sander/.cache/checkouts/github.com/anomalyco/{blood,crypt,casket,thorn,bpack}`. Verify stdlib and builtin package APIs live with `blood map --sig`, `blood show --docs`, or `blood guide <topic>` rather than guessing from memory.
 
-Layers run downward. A crate depends only on crates below it.
+## Enforce rules at the highest layer
 
-| Crate | What it is | Platform |
-|---|---|---|
-| `crates/gary-wm-cli` | The zero-AppKit `gary-wm` CLI binary and launcher | macOS |
-| `crates/gary-wm` | The `gary-wm-daemon` binary: safe AppKit shell and real platform (`#![forbid(unsafe_code)]`) | macOS |
-| `crates/gary-wm-core` | The window manager: models, coordinator, and every state machine against `Platform` ports, plus a simulated macOS | any |
-| `crates/gary-wm-macos` | All macOS OS/FFI/AppKit/SkyLight wrappers: Accessibility, AppKit, SkyLight/CGS SPI, event taps, run loops, kqueue | macOS |
-| `crates/gary-wm-commands` | The command vocabulary: parse, format, queries, reference, config check | any |
-| `crates/gary-wm-config` | Config types, TOML loading, watcher | any |
-| `crates/gary-wm-socket` | The CLI socket: protocol, server, client | unix |
-| `crates/gary-wm-frames` | Frame-write scheduling: per-app queues, permits, passes, recovery, animation. Pure scheduler core plus the `driver` module | any |
-| `crates/gary-wm-layout` | The pure layout engine: trees, workspaces, commands, to frames | any |
-| `crates/gary-wm-types` | Identifiers, CoreGraphics-exact geometry, and the layout vocabulary the engine and commands share | any |
+1. **Types, effects, and manifests:** Pure packages (`gary_wm.{types,layout,frames,config,commands,core}`) declare `caps: []` with no `ffi`. Omit `caps:` on root executable packages (`apps/gary_wm_daemon`, `apps/gary_wm_cli`) when providing local FFI services via `allow_ffi: true` deps (declare `ffi: Ffi { symbols: [] }` when calling `provide { std.os.Libc }`). Do not depend on external `pkg/objc` or `pkg/ui/inbox/darwin` (Blood `0.0.19` blocks external deps requiring `std.Unsafe`). Keep all Objective-C in `pkg/gary_wm/macos/native/*.m`. Zero `unsafe` in `.blood`.
+2. **Explicit state machines:** Model every phased machine (`M0`–`M35` and `Connection`) as an `enum` (or struct of `enum`s) carrying only the data valid in that state, with a total exhaustive `step` (no `_` wildcard over internal enums), effects returned as data, and `check_invariants(self) -> Result<(), InvariantViolation>`.
+3. **Determinism:** No wall clock, monotonic clock, environment, randomness, threads, or sleep in pure packages (`caps: []`). Use `std.OrderedMap` or sorted `Vec` wherever iteration order is observable. Use `std.SecureMap` (`with_key(SipKey)` in pure code) for untrusted external keys.
+4. **Static checks:** Keep `blood-lint.json` at `{"lexicon": true}`. Compile Objective-C `.m` files with `-std=c23 -Wall -Wextra -Wshadow -fobjc-arc -Werror`. Resolve SkyLight SPI dynamically via `dlopen(RTLD_NOLOAD)` + `dlsym` so `otool -L` lists only `/System/Library/Frameworks/*` and `/usr/lib/*`.
+5. **Executable judges:** Prove state machines and invariants with `pkg/verify` (`Spec.explore`, `Spec.refine_out`, `Spec.liveness_of`, `verify.explore_dpor`, `ReachTracker`, and mandatory fail-first `verify.breaks` mutation gates). Gate hot paths with `@budget(max_heap_allocs: 0)` private test wrappers. Test `pkg/gary_wm/macos` with `--asan` and `--ubsan`.
+6. **Live-system safety:** A real window manager (`GaryWM.app`) may be running on this machine. Never launch `gary-wm-daemon`, move/resize/focus/minimize/close windows, post input events, switch Spaces, or touch `$TMPDIR/gary-wm.sock`, `~/.config/gary/wm.toml`, `~/Library/Logs/gary-wm.log`, or the live recovery journal unless explicitly asked by the user. All default tests are hermetic and use temporary directories.
 
-- Everything below `gary-wm-macos` is `#![forbid(unsafe_code)]`, has no platform dependency, and builds and tests
-  on Linux. `gary-wm-core` never names an AppKit, Accessibility or SkyLight type.
-- Native handles (`AXUIElement`, `CFRunLoop` values, Objective-C objects) never enter a model, persisted
-  state or a cross-thread message. They stay in `gary-wm-macos`.
-- `docs/architecture/` documents the window manager's design: its modules, every state machine,
-  events and effects, ports, the simulated macOS, and how the root wires everything together. Read it
-  before changing `gary-wm-core`, and update it in the same change.
+## Blood workflow and conventions
 
-## Explicit state machines
-
-No implicit state machines. Any behaviour with modes or phases is an explicit state machine: lifecycle,
-enable/disable, Space switching, drags, focus and refocus, tab holds, adoption, classification
-settling, frame writes and retries, animation, overview, recovery, hotkey modes, config reload, socket
-requests, onboarding.
-
-- **No encoded state.** Do not encode state in combinations of `bool`s, `Option`s, timestamps, counters,
-  generation numbers, `pending`/`holding`/`dismissed` flags, work items or high-water marks.
-- **Shape.**
-  - One `enum State` whose variants carry only the data valid in that state, so an illegal state cannot be
-    represented.
-  - One transition function, `step(&mut self, event: Event) -> Effects` (or `fn step(self, event) -> (Self,
-    Effects)`). It is total: every state handles every event, with an exhaustive `match` and no `_` arm
-    over our own enums.
-  - Effects (I/O, timers, focus moves, frame writes, hooks) are returned as data for the caller to run,
-    never performed inside the transition.
-  - Timers and asynchronous completions arrive as events. A cancelled timer is a state that ignores its
-    event, not a flag checked on arrival.
-- Document each machine at its definition: states, events, and the transition table or a short diagram.
-- If you touch code that contains an implicit state machine, convert it in the same change.
-
-## Determinism
-
-Every source of nondeterminism is an explicit input.
-
-- No wall clock, monotonic clock, environment, randomness, thread or sleep in a pure crate
-  (`clippy.toml` disallows the calls). Time is a value in the event or comes from an injected `Clock`.
-- Iteration order must never leak into behaviour or output. `HashMap` and `HashSet` iterate in an order
-  that differs between runs: use `BTreeMap`/`BTreeSet`, or sort, wherever the order can be observed.
-- The same inputs give the same outputs, bit for bit, on every run and machine.
-
-## Rust
-
-- Edition 2024, the pinned toolchain, default `rustfmt`. `just check` runs clippy with `-D warnings`
-  under the workspace lints.
-- **No panics outside tests.** No `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!`, slice indexing
-  or arithmetic that can fail on reachable input. A crash leaves the user's windows tiled with no window
-  manager. Return `Option` or `Result`, or restructure so the case cannot arise (a non-empty type, an
-  enum, a newtype). Where an invariant truly rules the failure out, use `expect` under
-  `#[expect(clippy::expect_used, reason = "...")]` on the smallest scope.
-- Make illegal states unrepresentable: newtypes for identifiers and units, enums in place of booleans
-  and strings, `NonZero*` and non-empty types where zero or empty is meaningless.
-- Errors are enums that implement `std::error::Error` and `Display` by hand.
-- Dependencies are few and deliberate: `serde_json`, `toml`, `libc`, `rustix` (safe syscalls for the socket
-  transport), `unicode-normalization`, `unicode-segmentation`, the `objc2` family and `block2` (macOS
-  crates only), and dev-dependency `fancy-regex` (`gary-wm-commands` JSON schema validation).
-  Anything else needs a reason in your report. No async runtime.
-- Text comparisons and extended grapheme cluster operations (canonical-equivalence equality, counting,
-  splitting, trimming, and padding) use `gary_wm_types::swift::text`, not `==` on `str`,
-  `char::is_whitespace`, `split_whitespace`, or direct Unicode crate calls. `gary_wm_types::swift` also
-  holds the shared `min`, `max`, and float formatting helpers (`describe`, `describe_rect`).
-- `unsafe` lives in `gary-wm-macos` and `gary-wm-cli` only, opted in per module with
-  `#![allow(unsafe_code)]`. `crates/gary-wm` and everything below `gary-wm-macos` are `#![forbid(unsafe_code)]`. Every block has a `// SAFETY:` comment. Wrap raw handles in RAII types at once.
-- Keep visibility narrow (`pub(crate)` first). Public items have doc comments. Use `#[must_use]` on
-  values that must not be dropped.
-- Code shape: keep Rust files under 800 non-test lines (1,500 hard cap, 1,000 for test files;
-  `scripts/file-size.sh`), and split a module into a folder before it gets there.
-- Personal paths, hostnames and credentials stay out of code, scripts and fixtures.
-
-## Testing
-
-Each layer answers a different question. Use the lightest one that reaches the risk.
-
-1. **Unit and integration tests** pin behaviour in each crate's `tests/` suite (or a `#[cfg(test)]`
-   module when private access is needed). Never weaken an assertion to make a change pass.
-2. **Tear models** (`tools/tear-models/`, run via `just tear`) check properties and
-   state-machine invariants across generated schedules and inputs.
-   - Ground each property in a documented contract, a signature, an assertion in the code, or an
-     existing test. Never write a restatement of the implementation.
-   - Draw the whole documented domain, hostile inputs included. Do not narrow a generator, add a
-     tolerance, or exclude a class of values to dodge a failure.
-   - Test both directions: what valid input must produce, and what invalid input must not do.
-   - Pin what the output means, not only that it is well formed.
-   - Stateful models verify `check_invariants` after every step.
-   - A failure is a finding (root-caused, fixed, or reported) or a bug in the model (noted with the
-     fix). There is no third verdict. Never delete, weaken, or skip a failing property.
-3. **`check_invariants`**. Every stateful type exposes `fn check_invariants(&self) -> Result<(),
-   InvariantViolation>` naming the first rule broken. Tear models and
-   `debug_assert!`s in the code all call the same checks.
-
-Test support that a crate above needs (a fake filesystem, the simulated macOS, the classifiers tests
-name) sits behind a `testing` or `sim` feature. None of it is in the default build.
-
-## Live-system safety
-
-A real window manager (`GaryWM.app`) may be running on the machine you work on. These
-rules apply during development, debugging, and testing; the user can explicitly override them in a
-request (for example, asking you to install, launch, quit, or switch window managers on their desk Mac).
-
-- Unless the user explicitly asks, do not launch the app (`gary-wm app`, the bundle, `just run`), and
-  do not run anything that moves, resizes, focuses, minimizes or closes windows, posts input events,
-  warps the cursor, switches or creates Spaces, or changes a system setting. Do not kill, signal or
-  reconfigure a running window manager unprompted.
-- Unless the user explicitly asks, do not read or write the real `$TMPDIR/gary-wm.sock`,
-  `~/.config/gary/wm.toml`, `~/Library/Logs/gary-wm.log` or
-  the recovery journal. Tests always take every path as a parameter and use a temporary directory.
-- The default test suite is hermetic: no Accessibility, no WindowServer, no network. A test that needs
-  the live system is `#[ignore]`d and also gated on `GARY_WM_LIVE=1`.
-- Automated live verification of the app happens on a disposable macOS VM (`just vm-*`), not on
-  a desk Mac.
-
-## Verification
-
-`Justfile` is the single entry point for build, check, test, bundle, install, release, Tear, and VM commands.
-
-- Run `just check` before reporting (`just check -p <crate>` when you own one crate).
-- Run `just tear` for the Tear suite in `tools/tear-models/` (pass `--runs N` or `--time <duration>` for deeper runs).
-- Report only what you ran and saw, with the command and its output. If something fails, say so.
-
-## Documentation
-
-- Update `README.md` and `docs/` in the same change whenever a command, config key, path, hook variable,
-  output format or recovery behaviour changes, and verify every command and label against the source.
+- Inner loop: `blood test path/to/file_tests.blood` (or `blood test -k 'name'`).
+- Finish gate: `blood check && blood test && blood lint pkg/gary_wm apps/` (plus `just build` and `just otool-check` when binaries change).
+- Mark exports and exported fields `pub`, hidden items and fields `priv`. Mark binary-package test helpers `priv fn` to avoid `unwired_export`.
+- Write `//` and `///` comments only (`/* */` is refused). Omit trailing `;`.
+- Prefer borrowing/moving APIs over silent clones (`get_view`, `keys_view`, `values_view`, `: view str`, `std.mem.take`/`replace`).
+- Mark tiny cross-unit geometry/math leaves `@inline(always)`. Never put `@budget` on exported cross-unit leaves (private/test wrappers only).
+- Guard `is_nan()` before `.to_i32()` and `.to_u32()` (Blood saturating float casts map `NaN` to `0`).
+- Never pass a Blood `mut` local's address to retained or async C/ObjC callbacks; allocate callback contexts in C/ObjC. Declare C slice parameters as `(const T* ptr, uint64_t len)`.
+- Never `fork()` without `exec()` on macOS; use `posix_spawn` with `CLOEXEC_DEFAULT` (`16394i16`).
+- Call `std.sys.Process.ignore_sigpipe()` at daemon startup. Retry `EINVAL` on Darwin `std.os.unix_accept`.
+- Never call `str.clear()` in pure tests (demotes `Pure` tests to `HostEffectful`); assign `""` or reuse `std.bytes.Bytes.clear()`.
