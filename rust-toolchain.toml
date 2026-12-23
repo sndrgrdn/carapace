@@ -1,6 +1,0 @@
-[toolchain]
-channel = "1.100.1"
-components = ["clippy", "rustfmt"]
-profile = "minimal"
-# gary-wm runs on Apple Silicon only.
-targets = ["aarch64-apple-darwin"]
