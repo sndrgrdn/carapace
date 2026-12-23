@@ -16,17 +16,42 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BLOOD_VERSION: "0.0.21"
+  BLOOD_MACOS_ARM64_SHA256: "6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a"
+
 jobs:
   macos:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          install_dir="$HOME/.blood/${BLOOD_VERSION}"
+          mkdir -p "$install_dir"
+          tarball="$RUNNER_TEMP/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o "$tarball"
+          printf '%s  %s\n' "$BLOOD_MACOS_ARM64_SHA256" "$tarball" | shasum -a 256 -c -
+          tar -xzf "$tarball" -C "$install_dir"
+          echo "$install_dir" >> "$GITHUB_PATH"
       - name: Versions
         run: |
           sw_vers
           uname -m
           blood --version
-      - run: scripts/check
-      - run: just otool-check
-      - run: just asan-macos
-      - run: just ubsan-macos
+      - name: Check, lint, test, and bundle tests
+        run: scripts/check
+      - name: Release build and otool-check
+        run: |
+          mkdir -p build
+          blood build gary_wm_cli.main --release --lto=thin -o build/gary-wm
+          blood build gary_wm_daemon.main --release --lto=thin -o build/gary-wm-daemon
+          for bin in build/gary-wm build/gary-wm-daemon; do
+            bad=$(otool -L "$bin" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)
+            if [ -n "$bad" ]; then echo "disallowed dylib in $bin: $bad"; exit 1; fi
+          done
+          echo "ok: otool-check (system libraries only)"
+      - name: macOS ASan
+        run: blood test --asan pkg/gary_wm/macos
+      - name: macOS UBSan
+        run: blood test --ubsan pkg/gary_wm/macos
