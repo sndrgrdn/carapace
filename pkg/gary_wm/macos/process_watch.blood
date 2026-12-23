@@ -1,0 +1,469 @@
+namespace gary_wm.macos
+
+pub const WATCHDOG_CLEAN_SIGNAL: str = "clean\n"
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum StandardStream {
+    Output,
+    Error,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WatchdogAction {
+    CleanExit,
+    Recover,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct OsError {
+    pub errno: i32,
+}
+
+pub fn parse_boot_session_uuid(bytes: [u8]) -> Option<str> {
+    let end: u64 = bytes.len()
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0u64
+    while start < end && (bytes[start] == 32u8 || bytes[start] == 9u8 || bytes[start] == 10u8 || bytes[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8 || bytes[end - 1u64] == 10u8 || bytes[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    if start >= end {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(bytes[start..end])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn parse_watchdog_signal(bytes: [u8]) -> WatchdogAction {
+    if bytes.len() < 5u64 {
+        return .Recover
+    }
+    let limit: u64 = bytes.len() - 4u64
+    for i in 0u64..limit {
+        if bytes[i] == 99u8
+            && bytes[i + 1u64] == 108u8
+            && bytes[i + 2u64] == 101u8
+            && bytes[i + 3u64] == 97u8
+            && bytes[i + 4u64] == 110u8
+        {
+            return .CleanExit
+        }
+    }
+    .Recover
+}
+
+pub fn own_pid() -> Option<gary_wm.types.Pid> needs { MacSys } {
+    gary_wm.types.Pid.new(MacSys.own_pid())
+}
+
+pub fn is_process_alive(pid: gary_wm.types.Pid) -> bool needs { MacSys } {
+    MacSys.process_is_alive(pid.get()) != 0u8
+}
+
+pub fn all_pids() -> Vec<gary_wm.types.Pid> needs { MacSys } fails { OsError } {
+    let buf: [i32; 4096] = [0i32; 4096]
+    let count: u32 = 0u32
+    let rc: i32 = MacSys.all_pids(mut buf, mut count)
+    if rc != 0i32 {
+        fail OsError { errno: rc }
+    }
+    let capped: u64 = if count > 4096u32 { 4096u64 } else { count.to_u64() }
+    let out: Vec<gary_wm.types.Pid> = Vec.with_capacity<gary_wm.types.Pid>(capped)
+    for i in 0u64..capped {
+        if gary_wm.types.Pid.new(buf[i]) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+pub fn process_name(pid: gary_wm.types.Pid) -> Option<str> needs { MacSys } {
+    let buf: [u8; 64] = [0u8; 64]
+    let len: u64 = 0u64
+    if MacSys.process_name(pid.get(), mut buf, mut len) == 0u8 {
+        return .None
+    }
+    decode_utf8_opt(buf, len)
+}
+
+pub fn boot_session_uuid() -> Option<str> needs { MacSys } {
+    let buf: [u8; 128] = [0u8; 128]
+    let len: u64 = 0u64
+    if MacSys.boot_session_uuid(mut buf, mut len) == 0u8 {
+        return .None
+    }
+    parse_boot_session_uuid(buf[0u64..len])
+}
+
+pub fn is_fd_discarded(fd: i32) -> bool needs { MacSys } {
+    MacSys.is_fd_discarded(fd) != 0u8
+}
+
+pub fn append_stream_to(stream: StandardStream, path: str) needs { MacSys } fails { OsError } {
+    let kind: u8 = if stream is .Output { 0u8 } else { 1u8 }
+    let b: [u8] = path
+    let rc: i32 = MacSys.append_stream_to(kind, b)
+    if rc != 0i32 {
+        fail OsError { errno: rc }
+    }
+}
+
+pub fn app_bool_preference(key: str, app: str) -> Option<bool> needs { MacSys } {
+    let kb: [u8] = key
+    let ab: [u8] = app
+    let v: i32 = MacSys.app_bool_preference(kb, ab)
+    if v < 0i32 { .None } else { .Some(v != 0i32) }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ThreadQos {
+    UserInteractive,
+    Utility,
+}
+
+pub fn set_thread_qos(qos: ThreadQos) -> bool needs { MacSys } {
+    match qos {
+        .UserInteractive => MacSys.set_qos_user_interactive() != 0u8,
+        .Utility => MacSys.set_qos_utility() != 0u8,
+    }
+}
+
+pub fn ignore_recovery_signals() needs { MacSys } {
+    MacSys.ignore_recovery_signals()
+}
+
+pub fn write_atomic_0600(path: str, data: [u8]) needs { MacSys } fails { OsError } {
+    let pb: [u8] = path
+    let rc: i32 = MacSys.write_atomic_0600(pb, data)
+    if rc != 0i32 {
+        fail OsError { errno: rc }
+    }
+}
+
+pub fn spawn_shell_command(cmd: str) -> Option<gary_wm.types.Pid> needs { MacSys } {
+    let cb: [u8] = cmd
+    let pid: i32 = -1i32
+    if MacSys.spawn_shell_command(cb, mut pid) == 0u8 {
+        return .None
+    }
+    gary_wm.types.Pid.new(pid)
+}
+
+pub linear struct RecoveryWatchdog {
+    priv handle: u64,
+    priv child_pid: Option<gary_wm.types.Pid>,
+}
+
+pub fn RecoveryWatchdog.spawn(executable: str, journal_path: str) -> RecoveryWatchdog needs { MacSys } fails { OsError } {
+    let eb: [u8] = executable
+    let jb: [u8] = journal_path
+    let pid: i32 = -1i32
+    let err: i32 = 0i32
+    let h: u64 = MacSys.watchdog_spawn(eb, jb, mut pid, mut err)
+    if h == 0u64 {
+        fail OsError { errno: err }
+    }
+    RecoveryWatchdog {
+        handle: h,
+        child_pid: gary_wm.types.Pid.new(pid),
+    }
+}
+
+pub fn RecoveryWatchdog.pid(w: RecoveryWatchdog) -> Option<gary_wm.types.Pid> {
+    w.child_pid
+}
+
+pub fn RecoveryWatchdog.shutdown_and_wait(move w: RecoveryWatchdog) -> i32 needs { MacSys } fails { OsError } {
+    let RecoveryWatchdog { handle, .. } = move w
+    let exit_code: i32 = -1i32
+    let err: i32 = MacSys.watchdog_shutdown_wait(handle, mut exit_code)
+    if err != 0i32 {
+        fail OsError { errno: err }
+    }
+    exit_code
+}
+
+pub fn RecoveryWatchdog.close(move w: RecoveryWatchdog) needs { MacSys } {
+    let RecoveryWatchdog { handle, .. } = move w
+    if handle != 0u64 {
+        MacSys.watchdog_drop(handle)
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum Signal {
+    Hangup,
+    Interrupt,
+    Terminate,
+    User1,
+    User2,
+}
+
+pub fn Signal.number(s: Signal) -> i32 {
+    match s {
+        .Hangup => 1i32,
+        .Interrupt => 2i32,
+        .Terminate => 15i32,
+        .User1 => 30i32,
+        .User2 => 31i32,
+    }
+}
+
+pub fn Signal.from_number(n: i32) -> Option<Signal> {
+    match n {
+        1i32 => .Some(.Hangup),
+        2i32 => .Some(.Interrupt),
+        15i32 => .Some(.Terminate),
+        30i32 => .Some(.User1),
+        31i32 => .Some(.User2),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum SignalWait {
+    Signals(Vec<Signal>),
+    Woken(Vec<Signal>),
+    TimedOut,
+}
+
+pub linear struct SignalWatcher {
+    priv handle: u64,
+}
+
+pub fn SignalWatcher.new(signals: [Signal]) -> SignalWatcher needs { MacSys } fails { OsError } {
+    let raw: Vec<i32> = Vec.with_capacity<i32>(signals.len())
+    for s in signals {
+        raw.push(s.number())
+    }
+    let err: i32 = 0i32
+    let h: u64 = MacSys.signal_watcher_create(raw, mut err)
+    if h == 0u64 {
+        fail OsError { errno: err }
+    }
+    SignalWatcher { handle: h }
+}
+
+pub fn SignalWatcher.wake(w: SignalWatcher) needs { MacSys } fails { OsError } {
+    let err: i32 = MacSys.signal_watcher_wake(w.handle)
+    if err != 0i32 {
+        fail OsError { errno: err }
+    }
+}
+
+pub fn SignalWatcher.wait(w: SignalWatcher, timeout_ms: Option<i64>) -> SignalWait needs { MacSys } fails { OsError } {
+    let ms: i64 = timeout_ms ?? -1i64
+    let buf: [i32; 32] = [0i32; 32]
+    let count: u32 = 0u32
+    let woken: u8 = 0u8
+    let err: i32 = MacSys.signal_watcher_wait(w.handle, ms, mut buf, mut count, mut woken)
+    if err != 0i32 {
+        fail OsError { errno: err }
+    }
+    let sigs: Vec<Signal> = []
+    let capped: u64 = if count > 32u32 { 32u64 } else { count.to_u64() }
+    for i in 0u64..capped {
+        if Signal.from_number(buf[i]) is .Some(s) {
+            sigs.push(s)
+        }
+    }
+    if woken != 0u8 {
+        return .Woken(sigs)
+    }
+    if !sigs.is_empty() {
+        return .Signals(sigs)
+    }
+    .TimedOut
+}
+
+pub fn SignalWatcher.close(move w: SignalWatcher) needs { MacSys } {
+    let SignalWatcher { handle } = move w
+    if handle != 0u64 {
+        MacSys.signal_watcher_destroy(handle)
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct FsChanges {
+    priv raw: u32,
+}
+
+pub const FsChanges.NONE: FsChanges = FsChanges { raw: 0u32 }
+pub const FsChanges.DELETE: FsChanges = FsChanges { raw: 0x01u32 }
+pub const FsChanges.WRITE: FsChanges = FsChanges { raw: 0x02u32 }
+pub const FsChanges.EXTEND: FsChanges = FsChanges { raw: 0x04u32 }
+pub const FsChanges.ATTRIB: FsChanges = FsChanges { raw: 0x08u32 }
+pub const FsChanges.LINK: FsChanges = FsChanges { raw: 0x10u32 }
+pub const FsChanges.RENAME: FsChanges = FsChanges { raw: 0x20u32 }
+pub const FsChanges.REVOKE: FsChanges = FsChanges { raw: 0x40u32 }
+pub const FsChanges.ALL: FsChanges = FsChanges { raw: 0x7Fu32 }
+pub const FsChanges.WATCHED: FsChanges = FsChanges { raw: 0x7Fu32 & (0xFFFF_FFFFu32 ^ 0x10u32) }
+
+pub fn FsChanges.from_notes(n: u32) -> FsChanges {
+    FsChanges { raw: n & FsChanges.ALL.raw }
+}
+
+pub fn FsChanges.bits(c: FsChanges) -> u32 {
+    c.raw
+}
+
+pub fn FsChanges.contains(c: FsChanges, other: FsChanges) -> bool {
+    (c.raw & other.raw) == other.raw
+}
+
+pub fn FsChanges.detaches(c: FsChanges) -> bool {
+    (c.raw & (FsChanges.DELETE.raw | FsChanges.RENAME.raw | FsChanges.REVOKE.raw)) != 0u32
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct WatchToken {
+    pub raw: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct FsEvent {
+    pub token: WatchToken,
+    pub changes: FsChanges,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct FileIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+pub fn FileIdentity.of(path: str) -> Option<FileIdentity> needs { MacSys } {
+    let pb: [u8] = path
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    if MacSys.file_identity(pb, 0u8, mut dev, mut ino) == 0u8 {
+        return .None
+    }
+    .Some(FileIdentity { device: dev, inode: ino })
+}
+
+pub fn open_evtonly_identity(path: str) -> Option<FileIdentity> needs { MacSys } {
+    let pb: [u8] = path
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    if MacSys.file_identity(pb, 1u8, mut dev, mut ino) == 0u8 {
+        return .None
+    }
+    .Some(FileIdentity { device: dev, inode: ino })
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Watch {
+    pub token: WatchToken,
+    pub identity: FileIdentity,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum WatchError {
+    InvalidPath,
+    Io(i32),
+    Closed,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FsWait {
+    Events(Vec<FsEvent>),
+    Woken(Vec<FsEvent>),
+    TimedOut,
+    Closed(Vec<FsEvent>),
+}
+
+pub linear struct FsWatcher {
+    priv handle: u64,
+}
+
+pub fn FsWatcher.new() -> FsWatcher needs { MacSys } fails { OsError } {
+    let err: i32 = 0i32
+    let h: u64 = MacSys.fs_watcher_create(mut err)
+    if h == 0u64 {
+        fail OsError { errno: err }
+    }
+    FsWatcher { handle: h }
+}
+
+pub fn FsWatcher.watch(w: FsWatcher, path: str) -> Watch needs { MacSys } fails { WatchError } {
+    let pb: [u8] = path
+    let tok: u64 = 0u64
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    let err: i32 = MacSys.fs_watcher_watch(w.handle, pb, mut tok, mut dev, mut ino)
+    if err == 22i32 {
+        fail .InvalidPath
+    }
+    if err == 58i32 {
+        fail .Closed
+    }
+    if err != 0i32 {
+        fail .Io(err)
+    }
+    Watch {
+        token: WatchToken { raw: tok },
+        identity: FileIdentity { device: dev, inode: ino },
+    }
+}
+
+pub fn FsWatcher.unwatch(w: FsWatcher, token: WatchToken) needs { MacSys } {
+    MacSys.fs_watcher_unwatch(w.handle, token.raw)
+}
+
+pub fn FsWatcher.wake(w: FsWatcher) needs { MacSys } fails { OsError } {
+    let err: i32 = MacSys.fs_watcher_wake(w.handle)
+    if err != 0i32 {
+        fail OsError { errno: err }
+    }
+}
+
+pub fn FsWatcher.signal_close(w: FsWatcher) needs { MacSys } fails { OsError } {
+    let err: i32 = MacSys.fs_watcher_close(w.handle)
+    if err != 0i32 {
+        fail OsError { errno: err }
+    }
+}
+
+pub fn FsWatcher.wait(w: FsWatcher, timeout_ms: Option<i64>) -> FsWait needs { MacSys } fails { OsError } {
+    let ms: i64 = timeout_ms ?? -1i64
+    let toks: [u64; 32] = [0u64; 32]
+    let notes: [u32; 32] = [0u32; 32]
+    let count: u32 = 0u32
+    let kind: u8 = 2u8
+    let err: i32 = MacSys.fs_watcher_wait(w.handle, ms, mut toks, mut notes, mut count, mut kind)
+    if err != 0i32 {
+        fail OsError { errno: err }
+    }
+    let evs: Vec<FsEvent> = []
+    let capped: u64 = if count > 32u32 { 32u64 } else { count.to_u64() }
+    for i in 0u64..capped {
+        evs.push(FsEvent {
+            token: WatchToken { raw: toks[i] },
+            changes: FsChanges.from_notes(notes[i]),
+        })
+    }
+    match kind {
+        0u8 => .Events(evs),
+        1u8 => .Woken(evs),
+        3u8 => .Closed(evs),
+        _ => .TimedOut,
+    }
+}
+
+pub fn FsWatcher.close(move w: FsWatcher) needs { MacSys } {
+    let FsWatcher { handle } = move w
+    if handle != 0u64 {
+        MacSys.fs_watcher_destroy(handle)
+    }
+}

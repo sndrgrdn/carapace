@@ -1,0 +1,677 @@
+namespace gary_wm.macos
+
+pub shareable extern service MacAx {
+    fn os_version(mut out_major: i64, mut out_minor: i64, mut out_patch: i64) = "gary_wm_mac_os_version"
+    fn all_apps_trust_keys(
+        mut opt_buf: [u8],
+        mut out_opt_len: u64,
+        mut all_buf: [u8],
+        mut out_all_len: u64,
+    ) -> u8 = "gary_wm_mac_all_apps_trust_keys"
+    fn ax_is_trusted_standard() -> u8 = "gary_wm_mac_ax_is_trusted_standard"
+    fn ax_is_process_trusted() -> u8 = "gary_wm_mac_ax_is_process_trusted"
+    fn ax_application(pid: i32) -> u64 = "gary_wm_mac_ax_application"
+    fn ax_retain(handle: u64) -> u64 = "gary_wm_mac_ax_retain"
+    fn ax_release(handle: u64) = "gary_wm_mac_ax_release"
+    fn ax_equal(a: u64, b: u64) -> u8 = "gary_wm_mac_ax_equal"
+    fn ax_window_number(handle: u64, mut out_wid: u32) -> u8 = "gary_wm_mac_ax_window_number"
+    fn ax_set_timeout(handle: u64, secs: f32) -> i32 = "gary_wm_mac_ax_set_timeout"
+    fn ax_copy_string(
+        handle: u64,
+        attr_id: u32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_present: u8,
+    ) -> i32 = "gary_wm_mac_ax_copy_string"
+    fn ax_copy_bool(
+        handle: u64,
+        attr_id: u32,
+        mut out_val: u8,
+        mut out_present: u8,
+    ) -> i32 = "gary_wm_mac_ax_copy_bool"
+    fn ax_copy_element(
+        handle: u64,
+        attr_id: u32,
+        mut out_el: u64,
+        mut out_present: u8,
+    ) -> i32 = "gary_wm_mac_ax_copy_element"
+    fn ax_copy_windows(
+        handle: u64,
+        mut out_els: [u64],
+        mut out_count: u32,
+        mut out_present: u8,
+    ) -> i32 = "gary_wm_mac_ax_copy_windows"
+    fn ax_is_settable(handle: u64, attr_id: u32, mut out_settable: u8) -> i32 = "gary_wm_mac_ax_is_settable"
+    fn ax_set_position(handle: u64, x: f64, y: f64) -> i32 = "gary_wm_mac_ax_set_position"
+    fn ax_set_size(handle: u64, w: f64, h: f64) -> i32 = "gary_wm_mac_ax_set_size"
+    fn ax_set_bool(handle: u64, attr_id: u32, val: u8) -> i32 = "gary_wm_mac_ax_set_bool"
+    fn ax_perform_action(handle: u64, action_id: u32) -> i32 = "gary_wm_mac_ax_perform_action"
+    fn ax_is_minimize_disabled(handle: u64) -> u8 = "gary_wm_mac_ax_is_minimize_disabled"
+    fn ax_is_desktop_focused(pid: i32) -> u8 = "gary_wm_mac_ax_is_desktop_focused"
+    fn ax_copy_multiple(handle: u64, attr_ids: [u32], mut out_snap: u64) -> i32 = "gary_wm_mac_ax_copy_multiple"
+    fn ax_multi_get(
+        snap_handle: u64,
+        index: u32,
+        mut out_kind: u8,
+        mut str_buf: [u8],
+        mut out_str_len: u64,
+        mut out_bool: u8,
+        mut out_num: f64,
+        mut out_el: u64,
+    ) -> u8 = "gary_wm_mac_ax_multi_get"
+    fn ax_multi_free(snap_handle: u64) = "gary_wm_mac_ax_multi_free"
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum AxError {
+    Failure,
+    IllegalArgument,
+    InvalidUiElement,
+    InvalidUiElementObserver,
+    CannotComplete,
+    AttributeUnsupported,
+    ActionUnsupported,
+    NotificationUnsupported,
+    NotImplemented,
+    NotificationAlreadyRegistered,
+    NotificationNotRegistered,
+    ApiDisabled,
+    NoValue,
+    ParameterizedAttributeUnsupported,
+    NotEnoughPrecision,
+    Unknown(i32),
+}
+
+pub const AxError.NAMED: [AxError; 15] = [
+    .Failure,
+    .IllegalArgument,
+    .InvalidUiElement,
+    .InvalidUiElementObserver,
+    .CannotComplete,
+    .AttributeUnsupported,
+    .ActionUnsupported,
+    .NotificationUnsupported,
+    .NotImplemented,
+    .NotificationAlreadyRegistered,
+    .NotificationNotRegistered,
+    .ApiDisabled,
+    .NoValue,
+    .ParameterizedAttributeUnsupported,
+    .NotEnoughPrecision,
+]
+
+pub fn AxError.from_code(c: i32) -> Result<(), AxError> {
+    match c {
+        0i32 => .Ok(()),
+        -25200i32 => .Err(.Failure),
+        -25201i32 => .Err(.IllegalArgument),
+        -25202i32 => .Err(.InvalidUiElement),
+        -25203i32 => .Err(.InvalidUiElementObserver),
+        -25204i32 => .Err(.CannotComplete),
+        -25205i32 => .Err(.AttributeUnsupported),
+        -25206i32 => .Err(.ActionUnsupported),
+        -25207i32 => .Err(.NotificationUnsupported),
+        -25208i32 => .Err(.NotImplemented),
+        -25209i32 => .Err(.NotificationAlreadyRegistered),
+        -25210i32 => .Err(.NotificationNotRegistered),
+        -25211i32 => .Err(.ApiDisabled),
+        -25212i32 => .Err(.NoValue),
+        -25213i32 => .Err(.ParameterizedAttributeUnsupported),
+        -25214i32 => .Err(.NotEnoughPrecision),
+        other => .Err(.Unknown(other)),
+    }
+}
+
+pub fn AxError.code(e: AxError) -> i32 {
+    match e {
+        .Failure => -25200i32,
+        .IllegalArgument => -25201i32,
+        .InvalidUiElement => -25202i32,
+        .InvalidUiElementObserver => -25203i32,
+        .CannotComplete => -25204i32,
+        .AttributeUnsupported => -25205i32,
+        .ActionUnsupported => -25206i32,
+        .NotificationUnsupported => -25207i32,
+        .NotImplemented => -25208i32,
+        .NotificationAlreadyRegistered => -25209i32,
+        .NotificationNotRegistered => -25210i32,
+        .ApiDisabled => -25211i32,
+        .NoValue => -25212i32,
+        .ParameterizedAttributeUnsupported => -25213i32,
+        .NotEnoughPrecision => -25214i32,
+        .Unknown(c) => c,
+    }
+}
+
+pub fn AxError.is_invalid_element(e: AxError) -> bool {
+    e is .InvalidUiElement
+}
+
+pub fn AxError.is_unsupported(e: AxError) -> bool {
+    e is .AttributeUnsupported || e is .NotImplemented
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum Attribute {
+    Windows,
+    MainWindow,
+    FocusedWindow,
+    FocusedUiElement,
+    Frontmost,
+    ManualAccessibility,
+    Position,
+    Size,
+    Title,
+    Subrole,
+    Minimized,
+    Main,
+    Focused,
+    Hidden,
+    EnhancedUserInterface,
+    CloseButton,
+    MinimizeButton,
+    FullScreenButton,
+    Enabled,
+}
+
+pub fn Attribute.id(a: Attribute) -> u32 {
+    match a {
+        .Windows => 0u32,
+        .MainWindow => 1u32,
+        .FocusedWindow => 2u32,
+        .FocusedUiElement => 3u32,
+        .Frontmost => 4u32,
+        .ManualAccessibility => 5u32,
+        .Position => 6u32,
+        .Size => 7u32,
+        .Title => 8u32,
+        .Subrole => 9u32,
+        .Minimized => 10u32,
+        .Main => 11u32,
+        .Focused => 12u32,
+        .Hidden => 13u32,
+        .EnhancedUserInterface => 14u32,
+        .CloseButton => 15u32,
+        .MinimizeButton => 16u32,
+        .FullScreenButton => 17u32,
+        .Enabled => 18u32,
+    }
+}
+
+pub fn Attribute.name(a: Attribute) -> str {
+    match a {
+        .Windows => "AXWindows",
+        .MainWindow => "AXMainWindow",
+        .FocusedWindow => "AXFocusedWindow",
+        .FocusedUiElement => "AXFocusedUIElement",
+        .Frontmost => "AXFrontmost",
+        .ManualAccessibility => "AXManualAccessibility",
+        .Position => "AXPosition",
+        .Size => "AXSize",
+        .Title => "AXTitle",
+        .Subrole => "AXSubrole",
+        .Minimized => "AXMinimized",
+        .Main => "AXMain",
+        .Focused => "AXFocused",
+        .Hidden => "AXHidden",
+        .EnhancedUserInterface => "AXEnhancedUserInterface",
+        .CloseButton => "AXCloseButton",
+        .MinimizeButton => "AXMinimizeButton",
+        .FullScreenButton => "AXFullScreenButton",
+        .Enabled => "AXEnabled",
+    }
+}
+
+pub fn Attribute.from_name(s: str) -> Option<Attribute> {
+    match s {
+        "AXWindows" => .Some(.Windows),
+        "AXMainWindow" => .Some(.MainWindow),
+        "AXFocusedWindow" => .Some(.FocusedWindow),
+        "AXFocusedUIElement" => .Some(.FocusedUiElement),
+        "AXFrontmost" => .Some(.Frontmost),
+        "AXManualAccessibility" => .Some(.ManualAccessibility),
+        "AXPosition" => .Some(.Position),
+        "AXSize" => .Some(.Size),
+        "AXTitle" => .Some(.Title),
+        "AXSubrole" => .Some(.Subrole),
+        "AXMinimized" => .Some(.Minimized),
+        "AXMain" => .Some(.Main),
+        "AXFocused" => .Some(.Focused),
+        "AXHidden" => .Some(.Hidden),
+        "AXEnhancedUserInterface" => .Some(.EnhancedUserInterface),
+        "AXCloseButton" => .Some(.CloseButton),
+        "AXMinimizeButton" => .Some(.MinimizeButton),
+        "AXFullScreenButton" => .Some(.FullScreenButton),
+        "AXEnabled" => .Some(.Enabled),
+        _ => .None,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum Action {
+    Raise,
+    Press,
+}
+
+pub fn Action.id(a: Action) -> u32 {
+    match a {
+        .Raise => 0u32,
+        .Press => 1u32,
+    }
+}
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .Raise => "AXRaise",
+        .Press => "AXPress",
+    }
+}
+
+pub fn Action.from_name(s: str) -> Option<Action> {
+    match s {
+        "AXRaise" => .Some(.Raise),
+        "AXPress" => .Some(.Press),
+        _ => .None,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct MessagingTimeout {
+    priv secs: f32,
+}
+
+pub const MessagingTimeout.FRAME: MessagingTimeout = MessagingTimeout { secs: 1.0f32 }
+pub const MessagingTimeout.QUICK: MessagingTimeout = MessagingTimeout { secs: 0.25f32 }
+
+pub fn MessagingTimeout.from_secs(s: f32) -> Option<MessagingTimeout> {
+    if std.f32.is_finite(s) && s > 0.0f32 {
+        .Some(MessagingTimeout { secs: s })
+    } else {
+        .None
+    }
+}
+
+pub fn MessagingTimeout.as_secs(t: MessagingTimeout) -> f32 {
+    t.secs
+}
+
+pub fn os_version() -> (i64, i64, i64) needs { MacAx } {
+    let major: i64 = 0i64
+    let minor: i64 = 0i64
+    let patch: i64 = 0i64
+    MacAx.os_version(mut major, mut minor, mut patch)
+    (major, minor, patch)
+}
+
+pub fn is_27_3_or_later(ver: (i64, i64, i64)) -> bool {
+    let (major, minor, patch) = ver
+    major > 27i64 || (major == 27i64 && (minor > 3i64 || (minor == 3i64 && patch >= 0i64)))
+}
+
+pub fn needs_protection_override() -> bool needs { MacAx } {
+    is_27_3_or_later(os_version())
+}
+
+pub fn all_apps_trust_key_names() -> Option<(str, str)> needs { MacAx } {
+    let opt_buf: [u8; 256] = [0u8; 256]
+    let all_buf: [u8; 256] = [0u8; 256]
+    let opt_len: u64 = 0u64
+    let all_len: u64 = 0u64
+    if MacAx.all_apps_trust_keys(mut opt_buf, mut opt_len, mut all_buf, mut all_len) == 0u8 {
+        return .None
+    }
+    let .Some(opt_s) = decode_utf8_opt(opt_buf, opt_len) else { return .None }
+    let .Some(all_s) = decode_utf8_opt(all_buf, all_len) else { return .None }
+    .Some((opt_s, all_s))
+}
+
+pub fn is_trusted_standard() -> bool needs { MacAx } {
+    MacAx.ax_is_trusted_standard() != 0u8
+}
+
+pub fn is_process_trusted() -> bool needs { MacAx } {
+    MacAx.ax_is_process_trusted() != 0u8
+}
+
+pub fn is_trusted() -> bool needs { MacAx } {
+    is_process_trusted()
+}
+
+pub fn is_desktop_focused(pid: gary_wm.types.Pid) -> bool needs { MacAx } {
+    MacAx.ax_is_desktop_focused(pid.get()) != 0u8
+}
+
+pub linear struct AxElement {
+    priv handle: u64,
+}
+
+pub fn AxElement.application(pid: gary_wm.types.Pid) -> AxElement needs { MacAx } {
+    AxElement { handle: MacAx.ax_application(pid.get()) }
+}
+
+pub fn AxElement.clone_handle(el: AxElement) -> AxElement needs { MacAx } {
+    AxElement { handle: MacAx.ax_retain(el.handle) }
+}
+
+pub fn AxElement.equals(a: AxElement, b: AxElement) -> bool needs { MacAx } {
+    MacAx.ax_equal(a.handle, b.handle) != 0u8
+}
+
+pub fn AxElement.window_number(el: AxElement) -> Option<u32> needs { MacAx } {
+    let wid: u32 = 0u32
+    if MacAx.ax_window_number(el.handle, mut wid) == 0u8 {
+        return .None
+    }
+    .Some(wid)
+}
+
+pub fn AxElement.set_messaging_timeout(el: AxElement, t: MessagingTimeout) needs { MacAx } fails { AxError } {
+    let rc: i32 = MacAx.ax_set_timeout(el.handle, t.as_secs())
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+}
+
+pub fn AxElement.string(el: AxElement, attr: Attribute) -> Option<str> needs { MacAx } fails { AxError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let len: u64 = 0u64
+    let present: u8 = 0u8
+    let rc: i32 = MacAx.ax_copy_string(el.handle, attr.id(), mut buf, mut len, mut present)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+    if present == 0u8 {
+        return .None
+    }
+    decode_utf8_opt(buf, len)
+}
+
+pub fn AxElement.bool_attr(el: AxElement, attr: Attribute) -> Option<bool> needs { MacAx } fails { AxError } {
+    let val: u8 = 0u8
+    let present: u8 = 0u8
+    let rc: i32 = MacAx.ax_copy_bool(el.handle, attr.id(), mut val, mut present)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+    if present == 0u8 {
+        return .None
+    }
+    .Some(val != 0u8)
+}
+
+pub fn AxElement.element(el: AxElement, attr: Attribute) -> Option<AxElement> needs { MacAx } fails { AxError } {
+    let child: u64 = 0u64
+    let present: u8 = 0u8
+    let rc: i32 = MacAx.ax_copy_element(el.handle, attr.id(), mut child, mut present)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+    if present == 0u8 || child == 0u64 {
+        return .None
+    }
+    .Some(AxElement { handle: child })
+}
+
+pub fn AxElement.windows(el: AxElement) -> Option<Vec<AxElement>> needs { MacAx } fails { AxError } {
+    let raw: [u64; 256] = [0u64; 256]
+    let count: u32 = 0u32
+    let present: u8 = 0u8
+    let rc: i32 = MacAx.ax_copy_windows(el.handle, mut raw, mut count, mut present)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+    if present == 0u8 {
+        return .None
+    }
+    let out: Vec<AxElement> = Vec.new_linear<AxElement>()
+    let capped: u64 = if count > 256u32 { 256u64 } else { count.to_u64() }
+    for i in 0u64..capped {
+        out.push_linear(AxElement { handle: raw[i] })
+    }
+    .Some(move out)
+}
+
+pub fn AxElement.is_settable(el: AxElement, attr: Attribute) -> bool needs { MacAx } fails { AxError } {
+    let ok: u8 = 0u8
+    let rc: i32 = MacAx.ax_is_settable(el.handle, attr.id(), mut ok)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+    ok != 0u8
+}
+
+pub fn AxElement.set_position(el: AxElement, p: gary_wm.types.Point) needs { MacAx } fails { AxError } {
+    let rc: i32 = MacAx.ax_set_position(el.handle, p.x, p.y)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+}
+
+pub fn AxElement.set_size(el: AxElement, s: gary_wm.types.Size) needs { MacAx } fails { AxError } {
+    let rc: i32 = MacAx.ax_set_size(el.handle, s.width, s.height)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+}
+
+pub fn AxElement.set_bool(el: AxElement, attr: Attribute, val: bool) needs { MacAx } fails { AxError } {
+    let flag: u8 = if val { 1u8 } else { 0u8 }
+    let rc: i32 = MacAx.ax_set_bool(el.handle, attr.id(), flag)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+}
+
+pub fn AxElement.set_frontmost(el: AxElement, val: bool) needs { MacAx } fails { AxError } {
+    el.set_bool(.Frontmost, val)?
+}
+
+pub fn AxElement.set_manual_accessibility(el: AxElement, val: bool) needs { MacAx } fails { AxError } {
+    el.set_bool(.ManualAccessibility, val)?
+}
+
+pub fn AxElement.is_minimize_disabled(el: AxElement) -> bool needs { MacAx } {
+    MacAx.ax_is_minimize_disabled(el.handle) != 0u8
+}
+
+pub fn AxElement.perform(el: AxElement, action: Action) needs { MacAx } fails { AxError } {
+    let rc: i32 = MacAx.ax_perform_action(el.handle, action.id())
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum AxAttributeValue {
+    String(str),
+    Bool(bool),
+    Number(f64),
+    ElementHandle(u64),
+    Unsupported,
+}
+
+pub fn AxElement.attributes(el: AxElement, attrs: [Attribute]) -> Vec<Option<AxAttributeValue>> needs { MacAx } fails { AxError } {
+    if attrs.is_empty() {
+        return []
+    }
+    let ids: Vec<u32> = Vec.with_capacity<u32>(attrs.len())
+    for a in attrs {
+        ids.push(a.id())
+    }
+    let snap: u64 = 0u64
+    let rc: i32 = MacAx.ax_copy_multiple(el.handle, ids, mut snap)
+    if AxError.from_code(rc) is .Err(e) {
+        fail e
+    }
+    if snap == 0u64 {
+        let out_empty: Vec<Option<AxAttributeValue>> = Vec.with_capacity<Option<AxAttributeValue>>(attrs.len())
+        for _i in 0u64..attrs.len() {
+            out_empty.push(.None)
+        }
+        return out_empty
+    }
+    defer MacAx.ax_multi_free(snap)
+    let out: Vec<Option<AxAttributeValue>> = Vec.with_capacity<Option<AxAttributeValue>>(attrs.len())
+    let str_buf: [u8; 4096] = [0u8; 4096]
+    for i in 0u64..attrs.len() {
+        let kind: u8 = 0u8
+        let str_len: u64 = 0u64
+        let bval: u8 = 0u8
+        let nval: f64 = 0.0
+        let el_h: u64 = 0u64
+        if MacAx.ax_multi_get(snap, i.to_u32(), mut kind, mut str_buf, mut str_len, mut bval, mut nval, mut el_h) == 0u8 {
+            out.push(.None)
+            continue
+        }
+        match kind {
+            1u8 => match decode_utf8_opt(str_buf, str_len) {
+                .Some(s) => out.push(.Some(.String(s))),
+                .None => out.push(.Some(.Unsupported)),
+            },
+            2u8 => out.push(.Some(.Bool(bval != 0u8))),
+            3u8 => out.push(.Some(.Number(nval))),
+            4u8 => out.push(.Some(.ElementHandle(el_h))),
+            5u8 => out.push(.Some(.Unsupported)),
+            _ => out.push(.None),
+        }
+    }
+    out
+}
+
+pub fn AxElement.from_raw_handle(handle: u64) -> Option<AxElement> {
+    if handle == 0u64 { .None } else { .Some(AxElement { handle: handle }) }
+}
+
+pub fn AxElement.close(move el: AxElement) needs { MacAx } {
+    let AxElement { handle } = move el
+    if handle != 0u64 {
+        MacAx.ax_release(handle)
+    }
+}
+
+pub const ENHANCED_UI_RESTORE_DELAY_NANOS: u64 = 250_000_000u64
+pub const ENHANCED_UI_CONFIRMED_OFF_TTL_NANOS: u64 = 500_000_000u64
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum EnhancedUiPidStatus {
+    Idle,
+    ConfirmedOff { until: u64 },
+    Suppressed { restore_at: u64 },
+    Unsupported,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum EnhancedUiAction {
+    Skip,
+    CheckAndDisable,
+    ExtendHold,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EnhancedUiState {
+    priv entries: std.OrderedMap<gary_wm.types.Pid, EnhancedUiPidStatus>,
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn EnhancedUiState.new() -> EnhancedUiState {
+    EnhancedUiState {
+        entries: std.OrderedMap.new<gary_wm.types.Pid, EnhancedUiPidStatus>(),
+    }
+}
+
+pub fn EnhancedUiState.status(s: EnhancedUiState, pid: gary_wm.types.Pid) -> EnhancedUiPidStatus {
+    s.entries.get_cloned(pid) ?? .Idle
+}
+
+pub fn EnhancedUiState.begin_burst(
+    mut s: EnhancedUiState,
+    pid: gary_wm.types.Pid,
+    now_nanos: u64,
+    assistive_on: bool,
+) -> EnhancedUiAction {
+    if assistive_on {
+        return .Skip
+    }
+    match s.status(pid) {
+        .Unsupported => .Skip,
+        .ConfirmedOff { until } => {
+            if now_nanos < until {
+                .Skip
+            } else {
+                let _ = s.entries.remove(pid)
+                .CheckAndDisable
+            }
+        },
+        .Suppressed { restore_at } => {
+            let candidate: u64 = sat_add_u64(now_nanos, ENHANCED_UI_RESTORE_DELAY_NANOS)
+            let extended: u64 = if restore_at > candidate { restore_at } else { candidate }
+            s.entries.insert(pid, .Suppressed { restore_at: extended })
+            .ExtendHold
+        },
+        .Idle => .CheckAndDisable,
+    }
+}
+
+pub fn EnhancedUiState.note_disabled(mut s: EnhancedUiState, pid: gary_wm.types.Pid, now_nanos: u64) {
+    let restore_at: u64 = sat_add_u64(now_nanos, ENHANCED_UI_RESTORE_DELAY_NANOS)
+    s.entries.insert(pid, .Suppressed { restore_at: restore_at })
+}
+
+pub fn EnhancedUiState.note_already_off(mut s: EnhancedUiState, pid: gary_wm.types.Pid, now_nanos: u64) {
+    let until: u64 = sat_add_u64(now_nanos, ENHANCED_UI_CONFIRMED_OFF_TTL_NANOS)
+    s.entries.insert(pid, .ConfirmedOff { until: until })
+}
+
+pub fn EnhancedUiState.note_unsupported(mut s: EnhancedUiState, pid: gary_wm.types.Pid) {
+    s.entries.insert(pid, .Unsupported)
+}
+
+pub fn EnhancedUiState.due_restores(mut s: EnhancedUiState, now_nanos: u64) -> Vec<gary_wm.types.Pid> {
+    let due: Vec<gary_wm.types.Pid> = []
+    s.entries.for_each { pid, status =>
+        if status is .Suppressed { restore_at } && now_nanos >= restore_at {
+            due.push(pid)
+        }
+    }
+    due.sort()
+    for pid in due {
+        let _ = s.entries.remove(pid)
+    }
+    due
+}
+
+pub fn EnhancedUiState.next_restore_nanos(s: EnhancedUiState) -> Option<u64> {
+    let best: Option<u64> = .None
+    s.entries.for_each { _pid, status =>
+        if status is .Suppressed { restore_at } {
+            best = match best {
+                .None => .Some(restore_at),
+                .Some(cur) => .Some(if restore_at < cur { restore_at } else { cur }),
+            }
+        }
+    }
+    best
+}
+
+pub fn EnhancedUiState.forget_pid(mut s: EnhancedUiState, pid: gary_wm.types.Pid) {
+    let _ = s.entries.remove(pid)
+}
+
+pub fn EnhancedUiState.check_invariants(s: EnhancedUiState) -> Result<(), gary_wm.types.InvariantViolation> {
+    let has_idle: bool = false
+    s.entries.for_each { _pid, status =>
+        if status is .Idle {
+            has_idle = true
+        }
+    }
+    if has_idle {
+        return .Err(gary_wm.types.InvariantViolation.new(
+            "EnhancedUiState",
+            "enhanced UI map must not store explicit Idle entries",
+        ))
+    }
+    .Ok(())
+}

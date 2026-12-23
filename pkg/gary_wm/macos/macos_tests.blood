@@ -1,0 +1,781 @@
+namespace gary_wm.macos
+
+priv fn wid(raw: u32) -> gary_wm.types.WindowId {
+    gary_wm.types.WindowId.new(raw) ?? gary_wm.types.WindowId.MIN
+}
+
+priv fn pid(raw: i32) -> gary_wm.types.Pid {
+    gary_wm.types.Pid.new(raw) ?? gary_wm.types.Pid.ONE
+}
+
+priv fn read_u16_le(buf: [u8; 256], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(buf: [u8; 256], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f64_le(buf: [u8; 256], off: u64) -> f64 {
+    let lo: u64 = read_u32_le(buf, off).to_u64()
+    let hi: u64 = read_u32_le(buf, off + 4u64).to_u64()
+    std.f64.from_bits(lo | (hi << 32u64))
+}
+
+priv fn close_temp_dir_quiet(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try td.close()
+}
+
+test "abi version and monotonic time and timestamp format" {
+    provide { MacBridges } {
+        assert abi_version() == 1i32
+        let t1: u64 = uptime_nanos()
+        let t2: u64 = uptime_nanos()
+        assert t1 > 0u64 && t2 >= t1
+        let stamp: str = local_time_stamp()
+        assert stamp.len() == 12u64
+        assert stamp.byte(2u64) == 58u8
+        assert stamp.byte(5u64) == 58u8
+        assert stamp.byte(8u64) == 46u8
+    }
+}
+
+test "ax error codes attributes actions and messaging timeouts" {
+    assert AxError.from_code(0i32).is_ok()
+    for err in AxError.NAMED {
+        let code: i32 = err.code()
+        assert code <= -25200i32 && code >= -25214i32
+        assert AxError.from_code(code).err() == .Some(err)
+    }
+    assert AxError.from_code(-999i32).err() == .Some(.Unknown(-999i32))
+    assert AxError.InvalidUiElement.is_invalid_element()
+    assert !AxError.Failure.is_invalid_element()
+    assert AxError.AttributeUnsupported.is_unsupported()
+    assert AxError.NotImplemented.is_unsupported()
+    assert !AxError.NoValue.is_unsupported()
+
+    let attrs: [Attribute; 19] = [
+        .Windows, .MainWindow, .FocusedWindow, .FocusedUiElement, .Frontmost,
+        .ManualAccessibility, .Position, .Size, .Title, .Subrole,
+        .Minimized, .Main, .Focused, .Hidden, .EnhancedUserInterface,
+        .CloseButton, .MinimizeButton, .FullScreenButton, .Enabled,
+    ]
+    for a in attrs {
+        assert Attribute.from_name(a.name()) == .Some(a)
+    }
+    assert Attribute.from_name("AXUnknown").is_none()
+
+    assert Action.from_name(Action.Raise.name()) == .Some(.Raise)
+    assert Action.from_name(Action.Press.name()) == .Some(.Press)
+    assert Action.from_name("AXCancel").is_none()
+
+    assert MessagingTimeout.FRAME.as_secs() == 1.0f32
+    assert MessagingTimeout.QUICK.as_secs() == 0.25f32
+    assert MessagingTimeout.from_secs(0.0f32).is_none()
+    assert MessagingTimeout.from_secs(-1.0f32).is_none()
+    assert MessagingTimeout.from_secs(0.5f32).is_some()
+
+    assert !is_27_3_or_later((26i64, 9i64, 9i64))
+    assert !is_27_3_or_later((27i64, 0i64, 0i64))
+    assert !is_27_3_or_later((27i64, 2i64, 9i64))
+    assert is_27_3_or_later((27i64, 3i64, 0i64))
+    assert is_27_3_or_later((27i64, 3i64, 1i64))
+    assert is_27_3_or_later((28i64, 0i64, 0i64))
+
+    provide { MacBridges } {
+        let ver: (i64, i64, i64) = os_version()
+        let _std_trust: bool = is_trusted_standard()
+        let _all_trust: bool = is_trusted()
+        if is_27_3_or_later(ver) {
+            let .Some((opt_k, all_k)) = all_apps_trust_key_names() else {
+                assert false
+                return
+            }
+            assert !opt_k.is_empty() && !all_k.is_empty()
+        }
+    }
+}
+
+test "spi pure row filtering sticky and notify window cap" {
+    assert STICKY_WINDOW_TAG == 0x800u64
+    assert !is_sticky_window(0u64, 0u64)
+    assert !is_sticky_window(0u64, 1u64)
+    assert is_sticky_window(0u64, 2u64)
+    assert is_sticky_window(STICKY_WINDOW_TAG, 0u64)
+    assert is_sticky_window(STICKY_WINDOW_TAG, 1u64)
+
+    assert MAX_NOTIFY_WINDOWS == 1024u64
+    let empty: [u32; 0] = []
+    assert cap_notify_windows(empty).is_empty()
+    let big: Vec<u32> = Vec.with_capacity<u32>(2049u64)
+    for i in 1u32..2050u32 { big.push(i) }
+    assert cap_notify_windows(big).len() == 1024u64
+
+    let min_tag: u64 = 0x1000_0000_0000_0000u64
+    assert is_visible(0u64, 1u64, true)
+    assert !is_minimized(0u64, 1u64 | min_tag, true)
+    assert is_visible(0x2u64, 1u64, false)
+    assert !is_minimized(0x2u64, 1u64 | min_tag, false)
+    assert !is_visible(0u64, 1u64 | min_tag, false)
+    assert is_minimized(0u64, 1u64 | min_tag, false)
+
+    let doc_floating: u64 = FLOATING_TAG | (1u64 << 31u64)
+    let rows: [WindowRow; 4] = [
+        WindowRow { id: .Some(wid(1u32)), parent: .None, tags: 1u64, attributes: 0x2u64, level: 0i32, ordered_in: false, is_sticky: false },
+        WindowRow { id: .Some(wid(2u32)), parent: .None, tags: 1u64 | min_tag, attributes: 0u64, level: 0i32, ordered_in: true, is_sticky: false },
+        WindowRow { id: .Some(wid(3u32)), parent: .None, tags: 1u64 | min_tag, attributes: 0u64, level: 0i32, ordered_in: false, is_sticky: false },
+        WindowRow { id: .Some(wid(4u32)), parent: .None, tags: doc_floating, attributes: 0u64, level: 0i32, ordered_in: false, is_sticky: false },
+    ]
+    assert filter_space_window_ids(rows, false) == [wid(1u32), wid(2u32)]
+    assert filter_space_window_ids(rows, true) == [wid(1u32), wid(2u32), wid(3u32)]
+    assert pick_focused_window(rows) == .Some(wid(1u32))
+    assert pick_unique_focused_window(rows) == .Ambiguous
+
+    let single: [WindowRow; 2] = [
+        WindowRow { id: .Some(wid(20u32)), parent: .None, tags: 1u64, attributes: 0x2u64, level: 0i32, ordered_in: true, is_sticky: false },
+        WindowRow { id: .Some(wid(20u32)), parent: .None, tags: 1u64, attributes: 0x2u64, level: 0i32, ordered_in: true, is_sticky: false },
+    ]
+    assert pick_unique_focused_window(single) == .Unique(wid(20u32))
+}
+
+test "focus event record 256B layout and same-app 4-record handoff" {
+    assert FOCUS_EVENT_RECORD_LEN == 0x100u64
+    assert FOCUS_EVENT_PAYLOAD_LEN == 0xF8u32
+    assert FOCUS_EVENT_APPKIT_DEFINED == 0x0Du8
+    assert FOCUS_SUBTYPE_ACTIVATE == 0x01u16
+    assert FOCUS_SUBTYPE_DEACTIVATE == 0x02u16
+
+    let target: gary_wm.types.WindowId = wid(0x1234_5678u32)
+    let types: [u8; 2] = [FOCUS_EVENT_MOUSE_DOWN, FOCUS_EVENT_MOUSE_UP]
+    for et in types {
+        let rec: [u8; 256] = build_focus_event_record(target, et)
+        assert read_u32_le(rec, 0x04u64) == 0xF8u32
+        assert rec[0x08u64] == et
+        assert read_f64_le(rec, 0x10u64).to_bits() == FOCUS_EVENT_SAFE_COORD.to_bits()
+        assert read_f64_le(rec, 0x18u64).to_bits() == FOCUS_EVENT_SAFE_COORD.to_bits()
+        assert read_f64_le(rec, 0x20u64).to_bits() == FOCUS_EVENT_SAFE_COORD.to_bits()
+        assert read_f64_le(rec, 0x28u64).to_bits() == FOCUS_EVENT_SAFE_COORD.to_bits()
+        assert rec[0x3Au64] == 0x10u8
+        assert read_u32_le(rec, 0x3Cu64) == target.get()
+        for i in 0x40u64..0x100u64 {
+            assert rec[i] == 0u8
+        }
+    }
+
+    let seq: [[u8; 256]; 4] = same_app_focus_event_records(wid(0x2468_ACE0u32))
+    assert seq[0u64][0x08u64] == FOCUS_EVENT_APPKIT_DEFINED
+    assert read_u16_le(seq[0u64], 0x8Au64) == FOCUS_SUBTYPE_DEACTIVATE
+    assert seq[1u64][0x08u64] == FOCUS_EVENT_APPKIT_DEFINED
+    assert read_u16_le(seq[1u64], 0x8Au64) == FOCUS_SUBTYPE_ACTIVATE
+    assert seq[2u64][0x08u64] == FOCUS_EVENT_MOUSE_DOWN
+    assert read_u16_le(seq[2u64], 0x8Au64) == 0u16
+    assert seq[3u64][0x08u64] == FOCUS_EVENT_MOUSE_UP
+    assert read_u16_le(seq[3u64], 0x8Au64) == 0u16
+
+    assert !is_slps_focus_supported((13i64, 6i64, 9i64))
+    for major in 14i64..=27i64 {
+        assert is_slps_focus_supported((major, 0i64, 0i64))
+    }
+    assert !is_slps_focus_supported((28i64, 0i64, 0i64))
+
+    provide { MacBridges } {
+        let breaker: FocusCircuitBreaker = FocusCircuitBreaker.new()
+        let _ = breaker.record_failure()
+        let _ = breaker.record_failure()
+        let _ = breaker.record_failure()
+        assert breaker.is_open()
+        let res: Result<(), FocusSpiError> = try focus_window_private(pid(1i32), wid(1u32), mut breaker)
+        assert res is .Err(.CircuitOpen) || res is .Err(.UnsupportedOs)
+    }
+}
+
+test "tap specs swipe overlay math display link rate and covers" {
+    let hk: TapSpec = TapSpec.hotkeys()
+    assert hk.location == .Session && hk.placement == .Head && hk.mode == .Filter
+    assert hk.mask.contains(.KeyDown) && hk.mask.contains(.FlagsChanged) && hk.mask.contains(.LeftMouseUp)
+
+    let gs: TapSpec = TapSpec.gestures()
+    assert gs.location == .Hid && gs.placement == .Head && gs.mode == .ListenOnly
+    assert gs.mask.contains(.Gesture) && gs.mask.bits() == (1u64 << 29u64)
+
+    assert preferred_frame_rate_range(240i64) == (120.0f32, 240.0f32, 240.0f32)
+    assert preferred_frame_rate_range(120i64) == (60.0f32, 120.0f32, 120.0f32)
+    assert preferred_frame_rate_range(60i64) == (60.0f32, 60.0f32, 60.0f32)
+    assert preferred_frame_rate_range(0i64) == (60.0f32, 120.0f32, 120.0f32)
+
+    let frames0: [gary_wm.types.Rect; 3] = slide_layer_frames(1440.0, 868.0, 0.0)
+    assert frames0[0u64].max_x() == frames0[1u64].min_x()
+    assert frames0[1u64].max_x() == frames0[2u64].min_x()
+    assert strip_translation_x(1440.0, 1.0) == -1440.0
+    assert strip_translation_x(1440.0, -1.0) == 1440.0
+
+    assert COVER_WINDOW_LEVEL == 18i32
+    assert sanitize_cover_frame(gary_wm.types.Rect.ZERO).is_none()
+    assert sanitize_cover_frame(gary_wm.types.Rect.new(std.f64.NAN, 0.0, 3.0, 64.0)).is_none()
+    assert sanitize_cover_frame(gary_wm.types.Rect.new(10.0, 20.0, 3.0, 64.0)).is_some()
+    assert sanitize_cover_scale(0.0) == 1.0
+    assert sanitize_cover_scale(2.0) == 2.0
+    assert CoverKey.new("A", 0u8) < CoverKey.new("A", 1u8)
+    assert CoverKey.new("A", 1u8) < CoverKey.new("B", 0u8)
+
+    assert fitted_radius(gary_wm.types.Rect.new(0.0, 0.0, 20.0, 10.0), 12.0) == 5.0
+    assert appkit_frame(gary_wm.types.Rect.new(10.0, 100.0, 200.0, 300.0), 1000.0)
+        == gary_wm.types.Rect.new(10.0, 600.0, 200.0, 300.0)
+
+    let tracker: MenuTagTracker = MenuTagTracker.new()
+    let op1: u32 = tracker.open()
+    let tag1: i64 = MenuTagTracker.tag(op1, 42u32)
+    assert tracker.chosen(tag1) == .Some(42u32)
+    let op2: u32 = tracker.open()
+    assert tracker.chosen(tag1).is_none()
+    assert tracker.chosen(MenuTagTracker.tag(op2, 7u32)) == .Some(7u32)
+
+    assert menu_key_equivalent("minus") == "-"
+    assert menu_key_equivalent("f1") == "\u{F704}"
+    assert menu_key_equivalent("a") == "a"
+    assert menu_key_equivalent("unknown-key") == ""
+    let mods: KeyModifiers = KeyModifiers { shift: true, ctrl: false, alt: true, cmd: true }
+    assert menu_modifier_mask(mods) == ((1u64 << 17u64) | (1u64 << 19u64) | (1u64 << 20u64))
+    let sub: MenuEntrySpec = .Submenu { title: "Layouts", entries: [.Separator, .Label("Tiles")] }
+    assert sub is .Submenu { .. }
+    let hf: HotkeyFilter = HotkeyFilter { keycode: 0x00u32, mod_mask: 0x80000u64, mod_value: 0x80000u64 }
+    assert hf.keycode == 0x00u32
+}
+
+test "spi probe host read-only queries and power smoke" {
+    provide { MacBridges } {
+        assert DESKTOP_WINDOW_ROLE == 1i32
+        let report: SpiProbeReport = probe_spi_symbols()
+        let syms: Vec<SpiSymbolStatus> = report.symbols()
+        assert syms.len() == 6u64
+        assert syms[0u64].name == "_SLPSSetFrontProcessWithOptions"
+        assert syms[1u64].name == "SLPSPostEventRecordTo"
+        assert syms[2u64].name == "SLPSGetKeyFocusProcess"
+        assert syms[3u64].name == "GetProcessForPID"
+        assert syms[4u64].name == "SLSCopyManagedDisplaySpaces"
+        assert syms[5u64].name == "SLSManagedDisplaysCopyRoleWindows"
+        assert report.all_available() == report.missing().is_empty()
+
+        let main_conn: Connection = Connection.main_connection()
+        let query_conn: Connection = Connection.query()
+        assert query_conn.id() != 0i32
+        assert query_conn.displays() == main_conn.displays()
+        let spaces: Vec<gary_wm.types.SpaceId> = query_conn.current_space_ids()
+        assert spaces == main_conn.current_space_ids()
+        assert query_conn.all_space_ids() == main_conn.all_space_ids()
+        let empty_sp: [gary_wm.types.SpaceId; 0] = []
+        assert query_conn.focused_window_in_spaces(empty_sp).is_none()
+        assert query_conn.all_desktop_role_windows() == main_conn.all_desktop_role_windows()
+
+        let _cur: Option<gary_wm.types.Point> = cursor_location()
+        let _btn: bool = input_button_down(.Left)
+        let _sec: f64 = input_seconds_since_last(.KeyDown)
+        let _cnt: u32 = input_counter(.KeyDown)
+        let _slim: Vec<SlimWindowInfo> = windows_slim(ListOptions.ON_SCREEN_ONLY, .None)
+        let _cap: bool = screen_capture_authorized()
+        let _locked: bool = is_screen_locked()
+        let _lw: bool = is_loginwindow_frontmost()
+        let _sm: Option<bool> = stage_manager_enabled()
+        let _eg: Option<bool> = expose_group_apps()
+        let _sw3: Option<bool> = native_horiz_swipe_enabled(3u8)
+        let _si: SecureInputStatus = secure_event_input()
+        let _at: (bool, bool) = assistive_technology()
+        let _rm: bool = reduce_motion()
+        let _ic: bool = increase_contrast()
+        assert PowerEvent.ALL.len() == 8u64
+        assert !all_displays_asleep([])
+        assert all_displays_asleep([true, true])
+        assert !all_displays_asleep([true, false])
+        assert should_notify_display_reconfig(0u32)
+        assert !should_notify_display_reconfig(DISPLAY_BEGIN_CONFIGURATION_FLAG)
+
+        let obs: DisplayReconfigObserver = try {
+            DisplayReconfigObserver.new()?
+        } catch {
+            CgError { .. } => {
+                assert false
+                return
+            }
+        }
+        obs.close()
+    }
+}
+
+test "process boot uuid atomic write signals and fs watcher" {
+    provide { std.sys.Host, MacBridges } {
+        let .Some(me) = own_pid() else {
+            assert false
+            return
+        }
+        assert is_process_alive(me)
+        assert process_name(me).is_some()
+        let pids: Vec<gary_wm.types.Pid> = try { all_pids()? } catch { OsError { .. } => [] }
+        assert pids.contains(me)
+        let _ = process_bundle_and_launch_date(me)
+
+        let .Some(u1) = boot_session_uuid() else {
+            assert false
+            return
+        }
+        let .Some(u2) = boot_session_uuid() else {
+            assert false
+            return
+        }
+        assert u1 == u2 && u1.len() == 36u64
+
+        let clean_b: [u8] = WATCHDOG_CLEAN_SIGNAL
+        assert parse_watchdog_signal(clean_b) == .CleanExit
+        let empty_b: [u8; 0] = []
+        assert parse_watchdog_signal(empty_b) == .Recover
+        let upper_b: [u8] = "CLEAN\n"
+        assert parse_watchdog_signal(upper_b) == .Recover
+
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("gary-wm-macos-test-")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer close_temp_dir_quiet(move td)
+
+        let target: str = std.path.join(td.path(), "journal.json")
+        let payload: [u8] = "hello-atomic-0600"
+        let wr: Result<(), OsError> = try write_atomic_0600(target, payload)
+        assert wr.is_ok()
+        try {
+            let read_back: str = std.sys.Fs.read_text(target)?
+            assert read_back == "hello-atomic-0600"
+        } catch {
+            std.sys.IoError { .. } => assert false,
+            std.Malformed { .. } => assert false,
+        }
+
+        let bad_target: str = std.path.join(td.path(), "no-such-dir/journal.json")
+        let wr_bad: Result<(), OsError> = try write_atomic_0600(bad_target, payload)
+        assert wr_bad.is_err()
+
+        let id1: Option<FileIdentity> = FileIdentity.of(target)
+        assert id1.is_some()
+        assert open_evtonly_identity(target) == id1
+
+        let fw: FsWatcher = try {
+            FsWatcher.new()?
+        } catch {
+            OsError { .. } => {
+                assert false
+                return
+            }
+        }
+        let w: Result<Watch, WatchError> = try fw.watch(target)
+        assert w.is_ok()
+        let wake_rc: Result<(), OsError> = try fw.wake()
+        assert wake_rc.is_ok()
+        let waited: Result<FsWait, OsError> = try fw.wait(.Some(1000i64))
+        assert waited is .Ok(.Woken(_))
+        let close_rc: Result<(), OsError> = try fw.signal_close()
+        assert close_rc.is_ok()
+        fw.close()
+
+        let sigs: [Signal; 1] = [.User1]
+        let sw: SignalWatcher = try {
+            SignalWatcher.new(sigs)?
+        } catch {
+            OsError { .. } => {
+                assert false
+                return
+            }
+        }
+        let to: Result<SignalWait, OsError> = try sw.wait(.Some(5i64))
+        assert to is .Ok(.TimedOut)
+        let sw_wake: Result<(), OsError> = try sw.wake()
+        assert sw_wake.is_ok()
+        let sw_woken: Result<SignalWait, OsError> = try sw.wait(.Some(1000i64))
+        assert sw_woken is .Ok(.Woken(_))
+        sw.close()
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv enum BreakerMutant {
+    None,
+    ResetWhenOpen,
+    WrongThreshold,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv struct BreakerTracked {
+    breaker: FocusCircuitBreaker,
+    ever_opened: bool,
+    streak_shadow: u8,
+}
+
+@derive(std.Copy)
+priv struct BreakerSpecModel {
+    mutant: BreakerMutant,
+}
+
+impl verify.Model<BreakerTracked, FocusBreakerEvent> for BreakerSpecModel {
+    fn init(m: BreakerSpecModel, mut out: Vec<BreakerTracked>) {
+        let _ = m.mutant
+        out.push(BreakerTracked {
+            breaker: FocusCircuitBreaker.new(),
+            ever_opened: false,
+            streak_shadow: 0u8,
+        })
+    }
+
+    fn actions(m: BreakerSpecModel, s: BreakerTracked, mut out: Vec<FocusBreakerEvent>) {
+        let _ = m.mutant
+        let _ = s.ever_opened
+        out.push(.Succeeded)
+        out.push(.Failed)
+    }
+
+    fn step(m: BreakerSpecModel, s: BreakerTracked, a: FocusBreakerEvent) -> Option<BreakerTracked> {
+        let next: FocusCircuitBreaker = s.breaker
+        let next_streak: u8 = match a {
+            .Succeeded => if s.ever_opened { FOCUS_CIRCUIT_BREAKER_THRESHOLD } else { 0u8 },
+            .Failed => if s.streak_shadow < FOCUS_CIRCUIT_BREAKER_THRESHOLD { s.streak_shadow + 1u8 } else { FOCUS_CIRCUIT_BREAKER_THRESHOLD },
+        }
+        match m.mutant {
+            .None => {
+                let _ = next.step(a)
+            },
+            .ResetWhenOpen => {
+                if next.is_open() && a is .Succeeded {
+                    next = FocusCircuitBreaker.new()
+                } else {
+                    let _ = next.step(a)
+                }
+            },
+            .WrongThreshold => {
+                if !next.is_open() && a is .Failed && next.consecutive_failures() == 2u8 {
+                } else {
+                    let _ = next.step(a)
+                }
+            },
+        }
+        .Some(BreakerTracked {
+            breaker: next,
+            ever_opened: s.ever_opened || next.is_open(),
+            streak_shadow: next_streak,
+        })
+    }
+
+    fn check(m: BreakerSpecModel, s: BreakerTracked, mut broken: Vec<verify.FailureId>) {
+        let _ = m.mutant
+        if s.breaker.check_invariants().is_err() {
+            broken.push(verify.FailureId.invariant("breaker_invariant", verify.FailureKind.Custom("invariant")))
+        }
+        if s.ever_opened && !s.breaker.is_open() {
+            broken.push(verify.FailureId.invariant("open_latch", verify.FailureKind.Custom("reopened")))
+        }
+        if s.streak_shadow >= FOCUS_CIRCUIT_BREAKER_THRESHOLD && !s.breaker.is_open() {
+            broken.push(verify.FailureId.invariant("trip_threshold", verify.FailureKind.Custom("missed_trip")))
+        }
+        let strategy_ok: bool = if s.breaker.is_open() {
+            s.breaker.strategy() is .PublicFallback
+        } else {
+            s.breaker.strategy() is .PrivateSpi
+        }
+        if !strategy_ok {
+            broken.push(verify.FailureId.invariant("breaker_strategy", verify.FailureKind.Custom("strategy")))
+        }
+    }
+}
+
+priv fn prove_breaker(mutant: BreakerMutant) -> verify.Proof<FocusBreakerEvent> {
+    let sp: verify.Spec<BreakerSpecModel, BreakerTracked, FocusBreakerEvent, verify.Exact<BreakerSpecModel, BreakerTracked>> =
+        verify.spec<BreakerSpecModel, BreakerTracked, FocusBreakerEvent>(BreakerSpecModel { mutant: mutant })
+    sp.try_explore(verify.ExploreOptions { max_states: .Some(64u64) }).verdict
+}
+
+test "verify focus circuit breaker exhaustive BFS and mutation gates" {
+    prove_breaker(.None).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "reset_when_open",
+            prove_breaker(.ResetWhenOpen),
+            verify.BreakOptions {
+                op: .Some("open_latch"),
+                kind: .Some(verify.FailureKind.Custom("reopened")),
+            },
+        ),
+        verify.breaks(
+            "wrong_threshold",
+            prove_breaker(.WrongThreshold),
+            verify.BreakOptions {
+                op: .Some("trip_threshold"),
+                kind: .Some(verify.FailureKind.Custom("missed_trip")),
+            },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv enum PanelMutant {
+    None,
+    SkipSyncAfterFollow,
+    SkipOrderOutOnHide,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum PanelAction {
+    UpdatePos1,
+    FollowPos2SameSize,
+    FollowPos2Resized,
+    PlacePos2,
+    Hide,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv struct PanelCheckState {
+    phase: u8,
+    ws_diverged: bool,
+    last_stale_sync_bug: bool,
+    last_missing_hide_bug: bool,
+    invariant_failed: bool,
+}
+
+@derive(std.Copy)
+priv struct PanelSpecModel {
+    mutant: PanelMutant,
+}
+
+priv fn panel_state_from_machine(m: BorderPanelMachine) -> (u8, bool) {
+    match m.state() {
+        .Created => (0u8, false),
+        .Hidden(s) => (1u8, s.appkit_outer != s.ws_outer),
+        .Shown(s) => (2u8, s.appkit_outer != s.ws_outer),
+    }
+}
+
+priv fn rebuild_machine(s: PanelCheckState) -> BorderPanelMachine {
+    let color: BorderColor = BorderColor { red: 1.0, green: 0.5, blue: 0.0, alpha: 1.0 }
+    let r1: gary_wm.types.Rect = gary_wm.types.Rect.new(100.0, 100.0, 400.0, 300.0)
+    let r2: gary_wm.types.Rect = gary_wm.types.Rect.new(200.0, 150.0, 400.0, 300.0)
+    let m: BorderPanelMachine = BorderPanelMachine.new()
+    if s.phase == 0u8 {
+        return m
+    }
+    let _ = m.step(.Update {
+        target: wid(10u32),
+        target_level: 0i32,
+        frame: r1,
+        corner_radius: 10i32,
+        color: color,
+        width: 4.0,
+        order: .Below,
+    })
+    if s.ws_diverged {
+        let _ = m.step(.Follow { frame: r2, width: 4.0 })
+    }
+    if s.phase == 1u8 {
+        let _ = m.step(.Hide)
+    }
+    m
+}
+
+impl verify.Model<PanelCheckState, PanelAction> for PanelSpecModel {
+    fn init(m: PanelSpecModel, mut out: Vec<PanelCheckState>) {
+        let _ = m.mutant
+        out.push(PanelCheckState {
+            phase: 0u8,
+            ws_diverged: false,
+            last_stale_sync_bug: false,
+            last_missing_hide_bug: false,
+            invariant_failed: false,
+        })
+    }
+
+    fn actions(m: PanelSpecModel, s: PanelCheckState, mut out: Vec<PanelAction>) {
+        let _ = m.mutant
+        let _ = s.phase
+        out.push(.UpdatePos1)
+        out.push(.FollowPos2SameSize)
+        out.push(.FollowPos2Resized)
+        out.push(.PlacePos2)
+        out.push(.Hide)
+    }
+
+    fn step(m: PanelSpecModel, s: PanelCheckState, a: PanelAction) -> Option<PanelCheckState> {
+        let color: BorderColor = BorderColor { red: 1.0, green: 0.5, blue: 0.0, alpha: 1.0 }
+        let r1: gary_wm.types.Rect = gary_wm.types.Rect.new(100.0, 100.0, 400.0, 300.0)
+        let r2: gary_wm.types.Rect = gary_wm.types.Rect.new(200.0, 150.0, 400.0, 300.0)
+        let r3: gary_wm.types.Rect = gary_wm.types.Rect.new(200.0, 150.0, 500.0, 350.0)
+        let mach: BorderPanelMachine = rebuild_machine(s)
+        let was_shown: bool = s.phase == 2u8
+        let raw_fx: BorderPanelEffects = match a {
+            .UpdatePos1 => mach.step(.Update {
+                target: wid(10u32),
+                target_level: 0i32,
+                frame: r1,
+                corner_radius: 10i32,
+                color: color,
+                width: 4.0,
+                order: .Below,
+            }),
+            .FollowPos2SameSize => mach.step(.Follow { frame: r2, width: 4.0 }),
+            .FollowPos2Resized => mach.step(.Follow { frame: r3, width: 4.0 }),
+            .PlacePos2 => mach.step(.Place {
+                target: wid(10u32),
+                target_level: 0i32,
+                frame: r2,
+                width: 4.0,
+                order: .Above,
+            }),
+            .Hide => mach.step(.Hide),
+        }
+        let fx: BorderPanelEffects = match m.mutant {
+            .None => raw_fx,
+            .SkipSyncAfterFollow => {
+                if a is .PlacePos2 && s.ws_diverged {
+                    let dropped: BorderPanelEffects = BorderPanelEffects.new()
+                    for i in 0u64..raw_fx.len() {
+                        if raw_fx.get(i) is .Some(eff) && !(eff is .SetFrame { .. }) {
+                            dropped.push(eff)
+                        }
+                    }
+                    dropped
+                } else {
+                    raw_fx
+                }
+            },
+            .SkipOrderOutOnHide => {
+                if a is .Hide && was_shown {
+                    BorderPanelEffects.new()
+                } else {
+                    raw_fx
+                }
+            },
+        }
+        let stale_sync_bug: bool = a is .PlacePos2 && s.ws_diverged && !(fx.get(0u64) is .Some(.SetFrame { .. }))
+        let missing_hide_bug: bool = a is .Hide && was_shown && !(fx.len() == 1u64 && fx.get(0u64) is .Some(.OrderOut))
+        let (phase, diverged) = panel_state_from_machine(mach)
+        .Some(PanelCheckState {
+            phase: phase,
+            ws_diverged: diverged,
+            last_stale_sync_bug: stale_sync_bug,
+            last_missing_hide_bug: missing_hide_bug,
+            invariant_failed: mach.check_invariants().is_err(),
+        })
+    }
+
+    fn check(m: PanelSpecModel, s: PanelCheckState, mut broken: Vec<verify.FailureId>) {
+        let _ = m.mutant
+        if s.invariant_failed {
+            broken.push(verify.FailureId.invariant("panel_invariant", verify.FailureKind.Custom("invariant")))
+        }
+        if s.last_stale_sync_bug {
+            broken.push(verify.FailureId.invariant("place_after_follow", verify.FailureKind.Custom("stale_appkit_origin")))
+        }
+        if s.last_missing_hide_bug {
+            broken.push(verify.FailureId.invariant("hide", verify.FailureKind.Custom("missing_order_out")))
+        }
+    }
+}
+
+priv fn prove_border_panel(mutant: PanelMutant) -> verify.Proof<PanelAction> {
+    let sp: verify.Spec<PanelSpecModel, PanelCheckState, PanelAction, verify.Exact<PanelSpecModel, PanelCheckState>> =
+        verify.spec<PanelSpecModel, PanelCheckState, PanelAction>(PanelSpecModel { mutant: mutant })
+    sp.try_explore(verify.ExploreOptions { max_states: .Some(128u64) }).verdict
+}
+
+test "verify border panel machine exhaustive BFS and mutation gates" {
+    prove_border_panel(.None).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "skip_sync_after_follow",
+            prove_border_panel(.SkipSyncAfterFollow),
+            verify.BreakOptions {
+                op: .Some("place_after_follow"),
+                kind: .Some(verify.FailureKind.Custom("stale_appkit_origin")),
+            },
+        ),
+        verify.breaks(
+            "skip_order_out_on_hide",
+            prove_border_panel(.SkipOrderOutOnHide),
+            verify.BreakOptions {
+                op: .Some("hide"),
+                kind: .Some(verify.FailureKind.Custom("missing_order_out")),
+            },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "enhanced ui state machine hoisting cooldown ttl and invariants" {
+    let s: EnhancedUiState = EnhancedUiState.new()
+    let p1: gary_wm.types.Pid = pid(100i32)
+    let p2: gary_wm.types.Pid = pid(200i32)
+    let p3: gary_wm.types.Pid = pid(300i32)
+
+    assert s.begin_burst(p1, 1000u64, true) == .Skip
+    assert s.status(p1) == .Idle
+    assert s.begin_burst(p1, 1_000_000_000u64, false) == .CheckAndDisable
+    s.note_disabled(p1, 1_000_000_000u64)
+    assert s.status(p1) == .Suppressed { restore_at: 1_250_000_000u64 }
+    assert s.next_restore_nanos() == .Some(1_250_000_000u64)
+    assert s.begin_burst(p1, 1_100_000_000u64, false) == .ExtendHold
+    assert s.status(p1) == .Suppressed { restore_at: 1_350_000_000u64 }
+    assert s.due_restores(1_349_999_999u64).is_empty()
+    assert s.due_restores(1_350_000_000u64) == [p1]
+    assert s.status(p1) == .Idle
+
+    s.note_already_off(p2, 2_000_000_000u64)
+    assert s.begin_burst(p2, 2_499_999_999u64, false) == .Skip
+    assert s.begin_burst(p2, 2_500_000_000u64, false) == .CheckAndDisable
+    assert s.status(p2) == .Idle
+
+    s.note_unsupported(p3)
+    assert s.begin_burst(p3, 2_000_000_000u64, false) == .Skip
+    s.forget_pid(p3)
+    assert s.begin_burst(p3, 2_000_000_000u64, false) == .CheckAndDisable
+    assert s.check_invariants().is_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_border_and_focus_kernel() -> bool {
+    let color: BorderColor = BorderColor { red: 0.9, green: 0.9, blue: 0.9, alpha: 1.0 }
+    let r1: gary_wm.types.Rect = gary_wm.types.Rect.new(10.0, 20.0, 800.0, 600.0)
+    let r2: gary_wm.types.Rect = gary_wm.types.Rect.new(30.0, 40.0, 800.0, 600.0)
+    let m: BorderPanelMachine = BorderPanelMachine.new()
+    let fx1: BorderPanelEffects = m.step(.Update {
+        target: wid(1u32),
+        target_level: 0i32,
+        frame: r1,
+        corner_radius: 10i32,
+        color: color,
+        width: 4.0,
+        order: .Below,
+    })
+    let fx2: BorderPanelEffects = m.step(.Follow { frame: r2, width: 4.0 })
+    let fx3: BorderPanelEffects = m.step(.Hide)
+    let b: FocusCircuitBreaker = FocusCircuitBreaker.new()
+    let _ = b.record_failure()
+    let _ = b.record_success()
+    let rec: [u8; 256] = build_focus_event_record(wid(1u32), FOCUS_EVENT_MOUSE_DOWN)
+    !fx1.is_empty() && fx2.len() == 1u64 && fx3.len() == 1u64 && !b.is_open() && rec[0x3Au64] == 0x10u8
+}
+
+test "budget zero heap allocs on border panel machine and focus record" {
+    assert hot_border_and_focus_kernel()
+}
+
+test "main runloop wake source and scheduled timer wake immediately" {
+    provide { std.sys.Host, MacBridges } {
+        assert set_thread_qos(.UserInteractive)
+        assert set_thread_qos(.Utility)
+        wake_main_runloop()
+        assert wait_runloop_once(1.0)
+        schedule_next_wake(0.002)
+        let _ = wait_runloop_once(0.05)
+        schedule_next_wake(-1.0)
+    }
+}

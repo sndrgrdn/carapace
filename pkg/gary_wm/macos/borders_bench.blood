@@ -1,0 +1,90 @@
+namespace gary_wm.macos
+
+pub fn bench_border_panel_follow_240hz(mut b: std.perf.Bencher) -> u64 {
+    let m = BorderPanelMachine.new()
+    let wid = gary_wm.types.WindowId.new(42u32) ?? gary_wm.types.WindowId.MIN
+    let color = BorderColor { red: 0.4, green: 0.6, blue: 1.0, alpha: 1.0 }
+    let _ = m.step(.Update {
+        target: wid,
+        target_level: 0i32,
+        frame: gary_wm.types.Rect.new(100.0, 100.0, 800.0, 600.0),
+        corner_radius: 10i32,
+        color: color,
+        width: 2.0,
+        order: .Above,
+    })
+    let step_idx: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        step_idx += 1u64
+        let dx = (step_idx % 240u64).to_f64() * 0.5
+        let fx = m.step(.Follow {
+            frame: gary_wm.types.Rect.new(100.0 + dx, 100.0, 800.0, 600.0),
+            width: 2.0,
+        })
+        acc += fx.len()
+    }
+    acc
+}
+
+pub fn bench_border_panel_restyle(mut b: std.perf.Bencher) -> u64 {
+    let m = BorderPanelMachine.new()
+    let wid = gary_wm.types.WindowId.new(42u32) ?? gary_wm.types.WindowId.MIN
+    let c1 = BorderColor { red: 0.4, green: 0.6, blue: 1.0, alpha: 1.0 }
+    let c2 = BorderColor { red: 1.0, green: 0.5, blue: 0.3, alpha: 1.0 }
+    let frame = gary_wm.types.Rect.new(100.0, 100.0, 800.0, 600.0)
+    let _ = m.step(.Update {
+        target: wid,
+        target_level: 0i32,
+        frame: frame,
+        corner_radius: 10i32,
+        color: c1,
+        width: 2.0,
+        order: .Above,
+    })
+    let toggle = false
+    let acc: u64 = 0u64
+    while b.step() {
+        toggle = !toggle
+        let fx = m.step(.Restyle {
+            frame: frame,
+            corner_radius: 10i32,
+            color: if toggle { c2 } else { c1 },
+            width: 2.0,
+        })
+        acc += fx.len()
+    }
+    acc
+}
+
+pub fn bench_border_panel_retarget_place(mut b: std.perf.Bencher) -> u64 {
+    let m = BorderPanelMachine.new()
+    let w1 = gary_wm.types.WindowId.new(42u32) ?? gary_wm.types.WindowId.MIN
+    let w2 = gary_wm.types.WindowId.new(43u32) ?? gary_wm.types.WindowId.MIN
+    let color = BorderColor { red: 0.4, green: 0.6, blue: 1.0, alpha: 1.0 }
+    let f1 = gary_wm.types.Rect.new(100.0, 100.0, 800.0, 600.0)
+    let f2 = gary_wm.types.Rect.new(910.0, 100.0, 800.0, 600.0)
+    let _ = m.step(.Update {
+        target: w1,
+        target_level: 0i32,
+        frame: f1,
+        corner_radius: 10i32,
+        color: color,
+        width: 2.0,
+        order: .Above,
+    })
+    let toggle = false
+    let acc: u64 = 0u64
+    while b.step() {
+        toggle = !toggle
+        let fx = m.step(.Place {
+            target: if toggle { w2 } else { w1 },
+            target_level: 0i32,
+            frame: if toggle { f2 } else { f1 },
+            width: 2.0,
+            order: .Above,
+        })
+        acc += fx.len()
+    }
+    acc
+}

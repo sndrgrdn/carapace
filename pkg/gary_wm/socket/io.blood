@@ -1,0 +1,455 @@
+namespace gary_wm.socket
+
+priv const SHUT_RD: i32 = 0i32
+priv const SHUT_RDWR: i32 = 2i32
+
+pub fn set_nosigpipe(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    if std.os.target() is .MacOs {
+        try {
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    } else {
+        true
+    }
+}
+
+priv fn shutdown_raw(raw: i32, how: i32) needs { std.os.Libc } {
+    loop {
+        let retry: bool = try {
+            std.os.Libc.shutdown(raw, how)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EINTR,
+        }
+        if !retry {
+            break
+        }
+    }
+}
+
+pub fn shutdown_read_raw(raw: i32) needs { std.os.Libc } {
+    shutdown_raw(raw, SHUT_RD)
+}
+
+pub fn shutdown_both_raw(raw: i32) needs { std.os.Libc } {
+    shutdown_raw(raw, SHUT_RDWR)
+}
+
+pub fn peer_left_revents(revents: i16) -> bool {
+    let hup_or_err: bool = (revents & (std.os.POLLHUP | std.os.POLLERR)) != 0i16
+    let can_write: bool = (revents & std.os.POLLOUT) != 0i16
+    hup_or_err && (!(std.os.target() is .MacOs) || !can_write)
+}
+
+pub fn peer_left_poll_event(ev: std.sys.PollEvent) -> bool {
+    let hup_or_err: bool = ev.hangup || ev.error
+    hup_or_err && (!(std.os.target() is .MacOs) || !ev.writable)
+}
+
+pub fn verify_peer_euid(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let .Some(my_uid) = std.os.current_euid() else {
+        return false
+    }
+    try {
+        let peer: std.os.UnixPeer = std.os.unix_peer(fd)?
+        peer.uid() == my_uid
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+pub fn accept_unix_retry_einval(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let outcome: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.unix_accept(listener)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match outcome {
+            .Ok(fd) => return .Some(move fd),
+            .Err(e) => {
+                if e.code == std.os.EAGAIN {
+                    return .None
+                }
+                // Darwin unix_accept returns EINVAL when a peer resets before SO_NOSIGPIPE is applied.
+                let retry: bool = e.code == std.os.EINTR
+                    || e.code == std.os.ECONNABORTED
+                    || (std.os.target() is .MacOs && e.code == std.os.EINVAL)
+                if retry {
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+}
+
+priv fn wait_fd(raw: i32, events: i16) needs { std.os.Libc } {
+    loop {
+        let batch: std.os.PollBatch = std.os.poll_batch(raw, events)
+        let done: bool = try {
+            let n: i32 = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), -1i32)?
+            n > 0i32 && batch.items[0u64].revents != 0i16
+        } catch {
+            std.os.Errno { code } => code != std.os.EINTR,
+        }
+        if done {
+            break
+        }
+    }
+}
+
+priv fn write_all_fd(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    let offset: u64 = 0u64
+    let raw: i32 = fd.borrow().raw_fd()
+    while offset < bytes.len() {
+        let slice: [u8] = bytes[offset..bytes.len()]
+        let res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.send(fd, slice)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match res {
+            .Ok(0u64) => fail Error { message: "socket: short write" },
+            .Ok(n) => {
+                offset += n
+            },
+            .Err(e) if e.code == std.os.EAGAIN => {
+                wait_fd(raw, std.os.POLLOUT)
+            },
+            .Err(e) => fail Error { message: "socket: ${e.message()}" },
+        }
+    }
+}
+
+priv fn open_request_fd(line: str, path: str) -> Option<Result<std.os.Fd, Error>> needs { std.os.Libc } {
+    let conn: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.unix_connect(path)?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+    }
+    let fd: std.os.Fd = match conn {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let _nosig: bool = set_nosigpipe(fd)
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    req.push_str(line)
+    req.push_byte('\n')
+    let write_res: Result<(), Error> = try {
+        write_all_fd(fd, req.view_of())?
+        std.os.shutdown_write(fd) catch {
+            std.os.Errno { code } => {
+                let err: std.os.Errno = std.os.Errno { code: code }
+                fail Error { message: "socket: ${err.message()}" }
+            },
+        }
+        .Ok(())
+    } catch {
+        Error { message } => .Err(Error { message: message }),
+    }
+    match write_res {
+        .Ok(()) => .Some(.Ok(move fd)),
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            .Some(.Err(e))
+        },
+    }
+}
+
+priv fn alloc_zero_buf(len: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        buf.push(0u8)
+    }
+    buf
+}
+
+priv fn recv_some_blocking(fd: std.os.Fd, raw: i32, mut scratch: [u8]) -> u64 needs { std.os.Libc } fails { Error } {
+    loop {
+        let res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.recv(fd, mut scratch)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match res {
+            .Ok(n) => return n,
+            .Err(e) if e.code == std.os.EAGAIN => wait_fd(raw, std.os.POLLIN),
+            .Err(e) => fail Error { message: "socket: ${e.message()}" },
+        }
+    }
+}
+
+priv fn read_all_bounded(fd: std.os.Fd, limit: Limit) -> str needs { std.os.Libc } fails { Error } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf: Vec<u8> = alloc_zero_buf(4096u64)
+    let raw: i32 = fd.borrow().raw_fd()
+    let cap: u64 = limit.bytes()
+    loop {
+        let rem: u64 = if cap > data.len() { cap - data.len() } else { 0u64 }
+        let want: u64 = if rem + 1u64 < 4096u64 { rem + 1u64 } else { 4096u64 }
+        let n: u64 = recv_some_blocking(fd, raw, mut buf.items.slice_mut(0u64, want))?
+        if n == 0u64 {
+            let .Some(text) = decode_utf8(data.view_of()) else {
+                fail bad_utf8_error()
+            }
+            return text
+        }
+        if n > cap || data.len() > cap - n {
+            fail too_large_error(limit)
+        }
+        data.push_bytes(buf.view_of()[0u64..n])
+    }
+}
+
+pub fn app_is_running(path: str) -> bool needs { std.os.Libc } {
+    let res: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.unix_connect(path)?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+    }
+    match res {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn send_to_app(line: str, path: str) -> Option<Reply> needs { std.os.Libc } {
+    let .Some(opened) = open_request_fd(line, path) else {
+        return .None
+    }
+    let fd: std.os.Fd = match opened {
+        .Ok(f) => move f,
+        .Err(e) => return .Some(Reply.error(e.message)),
+    }
+    let read_res: Result<str, Error> = try {
+        .Ok(read_all_bounded(fd, Limit.SWIFT)?)
+    } catch {
+        Error { message } => .Err(Error { message: message }),
+    }
+    std.os.close_quiet(move fd)
+    match read_res {
+        .Ok(response) => .Some(parse_reply(response)),
+        .Err(e) => .Some(Reply.error(e.message)),
+    }
+}
+
+pub linear struct Cancel {
+    priv slot: std.sync.Shared<std.sync.Mutex<Option<i32>>>,
+}
+
+pub fn Cancel.cancel(c: Cancel) needs { std.os.Libc } {
+    let raw_opt: Option<i32> = std.sync.Shared.with_mutex(c.slot, { mut guard => guard })
+    if raw_opt is .Some(raw) {
+        shutdown_read_raw(raw)
+    }
+}
+
+pub fn Cancel.close(move c: Cancel) {
+    let Cancel { slot } = move c
+    std.sync.Shared.release_mutex(move slot)
+}
+
+pub linear struct Lines {
+    priv fd: std.os.Fd,
+    priv buf: Vec<u8>,
+    priv scratch: Vec<u8>,
+    priv pos: u64,
+    priv done: bool,
+    priv slot: std.sync.Shared<std.sync.Mutex<Option<i32>>>,
+}
+
+pub fn Lines.canceller(lines: Lines) -> Cancel {
+    Cancel { slot: lines.slot.share() }
+}
+
+pub fn Lines.close(move lines: Lines) needs { std.os.Libc } {
+    let Lines { fd, slot, .. } = move lines
+    std.sync.Shared.with_mutex(slot, { mut guard =>
+        guard = .None
+    })
+    std.sync.Shared.release_mutex(move slot)
+    std.os.close_quiet(move fd)
+}
+
+priv fn find_byte_from(slice: [u8], start: u64, needle: u8) -> Option<u64> {
+    let i: u64 = start
+    while i < slice.len() {
+        if slice[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Lines.next_line(mut lines: Lines) -> Option<Result<str, Error>> needs { std.os.Libc } {
+    if lines.done {
+        return .None
+    }
+    let raw: i32 = lines.fd.borrow().raw_fd()
+    let max_with_nl: u64 = MAX_LINE_BYTES + 1u64
+    loop {
+        let avail: u64 = lines.buf.len() - lines.pos
+        if find_byte_from(lines.buf.view_of(), lines.pos, '\n') is .Some(nl_idx) {
+            let body_len: u64 = nl_idx - lines.pos
+            if body_len > MAX_LINE_BYTES {
+                lines.done = true
+                return .Some(.Err(too_large_error(MAX_LINE_LIMIT)))
+            }
+            let body: [u8] = lines.buf.view_of()[lines.pos..nl_idx]
+            let decoded: Option<str> = decode_utf8(body)
+            lines.pos = nl_idx + 1u64
+            if lines.pos == lines.buf.len() {
+                lines.buf.clear()
+                lines.pos = 0u64
+            } else if lines.pos > 4096u64 {
+                let tail: Vec<u8> = lines.buf.slice(lines.pos, lines.buf.len())
+                lines.buf = move tail
+                lines.pos = 0u64
+            }
+            match decoded {
+                .Some(text) => return .Some(.Ok(move text)),
+                .None => {
+                    lines.done = true
+                    return .Some(.Err(bad_utf8_error()))
+                },
+            }
+        }
+        if avail > MAX_LINE_BYTES {
+            lines.done = true
+            return .Some(.Err(too_large_error(MAX_LINE_LIMIT)))
+        }
+        let want: u64 = if max_with_nl + 1u64 - avail < 4096u64 {
+            max_with_nl + 1u64 - avail
+        } else {
+            4096u64
+        }
+        let read_res: Result<u64, Error> = try {
+            .Ok(recv_some_blocking(lines.fd, raw, mut lines.scratch.items.slice_mut(0u64, want))?)
+        } catch {
+            Error { message } => .Err(Error { message: message }),
+        }
+        match read_res {
+            .Ok(0u64) => {
+                lines.done = true
+                if avail == 0u64 {
+                    return .None
+                }
+                if avail > MAX_LINE_BYTES {
+                    return .Some(.Err(too_large_error(MAX_LINE_LIMIT)))
+                }
+                return .Some(.Err(unterminated_line_error()))
+            },
+            .Ok(n) => {
+                for b in lines.scratch.view_of()[0u64..n] {
+                    lines.buf.push(b)
+                }
+            },
+            .Err(e) => {
+                lines.done = true
+                return .Some(.Err(Error { message: e.message.clone() }))
+            },
+        }
+    }
+}
+
+pub fn subscribe(request: str, path: str) -> Option<Result<Lines, Reply>> needs { std.os.Libc } {
+    let .Some(opened) = open_request_fd(request, path) else {
+        return .None
+    }
+    let fd: std.os.Fd = match opened {
+        .Ok(f) => move f,
+        .Err(e) => return .Some(.Err(Reply.error(e.message))),
+    }
+    let raw: i32 = fd.borrow().raw_fd()
+    let max_bytes: u64 = Limit.SWIFT.bytes()
+    let resp: Vec<u8> = []
+    let chunk: Vec<u8> = alloc_zero_buf(4096u64)
+    let header_nl: Option<u64> = .None
+    let saw_eof: bool = false
+    while header_nl.is_none() && resp.len() <= max_bytes {
+        let want: u64 = if max_bytes + 1u64 - resp.len() < 4096u64 {
+            max_bytes + 1u64 - resp.len()
+        } else {
+            4096u64
+        }
+        let read_res: Result<u64, Error> = try {
+            .Ok(recv_some_blocking(fd, raw, mut chunk.items.slice_mut(0u64, want))?)
+        } catch {
+            Error { message } => .Err(Error { message: message }),
+        }
+        match read_res {
+            .Ok(0u64) => {
+                saw_eof = true
+                break
+            },
+            .Ok(n) => {
+                for b in chunk.view_of()[0u64..n] {
+                    resp.push(b)
+                }
+                header_nl = find_byte_from(resp.view_of(), 0u64, '\n')
+            },
+            .Err(e) => {
+                std.os.close_quiet(move fd)
+                return .Some(.Err(Reply.error(e.message)))
+            },
+        }
+    }
+    if header_nl is .Some(nl) {
+        if nl == 2u64 && resp[0u64] == 'o' && resp[1u64] == 'k' {
+            let leftover: Vec<u8> = if nl + 1u64 < resp.len() {
+                resp.slice(nl + 1u64, resp.len())
+            } else {
+                []
+            }
+            let slot: std.sync.Shared<std.sync.Mutex<Option<i32>>> = std.sync.Shared.new_mutex(.Some(raw))
+            return .Some(.Ok(Lines {
+                fd: move fd,
+                buf: move leftover,
+                scratch: move chunk,
+                pos: 0u64,
+                done: false,
+                slot: move slot,
+            }))
+        }
+    }
+    while !saw_eof && resp.len() <= max_bytes {
+        let want: u64 = if max_bytes + 1u64 - resp.len() < 4096u64 {
+            max_bytes + 1u64 - resp.len()
+        } else {
+            4096u64
+        }
+        let read_res: Result<u64, Error> = try {
+            .Ok(recv_some_blocking(fd, raw, mut chunk.items.slice_mut(0u64, want))?)
+        } catch {
+            Error { message } => .Err(Error { message: message }),
+        }
+        match read_res {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                for b in chunk.view_of()[0u64..n] {
+                    resp.push(b)
+                }
+            },
+            .Err(e) => {
+                std.os.close_quiet(move fd)
+                return .Some(.Err(Reply.error(e.message)))
+            },
+        }
+    }
+    std.os.close_quiet(move fd)
+    if resp.len() > max_bytes {
+        return .Some(.Err(Reply.error(too_large_error(Limit.SWIFT).message)))
+    }
+    match decode_utf8(resp.view_of()) {
+        .Some(text) => .Some(.Err(parse_reply(text))),
+        .None => .Some(.Err(Reply.error(bad_utf8_error().message))),
+    }
+}

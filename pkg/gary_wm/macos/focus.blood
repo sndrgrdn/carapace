@@ -1,0 +1,232 @@
+namespace gary_wm.macos
+
+pub const FOCUS_EVENT_RECORD_LEN: u64 = 0x100u64
+pub const FOCUS_EVENT_PAYLOAD_LEN: u32 = 0xF8u32
+pub const FOCUS_EVENT_MOUSE_DOWN: u8 = 0x01u8
+pub const FOCUS_EVENT_MOUSE_UP: u8 = 0x02u8
+pub const FOCUS_EVENT_APPKIT_DEFINED: u8 = 0x0Du8
+pub const FOCUS_SUBTYPE_ACTIVATE: u16 = 0x01u16
+pub const FOCUS_SUBTYPE_DEACTIVATE: u16 = 0x02u16
+pub const FOCUS_EVENT_SAFE_COORD: f64 = 300_000.0
+pub const FOCUS_CIRCUIT_BREAKER_THRESHOLD: u8 = 3u8
+
+priv fn write_u16_le(mut buf: [u8; 256], off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn write_u32_le(mut buf: [u8; 256], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_f64_le(mut buf: [u8; 256], off: u64, v: f64) {
+    let bits: u64 = v.to_bits()
+    write_u32_le(mut buf, off, (bits & 0xFFFF_FFFFu64).to_u32())
+    write_u32_le(mut buf, off + 4u64, ((bits >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn build_focus_event_record(window: gary_wm.types.WindowId, event_type: u8) -> [u8; 256] {
+    let rec: [u8; 256] = [0u8; 256]
+    write_u32_le(mut rec, 0x04u64, FOCUS_EVENT_PAYLOAD_LEN)
+    rec[0x08u64] = event_type
+    write_f64_le(mut rec, 0x10u64, FOCUS_EVENT_SAFE_COORD)
+    write_f64_le(mut rec, 0x18u64, FOCUS_EVENT_SAFE_COORD)
+    write_f64_le(mut rec, 0x20u64, FOCUS_EVENT_SAFE_COORD)
+    write_f64_le(mut rec, 0x28u64, FOCUS_EVENT_SAFE_COORD)
+    rec[0x3Au64] = 0x10u8
+    write_u32_le(mut rec, 0x3Cu64, window.get())
+    rec
+}
+
+pub fn build_handoff_event_record(window: gary_wm.types.WindowId, subtype: u16) -> [u8; 256] {
+    let rec: [u8; 256] = build_focus_event_record(window, FOCUS_EVENT_APPKIT_DEFINED)
+    write_u16_le(mut rec, 0x8Au64, subtype)
+    rec
+}
+
+pub fn same_app_focus_event_records(window: gary_wm.types.WindowId) -> [[u8; 256]; 4] {
+    [
+        build_handoff_event_record(window, FOCUS_SUBTYPE_DEACTIVATE),
+        build_handoff_event_record(window, FOCUS_SUBTYPE_ACTIVATE),
+        build_focus_event_record(window, FOCUS_EVENT_MOUSE_DOWN),
+        build_focus_event_record(window, FOCUS_EVENT_MOUSE_UP),
+    ]
+}
+
+pub fn is_slps_focus_supported(ver: (i64, i64, i64)) -> bool {
+    let (major, _minor, _patch) = ver
+    major >= 14i64 && major <= 27i64
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum FocusStrategy {
+    PrivateSpi,
+    PublicFallback,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum FocusBreakerEvent {
+    Succeeded,
+    Failed,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum BreakerState {
+    Closed { consecutive_failures: u8 },
+    Open,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct FocusCircuitBreaker {
+    priv state: BreakerState,
+}
+
+pub fn FocusCircuitBreaker.new() -> FocusCircuitBreaker {
+    FocusCircuitBreaker {
+        state: .Closed { consecutive_failures: 0u8 },
+    }
+}
+
+pub fn FocusCircuitBreaker.strategy(b: FocusCircuitBreaker) -> FocusStrategy {
+    match b.state {
+        .Closed { .. } => .PrivateSpi,
+        .Open => .PublicFallback,
+    }
+}
+
+pub fn FocusCircuitBreaker.is_open(b: FocusCircuitBreaker) -> bool {
+    b.state is .Open
+}
+
+pub fn FocusCircuitBreaker.consecutive_failures(b: FocusCircuitBreaker) -> u8 {
+    match b.state {
+        .Closed { consecutive_failures } => consecutive_failures,
+        .Open => FOCUS_CIRCUIT_BREAKER_THRESHOLD,
+    }
+}
+
+pub fn FocusCircuitBreaker.step(mut b: FocusCircuitBreaker, event: FocusBreakerEvent) -> FocusStrategy {
+    b.state = match b.state {
+        .Closed { consecutive_failures } => match event {
+            .Succeeded => .Closed { consecutive_failures: 0u8 },
+            .Failed => {
+                let next: u8 = if consecutive_failures < 255u8 { consecutive_failures + 1u8 } else { 255u8 }
+                if next >= FOCUS_CIRCUIT_BREAKER_THRESHOLD {
+                    .Open
+                } else {
+                    .Closed { consecutive_failures: next }
+                }
+            },
+        },
+        .Open => .Open,
+    }
+    b.strategy()
+}
+
+pub fn FocusCircuitBreaker.record_success(mut b: FocusCircuitBreaker) -> FocusStrategy {
+    b.step(.Succeeded)
+}
+
+pub fn FocusCircuitBreaker.record_failure(mut b: FocusCircuitBreaker) -> FocusStrategy {
+    b.step(.Failed)
+}
+
+pub fn FocusCircuitBreaker.check_invariants(b: FocusCircuitBreaker) -> Result<(), gary_wm.types.InvariantViolation> {
+    match b.state {
+        .Closed { consecutive_failures } => {
+            if consecutive_failures >= FOCUS_CIRCUIT_BREAKER_THRESHOLD {
+                return .Err(gary_wm.types.InvariantViolation.new(
+                    "FocusCircuitBreaker",
+                    "closed focus circuit breaker reached failure threshold",
+                ))
+            }
+            .Ok(())
+        },
+        .Open => .Ok(()),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum FocusSpiError {
+    UnsupportedOs,
+    CircuitOpen,
+    SymbolUnavailable(str),
+    ProcessLookupFailed(i32),
+    SetFrontFailed(i32),
+    PostEventFailed(i32),
+}
+
+priv fn post_focus_records(
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    mut breaker: FocusCircuitBreaker,
+    records: [u8],
+) needs { MacAx, MacSpi } fails { FocusSpiError } {
+    if !is_slps_focus_supported(os_version()) {
+        fail .UnsupportedOs
+    }
+    if breaker.strategy() is .PublicFallback {
+        fail .CircuitOpen
+    }
+    let os_err: i32 = 0i32
+    let rc: i32 = MacSpi.focus_post_records(pid.get(), window.get(), records, mut os_err)
+    match rc {
+        0i32 => {
+            let _ = breaker.record_success()
+        },
+        1i32 => {
+            let _ = breaker.record_failure()
+            fail .SymbolUnavailable("GetProcessForPID")
+        },
+        2i32 => {
+            let _ = breaker.record_failure()
+            fail .SymbolUnavailable("_SLPSSetFrontProcessWithOptions")
+        },
+        3i32 => {
+            let _ = breaker.record_failure()
+            fail .SymbolUnavailable("SLPSPostEventRecordTo")
+        },
+        4i32 => fail .ProcessLookupFailed(os_err),
+        5i32 => {
+            let _ = breaker.record_failure()
+            fail .SetFrontFailed(os_err)
+        },
+        _ => {
+            let _ = breaker.record_failure()
+            fail .PostEventFailed(os_err)
+        },
+    }
+}
+
+pub fn focus_window_private(
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    mut breaker: FocusCircuitBreaker,
+) needs { MacAx, MacSpi } fails { FocusSpiError } {
+    let down: [u8; 256] = build_focus_event_record(window, FOCUS_EVENT_MOUSE_DOWN)
+    let up: [u8; 256] = build_focus_event_record(window, FOCUS_EVENT_MOUSE_UP)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(512u64)
+    for b in down { buf.push(b) }
+    for b in up { buf.push(b) }
+    post_focus_records(pid, window, mut breaker, buf)?
+}
+
+pub fn focus_same_app_window_private(
+    pid: gary_wm.types.Pid,
+    window: gary_wm.types.WindowId,
+    mut breaker: FocusCircuitBreaker,
+) needs { MacAx, MacSpi } fails { FocusSpiError } {
+    let seq: [[u8; 256]; 4] = same_app_focus_event_records(window)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    for i in 0u64..4u64 {
+        for b in seq[i] { buf.push(b) }
+    }
+    post_focus_records(pid, window, mut breaker, buf)?
+}
+
+pub fn key_focus_pid() -> Option<gary_wm.types.Pid> needs { MacSpi } {
+    gary_wm.types.Pid.new(MacSpi.key_focus_pid())
+}

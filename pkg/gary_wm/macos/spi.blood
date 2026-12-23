@@ -1,0 +1,710 @@
+namespace gary_wm.macos
+
+pub shareable extern service MacSpi {
+    fn probe_symbols() -> u32 = "gary_wm_mac_spi_probe_symbols"
+    fn main_connection() -> i32 = "gary_wm_mac_spi_main_connection"
+    fn query_connection() -> i32 = "gary_wm_mac_spi_query_connection"
+    fn window_level(cid: i32, wid: u32, mut out_level: i32) -> u8 = "gary_wm_mac_spi_window_level"
+    fn window_tags(cid: i32, wid: u32, mut out_tags: u64) -> u8 = "gary_wm_mac_spi_window_tags"
+    fn window_frame(cid: i32, wid: u32, mut out_rect: [f64]) -> u8 = "gary_wm_mac_spi_window_frame"
+    fn window_alpha(cid: i32, wid: u32, mut out_alpha: f64) -> u8 = "gary_wm_mac_spi_window_alpha"
+    fn window_pid(cid: i32, wid: u32, mut out_pid: i32) -> u8 = "gary_wm_mac_spi_window_pid"
+    fn window_corner_radius(cid: i32, wid: u32, mut out_radius: i32) -> i32 = "gary_wm_mac_spi_window_corner_radius"
+    fn window_spaces(cid: i32, wid: u32, mut out_spaces: [u64]) -> u32 = "gary_wm_mac_spi_window_spaces"
+    fn on_screen_window_ids(mut out_ids: [u32]) -> u32 = "gary_wm_mac_spi_on_screen_window_ids"
+    fn desktop_role_windows(cid: i32, uuid: [u8], mut out_ids: [u32]) -> u32 = "gary_wm_mac_spi_desktop_role_windows"
+    fn current_space_for_uuid(cid: i32, uuid: [u8]) -> u64 = "gary_wm_mac_spi_current_space_for_uuid"
+    fn displays_snapshot(cid: i32) -> u64 = "gary_wm_mac_spi_displays_snapshot"
+    fn displays_len(handle: u64) -> u32 = "gary_wm_mac_spi_displays_len"
+    fn displays_get(
+        handle: u64,
+        index: u32,
+        mut uuid_buf: [u8],
+        mut out_uuid_len: u64,
+        mut out_display_id: u32,
+        mut out_current_space: u64,
+        mut out_space_count: u32,
+    ) -> u8 = "gary_wm_mac_spi_displays_get"
+    fn displays_get_space(
+        handle: u64,
+        display_idx: u32,
+        space_idx: u32,
+        mut out_space_id: u64,
+        mut out_space_type: i32,
+    ) -> u8 = "gary_wm_mac_spi_displays_get_space"
+    fn displays_free(handle: u64) = "gary_wm_mac_spi_displays_free"
+    fn focused_window_in_spaces(cid: i32, spaces: [u64]) -> u32 = "gary_wm_mac_spi_focused_window_in_spaces"
+    fn focused_window_single_space(cid: i32, space_id: u64) -> u32 = "gary_wm_mac_spi_focused_window_single_space"
+    fn space_window_ids(
+        cid: i32,
+        spaces: [u64],
+        include_minimized: u8,
+        mut out_ids: [u32],
+    ) -> u32 = "gary_wm_mac_spi_space_window_ids"
+    fn window_info(
+        cid: i32,
+        wid: u32,
+        mut out_pid: i32,
+        mut out_rect: [f64],
+        mut out_level: i32,
+        mut out_parent: u32,
+        mut out_tags: u64,
+        mut out_attrs: u64,
+        mut out_flags: u8,
+    ) -> u8 = "gary_wm_mac_spi_window_info"
+    fn watch_windows(cid: i32, wids: [u32]) = "gary_wm_mac_spi_watch_windows"
+    fn point_hits_dock(cid: i32, x: f64, y: f64, dock_pid: i32) -> u8 = "gary_wm_mac_spi_point_hits_dock"
+    fn move_overlay(cid: i32, wid: u32, x: f64, y: f64) = "gary_wm_mac_spi_move_overlay"
+    fn focus_post_records(pid: i32, wid: u32, records: [u8], mut out_os_err: i32) -> i32 = "gary_wm_mac_spi_focus_post_records"
+    fn key_focus_pid() -> i32 = "gary_wm_mac_spi_key_focus_pid"
+    fn events_start() -> i32 = "gary_wm_mac_spi_events_start"
+    fn events_stop() = "gary_wm_mac_spi_events_stop"
+    fn events_wake_fd() -> i32 = "gary_wm_mac_spi_events_wake_fd"
+    fn events_pop(
+        mut out_kind: u32,
+        mut out_wid: u32,
+        mut out_pid: i32,
+        mut out_space: u64,
+        mut out_dropped: u64,
+        mut out_dropped_kind: u32,
+    ) -> u8 = "gary_wm_mac_spi_events_pop"
+}
+
+pub const FLOATING_TAG: u64 = 1u64 << 1u64
+pub const STICKY_WINDOW_TAG: u64 = 1u64 << 11u64
+pub const MAX_NOTIFY_WINDOWS: u64 = 1024u64
+pub const DESKTOP_WINDOW_ROLE: i32 = 1i32
+
+@derive(std.Eq, std.Show)
+pub struct Unavailable {
+    pub symbol: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SpiSymbolStatus {
+    pub name: str,
+    pub available: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct SpiProbeReport {
+    pub set_front_process_with_options: bool,
+    pub post_event_record_to: bool,
+    pub get_key_focus_process: bool,
+    pub get_process_for_pid: bool,
+    pub copy_managed_display_spaces: bool,
+    pub managed_displays_copy_role_windows: bool,
+}
+
+pub fn SpiProbeReport.symbols(r: SpiProbeReport) -> Vec<SpiSymbolStatus> {
+    [
+        SpiSymbolStatus { name: "_SLPSSetFrontProcessWithOptions", available: r.set_front_process_with_options },
+        SpiSymbolStatus { name: "SLPSPostEventRecordTo", available: r.post_event_record_to },
+        SpiSymbolStatus { name: "SLPSGetKeyFocusProcess", available: r.get_key_focus_process },
+        SpiSymbolStatus { name: "GetProcessForPID", available: r.get_process_for_pid },
+        SpiSymbolStatus { name: "SLSCopyManagedDisplaySpaces", available: r.copy_managed_display_spaces },
+        SpiSymbolStatus { name: "SLSManagedDisplaysCopyRoleWindows", available: r.managed_displays_copy_role_windows },
+    ]
+}
+
+pub fn SpiProbeReport.all_available(r: SpiProbeReport) -> bool {
+    r.set_front_process_with_options
+        && r.post_event_record_to
+        && r.get_key_focus_process
+        && r.get_process_for_pid
+        && r.copy_managed_display_spaces
+        && r.managed_displays_copy_role_windows
+}
+
+pub fn SpiProbeReport.missing(r: SpiProbeReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for sym in r.symbols() {
+        if !sym.available {
+            out.push(sym.name.clone())
+        }
+    }
+    out
+}
+
+pub fn probe_spi_symbols() -> SpiProbeReport needs { MacSpi } {
+    let mask: u32 = MacSpi.probe_symbols()
+    SpiProbeReport {
+        set_front_process_with_options: (mask & (1u32 << 0u32)) != 0u32,
+        post_event_record_to: (mask & (1u32 << 1u32)) != 0u32,
+        get_key_focus_process: (mask & (1u32 << 2u32)) != 0u32,
+        get_process_for_pid: (mask & (1u32 << 3u32)) != 0u32,
+        copy_managed_display_spaces: (mask & (1u32 << 4u32)) != 0u32,
+        managed_displays_copy_role_windows: (mask & (1u32 << 5u32)) != 0u32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum SpaceType {
+    User,
+    System,
+    Fullscreen,
+    Other(i32),
+}
+
+pub fn SpaceType.from_raw(r: i32) -> SpaceType {
+    match r {
+        0i32 => .User,
+        2i32 => .System,
+        4i32 => .Fullscreen,
+        o => .Other(o),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Space {
+    pub id: Option<gary_wm.types.SpaceId>,
+    pub space_type: SpaceType,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Display {
+    pub uuid: str,
+    pub display_id: Option<DisplayId>,
+    pub spaces: Vec<Space>,
+    pub current_space: Option<gary_wm.types.SpaceId>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SpiWindowInfo {
+    pub id: gary_wm.types.WindowId,
+    pub pid: Option<gary_wm.types.Pid>,
+    pub frame: gary_wm.types.Rect,
+    pub level: i32,
+    pub parent: Option<gary_wm.types.WindowId>,
+    pub tags: u64,
+    pub attributes: u64,
+    pub is_ordered_in: bool,
+    pub is_document: bool,
+    pub is_visible: bool,
+    pub is_minimized: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct WindowRow {
+    pub id: Option<gary_wm.types.WindowId>,
+    pub parent: Option<gary_wm.types.WindowId>,
+    pub tags: u64,
+    pub attributes: u64,
+    pub level: i32,
+    pub ordered_in: bool,
+    pub is_sticky: bool,
+}
+
+pub fn is_sticky_window(tags: u64, space_count: u64) -> bool {
+    (tags & STICKY_WINDOW_TAG) != 0u64 || space_count > 1u64
+}
+
+pub fn cap_notify_windows(ids: [u32]) -> [u32] from { ids } {
+    let n: u64 = if ids.len() > MAX_NOTIFY_WINDOWS { MAX_NOTIFY_WINDOWS } else { ids.len() }
+    ids[0u64..n]
+}
+
+pub fn is_visible(attributes: u64, tags: u64, ordered_in: bool) -> bool {
+    ordered_in || (attributes & 0x2u64) != 0u64 || (tags & 0x0400_0000_0000_0000u64) != 0u64
+}
+
+pub fn is_minimized(attributes: u64, tags: u64, ordered_in: bool) -> bool {
+    !ordered_in
+        && (attributes == 0u64 || attributes == 1u64)
+        && ((tags & 0x1000_0000_0000_0000u64) != 0u64 || (tags & 0x0300_0000_0000_0000u64) != 0u64)
+}
+
+priv fn has_doc(t: u64) -> bool {
+    (t & 1u64) != 0u64 || ((t & FLOATING_TAG) != 0u64 && (t & (1u64 << 31u64)) != 0u64)
+}
+
+priv fn is_doc(p: Option<gary_wm.types.WindowId>, t: u64) -> bool {
+    p.is_none() && has_doc(t) && (t & (1u64 << 7u64)) == 0u64 && (t & (1u64 << 18u64)) == 0u64
+}
+
+priv fn is_focusable_row(r: WindowRow) -> bool {
+    r.level == 0i32 && is_doc(r.parent, r.tags) && is_visible(r.attributes, r.tags, r.ordered_in)
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum UniqueFocus {
+    None,
+    Unique(gary_wm.types.WindowId),
+    Ambiguous,
+}
+
+pub fn pick_focused_window(rows: [WindowRow]) -> Option<gary_wm.types.WindowId> {
+    for r in rows {
+        if is_focusable_row(r) {
+            if r.id is .Some(wid) {
+                return .Some(wid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn pick_unique_focused_window(rows: [WindowRow]) -> UniqueFocus {
+    let found: Option<gary_wm.types.WindowId> = .None
+    for r in rows {
+        if !is_focusable_row(r) {
+            continue
+        }
+        let .Some(wid) = r.id else { continue }
+        match found {
+            .None => found = .Some(wid),
+            .Some(prev) => {
+                if prev != wid {
+                    return .Ambiguous
+                }
+            },
+        }
+    }
+    match found {
+        .None => .None,
+        .Some(wid) => .Unique(wid),
+    }
+}
+
+pub fn filter_space_window_ids(rows: [WindowRow], include_minimized: bool) -> Vec<gary_wm.types.WindowId> {
+    let seen: Set<gary_wm.types.WindowId> = Set.new()
+    let out: Vec<gary_wm.types.WindowId> = []
+    for r in rows {
+        let level_ok: bool = r.level == 0i32 || r.level == 3i32 || r.level == 8i32
+        let vis_ok: bool = is_visible(r.attributes, r.tags, r.ordered_in)
+            || (include_minimized && is_minimized(r.attributes, r.tags, r.ordered_in))
+        if r.parent.is_none() && level_ok && has_doc(r.tags) && vis_ok {
+            if r.id is .Some(wid) && seen.insert(wid) {
+                out.push(wid)
+            }
+        }
+    }
+    out
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Connection {
+    priv cid: i32,
+}
+
+pub fn Connection.main_connection() -> Connection needs { MacSpi } {
+    Connection { cid: MacSpi.main_connection() }
+}
+
+pub fn Connection.query() -> Connection needs { MacSpi } {
+    Connection { cid: MacSpi.query_connection() }
+}
+
+pub fn Connection.id(c: Connection) -> i32 {
+    c.cid
+}
+
+pub fn Connection.displays(c: Connection) -> Vec<Display> needs { MacSpi } {
+    let snap: u64 = MacSpi.displays_snapshot(c.cid)
+    if snap == 0u64 {
+        return []
+    }
+    defer MacSpi.displays_free(snap)
+    let len: u32 = MacSpi.displays_len(snap)
+    let out: Vec<Display> = Vec.with_capacity<Display>(len.to_u64())
+    let uuid_buf: [u8; 128] = [0u8; 128]
+    for i in 0u32..len {
+        let uuid_len: u64 = 0u64
+        let disp_id: u32 = 0u32
+        let cur_space: u64 = 0u64
+        let sp_count: u32 = 0u32
+        if MacSpi.displays_get(
+            snap,
+            i,
+            mut uuid_buf,
+            mut uuid_len,
+            mut disp_id,
+            mut cur_space,
+            mut sp_count,
+        ) == 0u8 {
+            continue
+        }
+        let spaces: Vec<Space> = Vec.with_capacity<Space>(sp_count.to_u64())
+        for j in 0u32..sp_count {
+            let sid: u64 = 0u64
+            let stype: i32 = 0i32
+            if MacSpi.displays_get_space(snap, i, j, mut sid, mut stype) != 0u8 {
+                spaces.push(Space {
+                    id: gary_wm.types.SpaceId.new(sid),
+                    space_type: SpaceType.from_raw(stype),
+                })
+            }
+        }
+        out.push(Display {
+            uuid: decode_utf8_or_empty(uuid_buf, uuid_len),
+            display_id: DisplayId.new(disp_id),
+            spaces: spaces,
+            current_space: gary_wm.types.SpaceId.new(cur_space),
+        })
+    }
+    out
+}
+
+pub fn Connection.current_space_ids(c: Connection) -> Vec<gary_wm.types.SpaceId> needs { MacSpi } {
+    let out: Vec<gary_wm.types.SpaceId> = []
+    for d in c.displays() {
+        if d.current_space is .Some(sid) {
+            out.push(sid)
+        }
+    }
+    out
+}
+
+pub fn Connection.all_space_ids(c: Connection) -> Vec<gary_wm.types.SpaceId> needs { MacSpi } {
+    let out: Vec<gary_wm.types.SpaceId> = []
+    for d in c.displays() {
+        for s in d.spaces {
+            if s.id is .Some(sid) {
+                out.push(sid)
+            }
+        }
+    }
+    out
+}
+
+pub fn Connection.current_space(c: Connection, display_uuid: str) -> Option<gary_wm.types.SpaceId> needs { MacSpi } {
+    let b: [u8] = display_uuid
+    gary_wm.types.SpaceId.new(MacSpi.current_space_for_uuid(c.cid, b))
+}
+
+priv fn collect_window_ids(buf: [u32], count: u32) -> Vec<gary_wm.types.WindowId> {
+    let capped: u64 = if count.to_u64() > buf.len() { buf.len() } else { count.to_u64() }
+    let out: Vec<gary_wm.types.WindowId> = Vec.with_capacity<gary_wm.types.WindowId>(capped)
+    for i in 0u64..capped {
+        if gary_wm.types.WindowId.new(buf[i]) is .Some(wid) {
+            out.push(wid)
+        }
+    }
+    out
+}
+
+pub fn Connection.on_screen_window_ids(c: Connection) -> Vec<gary_wm.types.WindowId> needs { MacSpi } {
+    let _ = c.cid
+    let buf: [u32; 1024] = [0u32; 1024]
+    let n: u32 = MacSpi.on_screen_window_ids(mut buf)
+    collect_window_ids(buf, n)
+}
+
+pub fn Connection.window_spaces(c: Connection, window: gary_wm.types.WindowId) -> Vec<gary_wm.types.SpaceId> needs { MacSpi } {
+    let buf: [u64; 64] = [0u64; 64]
+    let n: u32 = MacSpi.window_spaces(c.cid, window.get(), mut buf)
+    let out: Vec<gary_wm.types.SpaceId> = Vec.with_capacity<gary_wm.types.SpaceId>(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        if gary_wm.types.SpaceId.new(buf[i]) is .Some(sid) {
+            out.push(sid)
+        }
+    }
+    out
+}
+
+pub fn Connection.window_space(c: Connection, window: gary_wm.types.WindowId) -> Option<gary_wm.types.SpaceId> needs { MacSpi } {
+    let spaces: Vec<gary_wm.types.SpaceId> = c.window_spaces(window)
+    if spaces.is_empty() { .None } else { .Some(spaces[0u64]) }
+}
+
+pub fn Connection.window_level(c: Connection, window: gary_wm.types.WindowId) -> Option<i32> needs { MacSpi } {
+    let level: i32 = 0i32
+    if MacSpi.window_level(c.cid, window.get(), mut level) == 0u8 {
+        return .None
+    }
+    .Some(level)
+}
+
+pub fn Connection.window_tags(c: Connection, window: gary_wm.types.WindowId) -> Option<u64> needs { MacSpi } {
+    let tags: u64 = 0u64
+    if MacSpi.window_tags(c.cid, window.get(), mut tags) == 0u8 {
+        return .None
+    }
+    .Some(tags)
+}
+
+pub fn Connection.is_window_sticky(c: Connection, window: gary_wm.types.WindowId) -> bool needs { MacSpi } {
+    let tags: u64 = c.window_tags(window) ?? 0u64
+    is_sticky_window(tags, 0u64) || is_sticky_window(tags, c.window_spaces(window).len())
+}
+
+pub fn Connection.desktop_role_windows(c: Connection, display_uuid: str) -> Vec<gary_wm.types.WindowId> needs { MacSpi } {
+    let b: [u8] = display_uuid
+    let buf: [u32; 128] = [0u32; 128]
+    let n: u32 = MacSpi.desktop_role_windows(c.cid, b, mut buf)
+    collect_window_ids(buf, n)
+}
+
+pub fn Connection.all_desktop_role_windows(c: Connection) -> Vec<gary_wm.types.WindowId> needs { MacSpi } {
+    c.desktop_role_windows("")
+}
+
+pub fn Connection.space_window_ids(
+    c: Connection,
+    space: gary_wm.types.SpaceId,
+    include_minimized: bool,
+) -> Vec<gary_wm.types.WindowId> needs { MacSpi } {
+    let sp: [u64; 1] = [space.get()]
+    let buf: [u32; 1024] = [0u32; 1024]
+    let flag: u8 = if include_minimized { 1u8 } else { 0u8 }
+    let n: u32 = MacSpi.space_window_ids(c.cid, sp, flag, mut buf)
+    collect_window_ids(buf, n)
+}
+
+pub fn Connection.all_window_ids(c: Connection) -> Vec<gary_wm.types.WindowId> needs { MacSpi } {
+    let sids: Vec<gary_wm.types.SpaceId> = c.all_space_ids()
+    if sids.is_empty() {
+        return []
+    }
+    let raw: Vec<u64> = Vec.with_capacity<u64>(sids.len())
+    for s in sids {
+        raw.push(s.get())
+    }
+    let buf: [u32; 1024] = [0u32; 1024]
+    let n: u32 = MacSpi.space_window_ids(c.cid, raw, 1u8, mut buf)
+    collect_window_ids(buf, n)
+}
+
+pub fn Connection.point_hits_dock(c: Connection, pt: gary_wm.types.Point, dock: gary_wm.types.Pid) -> bool needs { MacSpi } {
+    MacSpi.point_hits_dock(c.cid, pt.x, pt.y, dock.get()) != 0u8
+}
+
+pub fn Connection.window_frame(c: Connection, window: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> needs { MacSpi } {
+    let r: [f64; 4] = [0.0; 4]
+    if MacSpi.window_frame(c.cid, window.get(), mut r) == 0u8 {
+        return .None
+    }
+    .Some(gary_wm.types.Rect.new(r[0], r[1], r[2], r[3]))
+}
+
+pub fn Connection.window_alpha(c: Connection, window: gary_wm.types.WindowId) -> Option<f64> needs { MacSpi } {
+    let a: f64 = 0.0
+    if MacSpi.window_alpha(c.cid, window.get(), mut a) == 0u8 {
+        return .None
+    }
+    .Some(a)
+}
+
+pub fn Connection.window_pid(c: Connection, window: gary_wm.types.WindowId) -> Option<gary_wm.types.Pid> needs { MacSpi } {
+    let p: i32 = 0i32
+    if MacSpi.window_pid(c.cid, window.get(), mut p) == 0u8 {
+        return .None
+    }
+    gary_wm.types.Pid.new(p)
+}
+
+pub fn Connection.window_corner_radius(c: Connection, window: gary_wm.types.WindowId) -> i32 needs { MacSpi } fails { Unavailable } {
+    let r: i32 = 0i32
+    if MacSpi.window_corner_radius(c.cid, window.get(), mut r) != 0i32 {
+        fail Unavailable { symbol: "SLSWindowIteratorGetCornerRadii" }
+    }
+    r
+}
+
+pub fn Connection.window_info(c: Connection, window: gary_wm.types.WindowId) -> Option<SpiWindowInfo> needs { MacSpi } {
+    let pid: i32 = 0i32
+    let rect: [f64; 4] = [0.0; 4]
+    let level: i32 = 0i32
+    let parent: u32 = 0u32
+    let tags: u64 = 0u64
+    let attrs: u64 = 0u64
+    let flags: u8 = 0u8
+    if MacSpi.window_info(
+        c.cid,
+        window.get(),
+        mut pid,
+        mut rect,
+        mut level,
+        mut parent,
+        mut tags,
+        mut attrs,
+        mut flags,
+    ) == 0u8 {
+        return .None
+    }
+    .Some(SpiWindowInfo {
+        id: window,
+        pid: gary_wm.types.Pid.new(pid),
+        frame: gary_wm.types.Rect.new(rect[0], rect[1], rect[2], rect[3]),
+        level: level,
+        parent: gary_wm.types.WindowId.new(parent),
+        tags: tags,
+        attributes: attrs,
+        is_ordered_in: (flags & 1u8) != 0u8,
+        is_document: (flags & 2u8) != 0u8,
+        is_visible: (flags & 4u8) != 0u8,
+        is_minimized: (flags & 8u8) != 0u8,
+    })
+}
+
+pub fn Connection.window_infos(c: Connection, windows: [gary_wm.types.WindowId]) -> Vec<SpiWindowInfo> needs { MacSpi } {
+    let out: Vec<SpiWindowInfo> = Vec.with_capacity<SpiWindowInfo>(windows.len())
+    for w in windows {
+        if c.window_info(w) is .Some(info) {
+            out.push(info)
+        }
+    }
+    out
+}
+
+pub fn Connection.watch_windows(c: Connection, windows: [gary_wm.types.WindowId]) needs { MacSpi } {
+    if windows.is_empty() {
+        let empty: [u32; 0] = []
+        MacSpi.watch_windows(c.cid, empty)
+        return
+    }
+    let seen: Set<u32> = Set.new()
+    let ids: Vec<u32> = Vec.with_capacity<u32>(if windows.len() > MAX_NOTIFY_WINDOWS { MAX_NOTIFY_WINDOWS } else { windows.len() })
+    for w in windows {
+        if ids.len() >= MAX_NOTIFY_WINDOWS {
+            break
+        }
+        let raw: u32 = w.get()
+        if seen.insert(raw) {
+            ids.push(raw)
+        }
+    }
+    MacSpi.watch_windows(c.cid, ids)
+}
+
+pub fn Connection.focused_window_single_space(c: Connection, space: gary_wm.types.SpaceId) -> Option<gary_wm.types.WindowId> needs { MacSpi } {
+    gary_wm.types.WindowId.new(MacSpi.focused_window_single_space(c.cid, space.get()))
+}
+
+pub fn Connection.focused_window_in_spaces(c: Connection, spaces: [gary_wm.types.SpaceId]) -> Option<gary_wm.types.WindowId> needs { MacSpi } {
+    if spaces.is_empty() {
+        return .None
+    }
+    let raw: Vec<u64> = Vec.with_capacity<u64>(spaces.len())
+    for s in spaces {
+        raw.push(s.get())
+    }
+    gary_wm.types.WindowId.new(MacSpi.focused_window_in_spaces(c.cid, raw))
+}
+
+pub fn Connection.focused_window(c: Connection) -> Option<gary_wm.types.WindowId> needs { MacSpi } {
+    let spaces: Vec<gary_wm.types.SpaceId> = c.current_space_ids()
+    c.focused_window_in_spaces(spaces)
+}
+
+pub fn Connection.move_overlay(c: Connection, window: gary_wm.types.WindowId, origin: gary_wm.types.Point) needs { MacSpi } {
+    MacSpi.move_overlay(c.cid, window.get(), origin.x, origin.y)
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum SkyEventKind {
+    WindowUpdate,
+    WindowClose,
+    WindowMove,
+    WindowResize,
+    WindowReorder,
+    WindowLevel,
+    WindowUnhide,
+    WindowHide,
+    WindowTitle,
+    WindowCreate,
+    WindowDestroy,
+    SpaceCreated,
+    SpaceDestroyed,
+    SpaceChange,
+    FrontApp,
+}
+
+pub fn SkyEventKind.from_raw(raw: u32) -> Option<SkyEventKind> {
+    match raw {
+        723u32 => .Some(.WindowUpdate),
+        804u32 => .Some(.WindowClose),
+        806u32 => .Some(.WindowMove),
+        807u32 => .Some(.WindowResize),
+        808u32 => .Some(.WindowReorder),
+        811u32 => .Some(.WindowLevel),
+        815u32 => .Some(.WindowUnhide),
+        816u32 => .Some(.WindowHide),
+        1322u32 => .Some(.WindowTitle),
+        1325u32 => .Some(.WindowCreate),
+        1326u32 => .Some(.WindowDestroy),
+        1327u32 => .Some(.SpaceCreated),
+        1328u32 => .Some(.SpaceDestroyed),
+        1401u32 => .Some(.SpaceChange),
+        1508u32 => .Some(.FrontApp),
+        _ => .None,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct SkyEvent {
+    pub kind: SkyEventKind,
+    pub window: Option<gary_wm.types.WindowId>,
+    pub pid: Option<gary_wm.types.Pid>,
+    pub space: Option<gary_wm.types.SpaceId>,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SkyPollItem {
+    Event(SkyEvent),
+    NotificationsDropped { count: u64, first: SkyEventKind },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SubscribeError {
+    AlreadySubscribed,
+    Registration(SkyEventKind),
+    Unavailable,
+}
+
+pub linear struct SkyObserverSession {
+    priv active: bool,
+    priv wake_fd: i32,
+}
+
+pub fn SkyObserverSession.start() -> SkyObserverSession needs { MacSpi } fails { SubscribeError } {
+    let rc: i32 = MacSpi.events_start()
+    if rc == -1i32 {
+        fail .Unavailable
+    }
+    if rc == -2i32 {
+        fail .AlreadySubscribed
+    }
+    if rc != 0i32 {
+        let k: SkyEventKind = SkyEventKind.from_raw(rc.to_u32()) ?? .WindowUpdate
+        fail .Registration(k)
+    }
+    SkyObserverSession {
+        active: true,
+        wake_fd: MacSpi.events_wake_fd(),
+    }
+}
+
+pub fn SkyObserverSession.pop(s: SkyObserverSession) -> Option<SkyPollItem> needs { MacSpi } {
+    if !s.active {
+        return .None
+    }
+    let kind: u32 = 0u32
+    let wid: u32 = 0u32
+    let pid: i32 = 0i32
+    let space: u64 = 0u64
+    let dropped: u64 = 0u64
+    let dropped_kind: u32 = 0u32
+    let rc: u8 = MacSpi.events_pop(mut kind, mut wid, mut pid, mut space, mut dropped, mut dropped_kind)
+    if rc == 2u8 {
+        let fk: SkyEventKind = SkyEventKind.from_raw(dropped_kind) ?? .WindowUpdate
+        return .Some(.NotificationsDropped { count: dropped, first: fk })
+    }
+    if rc == 1u8 {
+        let .Some(ek) = SkyEventKind.from_raw(kind) else { return .None }
+        return .Some(.Event(SkyEvent {
+            kind: ek,
+            window: gary_wm.types.WindowId.new(wid),
+            pid: gary_wm.types.Pid.new(pid),
+            space: gary_wm.types.SpaceId.new(space),
+        }))
+    }
+    .None
+}
+
+pub fn SkyObserverSession.close(move s: SkyObserverSession) needs { MacSpi } {
+    let SkyObserverSession { active, .. } = move s
+    if active {
+        MacSpi.events_stop()
+    }
+}

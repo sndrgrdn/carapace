@@ -1,0 +1,135 @@
+namespace gary_wm.macos
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ListOptions {
+    priv raw: u32,
+}
+
+pub const ListOptions.ALL: ListOptions = ListOptions { raw: 0u32 }
+pub const ListOptions.ON_SCREEN_ONLY: ListOptions = ListOptions { raw: 1u32 << 0u32 }
+pub const ListOptions.ON_SCREEN_ABOVE_WINDOW: ListOptions = ListOptions { raw: 1u32 << 1u32 }
+pub const ListOptions.ON_SCREEN_BELOW_WINDOW: ListOptions = ListOptions { raw: 1u32 << 2u32 }
+pub const ListOptions.INCLUDING_WINDOW: ListOptions = ListOptions { raw: 1u32 << 3u32 }
+pub const ListOptions.EXCLUDE_DESKTOP_ELEMENTS: ListOptions = ListOptions { raw: 1u32 << 4u32 }
+
+pub fn ListOptions.union(a: ListOptions, b: ListOptions) -> ListOptions {
+    ListOptions { raw: a.raw | b.raw }
+}
+
+pub fn ListOptions.bits(o: ListOptions) -> u32 {
+    o.raw
+}
+
+@derive(std.Eq, std.Show)
+pub struct SlimWindowInfo {
+    pub id: Option<gary_wm.types.WindowId>,
+    pub pid: Option<gary_wm.types.Pid>,
+    pub layer: Option<i64>,
+    pub alpha: Option<f64>,
+    pub bounds: Option<gary_wm.types.Rect>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CgWindowInfo {
+    pub id: Option<gary_wm.types.WindowId>,
+    pub pid: Option<gary_wm.types.Pid>,
+    pub layer: Option<i64>,
+    pub alpha: Option<f64>,
+    pub bounds: Option<gary_wm.types.Rect>,
+    pub owner_name: Option<str>,
+}
+
+priv fn decode_slim_fields(wid: u32, pid: i32, layer: i64, nums: [f64; 5], flags: u8) -> SlimWindowInfo {
+    SlimWindowInfo {
+        id: if (flags & 1u8) != 0u8 { gary_wm.types.WindowId.new(wid) } else { .None },
+        pid: if (flags & 2u8) != 0u8 { gary_wm.types.Pid.new(pid) } else { .None },
+        layer: if (flags & 4u8) != 0u8 { .Some(layer) } else { .None },
+        alpha: if (flags & 8u8) != 0u8 { .Some(nums[0]) } else { .None },
+        bounds: if (flags & 16u8) != 0u8 {
+            .Some(gary_wm.types.Rect.new(nums[1], nums[2], nums[3], nums[4]))
+        } else {
+            .None
+        },
+    }
+}
+
+pub fn windows_slim(options: ListOptions, window: Option<gary_wm.types.WindowId>) -> Vec<SlimWindowInfo> needs { MacSys } {
+    let snap: u64 = MacSys.window_list_snapshot(options.bits(), gary_wm.types.WindowId.raw(window), 0u8)
+    if snap == 0u64 {
+        return []
+    }
+    defer MacSys.window_list_free(snap)
+    let len: u32 = MacSys.window_list_len(snap)
+    let out: Vec<SlimWindowInfo> = Vec.with_capacity<SlimWindowInfo>(len.to_u64())
+    let nums: [f64; 5] = [0.0; 5]
+    let owner_buf: [u8; 1] = [0u8; 1]
+    for i in 0u32..len {
+        let wid: u32 = 0u32
+        let pid: i32 = 0i32
+        let layer: i64 = 0i64
+        let flags: u8 = 0u8
+        let owner_len: u64 = 0u64
+        if MacSys.window_list_get(
+            snap,
+            i,
+            mut wid,
+            mut pid,
+            mut layer,
+            mut nums,
+            mut flags,
+            mut owner_buf,
+            mut owner_len,
+        ) == 0u8 {
+            continue
+        }
+        out.push(decode_slim_fields(wid, pid, layer, nums, flags))
+    }
+    out
+}
+
+pub fn windows(options: ListOptions, window: Option<gary_wm.types.WindowId>) -> Vec<CgWindowInfo> needs { MacSys } {
+    let snap: u64 = MacSys.window_list_snapshot(options.bits(), gary_wm.types.WindowId.raw(window), 1u8)
+    if snap == 0u64 {
+        return []
+    }
+    defer MacSys.window_list_free(snap)
+    let len: u32 = MacSys.window_list_len(snap)
+    let out: Vec<CgWindowInfo> = Vec.with_capacity<CgWindowInfo>(len.to_u64())
+    let nums: [f64; 5] = [0.0; 5]
+    let owner_buf: [u8; 128] = [0u8; 128]
+    for i in 0u32..len {
+        let wid: u32 = 0u32
+        let pid: i32 = 0i32
+        let layer: i64 = 0i64
+        let flags: u8 = 0u8
+        let owner_len: u64 = 0u64
+        if MacSys.window_list_get(
+            snap,
+            i,
+            mut wid,
+            mut pid,
+            mut layer,
+            mut nums,
+            mut flags,
+            mut owner_buf,
+            mut owner_len,
+        ) == 0u8 {
+            continue
+        }
+        let slim: SlimWindowInfo = decode_slim_fields(wid, pid, layer, nums, flags)
+        let owner: Option<str> = if (flags & 32u8) != 0u8 {
+            decode_utf8_opt(owner_buf, owner_len)
+        } else {
+            .None
+        }
+        out.push(CgWindowInfo {
+            id: slim.id,
+            pid: slim.pid,
+            layer: slim.layer,
+            alpha: slim.alpha,
+            bounds: slim.bounds,
+            owner_name: owner,
+        })
+    }
+    out
+}

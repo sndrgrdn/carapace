@@ -1,0 +1,754 @@
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <fcntl.h>
+#import <math.h>
+#import <os/lock.h>
+#import <stdbool.h>
+#import <stdint.h>
+#import <stdlib.h>
+#import <string.h>
+#import <unistd.h>
+
+extern int32_t gary_wm_mac_spi_main_connection(void);
+extern void gary_wm_mac_spi_move_overlay(int32_t cid, uint32_t wid, double x, double y);
+extern void gary_wm_mac_wake_main_runloop(void);
+
+@interface GaryWmOverlayPanel : NSPanel
+@end
+
+@implementation GaryWmOverlayPanel
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
+}
+@end
+
+static double overlay_primary_screen_height(void) {
+    NSScreen *first = [[NSScreen screens] firstObject];
+    return first != nil ? first.frame.size.height : 0.0;
+}
+
+static NSRect cg_to_appkit_rect(double x, double y, double w, double h) {
+    double ph = overlay_primary_screen_height();
+    return NSMakeRect(x, ph - (y + h), w, h);
+}
+
+static GaryWmOverlayPanel *create_unconstrained_panel(NSRect rect) {
+    NSWindowStyleMask style = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel;
+    GaryWmOverlayPanel *panel = [[GaryWmOverlayPanel alloc] initWithContentRect:rect
+                                                                      styleMask:style
+                                                                        backing:NSBackingStoreBuffered
+                                                                          defer:NO];
+    panel.releasedWhenClosed = NO;
+    panel.hasShadow = NO;
+    panel.ignoresMouseEvents = YES;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
+    return panel;
+}
+
+typedef struct {
+    void *panel_retained;
+    void *layer_retained;
+    uint32_t window_id;
+    int32_t cid;
+} BorderPanelHandle;
+
+uint64_t gary_wm_mac_border_panel_create(uint32_t *out_wid) {
+    if (out_wid != NULL) *out_wid = 0u;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = create_unconstrained_panel(NSMakeRect(-9999.0, -9999.0, 1.0, 1.0));
+        if (panel == nil) return 0u;
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorStationary |
+                                   NSWindowCollectionBehaviorIgnoresCycle;
+        NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 1.0, 1.0)];
+        CALayer *layer = [CALayer layer];
+        if (layer == nil) {
+            [panel close];
+            return 0u;
+        }
+        layer.cornerCurve = kCACornerCurveContinuous;
+        layer.masksToBounds = NO;
+        view.layer = layer;
+        view.wantsLayer = YES;
+        panel.contentView = view;
+        [panel orderOut:nil];
+
+        NSInteger wnum = panel.windowNumber;
+        if (wnum <= 0 || wnum > (NSInteger)UINT32_MAX) {
+            [panel close];
+            return 0u;
+        }
+        BorderPanelHandle *h = (BorderPanelHandle *)calloc(1u, sizeof(BorderPanelHandle));
+        if (h == NULL) {
+            [panel close];
+            return 0u;
+        }
+        h->panel_retained = (__bridge_retained void *)panel;
+        h->layer_retained = (__bridge_retained void *)layer;
+        h->window_id = (uint32_t)wnum;
+        h->cid = gary_wm_mac_spi_main_connection();
+        if (out_wid != NULL) *out_wid = h->window_id;
+        return (uint64_t)(uintptr_t)h;
+    }
+}
+
+void gary_wm_mac_border_panel_apply_batch(
+    uint64_t handle,
+    uint8_t set_frame,
+    double x,
+    double y,
+    double w,
+    double h,
+    uint8_t set_width,
+    double width,
+    uint8_t set_radius,
+    double radius,
+    uint8_t set_color,
+    double r,
+    double g,
+    double b,
+    double a,
+    uint8_t set_level,
+    int32_t level,
+    uint8_t order_rel,
+    uint8_t above,
+    uint32_t target_wid,
+    uint8_t order_out,
+    uint8_t move_overlay,
+    double move_x,
+    double move_y
+) {
+    if (handle == 0u) return;
+    BorderPanelHandle *bp = (BorderPanelHandle *)(uintptr_t)handle;
+    bool needs_ca = (set_frame != 0u || set_width != 0u || set_radius != 0u || set_color != 0u);
+    bool has_panel_work = (needs_ca || set_level != 0u || order_rel != 0u || order_out != 0u);
+    if (has_panel_work) {
+        @autoreleasepool {
+            GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)bp->panel_retained;
+            CALayer *layer = (__bridge CALayer *)bp->layer_retained;
+            if (needs_ca) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+            }
+            if (set_frame != 0u) [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
+            if (set_width != 0u) layer.borderWidth = width;
+            if (set_radius != 0u) layer.cornerRadius = radius;
+            if (set_color != 0u) {
+                CGColorRef cg = CGColorCreateSRGB(r, g, b, a);
+                if (cg != NULL) {
+                    layer.borderColor = cg;
+                    CGColorRelease(cg);
+                }
+            }
+            if (set_level != 0u) panel.level = (NSWindowLevel)level;
+            if (order_rel != 0u) {
+                NSWindowOrderingMode mode = above != 0u ? NSWindowAbove : NSWindowBelow;
+                [panel orderWindow:mode relativeTo:(NSInteger)target_wid];
+            }
+            if (order_out != 0u) [panel orderOut:nil];
+            if (needs_ca) {
+                [CATransaction commit];
+                [CATransaction flush];
+            }
+        }
+    }
+    if (move_overlay != 0u) {
+        gary_wm_mac_spi_move_overlay(bp->cid, bp->window_id, move_x, move_y);
+    }
+}
+
+void gary_wm_mac_border_panel_destroy(uint64_t handle) {
+    if (handle == 0u) return;
+    BorderPanelHandle *bp = (BorderPanelHandle *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge_transfer GaryWmOverlayPanel *)bp->panel_retained;
+        CALayer *layer = (__bridge_transfer CALayer *)bp->layer_retained;
+        (void)layer;
+        [panel orderOut:nil];
+        [panel close];
+    }
+    free(bp);
+}
+
+uint64_t gary_wm_mac_cover_panel_create(
+    double x, double y, double w, double h,
+    double r, double g, double b, double a,
+    int32_t level
+) {
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = create_unconstrained_panel(cg_to_appkit_rect(x, y, w, h));
+        if (panel == nil) return 0u;
+        panel.opaque = YES;
+        panel.sharingType = NSWindowSharingNone;
+        panel.level = (NSWindowLevel)level;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorStationary |
+                                   NSWindowCollectionBehaviorIgnoresCycle;
+        panel.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+        [panel orderFrontRegardless];
+        return (uint64_t)(uintptr_t)(__bridge_retained void *)panel;
+    }
+}
+
+void gary_wm_mac_cover_panel_update(
+    uint64_t handle,
+    double x, double y, double w, double h,
+    double r, double g, double b, double a,
+    uint8_t show
+) {
+    if (handle == 0u) return;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)(void *)(uintptr_t)handle;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
+        panel.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+        if (show != 0u) [panel orderFrontRegardless];
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+}
+
+void gary_wm_mac_cover_panel_hide(uint64_t handle) {
+    if (handle == 0u) return;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)(void *)(uintptr_t)handle;
+        [panel orderOut:nil];
+    }
+}
+
+void gary_wm_mac_cover_panel_destroy(uint64_t handle) {
+    if (handle == 0u) return;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge_transfer GaryWmOverlayPanel *)(void *)(uintptr_t)handle;
+        [panel orderOut:nil];
+        [panel close];
+    }
+}
+
+typedef struct {
+    void *panel_retained;
+    void *root_retained;
+    void *strip_retained;
+    void *prev_retained;
+    void *curr_retained;
+    void *next_retained;
+    double width;
+    double height;
+    double last_offset;
+    bool has_last_offset;
+    bool visible;
+} SwipeOverlayHandle;
+
+static CALayer *make_swipe_sublayer(CGColorRef backdrop) {
+    CALayer *layer = [CALayer layer];
+    if (layer == nil) return nil;
+    layer.contentsGravity = kCAGravityResize;
+    layer.backgroundColor = backdrop;
+    layer.opaque = YES;
+    return layer;
+}
+
+static void apply_swipe_slot(CALayer *layer, uint8_t kind, uint64_t cg_img_handle, double scale) {
+    double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
+    if (kind == 0u) {
+        layer.contents = nil;
+        layer.contentsScale = s;
+        layer.hidden = YES;
+    } else if (kind == 1u) {
+        layer.contents = nil;
+        layer.contentsScale = s;
+        layer.hidden = NO;
+    } else {
+        layer.contents = (__bridge id)(CGImageRef)(uintptr_t)cg_img_handle;
+        layer.contentsScale = s;
+        layer.hidden = NO;
+    }
+}
+
+uint64_t gary_wm_mac_swipe_overlay_create(int32_t level) {
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
+        if (panel == nil) return 0u;
+        panel.opaque = YES;
+        panel.sharingType = NSWindowSharingNone;
+        panel.backgroundColor = [NSColor blackColor];
+        panel.level = (NSWindowLevel)level;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorStationary |
+                                   NSWindowCollectionBehaviorIgnoresCycle |
+                                   NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+        NSView *view = [[NSView alloc] initWithFrame:NSZeroRect];
+        view.wantsLayer = YES;
+        panel.contentView = view;
+        CALayer *root = view.layer;
+        if (root == nil) {
+            [panel close];
+            return 0u;
+        }
+        CGColorRef black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+        CGColorRef backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
+        CALayer *strip = [CALayer layer];
+        CALayer *prev_l = make_swipe_sublayer(backdrop);
+        CALayer *curr_l = make_swipe_sublayer(backdrop);
+        CALayer *next_l = make_swipe_sublayer(backdrop);
+        if (strip == nil || prev_l == nil || curr_l == nil || next_l == nil) {
+            CGColorRelease(black);
+            CGColorRelease(backdrop);
+            [panel close];
+            return 0u;
+        }
+        root.masksToBounds = YES;
+        root.backgroundColor = black;
+        strip.masksToBounds = NO;
+        [root addSublayer:strip];
+        [strip addSublayer:prev_l];
+        [strip addSublayer:curr_l];
+        [strip addSublayer:next_l];
+        CGColorRelease(black);
+        CGColorRelease(backdrop);
+
+        SwipeOverlayHandle *h = (SwipeOverlayHandle *)calloc(1u, sizeof(SwipeOverlayHandle));
+        if (h == NULL) {
+            [panel close];
+            return 0u;
+        }
+        h->panel_retained = (__bridge_retained void *)panel;
+        h->root_retained = (__bridge_retained void *)root;
+        h->strip_retained = (__bridge_retained void *)strip;
+        h->prev_retained = (__bridge_retained void *)prev_l;
+        h->curr_retained = (__bridge_retained void *)curr_l;
+        h->next_retained = (__bridge_retained void *)next_l;
+        h->width = 1.0;
+        h->height = 1.0;
+        return (uint64_t)(uintptr_t)h;
+    }
+}
+
+void gary_wm_mac_swipe_overlay_show(
+    uint64_t handle,
+    double x, double y, double w, double h,
+    double scale,
+    uint8_t prev_kind, uint64_t prev_img,
+    uint8_t curr_kind, uint64_t curr_img,
+    uint8_t next_kind, uint64_t next_img,
+    double offset
+) {
+    if (handle == 0u || w <= 0.0 || h <= 0.0) return;
+    SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)ov->panel_retained;
+        CALayer *root = (__bridge CALayer *)ov->root_retained;
+        CALayer *strip = (__bridge CALayer *)ov->strip_retained;
+        CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
+        CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
+        CALayer *next_l = (__bridge CALayer *)ov->next_retained;
+
+        ov->width = w;
+        ov->height = h;
+        [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
+
+        double off = isfinite(offset) ? offset : 0.0;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        CGRect root_r = CGRectMake(0.0, 0.0, w, h);
+        root.frame = root_r;
+        strip.transform = CATransform3DMakeTranslation(0.0, 0.0, 0.0);
+        strip.frame = root_r;
+        apply_swipe_slot(prev_l, prev_kind, prev_img, scale);
+        apply_swipe_slot(curr_l, curr_kind, curr_img, scale);
+        apply_swipe_slot(next_l, next_kind, next_img, scale);
+        prev_l.frame = CGRectMake(-w, 0.0, w, h);
+        curr_l.frame = CGRectMake(0.0, 0.0, w, h);
+        next_l.frame = CGRectMake(w, 0.0, w, h);
+        strip.transform = CATransform3DMakeTranslation(-off * w, 0.0, 0.0);
+        [CATransaction commit];
+        [CATransaction flush];
+
+        ov->last_offset = off;
+        ov->has_last_offset = true;
+        if (!ov->visible) {
+            [panel orderFrontRegardless];
+            ov->visible = true;
+        }
+    }
+}
+
+void gary_wm_mac_swipe_overlay_update(uint64_t handle, double offset) {
+    if (handle == 0u) return;
+    SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
+    if (!ov->visible) return;
+    double off = isfinite(offset) ? offset : 0.0;
+    if (ov->has_last_offset && fabs(off - ov->last_offset) < 1e-6) return;
+    ov->last_offset = off;
+    ov->has_last_offset = true;
+    @autoreleasepool {
+        CALayer *strip = (__bridge CALayer *)ov->strip_retained;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        strip.transform = CATransform3DMakeTranslation(-off * ov->width, 0.0, 0.0);
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+}
+
+void gary_wm_mac_swipe_overlay_hide(uint64_t handle) {
+    if (handle == 0u) return;
+    SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
+    ov->visible = false;
+    ov->has_last_offset = false;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)ov->panel_retained;
+        CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
+        CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
+        CALayer *next_l = (__bridge CALayer *)ov->next_retained;
+        [panel orderOut:nil];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        prev_l.contents = nil; prev_l.hidden = YES;
+        curr_l.contents = nil; curr_l.hidden = YES;
+        next_l.contents = nil; next_l.hidden = YES;
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+}
+
+void gary_wm_mac_swipe_overlay_destroy(uint64_t handle) {
+    if (handle == 0u) return;
+    gary_wm_mac_swipe_overlay_hide(handle);
+    SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge_transfer GaryWmOverlayPanel *)ov->panel_retained;
+        CALayer *root = (__bridge_transfer CALayer *)ov->root_retained;
+        CALayer *strip = (__bridge_transfer CALayer *)ov->strip_retained;
+        CALayer *prev_l = (__bridge_transfer CALayer *)ov->prev_retained;
+        CALayer *curr_l = (__bridge_transfer CALayer *)ov->curr_retained;
+        CALayer *next_l = (__bridge_transfer CALayer *)ov->next_retained;
+        (void)root; (void)strip; (void)prev_l; (void)curr_l; (void)next_l;
+        [panel close];
+    }
+    free(ov);
+}
+
+typedef struct {
+    void *panel_retained;
+    void *layer_retained;
+    uint8_t is_target;
+} PlaceholderHandle;
+
+uint64_t gary_wm_mac_placeholder_create(uint8_t is_target) {
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
+        if (panel == nil) return 0u;
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                   NSWindowCollectionBehaviorIgnoresCycle |
+                                   NSWindowCollectionBehaviorTransient;
+        NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 1.0, 1.0)];
+        CALayer *layer = [CALayer layer];
+        if (layer == nil) {
+            [panel close];
+            return 0u;
+        }
+        layer.cornerCurve = kCACornerCurveContinuous;
+        layer.borderWidth = 3.0;
+        layer.masksToBounds = YES;
+        view.layer = layer;
+        view.wantsLayer = YES;
+        panel.contentView = view;
+        [panel orderOut:nil];
+
+        PlaceholderHandle *h = (PlaceholderHandle *)calloc(1u, sizeof(PlaceholderHandle));
+        if (h == NULL) {
+            [panel close];
+            return 0u;
+        }
+        h->panel_retained = (__bridge_retained void *)panel;
+        h->layer_retained = (__bridge_retained void *)layer;
+        h->is_target = is_target;
+        return (uint64_t)(uintptr_t)h;
+    }
+}
+
+void gary_wm_mac_placeholder_place(
+    uint64_t handle,
+    double x, double y, double w, double h,
+    uint32_t below_wid,
+    double radius
+) {
+    if (handle == 0u) return;
+    PlaceholderHandle *ph = (PlaceholderHandle *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)ph->panel_retained;
+        CALayer *layer = (__bridge CALayer *)ph->layer_retained;
+        double r = (isfinite(radius) && radius > 0.0) ? radius : 0.0;
+        NSColor *tint = ph->is_target != 0u ? [NSColor controlAccentColor] : [NSColor secondaryLabelColor];
+        double fill_a = ph->is_target != 0u ? 0.2 : 0.06;
+        double stroke_a = ph->is_target != 0u ? 0.9 : 0.45;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
+        layer.cornerRadius = r;
+        layer.backgroundColor = [tint colorWithAlphaComponent:fill_a].CGColor;
+        layer.borderColor = [tint colorWithAlphaComponent:stroke_a].CGColor;
+        [panel orderWindow:NSWindowBelow relativeTo:(NSInteger)below_wid];
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+}
+
+void gary_wm_mac_placeholder_hide(uint64_t handle) {
+    if (handle == 0u) return;
+    PlaceholderHandle *ph = (PlaceholderHandle *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)ph->panel_retained;
+        if (panel.isVisible) [panel orderOut:nil];
+    }
+}
+
+void gary_wm_mac_placeholder_destroy(uint64_t handle) {
+    if (handle == 0u) return;
+    PlaceholderHandle *ph = (PlaceholderHandle *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryWmOverlayPanel *panel = (__bridge_transfer GaryWmOverlayPanel *)ph->panel_retained;
+        CALayer *layer = (__bridge_transfer CALayer *)ph->layer_retained;
+        (void)layer;
+        [panel orderOut:nil];
+        [panel close];
+    }
+    free(ph);
+}
+
+uint8_t gary_wm_mac_capture_authorized(void) {
+    return CGPreflightScreenCaptureAccess() ? 1u : 0u;
+}
+
+uint8_t gary_wm_mac_capture_request_access(void) {
+    return CGRequestScreenCaptureAccess() ? 1u : 0u;
+}
+
+uint64_t gary_wm_mac_capture_image_retain(uint64_t handle) {
+    if (handle == 0u) return 0u;
+    CGImageRetain((CGImageRef)(uintptr_t)handle);
+    return handle;
+}
+
+void gary_wm_mac_capture_image_release(uint64_t handle) {
+    if (handle == 0u) return;
+    CGImageRelease((CGImageRef)(uintptr_t)handle);
+}
+
+uint64_t gary_wm_mac_capture_image_width(uint64_t handle) {
+    if (handle == 0u) return 0u;
+    return (uint64_t)CGImageGetWidth((CGImageRef)(uintptr_t)handle);
+}
+
+uint64_t gary_wm_mac_capture_image_height(uint64_t handle) {
+    if (handle == 0u) return 0u;
+    return (uint64_t)CGImageGetHeight((CGImageRef)(uintptr_t)handle);
+}
+
+enum {
+    CAPTURE_RING_CAP = 32u,
+    CAPTURE_RING_MASK = CAPTURE_RING_CAP - 1u,
+};
+
+typedef struct {
+    uint64_t token;
+    uint64_t image_handle;
+} CaptureResult;
+
+static os_unfair_lock g_cap_lock = OS_UNFAIR_LOCK_INIT;
+static CaptureResult g_cap_ring[CAPTURE_RING_CAP];
+static uint32_t g_cap_head = 0u;
+static uint32_t g_cap_tail = 0u;
+static uint32_t g_cap_len = 0u;
+static int g_cap_wake_read_fd = -1;
+static int g_cap_wake_write_fd = -1;
+
+static void set_fd_nonblock_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+static void ensure_capture_pipe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int fds[2] = { -1, -1 };
+        if (pipe(fds) == 0) {
+            set_fd_nonblock_cloexec(fds[0]);
+            set_fd_nonblock_cloexec(fds[1]);
+            g_cap_wake_read_fd = fds[0];
+            g_cap_wake_write_fd = fds[1];
+        }
+    });
+}
+
+static SCScreenshotConfiguration *make_screenshot_config(
+    double w, double h, double scale, bool has_src, CGRect src
+) API_AVAILABLE(macos(26.0)) {
+    SCScreenshotConfiguration *cfg = [[SCScreenshotConfiguration alloc] init];
+    double pw = round(w * scale);
+    double ph = round(h * scale);
+    if (pw < 1.0) pw = 1.0;
+    if (pw > 16384.0) pw = 16384.0;
+    if (ph < 1.0) ph = 1.0;
+    if (ph > 16384.0) ph = 16384.0;
+    cfg.width = (NSInteger)pw;
+    cfg.height = (NSInteger)ph;
+    cfg.showsCursor = NO;
+    cfg.displayIntent = SCScreenshotDisplayIntentLocal;
+    cfg.dynamicRange = SCScreenshotDynamicRangeSDR;
+    if (has_src) cfg.sourceRect = src;
+    return cfg;
+}
+
+static void capture_push_result(uint64_t token, CGImageRef img) {
+    ensure_capture_pipe();
+    uint64_t h = 0u;
+    if (img != NULL) {
+        CGImageRetain(img);
+        h = (uint64_t)(uintptr_t)img;
+    }
+    os_unfair_lock_lock(&g_cap_lock);
+    if (g_cap_len < CAPTURE_RING_CAP) {
+        g_cap_ring[g_cap_tail] = (CaptureResult){ token, h };
+        g_cap_tail = (g_cap_tail + 1u) & CAPTURE_RING_MASK;
+        g_cap_len++;
+        h = 0u;
+    }
+    int wfd = g_cap_wake_write_fd;
+    os_unfair_lock_unlock(&g_cap_lock);
+    if (h != 0u) CGImageRelease((CGImageRef)(uintptr_t)h);
+    if (wfd >= 0) {
+        uint8_t b = 1u;
+        ssize_t w = write(wfd, &b, 1u);
+        (void)w;
+    }
+    gary_wm_mac_wake_main_runloop();
+}
+
+int32_t gary_wm_mac_capture_wake_fd(void) {
+    ensure_capture_pipe();
+    return g_cap_wake_read_fd;
+}
+
+uint8_t gary_wm_mac_capture_pop_result(uint64_t *out_token, uint64_t *out_image) {
+    if (out_token == NULL || out_image == NULL) return 0u;
+    os_unfair_lock_lock(&g_cap_lock);
+    if (g_cap_len == 0u) {
+        os_unfair_lock_unlock(&g_cap_lock);
+        return 0u;
+    }
+    CaptureResult r = g_cap_ring[g_cap_head];
+    g_cap_head = (g_cap_head + 1u) & CAPTURE_RING_MASK;
+    g_cap_len--;
+    os_unfair_lock_unlock(&g_cap_lock);
+    *out_token = r.token;
+    *out_image = r.image_handle;
+    return 1u;
+}
+
+void gary_wm_mac_capture_rect_async(
+    uint64_t token,
+    double x, double y, double w, double h,
+    double scale
+) {
+    ensure_capture_pipe();
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0 ||
+        !CGPreflightScreenCaptureAccess()) {
+        capture_push_result(token, NULL);
+        return;
+    }
+    double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            SCScreenshotConfiguration *cfg = make_screenshot_config(w, h, s, false, CGRectZero);
+            CGRect rect = CGRectMake(x, y, w, h);
+            [SCScreenshotManager captureScreenshotWithRect:rect
+                                             configuration:cfg
+                                         completionHandler:^(SCScreenshotOutput *output, NSError *error) {
+                (void)error;
+                CGImageRef img = output != nil ? output.sdrImage : NULL;
+                capture_push_result(token, img);
+            }];
+        } else {
+            capture_push_result(token, NULL);
+        }
+    }
+}
+
+void gary_wm_mac_capture_wallpaper_async(
+    uint64_t token,
+    uint32_t display_id,
+    double df_x, double df_y, double df_w, double df_h,
+    double vp_x, double vp_y, double vp_w, double vp_h,
+    double scale
+) {
+    ensure_capture_pipe();
+    if (display_id == 0u ||
+        !isfinite(df_x) || !isfinite(df_y) || !isfinite(df_w) || !isfinite(df_h) || df_w <= 0.0 || df_h <= 0.0 ||
+        !isfinite(vp_x) || !isfinite(vp_y) || !isfinite(vp_w) || !isfinite(vp_h) || vp_w <= 0.0 || vp_h <= 0.0 ||
+        !CGPreflightScreenCaptureAccess()) {
+        capture_push_result(token, NULL);
+        return;
+    }
+    double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
+    double lx = vp_x - df_x;
+    double ly = vp_y - df_y;
+    if (lx < 0.0) lx = 0.0;
+    if (ly < 0.0) ly = 0.0;
+    CGRect local_rect = CGRectMake(lx, ly, vp_w, vp_h);
+    @autoreleasepool {
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent *content, NSError *error) {
+            (void)error;
+            if (content == nil) {
+                capture_push_result(token, NULL);
+                return;
+            }
+            SCDisplay *target_disp = nil;
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == display_id) {
+                    target_disp = d;
+                    break;
+                }
+            }
+            if (target_disp == nil) {
+                capture_push_result(token, NULL);
+                return;
+            }
+            NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+            for (SCWindow *w in content.windows) {
+                if (w.windowLayer >= 0) {
+                    [excluded addObject:w];
+                }
+            }
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
+            filter.includeMenuBar = NO;
+            if (@available(macOS 26.0, *)) {
+                SCScreenshotConfiguration *cfg = make_screenshot_config(vp_w, vp_h, s, true, local_rect);
+                [SCScreenshotManager captureScreenshotWithFilter:filter
+                                                   configuration:cfg
+                                               completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
+                    (void)shot_err;
+                    CGImageRef img = output != nil ? output.sdrImage : NULL;
+                    capture_push_result(token, img);
+                }];
+            } else {
+                capture_push_result(token, NULL);
+            }
+        }];
+    }
+}
