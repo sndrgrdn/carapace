@@ -361,6 +361,7 @@ priv fn register_pass_tracker(
 priv fn launch_daemon(
     paths: Paths,
     home: str,
+    assistive_flag: std.sync.Atomic<bool>,
 ) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, gary_wm.socket.ChmodSys, gary_wm.macos.MacBridges, EnhancedUiBackend } {
     let _ = gary_wm.macos.set_activation_policy(.Accessory)
     let .Some(obs_state) = MacObserveState.new() else {
@@ -420,9 +421,9 @@ priv fn launch_daemon(
     let frame_ch1: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
     let frame_ch2: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
     let frame_ch3: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
-    let ax_ch: std.sync.Channel<gary_wm.core.AxRequest> = std.sync.Channel.unbounded()
-    let focus_ch: std.sync.Channel<FocusJob> = std.sync.Channel.unbounded()
-    let raise_ch: std.sync.Channel<RaiseJob> = std.sync.Channel.unbounded()
+    let ax_ch: std.sync.Channel<AxWorkerMsg> = std.sync.Channel.unbounded()
+    let focus_ch: std.sync.Channel<FocusWorkerMsg> = std.sync.Channel.unbounded()
+    let raise_ch: std.sync.Channel<RaiseWorkerMsg> = std.sync.Channel.unbounded()
     let io_ch: std.sync.Channel<IoJob> = std.sync.Channel.unbounded()
 
     let shared_writes = std.sync.Mutex.new(gary_wm.frames.FrameWrites.new())
@@ -567,8 +568,21 @@ priv fn launch_daemon(
                             if act is .Terminate {
                                 let term_acts = app_machine.step(.ShouldTerminate)
                                 for ta in term_acts {
-                                    if ta is .Deliver(c) {
-                                        events.push(.TerminateRequested(c))
+                                    match ta {
+                                        .Deliver(c) => events.push(.TerminateRequested(c)),
+                                        .AnswerNow => {
+                                            gary_wm.macos.reply_should_terminate(true)
+                                            running = false
+                                        }
+                                        .ArmDeadline(_tok, dur) => {
+                                            let d_ns: u64 = if dur.ns > 0i64 { dur.ns.to_u64() } else { 0u64 }
+                                            quit_deadline_ns = .Some(sat_add_u64(now_ns, d_ns))
+                                        }
+                                        .Abort => {
+                                            write_log_line(gary_wm.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
+                                            running = false
+                                        }
+                                        .StartDriver | .AnswerLater | .ReplyTerminate | .Terminate => {}
                                     }
                                 }
                             } else if act is .Abort {
@@ -618,6 +632,8 @@ priv fn launch_daemon(
 
             if appearance_obs is .Some(ao) {
                 while ao.pop_changed() is .Some(a) {
+                    let (vo, sc) = gary_wm.macos.assistive_technology()
+                    assistive_flag.store(vo || sc, .SeqCst)
                     events.push(.Appearance(appearance_sample(a)))
                 }
             }
@@ -760,17 +776,17 @@ priv fn launch_daemon(
                         .Request(req) => {
                             match move req {
                                 .Ax(r) => {
-                                    let _ = ax_ch.try_send(r)
+                                    let _ = ax_ch.try_send(.Request(r))
                                 }
                                 .Focus(.Window { id, pid, window, same_app }) => {
                                     let gen = focus_gen.fetch_add(1u64, .SeqCst) + 1u64
-                                    let _ = focus_ch.try_send(FocusJob {
+                                    let _ = focus_ch.try_send(.Job(FocusJob {
                                         id: id,
                                         pid: pid,
                                         window: window,
                                         same_app: same_app,
                                         gen: gen,
-                                    })
+                                    }))
                                 }
                                 .Focus(.Activate(pid)) => {
                                     let _ = gary_wm.macos.activate_app(pid)
@@ -780,7 +796,7 @@ priv fn launch_daemon(
                                     let cur_writes = read_shared_writes(shared_writes)
                                     let targets = resolve_raise_targets(plan, cur_writes, passes)
                                     if !targets.is_empty() {
-                                        let _ = raise_ch.try_send(RaiseJob { permit: permit, targets: move targets })
+                                        let _ = raise_ch.try_send(.Job(RaiseJob { permit: permit, targets: move targets }))
                                     }
                                 }
                                 .Frames(.Apply(pass)) => {
@@ -809,9 +825,15 @@ priv fn launch_daemon(
                                 }
                                 .Frames(.Forget(pid)) => {
                                     send_frame_lane(lane_for_pid(pid), frame_ch0, frame_ch1, frame_ch2, frame_ch3, .ForgetPid(pid))
+                                    let _ = ax_ch.try_send(.ForgetPid(pid))
+                                    let _ = focus_ch.try_send(.ForgetPid(pid))
+                                    let _ = raise_ch.try_send(.ForgetPid(pid))
                                 }
                                 .Frames(.ForgetWindow(w)) => {
                                     broadcast_forget_window(frame_ch0, frame_ch1, frame_ch2, frame_ch3, w)
+                                    let _ = ax_ch.try_send(.ForgetWindow(w))
+                                    let _ = focus_ch.try_send(.ForgetWindow(w))
+                                    let _ = raise_ch.try_send(.ForgetWindow(w))
                                 }
                                 .Frames(.ForgetMinimums) => {
                                     broadcast_forget_minimums(frame_ch0, frame_ch1, frame_ch2, frame_ch3)

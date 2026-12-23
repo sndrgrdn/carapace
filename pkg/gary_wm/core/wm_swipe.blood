@@ -140,7 +140,9 @@ pub fn Wm.swipe_handle_frame(
     let was_interactive = wm.swipe.is_interactive()
     let interactive = wm.swipe_interactive_available()
     wm.swipe.set_interactive(interactive)
-    if interactive && !was_interactive {
+    if was_interactive && !interactive {
+        wm.swipe_transition_abort(mut fx)
+    } else if interactive && !was_interactive {
         wm.swipe_capture_wallpapers(mut fx)
     }
     let blocked = !wm.enablement.is_enabled() || wm.layout_paused() || wm.drag.dragging().is_some()

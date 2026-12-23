@@ -352,6 +352,16 @@ pub fn FileIdentity.of(path: str) -> Option<FileIdentity> needs { MacSys } {
     .Some(FileIdentity { device: dev, inode: ino })
 }
 
+pub fn FileIdentity.from_link(path: str) -> Option<FileIdentity> needs { MacSys } {
+    let pb: [u8] = path
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    if MacSys.file_identity(pb, 2u8, mut dev, mut ino) == 0u8 {
+        return .None
+    }
+    .Some(FileIdentity { device: dev, inode: ino })
+}
+
 pub fn open_evtonly_identity(path: str) -> Option<FileIdentity> needs { MacSys } {
     let pb: [u8] = path
     let dev: u64 = 0u64

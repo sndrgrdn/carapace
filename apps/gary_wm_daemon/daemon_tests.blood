@@ -876,7 +876,7 @@ test "perform_file write read remove on TempDir" {
 test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, gary_wm.socket.ChmodSys } {
         let td = try {
-            std.r#test.TempDir.with_prefix("g")?
+            std.r#test.TempDir.new_in("/tmp", "g")?
         } catch {
             std.sys.IoError { .. } => {
                 assert false
@@ -888,6 +888,7 @@ test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
         let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
         let left_ch: std.sync.Channel<gary_wm.socket.SubscriberId> = std.sync.Channel.unbounded()
         let reply_out_ch: std.sync.Channel<Option<gary_wm.socket.Reply>> = std.sync.Channel.new(1u64)
+        let line1_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
         let sub_out_ch: std.sync.Channel<Vec<str>> = std.sync.Channel.new(1u64)
 
         scope {
@@ -909,12 +910,17 @@ test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
                 }
 
                 let evs: Vec<gary_wm.core.Event> = []
-                for _ in 0u64..200u64 {
-                    bridge.poll_commands(req_ch, left_ch, mut tokens, mut evs)
-                    if !evs.is_empty() {
-                        break
+                if move req_ch.recv_timeout(5_000_000_000u64) is .Ok(req) {
+                    let s = req_ch.sink()
+                    match s.send(move req) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let SocketReq { client, .. } = move item
+                            let _ = reply_and_close_client(move client, .Reply { reply: gary_wm.socket.Reply.error(gary_wm.socket.NO_REPLY) })
+                        }
                     }
-                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                    std.sync.Sink.release(move s)
+                    bridge.poll_commands(req_ch, left_ch, mut tokens, mut evs)
                 }
                 assert evs.len() == 1u64
                 if evs[0u64] is .Command { id, line, .. } {
@@ -932,7 +938,12 @@ test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
                     match move sub_res {
                         .Some(.Ok(lines)) => {
                             let l = move lines
-                            if l.next_line() is .Some(.Ok(line1)) { got.push(line1) }
+                            if l.next_line() is .Some(.Ok(line1)) {
+                                got.push(line1)
+                                let l1s = line1_ch.sink()
+                                let _ = l1s.send(true)
+                                std.sync.Sink.release(move l1s)
+                            }
                             if l.next_line() is .Some(.Ok(line2)) { got.push(line2) }
                             l.close()
                         }
@@ -944,12 +955,17 @@ test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
                 }
 
                 let sub_evs: Vec<gary_wm.core.Event> = []
-                for _ in 0u64..200u64 {
-                    bridge.poll_commands(req_ch, left_ch, mut tokens, mut sub_evs)
-                    if !sub_evs.is_empty() {
-                        break
+                if move req_ch.recv_timeout(5_000_000_000u64) is .Ok(req) {
+                    let s = req_ch.sink()
+                    match s.send(move req) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let SocketReq { client, .. } = move item
+                            let _ = reply_and_close_client(move client, .Reply { reply: gary_wm.socket.Reply.error(gary_wm.socket.NO_REPLY) })
+                        }
                     }
-                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                    std.sync.Sink.release(move s)
+                    bridge.poll_commands(req_ch, left_ch, mut tokens, mut sub_evs)
                 }
                 assert sub_evs.len() == 1u64
                 if sub_evs[0u64] is .Command { id, .. } {
@@ -961,7 +977,7 @@ test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
                 } else {
                     assert false
                 }
-                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+                assert line1_ch.recv_timeout(5_000_000_000u64) == .Ok(true)
                 let live_notice = gary_wm.core.Notice.from_pairs(.FocusChanged, [])
                 bridge.publish(live_notice)
 
@@ -990,6 +1006,7 @@ test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
         })
         std.sync.Channel.release(move left_ch)
         std.sync.Channel.release(move reply_out_ch)
+        std.sync.Channel.release(move line1_ch)
         std.sync.Channel.release(move sub_out_ch)
         assert (try td.close()).is_ok()
     }

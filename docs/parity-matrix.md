@@ -1,7 +1,7 @@
 # Gary WM -> Blood 1-to-1 Parity Matrix
 
 Source of truth: `/Users/sander/Developer/gary-wm` (read-only Rust oracle, 10 crates, ~68.6k LOC, 281 `#[test]` cases + TEAR models).
-Target: `/Users/sander/Developer/gary-wm-blood` (idiomatic Blood 0.0.19 port).
+Target: `/Users/sander/Developer/gary-wm-blood` (idiomatic Blood 0.0.21 port).
 
 Every feature below is checkable (`[ ]` -> `[x]`) during per-package audits by `@feature-checker`. No silent stubs, no dropped edge cases, no hallucinated features.
 

@@ -55,7 +55,6 @@ pub shareable extern service MacSys {
     fn watchdog_shutdown_wait(handle: u64, mut out_exit_code: i32) -> i32 = "gary_wm_mac_watchdog_shutdown_wait"
     fn watchdog_drop(handle: u64) = "gary_wm_mac_watchdog_drop"
     fn spawn_shell_command(cmd: [u8], mut out_pid: i32) -> u8 = "gary_wm_mac_spawn_shell_command"
-    fn watch_pipe_closed(fd: i32, wake_write_fd: i32) -> u8 = "gary_wm_mac_watch_pipe_closed"
     fn signal_watcher_create(sigs: [i32], mut out_err: i32) -> u64 = "gary_wm_mac_signal_watcher_create"
     fn signal_watcher_wake(handle: u64) -> i32 = "gary_wm_mac_signal_watcher_wake"
     fn signal_watcher_wait(
@@ -66,7 +65,7 @@ pub shareable extern service MacSys {
         mut out_woken: u8,
     ) -> i32 = "gary_wm_mac_signal_watcher_wait"
     fn signal_watcher_destroy(handle: u64) = "gary_wm_mac_signal_watcher_destroy"
-    fn file_identity(path: [u8], evtonly: u8, mut out_dev: u64, mut out_ino: u64) -> u8 = "gary_wm_mac_file_identity"
+    fn file_identity(path: [u8], mode: u8, mut out_dev: u64, mut out_ino: u64) -> u8 = "gary_wm_mac_file_identity"
     fn fs_watcher_create(mut out_err: i32) -> u64 = "gary_wm_mac_fs_watcher_create"
     fn fs_watcher_watch(
         handle: u64,

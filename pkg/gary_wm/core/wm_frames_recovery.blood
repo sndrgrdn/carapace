@@ -1394,6 +1394,7 @@ pub fn Wm.recovery_restored(
             r.results.insert(res.job.id, move res)
         }
         if last {
+            cancel_timer(mut fx, .RestorePoll, deadline)
             wm.restore_finish(move r, mut fx)
         } else {
             wm.recovery.restore = .Writing { run: move r, pass: pass, deadline: deadline }

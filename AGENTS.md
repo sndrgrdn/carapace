@@ -1,6 +1,6 @@
 # Gary WM (Blood)
 
-Blood-native macOS tiling window manager port of `/Users/sander/Developer/gary-wm`, built on Blood `0.0.19`, `pkg/verify`, `pkg/toml`, `pkg/regex`, and `pkg/gary_wm/macos` (`native/*.m` ARC C23). Leaves System Integrity Protection (SIP) enabled.
+Blood-native macOS tiling window manager port of `/Users/sander/Developer/gary-wm`, built on Blood `0.0.21`, `pkg/verify`, `pkg/toml`, `pkg/regex`, and `pkg/gary_wm/macos` (`native/*.m` ARC C23). Leaves System Integrity Protection (SIP) enabled.
 
 ## Read the domain first
 
@@ -17,7 +17,7 @@ Blood-native macOS tiling window manager port of `/Users/sander/Developer/gary-w
 
 ## Enforce rules at the highest layer
 
-1. **Types, effects, and manifests:** Pure packages (`gary_wm.{types,layout,frames,config,commands,core}`) declare `caps: []` with no `ffi`. Omit `caps:` on root executable packages (`apps/gary_wm_daemon`, `apps/gary_wm_cli`) when providing local FFI services via `allow_ffi: true` deps (declare `ffi: Ffi { symbols: [] }` when calling `provide { std.os.Libc }`). Do not depend on external `pkg/objc` or `pkg/ui/inbox/darwin` (Blood `0.0.19` blocks external deps requiring `std.Unsafe`). Keep all Objective-C in `pkg/gary_wm/macos/native/*.m`. Zero `unsafe` in `.blood`.
+1. **Types, effects, and manifests:** Pure packages (`gary_wm.{types,layout,frames,config,commands,core}`) declare `caps: []` with no `ffi`. Omit `caps:` on root executable packages (`apps/gary_wm_daemon`, `apps/gary_wm_cli`) when providing local FFI services via `allow_ffi: true` deps (declare `ffi: Ffi { symbols: [] }` when calling `provide { std.os.Libc }`). Do not depend on external `pkg/objc` or `pkg/ui/inbox/darwin` (Blood `0.0.21` blocks external deps requiring `std.Unsafe`). Keep all Objective-C in `pkg/gary_wm/macos/native/*.m`. Zero `unsafe` in `.blood`.
 2. **Explicit state machines:** Model every phased machine (`M0`–`M35` and `Connection`) as an `enum` (or struct of `enum`s) carrying only the data valid in that state, with a total exhaustive `step` (no `_` wildcard over internal enums), effects returned as data, and `check_invariants(self) -> Result<(), InvariantViolation>`.
 3. **Determinism:** No wall clock, monotonic clock, environment, randomness, threads, or sleep in pure packages (`caps: []`). Use `std.OrderedMap` or sorted `Vec` wherever iteration order is observable. Use `std.SecureMap` (`with_key(SipKey)` in pure code) for untrusted external keys.
 4. **Static checks:** Keep `blood-lint.json` at `{"lexicon": true}`. Compile Objective-C `.m` files with `-std=c23 -Wall -Wextra -Wshadow -fobjc-arc -Werror`. Resolve SkyLight SPI dynamically via `dlopen(RTLD_NOLOAD)` + `dlsym` so `otool -L` lists only `/System/Library/Frameworks/*` and `/usr/lib/*`.

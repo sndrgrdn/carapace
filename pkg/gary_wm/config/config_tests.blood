@@ -1304,6 +1304,73 @@ test "verify ConfigWatcher model and mutation gate" {
             kind: .Some(.Custom("invariant")),
         }),
     ])
+
+    let sim_rt: verify.ReachTracker = verify.ReachTracker.new()
+    sim_rt.expect(.Reachable, "retry_armed")
+    sim_rt.expect(.Reachable, "recovered_armed")
+    sim_rt.expect(.Reachable, "reloaded")
+    let sim_res = verify.simulate_with(
+        "config_watcher_multistep",
+        verify.CampaignOptions {
+            seed: 0xC0FFEE01u64,
+            trials: 32u64,
+            max_steps: 24u64,
+            shrink_replays: 0u64,
+            name: "config_watcher_multistep",
+        },
+        mut sim_rt,
+        |mut tape: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let fs: FakeFilesystem = FakeFilesystem.new()
+            let _ = fs.create_dir("/c")
+            let _ = fs.write_file("/c/wm.toml", "workspaces = 3\n")
+            let d: FakeDriver = FakeDriver.start(move fs, "/c/wm.toml")
+            let file_present: bool = true
+            let dir_observable: bool = true
+            for _ in 0u64..24u64 {
+                let pick: u64 = tape.pick(7u64)
+                let reloads_before: u64 = d.reloads.len()
+                if pick == 0u64 && file_present {
+                    let _ = d.fs.write_file("/c/wm.toml", "workspaces = 4\n")
+                    d.deliver()
+                } else if pick == 1u64 && file_present {
+                    let _ = d.fs.remove("/c/wm.toml")
+                    file_present = false
+                    d.deliver()
+                } else if pick == 2u64 && !file_present {
+                    let _ = d.fs.write_file("/c/wm.toml", "workspaces = 5\n")
+                    file_present = true
+                    d.deliver()
+                } else if pick == 3u64 && dir_observable {
+                    dir_observable = false
+                    d.fs.set_observable("/c", false)
+                    if d.watcher.watches().len() > 0u64 {
+                        d.step(.ObservationFailed { id: d.watcher.watches()[0u64].id })
+                    }
+                } else if pick == 4u64 && !dir_observable {
+                    dir_observable = true
+                    d.fs.set_observable("/c", true)
+                    d.advance(500u64)
+                } else if pick == 5u64 {
+                    d.advance(100u64)
+                } else {
+                    d.advance(500u64)
+                }
+                if d.watcher.timer is .Retry { .. } { rt.reachable("retry_armed") }
+                if d.watcher.timer is .Recovered { .. } { rt.reachable("recovered_armed") }
+                if d.reloads.len() > reloads_before { rt.reachable("reloaded") }
+                if !d.watcher.check_invariants().is_ok() {
+                    return verify.Check.fail("watcher_multistep_invariant", .Custom("invariant"), "ConfigWatcher invariant violated during multi-step trace")
+                }
+            }
+            d.step(.Stop)
+            if !d.watcher.check_invariants().is_ok() {
+                return verify.Check.fail("watcher_stop_invariant", .Custom("invariant"), "ConfigWatcher invariant violated after Stop")
+            }
+            verify.Check.Pass
+        },
+    )
+    assert sim_res is .Sampled { accepted: 32u64, .. }
+    sim_rt.assert_all()
 }
 
 @budget(max_heap_allocs: 0)

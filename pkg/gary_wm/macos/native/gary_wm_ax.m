@@ -214,10 +214,25 @@ int32_t gary_wm_mac_ax_copy_string(
             NSString *ns = (__bridge NSString *)raw;
             NSData *data = [ns dataUsingEncoding:NSUTF8StringEncoding];
             if (data != nil) {
+                const uint8_t *bytes = (const uint8_t *)data.bytes;
                 uint64_t copy_len = (uint64_t)data.length;
-                if (copy_len > out_cap) copy_len = out_cap;
+                if (copy_len > out_cap) {
+                    copy_len = out_cap;
+                    uint64_t i = copy_len;
+                    while (i > 0u && (bytes[i - 1u] & 0xC0u) == 0x80u) i--;
+                    if (i > 0u) {
+                        uint8_t lead = bytes[i - 1u];
+                        uint64_t need = (lead & 0x80u) == 0u ? 1u
+                            : (lead & 0xE0u) == 0xC0u ? 2u
+                            : (lead & 0xF0u) == 0xE0u ? 3u
+                            : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
+                        if (need == 0u || (copy_len - (i - 1u)) < need) copy_len = i - 1u;
+                    } else {
+                        copy_len = 0u;
+                    }
+                }
                 if (copy_len > 0u) {
-                    memcpy(out_buf, data.bytes, (size_t)copy_len);
+                    memcpy(out_buf, bytes, (size_t)copy_len);
                 }
                 *out_len = copy_len;
                 *out_present = 1u;
@@ -276,7 +291,12 @@ int32_t gary_wm_mac_ax_copy_element(
     if (err != kAXErrorSuccess) return (int32_t)err;
     if (raw == NULL) return (int32_t)kAXErrorNoValue;
     if (CFGetTypeID(raw) == AXUIElementGetTypeID()) {
-        if (out_el != NULL) *out_el = (uint64_t)(uintptr_t)raw;
+        if (out_el != NULL) {
+            *out_el = (uint64_t)(uintptr_t)raw;
+            if (out_present != NULL) *out_present = 1u;
+            return 0;
+        }
+        CFRelease(raw);
         if (out_present != NULL) *out_present = 1u;
         return 0;
     }
@@ -603,16 +623,31 @@ uint8_t gary_wm_mac_ax_multi_get(
     AxMultiSlot *slot = &snap->slots[index];
     if (out_kind) *out_kind = slot->kind;
     if (slot->kind == 1u && slot->str_val != NULL && str_buf != NULL && out_str_len != NULL) {
-        size_t n = slot->str_len > str_cap ? (size_t)str_cap : slot->str_len;
-        if (n > 0u) memcpy(str_buf, slot->str_val, n);
+        const uint8_t *bytes = (const uint8_t *)slot->str_val;
+        size_t n = slot->str_len;
+        if (n > str_cap) {
+            n = (size_t)str_cap;
+            size_t i = n;
+            while (i > 0u && (bytes[i - 1u] & 0xC0u) == 0x80u) i--;
+            if (i > 0u) {
+                uint8_t lead = bytes[i - 1u];
+                size_t need = (lead & 0x80u) == 0u ? 1u
+                    : (lead & 0xE0u) == 0xC0u ? 2u
+                    : (lead & 0xF0u) == 0xE0u ? 3u
+                    : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
+                if (need == 0u || (n - (i - 1u)) < need) n = i - 1u;
+            } else {
+                n = 0u;
+            }
+        }
+        if (n > 0u) memcpy(str_buf, bytes, n);
         *out_str_len = (uint64_t)n;
     } else if (slot->kind == 2u && out_bool != NULL) {
         *out_bool = slot->bool_val;
     } else if (slot->kind == 3u && out_num != NULL) {
         *out_num = slot->num_val;
-    } else if (slot->kind == 4u && out_el != NULL && slot->el_handle != 0u) {
-        CFRetain((CFTypeRef)(uintptr_t)slot->el_handle);
-        *out_el = slot->el_handle;
+    } else if (slot->kind == 4u && out_el != NULL) {
+        *out_el = 0u;
     }
     return 1u;
 }

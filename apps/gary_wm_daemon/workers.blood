@@ -29,6 +29,26 @@ priv enum FrameLaneMsg {
     Cancel,
 }
 
+@derive(std.Copy)
+priv enum AxWorkerMsg {
+    Request(gary_wm.core.AxRequest),
+    ForgetPid(gary_wm.types.Pid),
+    ForgetWindow(gary_wm.types.WindowId),
+}
+
+@derive(std.Copy)
+priv enum FocusWorkerMsg {
+    Job(FocusJob),
+    ForgetPid(gary_wm.types.Pid),
+    ForgetWindow(gary_wm.types.WindowId),
+}
+
+priv enum RaiseWorkerMsg {
+    Job(RaiseJob),
+    ForgetPid(gary_wm.types.Pid),
+    ForgetWindow(gary_wm.types.WindowId),
+}
+
 @derive(std.Copy, std.Eq, std.Show)
 priv struct FocusJob {
     id: gary_wm.core.RequestId,
@@ -540,26 +560,32 @@ priv fn dispatch_frame_step(
 }
 
 priv fn run_ax_worker(
-    rx: view std.sync.Channel<gary_wm.core.AxRequest>,
+    rx: view std.sync.Channel<AxWorkerMsg>,
     out_ch: view std.sync.Channel<WorkerMsg>,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let cache = ElementCache.new()
     while true {
-        let req_res = try rx.recv()
-        let req = match move req_res {
-            .Ok(r) => move r,
+        let msg_res = try rx.recv()
+        let msg = match move msg_res {
+            .Ok(m) => move m,
             .Err(_) => break,
         }
-        let comp = execute_ax_request(req, mut cache, shared_resp)
-        push_worker_msg(out_ch, .Completed(move comp))
+        match move msg {
+            .Request(req) => {
+                let comp = execute_ax_request(req, mut cache, shared_resp)
+                push_worker_msg(out_ch, .Completed(move comp))
+            }
+            .ForgetPid(pid) => cache.forget_pid(pid),
+            .ForgetWindow(wid) => cache.forget_window(wid),
+        }
     }
     cache.close()
 }
 
 priv fn run_focus_worker(
-    rx: view std.sync.Channel<FocusJob>,
+    rx: view std.sync.Channel<FocusWorkerMsg>,
     out_ch: view std.sync.Channel<WorkerMsg>,
     focus_gen: std.sync.Atomic<u64>,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
@@ -568,10 +594,21 @@ priv fn run_focus_worker(
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let cache = ElementCache.new()
     while true {
-        let job_res = try rx.recv()
-        let job = match move job_res {
-            .Ok(j) => move j,
+        let msg_res = try rx.recv()
+        let msg = match move msg_res {
+            .Ok(m) => move m,
             .Err(_) => break,
+        }
+        let job = match move msg {
+            .Job(j) => j,
+            .ForgetPid(pid) => {
+                cache.forget_pid(pid)
+                continue
+            }
+            .ForgetWindow(wid) => {
+                cache.forget_window(wid)
+                continue
+            }
         }
         let w_buf: Vec<str> = []
         let outcome = execute_focus_window_async(
@@ -602,19 +639,23 @@ priv fn run_focus_worker(
 }
 
 priv fn run_raise_worker(
-    rx: view std.sync.Channel<RaiseJob>,
+    rx: view std.sync.Channel<RaiseWorkerMsg>,
     shared_writes: view std.sync.Mutex<gary_wm.frames.FrameWrites>,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let cache = ElementCache.new()
     while true {
-        let job_res = try rx.recv()
-        let job = match move job_res {
-            .Ok(j) => move j,
+        let msg_res = try rx.recv()
+        let msg = match move msg_res {
+            .Ok(m) => move m,
             .Err(_) => break,
         }
-        execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp)
+        match move msg {
+            .Job(job) => execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp),
+            .ForgetPid(pid) => cache.forget_pid(pid),
+            .ForgetWindow(wid) => cache.forget_window(wid),
+        }
     }
     cache.close()
 }

@@ -61,7 +61,7 @@ impl std.Eq for Outcome {
             .Done => b is .Done,
             .Changed(x) => match b {
                 .Changed(y) => x == y,
-                _ => false,
+                .Done | .Setting(_) | .Lost => false,
             },
             .Setting(rx) => match b {
                 .Setting(ry) => match rx {
@@ -71,7 +71,7 @@ impl std.Eq for Outcome {
                         .Ok(()) => false,
                     },
                 },
-                _ => false,
+                .Done | .Changed(_) | .Lost => false,
             },
             .Lost => b is .Lost,
         }

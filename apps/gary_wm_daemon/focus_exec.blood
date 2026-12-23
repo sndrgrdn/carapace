@@ -163,14 +163,17 @@ priv fn focus_element_with_gen(
     focus_gen: std.sync.Atomic<u64>,
     shared_breaker: view std.sync.Mutex<gary_wm.macos.FocusCircuitBreaker>,
     mut warnings: Vec<str>,
-) -> (bool, bool, Option<gary_wm.core.AxError>) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
+) -> (bool, bool, Option<gary_wm.core.AxError>, bool) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
     let superseded = is_focus_superseded(focus_gen, my_gen)
     let private_ok = false
     let raise_err: Option<gary_wm.core.AxError> = .None
+    let evict = false
     if !superseded {
         let main_attrs: [gary_wm.macos.Attribute; 2] = [.Main, .Focused]
         for attr in main_attrs {
-            let _ok = (try el.set_bool(attr, true)).is_ok()
+            if (try el.set_bool(attr, true)) is .Err(.InvalidUiElement) {
+                evict = true
+            }
         }
         superseded = is_focus_superseded(focus_gen, my_gen)
     }
@@ -185,10 +188,13 @@ priv fn focus_element_with_gen(
     if !superseded {
         let p_res = try el.perform(.Raise)
         if p_res is .Err(e) {
+            if e is .InvalidUiElement {
+                evict = true
+            }
             raise_err = .Some(ax_err(pid, .Some(e)))
         }
     }
-    (superseded, private_ok, raise_err)
+    (superseded, private_ok, raise_err, evict)
 }
 
 priv fn execute_focus_window_async(
@@ -211,7 +217,7 @@ priv fn execute_focus_window_async(
         .Ok(.None) => return .Done(.Some(ax_err(pid, .None))),
         .Err(e) => return .Done(.Some(ax_err(pid, .Some(e)))),
     }
-    let (superseded, private_ok, raise_err) = focus_element_with_gen(
+    let (superseded, private_ok, raise_err, evict) = focus_element_with_gen(
         el,
         pid,
         window,
@@ -222,6 +228,9 @@ priv fn execute_focus_window_async(
         mut warnings,
     )
     el.close()
+    if evict {
+        cache.evict(pid, window)
+    }
     if superseded || focus_gen.load(.SeqCst) != my_gen {
         return .Done(.Some(.Superseded))
     }

@@ -573,14 +573,24 @@ priv fn execute_raise_targets(
             .Ok(.None) | .Err(_) => continue,
         }
         let min_res = try el.bool_attr(.Minimized)
+        let evict: bool = false
         let minimized: Option<bool> = match min_res {
             .Ok(v) => v,
+            .Err(.InvalidUiElement) => {
+                evict = true
+                .None
+            }
             .Err(_) => .None,
         }
-        if minimized != .Some(true) && writes_allow_shared(shared_writes, permit) {
-            let _r = (try el.perform(.Raise)).is_ok()
+        if !evict && minimized != .Some(true) && writes_allow_shared(shared_writes, permit) {
+            if (try el.perform(.Raise)) is .Err(.InvalidUiElement) {
+                evict = true
+            }
         }
         el.close()
+        if evict {
+            cache.evict(pid, wid)
+        }
     }
 }
 

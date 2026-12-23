@@ -693,10 +693,6 @@ priv fn fit_small_in_place(
     let pinned_mask: u64 = 0u64
     let pinned_count: u64 = 0u64
     let pinned_sum: f64 = 0.0
-    let weight: f64 = 0.0
-    for i in 0u64..n {
-        weight += sizes[i]
-    }
     loop {
         let short: u64 = n
         for i in 0u64..n {
@@ -711,7 +707,12 @@ priv fn fit_small_in_place(
         pinned_mask |= 1u64 << short
         pinned_count += 1u64
         pinned_sum += minimums[short]
-        weight -= sizes[short]
+        let weight: f64 = 0.0
+        for i in 0u64..n {
+            if ((pinned_mask >> i) & 1u64) == 0u64 {
+                weight += sizes[i]
+            }
+        }
         let left: f64 = total - pinned_sum
         let free_count: u64 = sat_sub_u64(n, pinned_count)
         if weight > 0.0 {

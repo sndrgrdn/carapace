@@ -723,7 +723,7 @@ priv fn close_temp_dir(move td: std.r#test.TempDir) -> bool needs { std.sys.Fs }
 test "hermetic TempDir unix socket connect_and_send and KqueueWatcher" {
     provide { std.sys.Host, std.os.Libc, std.os.KqueueSys } {
         let td_res: Result<std.r#test.TempDir, bool> = try {
-            .Ok(std.r#test.TempDir.with_prefix("gwc")?)
+            .Ok(std.r#test.TempDir.new_in("/tmp", "gwc")?)
         } catch {
             std.sys.IoError { .. } => .Err(false),
         }

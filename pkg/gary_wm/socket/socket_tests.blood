@@ -830,7 +830,7 @@ impl Handler for BusHandler {
 test "live round trip, chmod 0600, limits, fault isolation, and exclusive bind" {
     provide { std.sys.Host, std.os.Libc, ChmodSys, std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = try {
-            std.r#test.TempDir.with_prefix("gwms1")?
+            std.r#test.TempDir.new_in("/tmp", "gwms1")?
         } catch {
             std.sys.IoError { .. } => {
                 assert false
@@ -958,7 +958,7 @@ priv linear struct BusReady {
 test "live subscribe streaming, cancel, and early publish overflow" {
     provide { std.sys.Host, std.os.Libc, ChmodSys, std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = try {
-            std.r#test.TempDir.with_prefix("gwms2")?
+            std.r#test.TempDir.new_in("/tmp", "gwms2")?
         } catch {
             std.sys.IoError { .. } => {
                 assert false
@@ -1218,7 +1218,7 @@ priv fn read_raw_stream_first_line(
 test "live lines 64 KiB boundary and unterminated eof" {
     provide { std.sys.Host, std.os.Libc, ChmodSys, std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = try {
-            std.r#test.TempDir.with_prefix("gwms3")?
+            std.r#test.TempDir.new_in("/tmp", "gwms3")?
         } catch {
             std.sys.IoError { .. } => {
                 assert false
@@ -1256,7 +1256,7 @@ test "live lines 64 KiB boundary and unterminated eof" {
 test "live stalled client does not block concurrent clients and receive timeout fires" {
     provide { std.sys.Host, std.os.Libc, ChmodSys, std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = try {
-            std.r#test.TempDir.with_prefix("gwms4")?
+            std.r#test.TempDir.new_in("/tmp", "gwms4")?
         } catch {
             std.sys.IoError { .. } => {
                 assert false

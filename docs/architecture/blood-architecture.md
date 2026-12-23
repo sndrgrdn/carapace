@@ -1,6 +1,6 @@
 # Blood architecture for Gary WM
 
-This blueprint maps `/Users/sander/Developer/gary-wm` (10 Rust crates and Tear models) onto an idiomatic Blood `0.0.19` workspace in `/Users/sander/Developer/gary-wm-blood`. It is designed as native Blood (capability-isolated `caps: []` pure packages, algebraic `service`/`bundle` effects, `linear struct` OS handles, ARC C23 `native/*.m`, and `pkg/verify` proofs), not Rust-in-Blood.
+This blueprint maps `/Users/sander/Developer/gary-wm` (10 Rust crates and Tear models) onto an idiomatic Blood `0.0.21` workspace in `/Users/sander/Developer/gary-wm-blood`. It is designed as native Blood (capability-isolated `caps: []` pure packages, algebraic `service`/`bundle` effects, `linear struct` OS handles, ARC C23 `native/*.m`, and `pkg/verify` proofs), not Rust-in-Blood.
 
 ## 1. Workspace layout and package DAG
 
@@ -49,7 +49,7 @@ gary_wm.types
 5. **Linear OS handles (`pub linear struct`) in `pkg/gary_wm/macos`.**
    Native handles (`EventTapSession`, `SwipeTapSession`, `SkyObserverSession`, `DisplayLinkSession`, `PowerObserverSession`, `BorderOverlayHandle`, `SwipeCompositorSession`) are `linear struct` types with explicit `.close(move self)` teardown. Native handles never enter `gary_wm.core`, persisted state, or cross-thread messages.
 6. **Zero `unsafe` in `.blood`; sole ARC C23 native boundary.**
-   Do not depend on external `pkg/objc` or `pkg/ui/inbox/darwin` (Blood `0.0.19` rejects external deps requiring `std.Unsafe`). All Objective-C, AppKit, Accessibility, `CGEventTap`, `ScreenCaptureKit`, `QuartzCore`, and SkyLight SPI code lives in `pkg/gary_wm/macos/native/*.m`, compiled with `-std=c23 -Wall -Wextra -Wshadow -fobjc-arc -Werror`. Never pass the address of a Blood `mut` local to retained or async C/ObjC callbacks; allocate callback contexts in C/ObjC.
+   Do not depend on external `pkg/objc` or `pkg/ui/inbox/darwin` (Blood `0.0.21` rejects external deps requiring `std.Unsafe`). All Objective-C, AppKit, Accessibility, `CGEventTap`, `ScreenCaptureKit`, `QuartzCore`, and SkyLight SPI code lives in `pkg/gary_wm/macos/native/*.m`, compiled with `-std=c23 -Wall -Wextra -Wshadow -fobjc-arc -Werror`. Never pass the address of a Blood `mut` local to retained or async C/ObjC callbacks; allocate callback contexts in C/ObjC.
 7. **Dynamic SkyLight resolution (`dlopen(RTLD_NOLOAD)`).**
    `native/gary_wm_spi.m` resolves SkyLight/HIServices private symbols via `dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_LAZY | RTLD_NOLOAD)` + `dlsym`. Release binaries link only public `/System/Library/Frameworks/*` and `/usr/lib/*`, verified by `just otool-check`.
 8. **Blood stdlib & builtin packages over reimplementation.**

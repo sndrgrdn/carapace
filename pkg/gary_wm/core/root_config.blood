@@ -135,11 +135,13 @@ pub fn Wm.handle_gary_bus_disconnected(mut wm: Wm, mut fx: Vec<Effect>) needs { 
 }
 
 pub fn Wm.start_reload(mut wm: Wm, move to: ReplyTo, mut fx: Vec<Effect>) {
-    if !wm.phase.is_busy() {
-        let id = RequestId { token: wm.tokens.issue() }
-        wm.enter_blocker(.Reload { request: id, reply_to: move to })
-        wm.req(.Reload, .LoadConfig(id), mut fx)
+    if wm.phase.is_busy() {
+        wm.outbox.push(Outgoing { to: move to, reply: .Error("a command is still running") })
+        return
     }
+    let id = RequestId { token: wm.tokens.issue() }
+    wm.enter_blocker(.Reload { request: id, reply_to: move to })
+    wm.req(.Reload, .LoadConfig(id), mut fx)
 }
 
 pub fn Wm.reloaded(

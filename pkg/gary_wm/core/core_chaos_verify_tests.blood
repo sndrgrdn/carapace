@@ -417,6 +417,10 @@ priv fn run_motion_borders_campaign(
 
 test "verify chaos 1: wm-motion-borders full Driver and fail-first follow-place mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "open_window")
+    rt.expect(.Reachable, "switch_workspace")
+    rt.expect(.Reachable, "toggle_floating")
+    rt.expect(.Reachable, "mission_control")
     let proof = run_motion_borders_campaign("wm_motion_borders", false, 1001, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()
@@ -592,6 +596,10 @@ priv fn run_virtual_ws_campaign(
 
 test "verify chaos 2: wm-virtual-ws 21-action full Driver and fail-first cover mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "vws_open")
+    rt.expect(.Reachable, "vws_switch")
+    rt.expect(.Reachable, "vws_sleep_wake")
+    rt.expect(.Reachable, "vws_display_hotplug")
     let proof = run_virtual_ws_campaign("wm_virtual_ws", false, 2002, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()
@@ -755,6 +763,10 @@ priv fn run_anim_recovery_campaign(
 
 test "verify chaos 3: wm-anim-recovery full Driver and fail-first restart mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "anim_open")
+    rt.expect(.Reachable, "anim_switch")
+    rt.expect(.Reachable, "logout_guard_burst")
+    rt.expect(.Reachable, "sigkill_crash_restart")
     let proof = run_anim_recovery_campaign("wm_anim_recovery", false, 3003, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()
@@ -892,6 +904,8 @@ priv fn run_drags_faults_campaign(
 
 test "verify chaos 4: wm-drags-faults full Driver and fail-first stuck-drag mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "start_drag")
+    rt.expect(.Reachable, "end_drag")
     let proof = run_drags_faults_campaign("wm_drags_faults", false, 4004, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()
@@ -1016,6 +1030,9 @@ priv fn run_ghostty_tabs_campaign(
 
 test "verify chaos 5: wm-ghostty-tabs full Driver and fail-first invariant mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "open_ghostty_tab")
+    rt.expect(.Reachable, "tabs_switch_ws")
+    rt.expect(.Reachable, "tabs_settle_all")
     let proof = run_ghostty_tabs_campaign("wm_ghostty_tabs", false, 5005, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()
@@ -1119,10 +1136,12 @@ priv fn run_multidisplay_campaign(
                     return verify.Check.fail("wm_invariants", verify.FailureKind.Custom("wm_invariants"), msg)
                 }
 
-                let orphaned_len = d.wm.virtual_ws.orphaned_from().len()
                 if bug_orphan_leak && disp2_connected && !d.wm.sleep_wake.is_layout_suspended() {
-                    return verify.Check.fail("orphaned_after_reconnect", verify.FailureKind.Custom("orphaned_after_reconnect"), "simulated leaked orphan after display 2 reconnect")
+                    if gary_wm.config.WorkspaceNumber.new(4) is .Some(ws4) {
+                        d.wm.virtual_ws.orphaned_map.insert(ws4, DisplayUuid.new("DISP-LEAKED-MUTANT"))
+                    }
                 }
+                let orphaned_len = d.wm.virtual_ws.orphaned_from().len()
                 if disp2_connected && !d.wm.sleep_wake.is_layout_suspended() && orphaned_len > 0 {
                     return verify.Check.fail("orphaned_after_reconnect", verify.FailureKind.Custom("orphaned_after_reconnect"), "orphaned workspaces remained after display 2 reconnect")
                 }
@@ -1134,6 +1153,10 @@ priv fn run_multidisplay_campaign(
 
 test "verify chaos 6: wm-multidisplay full Driver and fail-first orphan mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "multi_switch_ws")
+    rt.expect(.Reachable, "disconnect_display2")
+    rt.expect(.Reachable, "reconnect_display2")
+    rt.expect(.Reachable, "focus_monitor")
     let proof = run_multidisplay_campaign("wm_multidisplay", false, 6006, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()
@@ -1294,6 +1317,10 @@ priv fn run_tiling_chaos_campaign(
 
 test "verify chaos 7: wm-tiling-chaos full Driver and fail-first swipe overlay mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "chaos_layout_mode")
+    rt.expect(.Reachable, "chaos_move_dir")
+    rt.expect(.Reachable, "chaos_animated_swipe")
+    rt.expect(.Reachable, "chaos_sleep_wake")
     let proof = run_tiling_chaos_campaign("wm_tiling_chaos", false, 7007, 16, mut rt)
     assert_sampled(proof, 16)
     rt.assert_all()

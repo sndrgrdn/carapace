@@ -347,11 +347,11 @@ pub fn Watcher.step(mut w: Watcher, event: WatcherEvent) -> Vec<WatcherEffect> n
             }
             .Retry { id: active } if active == fired => {
                 w.timer = .Idle
-                if w.rewatch(mut fx) {
+                if w.rewatch(mut fx) && (w.timer is .Idle) {
                     w.arm_recovered(DEBOUNCE_MS, mut fx)
                 }
             }
-            _ => {}
+            .Idle | .Reload { .. } | .Recovered { .. } | .Retry { .. } => {}
         },
         .ObservationFailed { id } => {
             let before_len: u64 = w.active_watches.len()

@@ -557,7 +557,15 @@ priv fn step_transition_inner(
             }
         }
 
-        (st, _) => (move st, []),
+        (st, .Begin { .. })
+        | (st, .Move { .. })
+        | (st, .Release { .. })
+        | (st, .Cancel { .. })
+        | (st, .CaptureFinished { .. })
+        | (st, .Tick { .. })
+        | (st, .PreCommitDone { .. })
+        | (st, .Timeout { .. })
+        | (st, .Abort) => (move st, []),
     }
 }
 

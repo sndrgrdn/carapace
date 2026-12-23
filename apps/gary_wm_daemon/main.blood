@@ -48,6 +48,16 @@ priv layer LiveCliHost: CliHost needs { std.sys.Stdio, gary_wm.macos.MacSys } {
     }
 }
 
+priv fn run_daemon_with_assistive(
+    paths: Paths,
+    home: str,
+    assistive_flag: view std.sync.Atomic<bool>,
+) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, gary_wm.socket.ChmodSys, gary_wm.macos.MacBridges } {
+    provide { MacEnhancedUiBackend(assistive_flag) } {
+        launch_daemon(paths, home, assistive_flag)
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, gary_wm.socket.ChmodSys, gary_wm.macos.MacBridges } {
         std.sys.Process.ignore_sigpipe()
@@ -73,9 +83,8 @@ pub fn main() -> u8 {
             .Done(s) => s,
             .LaunchDaemon(paths) => {
                 let (vo, sc) = gary_wm.macos.assistive_technology()
-                provide { MacEnhancedUiBackend(vo || sc) } {
-                    launch_daemon(paths, home)
-                }
+                let assistive_flag = std.sync.Atomic.new(vo || sc)
+                run_daemon_with_assistive(paths, home, assistive_flag)
             }
         }
         status.code()

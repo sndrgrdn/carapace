@@ -443,6 +443,18 @@ uint8_t gary_wm_mac_process_name(int32_t pid, uint8_t *out_buf, uint64_t out_cap
     size_t slen = strnlen(buf, (size_t)(n > 64 ? 64 : n));
     if (slen > out_cap) {
         slen = (size_t)out_cap;
+        size_t i = slen;
+        while (i > 0u && (((uint8_t)buf[i - 1u]) & 0xC0u) == 0x80u) i--;
+        if (i > 0u) {
+            uint8_t lead = (uint8_t)buf[i - 1u];
+            size_t need = (lead & 0x80u) == 0u ? 1u
+                : (lead & 0xE0u) == 0xC0u ? 2u
+                : (lead & 0xF0u) == 0xE0u ? 3u
+                : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
+            if (need == 0u || (slen - (i - 1u)) < need) slen = i - 1u;
+        } else {
+            slen = 0u;
+        }
     }
     memcpy(out_buf, buf, slen);
     *out_len = (uint64_t)slen;
@@ -870,72 +882,6 @@ uint8_t gary_wm_mac_spawn_shell_command(
     return ok ? 1u : 0u;
 }
 
-typedef struct {
-    int kq;
-    int wake_fd;
-} PipeWatchCtx;
-
-static void *pipe_watch_thread(void *arg) {
-    PipeWatchCtx *ctx = (PipeWatchCtx *)arg;
-    struct kevent ev;
-    memset(&ev, 0, sizeof(ev));
-    for (;;) {
-        int n = kevent(ctx->kq, NULL, 0, &ev, 1, NULL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n > 0 && (ev.flags & EV_EOF) != 0) {
-            break;
-        }
-    }
-    close(ctx->kq);
-    uint8_t b = 1u;
-    ssize_t w = write(ctx->wake_fd, &b, 1u);
-    (void)w;
-    gary_wm_mac_wake_main_runloop();
-    free(ctx);
-    return NULL;
-}
-
-uint8_t gary_wm_mac_watch_pipe_closed(int32_t fd, int32_t wake_write_fd) {
-    struct stat st;
-    memset(&st, 0, sizeof(st));
-    if (fstat(fd, &st) != 0) {
-        return 0u;
-    }
-    mode_t fmt = st.st_mode & S_IFMT;
-    if (fmt != S_IFIFO && fmt != S_IFSOCK) {
-        return 0u;
-    }
-    int kq = kqueue();
-    if (kq < 0) {
-        return 0u;
-    }
-    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
-    struct kevent ch;
-    EV_SET(&ch, (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(kq, &ch, 1, NULL, 0, NULL) < 0) {
-        close(kq);
-        return 0u;
-    }
-    PipeWatchCtx *ctx = (PipeWatchCtx *)calloc(1u, sizeof(PipeWatchCtx));
-    if (ctx == NULL) {
-        close(kq);
-        return 0u;
-    }
-    ctx->kq = kq;
-    ctx->wake_fd = wake_write_fd;
-    pthread_t th;
-    if (pthread_create(&th, NULL, pipe_watch_thread, ctx) != 0) {
-        close(kq);
-        free(ctx);
-        return 0u;
-    }
-    pthread_detach(th);
-    return 1u;
-}
-
 static os_unfair_lock g_sig_claims_lock = OS_UNFAIR_LOCK_INIT;
 typedef struct {
     int sig;
@@ -1108,6 +1054,10 @@ static int kq_wait_events(int kq, int64_t timeout_ms, struct kevent *evs, int ca
 
 uint64_t gary_wm_mac_signal_watcher_create(const int32_t *sigs, uint64_t sigs_len, int32_t *out_err) {
     if (out_err != NULL) *out_err = 0;
+    if (sigs_len > 0u && sigs == NULL) {
+        if (out_err != NULL) *out_err = EINVAL;
+        return 0u;
+    }
     int kq = create_wakeable_kqueue(out_err);
     if (kq < 0) return 0u;
     int err = 0;
@@ -1224,7 +1174,7 @@ typedef struct {
 uint8_t gary_wm_mac_file_identity(
     const uint8_t *path_ptr,
     uint64_t path_len,
-    uint8_t evtonly,
+    uint8_t mode,
     uint64_t *out_dev,
     uint64_t *out_ino
 ) {
@@ -1233,7 +1183,7 @@ uint8_t gary_wm_mac_file_identity(
     if (path == NULL) return 0u;
     struct stat st;
     memset(&st, 0, sizeof(st));
-    if (evtonly != 0u) {
+    if (mode == 1u) {
         if (stat(path, &st) != 0 || S_ISFIFO(st.st_mode)) {
             free(path);
             return 0u;
@@ -1243,6 +1193,10 @@ uint8_t gary_wm_mac_file_identity(
         if (fd < 0) return 0u;
         int rc = fstat(fd, &st);
         close(fd);
+        if (rc != 0) return 0u;
+    } else if (mode == 2u) {
+        int rc = lstat(path, &st);
+        free(path);
         if (rc != 0) return 0u;
     } else {
         int rc = stat(path, &st);

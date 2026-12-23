@@ -568,7 +568,7 @@ priv layer LiveNamespace: gary_wm.config.Namespace needs { std.sys.Fs, gary_wm.m
         } else {
             .Other
         }
-        let .Some(id) = gary_wm.macos.FileIdentity.of(path) else { return .None }
+        let .Some(id) = gary_wm.macos.FileIdentity.from_link(path) else { return .None }
         .Some(gary_wm.config.NodeInfo {
             identity: gary_wm.config.FileIdentity { device: id.device, inode: id.inode },
             kind: kind,

@@ -216,7 +216,7 @@ pub fn app_is_running(path: str) -> bool needs { std.os.Libc } {
             std.os.close_quiet(move fd)
             true
         },
-        .Err(_) => false,
+        .Err(e) => e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS,
     }
 }
 

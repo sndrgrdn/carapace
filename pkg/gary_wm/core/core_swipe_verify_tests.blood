@@ -364,11 +364,19 @@ priv fn run_swipe_adapter_campaign(
 
 test "verify SwipeRecognizer CgEvent and Multitouch campaigns with fail-first mutants" {
     let rt_cg = verify.ReachTracker.new()
+    rt_cg.expect(.Reachable, "clean_swipe_fired")
+    rt_cg.expect(.Reachable, "resting_thumb_rejected")
+    rt_cg.expect(.Reachable, "vertical_rejected")
+    rt_cg.expect(.Reachable, "mid_cancel")
     let cg_proof = run_swipe_adapter_campaign("swipe_cgevent", true, false, false, 101, 48, mut rt_cg)
     assert cg_proof is .Sampled { accepted: 48, .. }
     rt_cg.assert_all()
 
     let rt_mt = verify.ReachTracker.new()
+    rt_mt.expect(.Reachable, "clean_swipe_fired")
+    rt_mt.expect(.Reachable, "resting_thumb_rejected")
+    rt_mt.expect(.Reachable, "vertical_rejected")
+    rt_mt.expect(.Reachable, "sleep_wake_reenum")
     let mt_proof = run_swipe_adapter_campaign("swipe_multitouch", false, false, false, 202, 48, mut rt_mt)
     assert mt_proof is .Sampled { accepted: 48, .. }
     rt_mt.assert_all()
@@ -555,6 +563,10 @@ priv fn run_swipe_transition_campaign(
 
 test "verify SwipeTransition hostile schedule and fail-first overlay leak mutant" {
     let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "begin")
+    rt.expect(.Reachable, "release")
+    rt.expect(.Reachable, "overlay_shown")
+    rt.expect(.Reachable, "overlay_hidden")
     let proof = run_swipe_transition_campaign("swipe_transition", false, 303, 64, mut rt)
     assert proof is .Sampled { accepted: 64, .. }
     rt.assert_all()

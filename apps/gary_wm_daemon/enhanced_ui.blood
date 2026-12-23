@@ -151,14 +151,14 @@ pub fn EnhancedUiController.shutdown(mut c: EnhancedUiController) needs { Enhanc
 }
 
 priv layer MacEnhancedUiBackend(
-    assistive: bool,
+    assistive: std.sync.Atomic<bool>,
 ): EnhancedUiBackend needs { gary_wm.macos.MacSys, gary_wm.macos.MacAx } {
     fn now_nanos() -> u64 {
         gary_wm.macos.uptime_nanos()
     }
 
     fn assistive_active() -> bool {
-        assistive
+        assistive.load(.SeqCst)
     }
 
     fn disable_if_enabled(pid: gary_wm.types.Pid) -> EnhancedUiDisableOutcome {

@@ -1042,7 +1042,7 @@ static void sky_notify_handler(uint32_t raw_kind, void *data, size_t length, voi
         memcpy(&wid, buf, 4u);
     }
     int32_t pid = 0;
-    int32_t cid = gary_wm_mac_spi_main_connection();
+    int32_t cid = gary_wm_mac_spi_query_connection();
     if (raw_kind == 1325u || raw_kind == 1326u || raw_kind == 804u || raw_kind == 723u || raw_kind == 815u) {
         if (wid > 0u) (void)gary_wm_mac_spi_window_pid(cid, wid, &pid);
     } else if (raw_kind == 1508u) {

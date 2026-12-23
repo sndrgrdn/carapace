@@ -24,9 +24,24 @@ static uint64_t copy_nsstring_utf8(NSString *s, uint8_t *buf, uint64_t cap) {
     if (s == nil || buf == NULL || cap == 0u) return 0u;
     NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
     if (data == nil) return 0u;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
     uint64_t len = (uint64_t)data.length;
-    if (len > cap) len = cap;
-    if (len > 0u) memcpy(buf, data.bytes, (size_t)len);
+    if (len > cap) {
+        len = cap;
+        uint64_t i = len;
+        while (i > 0u && (bytes[i - 1u] & 0xC0u) == 0x80u) i--;
+        if (i > 0u) {
+            uint8_t lead = bytes[i - 1u];
+            uint64_t need = (lead & 0x80u) == 0u ? 1u
+                : (lead & 0xE0u) == 0xC0u ? 2u
+                : (lead & 0xF0u) == 0xE0u ? 3u
+                : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
+            if (need == 0u || (len - (i - 1u)) < need) len = i - 1u;
+        } else {
+            len = 0u;
+        }
+    }
+    if (len > 0u) memcpy(buf, bytes, (size_t)len);
     return len;
 }
 

@@ -1022,10 +1022,12 @@ priv fn pop_next_task(mut sched: FrameScheduler, pid: gary_wm.types.Pid) -> Opti
 }
 
 priv fn scale_duration(d: std.time.Duration, num: i64, den: i64) -> std.time.Duration {
-    if d.ns <= 0i64 {
+    if d.ns <= 0i64 || num <= 0i64 || den <= 0i64 {
         return std.time.Duration { ns: 0i64 }
     }
-    std.time.Duration { ns: (d.ns * num) / den }
+    let q: i64 = d.ns / den
+    let r: i64 = d.ns % den
+    std.time.Duration { ns: q * num + (r * num) / den }
 }
 
 priv fn any_settle_live(
@@ -1134,7 +1136,7 @@ priv fn run_lane_drain(
         return
     }
     let needs_prepare: bool = lane.lifecycle != .Prepared
-    if lane.lifecycle == .Unprepared {
+    if needs_prepare {
         lane.lifecycle = .Prepared
     }
     let entries: Vec<FrameJob> = std.mem.take(mut lane.pending)
