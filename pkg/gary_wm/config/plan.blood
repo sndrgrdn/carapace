@@ -1,0 +1,306 @@
+namespace gary_wm.config
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct Inner {
+    pub horizontal: i64,
+    pub vertical: i64,
+}
+
+@inline(always)
+pub fn Inner.both(v: i64) -> Inner {
+    Inner {
+        horizontal: v,
+        vertical: v,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct Sides {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
+}
+
+@inline(always)
+pub fn Sides.all(v: i64) -> Sides {
+    Sides {
+        top: v,
+        bottom: v,
+        left: v,
+        right: v,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct Gaps {
+    pub inner: Inner,
+    pub outer: Sides,
+}
+
+pub fn Gaps.default() -> Gaps {
+    Gaps {
+        inner: Inner.both(8i64),
+        outer: Sides.all(8i64),
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Show)
+pub struct GapsPatch {
+    pub horizontal: Option<i64>,
+    pub vertical: Option<i64>,
+    pub top: Option<i64>,
+    pub bottom: Option<i64>,
+    pub left: Option<i64>,
+    pub right: Option<i64>,
+}
+
+pub fn GapsPatch.default() -> GapsPatch {
+    GapsPatch {
+        horizontal: .None,
+        vertical: .None,
+        top: .None,
+        bottom: .None,
+        left: .None,
+        right: .None,
+    }
+}
+
+pub fn Gaps.applying(g: Gaps, p: GapsPatch) -> Gaps {
+    Gaps {
+        inner: Inner {
+            horizontal: p.horizontal ?? g.inner.horizontal,
+            vertical: p.vertical ?? g.inner.vertical,
+        },
+        outer: Sides {
+            top: p.top ?? g.outer.top,
+            bottom: p.bottom ?? g.outer.bottom,
+            left: p.left ?? g.outer.left,
+            right: p.right ?? g.outer.right,
+        },
+    }
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn read_pts(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    key: str,
+) -> Option<i64> fails { Error } {
+    let .Some(v) = table_int(mut t, spans, key)? else { return .None }
+    if v < 0i64 {
+        let s: str = ""
+        std.text.push_i64(mut s, v)
+        table_warn(t, spans, mut warnings, key, "should be 0 or more; still read as ${s}", .Some(Fix.new(move s, "0")))
+    }
+    .Some(v)
+}
+
+priv fn read_top_pts(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    key: str,
+    env: GaryEnv,
+) -> Option<i64> fails { Error } {
+    let exp: str = "an integer, 'gary-bar', 'gary-bar+<n>' or 'gary-bar-<n>'"
+    let (v, is_int): (i64, bool) = match table_int_or_string(mut t, spans, key, exp)? {
+        .None => return .None,
+        .Some(.Int { value }) => (value, true),
+        .Some(.Str { value }) => {
+            let .Some(offset) = parse_gary_bar_expr(value) else {
+                fail table_err(t, spans, key, "'${value}' is not valid: expected ${exp}")
+            }
+            (saturating_add_i64(env.bar_height, offset), false)
+        }
+    }
+    if v < 0i64 {
+        let s: str = ""
+        std.text.push_i64(mut s, v)
+        let fix: Option<Fix> = if is_int { .Some(Fix.new(s.clone(), "0")) } else { .None }
+        table_warn(t, spans, mut warnings, key, "should be 0 or more; still read as ${s}", move fix)
+    }
+    .Some(v)
+}
+
+priv fn read_gaps_patch(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    env: GaryEnv,
+) -> GapsPatch fails { Error } {
+    let p: GapsPatch = GapsPatch.default()
+    if table_sub_if_table(mut t, spans, "inner")? is .Some(sub) {
+        p.horizontal = read_pts(mut sub, spans, mut warnings, "horizontal")?
+        p.vertical = read_pts(mut sub, spans, mut warnings, "vertical")?
+        let _ = table_done(sub, spans, mut warnings)?
+    } else if read_pts(mut t, spans, mut warnings, "inner")? is .Some(v) {
+        p.horizontal = .Some(v)
+        p.vertical = .Some(v)
+    }
+    if table_sub_if_table(mut t, spans, "outer")? is .Some(sub) {
+        p.top = read_top_pts(mut sub, spans, mut warnings, "top", env)?
+        p.bottom = read_pts(mut sub, spans, mut warnings, "bottom")?
+        p.left = read_pts(mut sub, spans, mut warnings, "left")?
+        p.right = read_pts(mut sub, spans, mut warnings, "right")?
+        let _ = table_done(sub, spans, mut warnings)?
+    } else if read_pts(mut t, spans, mut warnings, "outer")? is .Some(v) {
+        p.top = .Some(v)
+        p.bottom = .Some(v)
+        p.left = .Some(v)
+        p.right = .Some(v)
+    }
+    let _ = table_done(t, spans, mut warnings)?
+    p
+}
+
+@derive(std.Eq, std.Hash, std.Show)
+pub struct Monitor {
+    pub name: str,
+    pub is_main: bool,
+    pub count: u64,
+}
+
+pub fn Monitor.new(move name: str, is_main: bool, count: u64) -> Monitor {
+    Monitor {
+        name: move name,
+        is_main: is_main,
+        count: count,
+    }
+}
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub enum MonitorPattern {
+    Main,
+    Secondary,
+    Name { pattern: str },
+}
+
+pub fn MonitorPattern.new(text: str) -> MonitorPattern {
+    match text {
+        "main" => .Main,
+        "secondary" => .Secondary,
+        _ => .Name { pattern: text.clone() },
+    }
+}
+
+pub fn MonitorPattern.matches(pat: MonitorPattern, m: Monitor) -> bool {
+    match pat {
+        .Main => m.is_main,
+        .Secondary => m.count == 2u64 && !m.is_main,
+        .Name { pattern } => contains_ignoring_case(m.name, pattern),
+    }
+}
+
+pub fn MonitorPattern.specificity(pat: MonitorPattern) -> i64 {
+    match pat {
+        .Main | .Secondary => -1i64,
+        .Name { pattern } => {
+            let cnt: u64 = gary_wm.types.character_count(pattern)
+            if cnt > std.i64.MAX.to_u64() { std.i64.MAX } else { cnt.to_i64() }
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct DisplayOverride {
+    pub pattern: MonitorPattern,
+    pub gaps: GapsPatch,
+}
+
+priv fn read_display_override(
+    pattern: str,
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    env: GaryEnv,
+) -> DisplayOverride fails { Error } {
+    if pattern.is_empty() {
+        fail Error.at(t.path.clone(), "a display pattern can't be empty")
+    }
+    let gaps: GapsPatch = match table_sub(mut t, spans, "gaps", false)? {
+        .Some(sub) => read_gaps_patch(mut sub, spans, mut warnings, env)?,
+        .None => GapsPatch.default(),
+    }
+    if table_int(mut t, spans, "workspaces")?.is_some() {
+        fail table_err(t, spans, "workspaces", "workspaces are numbered across displays now; put one on a display with [workspace-to-display]")
+    }
+    let _ = table_done(t, spans, mut warnings)?
+    DisplayOverride {
+        pattern: MonitorPattern.new(pattern),
+        gaps: gaps,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PlanDisplay {
+    pub uuid: str,
+    pub monitor: Monitor,
+}
+
+pub struct WorkspacePlan {
+    pub count: u64,
+    pub assignments: std.OrderedMap<WorkspaceNumber, NonEmpty<MonitorPattern>>,
+}
+
+pub fn WorkspacePlan.new(
+    count: u64,
+    move assignments: std.OrderedMap<WorkspaceNumber, NonEmpty<MonitorPattern>>,
+) -> WorkspacePlan {
+    WorkspacePlan {
+        count: count,
+        assignments: move assignments,
+    }
+}
+
+pub fn WorkspacePlan.from_config(config: Config) -> WorkspacePlan {
+    WorkspacePlan.new(config.workspaces.get(), config.workspace_displays.clone())
+}
+
+pub fn WorkspacePlan.homes(plan: WorkspacePlan, displays: [PlanDisplay]) -> std.OrderedMap<WorkspaceNumber, str> {
+    let out: std.OrderedMap<WorkspaceNumber, str> = std.OrderedMap.new()
+    if displays.is_empty() {
+        return out
+    }
+    let main_idx: u64 = 0u64
+    for i in 0u64..displays.len() {
+        if displays[i].monitor.is_main {
+            main_idx = i
+            break
+        }
+    }
+    for n_raw in 1u64..=plan.count {
+        let .Some(wn) = WorkspaceNumber.new(n_raw) else { continue }
+        let hit_uuid: Option<str> = .None
+        if plan.assignments.get_view(wn) is .Some(pats) {
+            let ps: [MonitorPattern] = pats.as_slice()
+            for pi in 0u64..ps.len() {
+                for di in 0u64..displays.len() {
+                    if ps[pi].matches(displays[di].monitor) {
+                        hit_uuid = .Some(displays[di].uuid.clone())
+                        break
+                    }
+                }
+                if hit_uuid.is_some() {
+                    break
+                }
+            }
+        }
+        let chosen: str = match hit_uuid {
+            .Some(u) => move u,
+            .None => displays[main_idx].uuid.clone(),
+        }
+        out.insert(wn, move chosen)
+    }
+    out
+}

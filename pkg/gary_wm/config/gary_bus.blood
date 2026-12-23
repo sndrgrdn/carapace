@@ -1,0 +1,431 @@
+namespace gary_wm.config
+
+pub const INITIAL_BUS_BACKOFF_MS: u64 = 100u64
+pub const MAX_BUS_BACKOFF_MS: u64 = 5000u64
+
+@derive(std.Eq)
+pub enum BusParseError {
+    InvalidJson { message: str },
+    MissingType,
+    MissingField { field: str },
+    InvalidField { field: str },
+}
+
+impl std.Show for BusParseError {
+    fn show(x: BusParseError, mut s: str) {
+        match x {
+            .InvalidJson { message } => {
+                s.push("invalid garyd bus JSON: ")
+                s.push(message)
+            }
+            .MissingType => s.push("garyd bus message missing string \"type\""),
+            .MissingField { field } => {
+                s.push("garyd bus message missing field \"")
+                s.push(field)
+                s.push("\"")
+            }
+            .InvalidField { field } => {
+                s.push("garyd bus message has invalid field \"")
+                s.push(field)
+                s.push("\"")
+            }
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct GaryBusDisplay {
+    pub id: str,
+    pub index: u64,
+    pub band: f64,
+    pub refresh_rate: u32,
+    pub notch: Option<(f64, f64)>,
+}
+
+@derive(std.Eq)
+pub enum GaryBusMessage {
+    Welcome { client: u64 },
+    Theme { palette: GaryPalette, preview: bool },
+    Insets { insets: GaryInsets },
+    Displays { displays: Vec<GaryBusDisplay> },
+    Pong,
+    Error { message: str },
+    Ignored,
+}
+
+pub fn encode_hello(name: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "hello")
+    w.field_str("name", name)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+pub fn encode_subscribe_wm() -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "setSubscriptions")
+    w.key("topics")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("kind", "theme")
+    w.end_object()
+    w.begin_object()
+    w.field_str("kind", "insets")
+    w.end_object()
+    w.begin_object()
+    w.field_str("kind", "displays")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn clamp_unit(v: f64) -> Option<f64> {
+    if std.f64.is_finite(v) {
+        .Some(std.f64.clamp(v, 0.0, 1.0))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_rgba_object(value: std.json.Value) -> Option<Color> {
+    let .Some(rv) = value.get_view("r") else { return .None }
+    let .Some(gv) = value.get_view("g") else { return .None }
+    let .Some(bv) = value.get_view("b") else { return .None }
+    let .Some(rf) = rv.as_f64() else { return .None }
+    let .Some(gf) = gv.as_f64() else { return .None }
+    let .Some(bf) = bv.as_f64() else { return .None }
+    let .Some(r) = clamp_unit(rf) else { return .None }
+    let .Some(g) = clamp_unit(gf) else { return .None }
+    let .Some(b) = clamp_unit(bf) else { return .None }
+    let a: f64 = match value.get_view("a") {
+        .Some(av) => match av.as_f64() {
+            .Some(af) => clamp_unit(af) ?? 1.0,
+            .None => 1.0,
+        },
+        .None => 1.0,
+    }
+    .Some(Color {
+        red: r,
+        green: g,
+        blue: b,
+        alpha: a,
+    })
+}
+
+priv fn parse_theme_palette(theme: std.json.Value) -> GaryPalette fails { BusParseError } {
+    if !theme.is_object() {
+        fail .InvalidField { field: "theme" }
+    }
+    let .Some(colors_val) = theme.get_view("colors") else {
+        fail .MissingField { field: "theme.colors" }
+    }
+    match colors_val {
+        .Object { keys, values } => {
+            let colors: std.OrderedMap<str, Color> = std.OrderedMap.new()
+            for i in 0u64..keys.len() {
+                if parse_rgba_object(values[i]) is .Some(c) {
+                    colors.insert(keys[i].clone(), c)
+                }
+            }
+            let mode: GaryMode = match colors.get_view("background") {
+                .Some(bg) => if is_light(bg) { .Light } else { .Dark },
+                .None => .Dark,
+            }
+            GaryPalette {
+                mode: mode,
+                colors: move colors,
+            }
+        }
+        _ => fail .MissingField { field: "theme.colors" },
+    }
+}
+
+priv fn parse_bus_inset_edge(value: Option<view std.json.Value>) -> i64 {
+    match value {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => clamp_inset_edge(f),
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+priv fn parse_bus_insets(value: std.json.Value) -> GaryInsets fails { BusParseError } {
+    match value {
+        .Object { keys, values } => {
+            let displays: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.new()
+            for i in 0u64..keys.len() {
+                let id: str = keys[i]
+                if id.is_empty() || !values[i].is_object() {
+                    continue
+                }
+                let ins: ScreenInsets = ScreenInsets {
+                    top: parse_bus_inset_edge(values[i].get_view("top")),
+                    bottom: parse_bus_inset_edge(values[i].get_view("bottom")),
+                    left: parse_bus_inset_edge(values[i].get_view("left")),
+                    right: parse_bus_inset_edge(values[i].get_view("right")),
+                }
+                if !ins.is_empty() {
+                    displays.insert(id.clone(), ins)
+                }
+            }
+            GaryInsets {
+                pid: .None,
+                displays: move displays,
+            }
+        }
+        _ => fail .InvalidField { field: "insets" },
+    }
+}
+
+priv fn parse_bus_displays(value: std.json.Value) -> Vec<GaryBusDisplay> fails { BusParseError } {
+    match value {
+        .List { items } => {
+            let displays: Vec<GaryBusDisplay> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let item: std.json.Value = items[i]
+                if !item.is_object() {
+                    continue
+                }
+                let .Some(id_val) = item.get_view("id") else { continue }
+                let .Some(id) = id_val.as_str() else { continue }
+                let index: u64 = match item.get_view("index") {
+                    .Some(v) => v.as_u64() ?? 0u64,
+                    .None => 0u64,
+                }
+                let band: f64 = match item.get_view("band") {
+                    .Some(v) => match v.as_f64() {
+                        .Some(f) if std.f64.is_finite(f) && f >= 0.0 => f,
+                        _ => 0.0,
+                    },
+                    .None => 0.0,
+                }
+                let rr_opt: Option<u64> = match item.get_view("refresh_rate") {
+                    .Some(v) => v.as_u64(),
+                    .None => match item.get_view("refreshRate") {
+                        .Some(v) => v.as_u64(),
+                        .None => .None,
+                    },
+                }
+                let refresh_rate: u32 = match rr_opt {
+                    .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
+                    _ => 0u32,
+                }
+                let notch: Option<(f64, f64)> = match item.get_view("notch") {
+                    .Some(nv) if nv.is_object() => {
+                        match (nv.get_view("left"), nv.get_view("right")) {
+                            (.Some(lv), .Some(rv)) => match (lv.as_f64(), rv.as_f64()) {
+                                (.Some(l), .Some(r)) if std.f64.is_finite(l) && std.f64.is_finite(r) && l >= 0.0 && r > l => .Some((l, r)),
+                                _ => .None,
+                            },
+                            _ => .None,
+                        }
+                    }
+                    _ => .None,
+                }
+                displays.push(GaryBusDisplay {
+                    id: move id,
+                    index: index,
+                    band: band,
+                    refresh_rate: refresh_rate,
+                    notch: notch,
+                })
+            }
+            displays
+        }
+        _ => fail .InvalidField { field: "displays" },
+    }
+}
+
+pub fn parse_bus_message(line: str) -> GaryBusMessage fails { BusParseError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    let value: std.json.Value = match parsed {
+        .Ok(v) => move v,
+        .Err(err) => fail .InvalidJson { message: err.format() },
+    }
+    let .Some(type_val) = value.get_view("type") else {
+        fail .MissingType
+    }
+    let .Some(msg_type) = type_val.as_str() else {
+        fail .MissingType
+    }
+    match msg_type {
+        "welcome" => {
+            let .Some(cv) = value.get_view("client") else {
+                fail .MissingField { field: "client" }
+            }
+            let .Some(client) = cv.as_u64() else {
+                fail .MissingField { field: "client" }
+            }
+            .Welcome { client: client }
+        }
+        "theme" => {
+            let .Some(tv) = value.get_view("theme") else {
+                fail .MissingField { field: "theme" }
+            }
+            let palette: GaryPalette = parse_theme_palette(tv)?
+            let preview: bool = match value.get_view("preview") {
+                .Some(pv) => pv.as_bool() ?? false,
+                .None => false,
+            }
+            .Theme {
+                palette: move palette,
+                preview: preview,
+            }
+        }
+        "insets" => {
+            let .Some(iv) = value.get_view("insets") else {
+                fail .MissingField { field: "insets" }
+            }
+            let insets: GaryInsets = parse_bus_insets(iv)?
+            .Insets { insets: move insets }
+        }
+        "displays" => {
+            let .Some(dv) = value.get_view("displays") else {
+                fail .MissingField { field: "displays" }
+            }
+            let displays: Vec<GaryBusDisplay> = parse_bus_displays(dv)?
+            .Displays { displays: move displays }
+        }
+        "pong" => .Pong,
+        "error" => {
+            let message: str = match value.get_view("message") {
+                .Some(mv) => mv.as_str() ?? "unknown garyd error",
+                .None => "unknown garyd error",
+            }
+            .Error { message: move message }
+        }
+        _ => .Ignored,
+    }
+}
+
+@inline(always)
+pub fn bus_backoff_for_attempt(attempt: u32) -> u64 {
+    let shift: u32 = if attempt < 16u32 { attempt } else { 16u32 }
+    let factor: u64 = 1u64 << shift.to_u64()
+    let raw: u64 = INITIAL_BUS_BACKOFF_MS * factor
+    if raw > MAX_BUS_BACKOFF_MS { MAX_BUS_BACKOFF_MS } else { raw }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum GaryBusState {
+    Connecting { attempt: u32 },
+    Connected { client: u64 },
+    Reconnecting { attempt: u32, backoff_ms: u64 },
+    Stopped,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum BusLinkEvent {
+    Connected { client: u64 },
+    ConnectFailed,
+    Disconnected,
+    BackoffElapsed,
+    Stop,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum BusLinkEffect {
+    AttemptConnect,
+    WaitBackoff { backoff_ms: u64 },
+    NotifyDisconnected,
+    Shutdown,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct GaryBusReconnect {
+    priv state_value: GaryBusState,
+}
+
+pub fn GaryBusReconnect.new() -> GaryBusReconnect {
+    GaryBusReconnect {
+        state_value: .Connecting { attempt: 0u32 },
+    }
+}
+
+@inline(always)
+pub fn GaryBusReconnect.state(r: GaryBusReconnect) -> GaryBusState {
+    r.state_value
+}
+
+pub fn GaryBusReconnect.check_invariants(r: GaryBusReconnect) -> Result<(), gary_wm.types.InvariantViolation> {
+    match r.state_value {
+        .Connecting { .. } | .Connected { .. } | .Stopped => .Ok(()),
+        .Reconnecting { backoff_ms, .. } => {
+            if backoff_ms == 0u64 || backoff_ms > MAX_BUS_BACKOFF_MS {
+                .Err(gary_wm.types.InvariantViolation.new(
+                    "GaryBusReconnect",
+                    "backoff ${backoff_ms}ms outside (0, ${MAX_BUS_BACKOFF_MS}ms]",
+                ))
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+pub fn GaryBusReconnect.step(mut r: GaryBusReconnect, event: BusLinkEvent) -> Vec<BusLinkEffect> {
+    let current: GaryBusState = r.state_value
+    match current {
+        .Stopped => [],
+        .Connecting { attempt } => match event {
+            .Stop => {
+                r.state_value = .Stopped
+                [.Shutdown]
+            }
+            .Connected { client } => {
+                r.state_value = .Connected { client: client }
+                []
+            }
+            .ConnectFailed => {
+                let backoff_ms: u64 = bus_backoff_for_attempt(attempt)
+                let next_attempt: u32 = if attempt < std.u32.MAX { attempt + 1u32 } else { std.u32.MAX }
+                r.state_value = .Reconnecting {
+                    attempt: next_attempt,
+                    backoff_ms: backoff_ms,
+                }
+                [.WaitBackoff { backoff_ms: backoff_ms }]
+            }
+            .Disconnected | .BackoffElapsed => [],
+        },
+        .Connected { .. } => match event {
+            .Stop => {
+                r.state_value = .Stopped
+                [.NotifyDisconnected, .Shutdown]
+            }
+            .Connected { client } => {
+                r.state_value = .Connected { client: client }
+                []
+            }
+            .Disconnected => {
+                let backoff_ms: u64 = bus_backoff_for_attempt(0u32)
+                r.state_value = .Reconnecting {
+                    attempt: 1u32,
+                    backoff_ms: backoff_ms,
+                }
+                [.NotifyDisconnected, .WaitBackoff { backoff_ms: backoff_ms }]
+            }
+            .ConnectFailed | .BackoffElapsed => [],
+        },
+        .Reconnecting { attempt, .. } => match event {
+            .Stop => {
+                r.state_value = .Stopped
+                [.Shutdown]
+            }
+            .Connected { client } => {
+                r.state_value = .Connected { client: client }
+                []
+            }
+            .BackoffElapsed => {
+                r.state_value = .Connecting { attempt: attempt }
+                [.AttemptConnect]
+            }
+            .ConnectFailed | .Disconnected => [],
+        },
+    }
+}

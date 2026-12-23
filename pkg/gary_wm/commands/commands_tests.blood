@@ -1,0 +1,700 @@
+namespace gary_wm.commands
+
+priv fn parse_ok(input: str) -> Command needs { std.test.Asserts } {
+    Command.parse(input) catch {
+        CommandError { message, .. } => {
+            assert false
+            .Fullscreen
+        }
+    }
+}
+
+priv fn parse_err(input: str) -> CommandError needs { std.test.Asserts } {
+    let res: Result<Command, CommandError> = try Command.parse(input)
+    match res {
+        .Err(e) => move e,
+        .Ok(_) => {
+            assert false
+            CommandError.new(input, "")
+        }
+    }
+}
+
+priv fn split_pipe(row: str) -> (str, str) {
+    let b: [u8] = row
+    for i in 0u64..b.len() {
+        if b[i] == '|' {
+            let left: view str = row[0u64..i]
+            let right: view str = row[i + 1u64..b.len()]
+            return (left.to_owned(), right.to_owned())
+        }
+    }
+    (row.clone(), "")
+}
+
+priv fn first_word(line: view str) -> view str {
+    let b: [u8] = line
+    for i in 0u64..b.len() {
+        if b[i] == ' ' {
+            return line[0u64..i]
+        }
+    }
+    line
+}
+
+priv fn before_colon(text: view str) -> view str {
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        if b[i] == ':' {
+            return text[0u64..i]
+        }
+    }
+    text
+}
+
+test "oracle commands errors and config check" {
+    let lines: [str; 28] = [
+        "workspace 1",
+        "workspace-back-and-forth",
+        "move-window-to-workspace 2 --follow --window-id 7",
+        "move-window-to-display next",
+        "focus left --boundaries all-monitors-outer-frame --boundaries-action fail",
+        "focus-monitor next",
+        "move left",
+        "join-with left",
+        "resize smart +10",
+        "layout floating tiling --window-id 7",
+        "fullscreen",
+        "rotate ccw",
+        "flatten-workspace-tree",
+        "balance-sizes",
+        "retile",
+        "clear-minimum-sizes",
+        "reload-config",
+        "enable on",
+        "theme set width 2.5",
+        "list-workspaces --monitor all --format '%{monitor-id}:%{workspace}'",
+        "list-windows --workspace 1 focused --app-id com.apple.Safari",
+        "list-monitors --focused no",
+        "list-displays",
+        "list-themes --json",
+        "debug-state",
+        "exec-and-forget echo hi",
+        "subscribe focus-changed theme-changed trigger workspaces",
+        "trigger night-shift ROOM=4 title='a b'",
+    ]
+    let seen: Set<str> = Set.new()
+    for i in 0u64..28u64 {
+        let l: str = lines[i]
+        let cmd: Command = parse_ok(l)
+        let shown: str = std.text.show(cmd)
+        assert parse_ok(shown) == cmd
+        seen.insert(first_word(l).to_owned())
+    }
+    assert seen.len() == 28u64
+    for i in 0u64..28u64 {
+        assert seen.contains(REFERENCE[i].name().to_owned())
+    }
+
+    let eqs: [str; 6] = [
+        "move-window-to-workspace --follow 3 --window-id 7|move-window-to-workspace 3 --follow --window-id 7",
+        "focus down --wrap-around|focus down --boundaries-action wrap-around-the-workspace",
+        "list-windows --all --app-id x|list-windows --all --app-bundle-id x",
+        "list-monitors --focused|list-displays --focused",
+        "workspace +3|workspace 3",
+        "rotate|rotate cw",
+    ]
+    for i in 0u64..6u64 {
+        let (a, b): (str, str) = split_pipe(eqs[i])
+        assert parse_ok(a) == parse_ok(b)
+    }
+
+    assert parse_ok("move-window-to-workspace 3 --window-id 7").window() == gary_wm.types.WindowId.new(7u32)
+    assert Ordinal.new(0i64).is_none()
+    assert Ordinal.new(1i64) == .Some(Ordinal.ONE)
+    assert Ordinal.MAX.get() == std.i64.MAX
+    let _ = parse_err("layout tiles --window-id -0")
+    assert parse_ok("theme set width 2") != parse_ok("theme set active-width 2")
+
+    let errs: [str; 9] = [
+        "|empty command",
+        "workspace zero|can't parse 'workspace zero', expected 'workspace <number|prev|next>'",
+        "rotate side|can't parse 'rotate side', expected 'rotate [cw|ccw]'",
+        "focus left --boundaries-action wrap-around-all-monitors|wrap-around-all-monitors needs --boundaries all-monitors-outer-frame",
+        "theme set width -1|width: must be a finite number, 0 or more",
+        "theme set colour #fff|unknown theme key 'colour', expected one of: active-color, inactive-color, width, active-width",
+        "subscribe nope|unknown event 'nope', expected one of: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, display-changed, theme-changed, trigger, workspaces",
+        "trigger t novalue|'novalue' is not KEY=VALUE",
+        "trigger t k=1 K=2|'K' names the same variable as an earlier key",
+    ]
+    for i in 0u64..9u64 {
+        let (t, exp): (str, str) = split_pipe(errs[i])
+        let e: CommandError = parse_err(t)
+        assert e.input == t
+        assert std.text.show(e).contains(exp)
+    }
+
+    let unk: str = std.text.show(parse_err("frobnicate"))
+    assert unk.starts_with("unknown command 'frobnicate', expected one of: ")
+    for i in 0u64..28u64 {
+        assert unk.contains(REFERENCE[i].name().to_owned())
+    }
+
+    let fmt: Format<WindowVariable> = Format.parse("%{window-id}%{right-padding}") catch {
+        FormatError { .. } => {
+            assert false
+            Format.default_window()
+        }
+    }
+    let r0: Map<WindowVariable, str> = Map.new()
+    r0.insert(.WindowId, "7")
+    let r1: Map<WindowVariable, str> = Map.new()
+    r1.insert(.WindowId, "123")
+    let rows_w: Vec<Map<WindowVariable, str>> = [move r0, move r1]
+    assert fmt.render(rows_w.view_of()) == "7  \n123"
+
+    let combining: Format<WorkspaceVariable> = Format.parse("%{workspace}\u{FE0F}\u{20E3}") catch {
+        FormatError { .. } => {
+            assert false
+            Format.default_workspace()
+        }
+    }
+    let rw: Map<WorkspaceVariable, str> = Map.new()
+    rw.insert(.Workspace, "1")
+    let rows_ws: Vec<Map<WorkspaceVariable, str>> = [move rw]
+    assert combining.render(rows_ws.view_of()) == "1\u{FE0F}\u{20E3}"
+
+    let acute: Format<WindowVariable> = Format.parse("%{window-id}\u{301}") catch {
+        FormatError { .. } => {
+            assert false
+            Format.default_window()
+        }
+    }
+    let ra: Map<WindowVariable, str> = Map.new()
+    ra.insert(.WindowId, "9")
+    let rows_a: Vec<Map<WindowVariable, str>> = [move ra]
+    assert acute.render(rows_a.view_of()) == "9\u{301}"
+
+    let bad_fmt: Result<Format<WindowVariable>, FormatError> = try Format.parse("%{\u{301}window-id}")
+    match bad_fmt {
+        .Err(fe) => assert std.text.show(fe).contains("unknown format variable '%{\u{301}window-id}'"),
+        .Ok(_) => assert false,
+    }
+
+    let .Some(sc1) = ShellCommand.new("echo hi") else {
+        assert false
+        return
+    }
+    assert parse_ok("'exec-and-forget' echo hi") == Command.ExecAndForget { shell: move sc1 }
+    let .Some(sc2) = ShellCommand.new("\u{301}x") else {
+        assert false
+        return
+    }
+    assert parse_ok("exec-and-forget \u{301}x") == Command.ExecAndForget { shell: move sc2 }
+
+    assert check_config(gary_wm.config.Config.shipped()).is_empty()
+    let def_findings: Vec<ConfigFinding> = check_config(gary_wm.config.Config.default())
+    assert def_findings.len() == 1u64
+    assert def_findings[0].level == .Warning
+    assert def_findings[0].message.contains("[bindings]")
+
+    let toml: str = "[hooks]\ntheme-changed = ['theme --json', 'bogus']\ndisplay-changed = 'fly up'\n[triggers]\nnight = ['theme night', 'fly down', 'subscribe nope']\n[bindings]\nalt-h = 'fly left'"
+    let cfg: gary_wm.config.Config = gary_wm.config.Config.parse(toml) catch {
+        gary_wm.config.Error { .. } => {
+            assert false
+            gary_wm.config.Config.default()
+        }
+    }
+    let fs: Vec<ConfigFinding> = check_config(cfg)
+    assert fs.len() == 5u64
+    let heads: Vec<str> = []
+    for i in 0u64..fs.len() {
+        heads.push(before_colon(fs[i].message).to_owned())
+    }
+    assert std.text.join(heads, ",") == "bindings.alt-h,hooks.display-changed,hooks.theme-changed,triggers.night,triggers.night"
+    assert fs[4].message.contains("unknown event 'nope'")
+}
+
+test "oracle theme set gary palette colors" {
+    let cmd: Command = parse_ok("theme set active-color gary:accent/0.67")
+    let .Some(gk) = gary_wm.config.GaryKey.new("accent") else {
+        assert false
+        return
+    }
+    let expected_cmd: Command = .Theme {
+        command: .Set {
+            setting: .ActiveColor {
+                spec: .Gary {
+                    key: move gk,
+                    alpha: .Some(0.67),
+                },
+            },
+        },
+    }
+    assert cmd == expected_cmd
+    assert std.text.show(cmd) == "theme set active-color gary:accent/0.67"
+    assert parse_ok(std.text.show(cmd)) == cmd
+
+    let muted: Command = parse_ok("theme set inactive-color gary:muted")
+    assert std.text.show(muted) == "theme set inactive-color gary:muted"
+    assert parse_ok(std.text.show(muted)) == muted
+
+    let neg_zero: Command = parse_ok("theme set active-color gary:accent/-0")
+    assert std.text.show(neg_zero) == "theme set active-color gary:accent/0"
+    assert parse_ok(std.text.show(neg_zero)) == neg_zero
+
+    assert std.text.show(parse_err("theme set active-color gary:")).contains("Gary palette colour")
+    assert std.text.show(parse_err("theme set active-color gary:accent/2")).contains("opacity must be a number from 0 to 1")
+    assert std.text.show(parse_err("theme set active-color red")).contains("expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+    assert std.text.show(parse_err("theme set active-color accent/2")).contains("the accent's opacity must be a number from 0 to 1")
+
+    let cfg: gary_wm.config.Config = gary_wm.config.Config.parse(
+        "[bindings]\nalt-t = 'theme set active-color gary:accent/0.67'\n[hooks]\ntheme-changed = 'theme set inactive-color gary:muted'\n",
+    ) catch {
+        gary_wm.config.Error { .. } => {
+            assert false
+            gary_wm.config.Config.default()
+        }
+    }
+    assert check_config(cfg).is_empty()
+}
+
+test "words quoting line and exec-and-forget passthrough" {
+    let w: Vec<str> = words("a \"b 'c'\" '' d")
+    assert w.len() == 4u64
+    assert w[0] == "a"
+    assert w[1] == "b 'c'"
+    assert w[2] == ""
+    assert w[3] == "d"
+
+    let args: Vec<str> = ["list-windows", "--format", "%{window-id} | %{app-name}", "it's"]
+    let rendered: str = line(args.view_of())
+    assert words(rendered) == args
+    assert line(["workspace", "3"]) == "workspace 3"
+
+    let mixed: str = "a'b\"c"
+    let q: str = quote(mixed)
+    assert words(q) == [mixed]
+
+    let raw_args: [str; 3] = ["exec-and-forget", "echo", "'hi there'"]
+    assert line(raw_args) == "exec-and-forget echo 'hi there'"
+}
+
+test "format engine defaults specials uses and alignment" {
+    assert std.text.show(Format.default_workspace()) == "%{workspace}"
+    assert std.text.show(Format.default_window()) == "%{window-id}%{right-padding} | %{app-name}%{right-padding} | %{window-title}"
+    assert std.text.show(Format.default_monitor()) == "%{monitor-id}%{right-padding} | %{monitor-name}"
+
+    let df: Format<WindowVariable> = Format.default_window()
+    assert df.uses(.WindowId)
+    assert df.uses(.AppName)
+    assert df.uses(.WindowTitle)
+    assert !df.uses(.AppPid)
+
+    let unclosed: Result<Format<MonitorVariable>, FormatError> = try Format.parse("%{monitor-id")
+    match unclosed {
+        .Err(fe) => assert std.text.show(fe) == "unclosed '%{' in format '%{monitor-id'",
+        .Ok(_) => assert false,
+    }
+
+    let bad_mon: Result<Format<MonitorVariable>, FormatError> = try Format.parse("%{nope}")
+    match bad_mon {
+        .Err(fe) => {
+            assert std.text.show(fe) == "unknown format variable '%{nope}', expected one of: %{monitor-id}, %{monitor-name}, %{monitor-is-main}, %{newline}, %{right-padding}, %{tab}"
+        }
+        .Ok(_) => assert false,
+    }
+
+    let sp_fmt: Format<MonitorVariable> = Format.parse("%{monitor-id}%{tab}%{monitor-name}%{newline}done") catch {
+        FormatError { .. } => {
+            assert false
+            Format.default_monitor()
+        }
+    }
+    let rm: Map<MonitorVariable, str> = Map.new()
+    rm.insert(.MonitorId, "1")
+    rm.insert(.MonitorName, "Built-in")
+    let rows_m: Vec<Map<MonitorVariable, str>> = [move rm]
+    assert sp_fmt.render(rows_m.view_of()) == "1\tBuilt-in\ndone"
+
+    assert MonitorVariable.MonitorId.to_workspace_variable() == .MonitorId
+    assert WorkspaceVariable.MonitorName.to_window_variable() == .MonitorName
+}
+
+test "layout describing next_layout and command edge cases" {
+    let desc_h: Vec<LayoutName> = LayoutName.describing(.Tiles, .Auto, .Horizontal)
+    assert desc_h == [.Tiles, .Horizontal, .HTiles, .Auto]
+    let desc_v: Vec<LayoutName> = LayoutName.describing(.Accordion, .Vertical, .Horizontal)
+    assert desc_v == [.Accordion, .Vertical, .VAccordion]
+
+    let pair_vec: Vec<LayoutName> = [LayoutName.Tiles, LayoutName.Accordion]
+    let .Some(toggle_pair) = gary_wm.config.NonEmpty.new(move pair_vec) else {
+        assert false
+        return
+    }
+    assert next_layout(toggle_pair, desc_h.view_of()) == .Accordion
+    assert next_layout(toggle_pair, desc_v.view_of()) == .Tiles
+    assert next_layout(toggle_pair, []) == .Tiles
+
+    assert LayoutName.HTiles.mode() == .Some(.Tiles)
+    assert LayoutName.HTiles.orientation() == .Some(.Horizontal)
+    assert LayoutName.Floating.mode().is_none()
+    assert LayoutName.Auto.orientation() == .Some(.Auto)
+
+    assert FocusEdge.new(.Workspace, .WrapAroundAllMonitors).is_none()
+    let .Some(fe) = FocusEdge.new(.AllMonitorsOuterFrame, .WrapAroundAllMonitors) else {
+        assert false
+        return
+    }
+    assert fe.boundaries() == .AllMonitorsOuterFrame
+    assert fe.action() == .WrapAroundAllMonitors
+
+    let r0: Command = parse_ok("resize width +0")
+    assert std.text.show(r0) == "resize width +0"
+    let rn: Command = parse_ok("resize height -25")
+    assert std.text.show(rn) == "resize height -25"
+    let _ = parse_err("resize width 10")
+
+    let fm_num: Command = parse_ok("focus-monitor 2")
+    assert std.text.show(fm_num) == "focus-monitor 2"
+    let _ = parse_err("focus-monitor 0")
+    let _ = parse_err("move-window-to-workspace 1 --window-id 2 --window-id 3")
+    let _ = parse_err("move-window-to-workspace 1 --window-id 0")
+
+    assert std.text.show(parse_ok("theme auto")) == "theme auto"
+    assert std.text.show(parse_ok("theme --json")) == "theme --json"
+    assert std.text.show(parse_ok("theme unset --all")) == "theme unset --all"
+    assert std.text.show(parse_ok("theme unset width")) == "theme unset width"
+    assert std.text.show(parse_ok("theme night")) == "theme night"
+    assert std.text.show(parse_err("theme set")).contains("theme set needs a key and a value")
+    assert std.text.show(parse_err("theme unset")).contains("theme unset needs a key or --all")
+    assert std.text.show(parse_err("theme set width")).contains("theme set width needs a value")
+
+    let sub_all: Command = parse_ok("subscribe --all --no-send-initial")
+    assert std.text.show(sub_all) == "subscribe --no-send-initial"
+    if sub_all is .Subscribe { subscription } {
+        assert subscription.events.covers(.Startup)
+        assert !subscription.send_initial
+    } else {
+        assert false
+    }
+    assert std.text.show(parse_err("subscribe --all startup")).contains("--all and event names cannot be used together")
+    assert std.text.show(parse_err("subscribe --bogus")).contains("unknown flag '--bogus'")
+
+    let lw: Command = parse_ok("list-workspaces --focused --visible no --empty yes")
+    assert std.text.show(lw) == "list-workspaces --visible no --empty"
+    let lwin: Command = parse_ok("list-windows --all --focused --workspace visible 2 --app-bundle-id com.apple.Terminal")
+    assert std.text.show(lwin) == "list-windows --monitor all --workspace visible 2 --focused --app-bundle-id com.apple.Terminal"
+
+    let help: str = help_text("/tmp/gary-wm.sock")
+    assert help.starts_with("usage: gary-wm <command>, sent to the running app over /tmp/gary-wm.sock\n\n")
+    assert help.contains("\ncommand line only:\n")
+    assert help.contains("list-displays")
+    assert help.contains("doctor [--config <path>]")
+    assert USAGE == "usage: gary-wm <command> (see gary-wm help) | app\n"
+}
+
+@derive(std.Copy, std.Eq)
+priv enum CommandsMutant {
+    None,
+    DropEmptyQuote,
+    DropMixedQuoteEscape,
+    DropResizePlusSign,
+    DropPaddingWidth,
+}
+
+priv fn quote_with_mutant(w: view str, mutant: CommandsMutant) -> str {
+    match mutant {
+        .DropEmptyQuote => {
+            if w.is_empty() {
+                return ""
+            }
+            quote(w)
+        }
+        .DropMixedQuoteEscape => {
+            if w.contains("'") && w.contains("\"") {
+                return "'${w}'"
+            }
+            quote(w)
+        }
+        .None | .DropResizePlusSign | .DropPaddingWidth => quote(w),
+    }
+}
+
+priv fn line_with_mutant(args: [str], mutant: CommandsMutant) -> str {
+    match mutant {
+        .None | .DropResizePlusSign | .DropPaddingWidth => line(args),
+        .DropEmptyQuote | .DropMixedQuoteEscape => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0u64..args.len() {
+                if i > 0u64 {
+                    out.push_byte(' ')
+                }
+                let q: str = quote_with_mutant(args[i], mutant)
+                out.push_str(q)
+            }
+            out.into_str_lossy()
+        }
+    }
+}
+
+priv fn show_command_with_mutant(cmd: Command, mutant: CommandsMutant) -> str {
+    match mutant {
+        .DropResizePlusSign => match cmd {
+            .Resize { dimension, by } if by >= 0i64 => {
+                let s: str = "resize "
+                std.Show.show(dimension, mut s)
+                s.push(" ")
+                std.text.push_i64(mut s, by)
+                s
+            }
+            _ => std.text.show(cmd),
+        },
+        .None | .DropEmptyQuote | .DropMixedQuoteEscape | .DropPaddingWidth => std.text.show(cmd),
+    }
+}
+
+priv fn render_padded_with_mutant(a: str, b: str, mutant: CommandsMutant) -> str {
+    let fmt: Format<WindowVariable> = Format.parse("%{window-id}%{right-padding}|x") catch {
+        FormatError { .. } => Format.default_window()
+    }
+    let r0: Map<WindowVariable, str> = Map.new()
+    r0.insert(.WindowId, a.clone())
+    let r1: Map<WindowVariable, str> = Map.new()
+    r1.insert(.WindowId, b.clone())
+    let rows: Vec<Map<WindowVariable, str>> = [move r0, move r1]
+    match mutant {
+        .DropPaddingWidth => "${a}|x\n${b}|x",
+        .None | .DropEmptyQuote | .DropMixedQuoteEscape | .DropResizePlusSign => fmt.render(rows.view_of()),
+    }
+}
+
+priv fn draw_token(mut t: std.Tape) -> str {
+    let kind: u64 = t.int_span(0i64, 5i64).to_u64()
+    if kind == 0u64 {
+        ""
+    } else if kind == 1u64 {
+        "plain"
+    } else if kind == 2u64 {
+        "hello world"
+    } else if kind == 3u64 {
+        "it's ok"
+    } else if kind == 4u64 {
+        "say \"hi\""
+    } else {
+        "a'b\"c d"
+    }
+}
+
+priv fn draw_command(mut t: std.Tape) -> Command {
+    let tag: u64 = t.int_span(0i64, 9i64).to_u64()
+    if tag == 0u64 {
+        let ord: Ordinal = Ordinal.new(t.int_span(1i64, 9i64)) ?? Ordinal.ONE
+        .Workspace { target: .Number { ordinal: ord } }
+    } else if tag == 1u64 {
+        let ord: Ordinal = Ordinal.new(t.int_span(1i64, 9i64)) ?? Ordinal.ONE
+        let follow: Follow = if t.bool() { .Follow } else { .Stay }
+        let win: Option<gary_wm.types.WindowId> = if t.bool() {
+            gary_wm.types.WindowId.new(t.int_span(1i64, 99i64).to_u32())
+        } else {
+            .None
+        }
+        .MoveWindowToWorkspace {
+            target: .Number { ordinal: ord },
+            follow: follow,
+            window: win,
+        }
+    } else if tag == 2u64 {
+        let dir: gary_wm.types.Direction = gary_wm.types.Direction.ALL[t.int_span(0i64, 3i64).to_u64()]
+        let edge: FocusEdge = if t.bool() {
+            .Workspace { action: .WrapAroundTheWorkspace }
+        } else {
+            .AllMonitorsOuterFrame { action: .WrapAroundAllMonitors }
+        }
+        .Focus { direction: dir, edge: edge }
+    } else if tag == 3u64 {
+        let dim: ResizeDimension = ResizeDimension.ALL[t.int_span(0i64, 2i64).to_u64()]
+        let by: i64 = t.int_span(-100i64, 100i64)
+        .Resize { dimension: dim, by: by }
+    } else if tag == 4u64 {
+        let l0: LayoutName = LayoutName.ALL[t.int_span(0i64, 10i64).to_u64()]
+        let l1: LayoutName = LayoutName.ALL[t.int_span(0i64, 10i64).to_u64()]
+        let lvec: Vec<LayoutName> = [l0, l1]
+        let names: gary_wm.config.NonEmpty<LayoutName> = gary_wm.config.NonEmpty.new(move lvec)
+            ?? gary_wm.config.NonEmpty.one(LayoutName.Tiles)
+        .Layout { names: move names, window: .None }
+    } else if tag == 5u64 {
+        let rot: gary_wm.types.Rotation = if t.bool() { .Clockwise } else { .CounterClockwise }
+        .Rotate { rotation: rot }
+    } else if tag == 6u64 {
+        .Enable { toggle: Toggle.ALL[t.int_span(0i64, 2i64).to_u64()] }
+    } else if tag == 7u64 {
+        let q: WorkspaceQuery = WorkspaceQuery.default()
+        if t.bool() {
+            q.visibility = .Some(.Hidden)
+        }
+        if t.bool() {
+            q.occupancy = .Some(.Empty)
+        }
+        .ListWorkspaces { query: move q }
+    } else if tag == 8u64 {
+        let ev: EventName = EventName.ALL[t.int_span(0i64, 8i64).to_u64()]
+        .Subscribe {
+            subscription: Subscription {
+                events: .Named { events: gary_wm.config.NonEmpty.one(ev) },
+                send_initial: t.bool(),
+            },
+        }
+    } else {
+        let .Some(tn) = gary_wm.config.TriggerName.new("hook-1") else {
+            return .Retile
+        }
+        let .Some(tk) = gary_wm.config.TriggerKey.new("KEY_A") else {
+            return .Retile
+        }
+        let val: str = draw_token(mut t)
+        .Trigger {
+            trigger: Trigger {
+                name: move tn,
+                pairs: [(move tk, move val)],
+            },
+        }
+    }
+}
+
+priv fn run_commands_campaign(mutant: CommandsMutant, seed: u64, trials: u64) -> verify.Proof<verify.StepFrame> {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "words_line_roundtrip")
+    rt.expect(.Always, "command_show_parse_roundtrip")
+    rt.expect(.Always, "format_padding_aligned")
+    rt.expect(.Sometimes, "empty_token_seen")
+    rt.expect(.Sometimes, "mixed_quote_seen")
+    rt.expect(.Sometimes, "positive_resize_seen")
+
+    verify.simulate_with(
+        "commands_roundtrip",
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 1u64, shrink_replays: 64u64, name: "commands_roundtrip" },
+        mut rt,
+        { t, reach =>
+            let argc: u64 = 1u64 + t.int_span(0i64, 3i64).to_u64()
+            let args: Vec<str> = Vec.with_capacity(argc)
+            let has_empty: bool = false
+            let has_mixed: bool = false
+            for _ in 0u64..argc {
+                let tok: str = draw_token(mut t)
+                if tok.is_empty() {
+                    has_empty = true
+                }
+                if tok.contains("'") && tok.contains("\"") {
+                    has_mixed = true
+                }
+                args.push(move tok)
+            }
+            reach.sometimes("empty_token_seen", has_empty)
+            reach.sometimes("mixed_quote_seen", has_mixed)
+            let encoded: str = line_with_mutant(args.view_of(), mutant)
+            let decoded: Vec<str> = words(encoded)
+            if !reach.always("words_line_roundtrip", decoded == args) {
+                return verify.Check.Fail {
+                    op: "words_line",
+                    kind: verify.FailureKind.Custom("quote_roundtrip"),
+                    detail: "words(line(args)) did not match original args",
+                }
+            }
+
+            let cmd: Command = draw_command(mut t)
+            let is_pos_resize: bool = match cmd {
+                .Resize { by, .. } => by >= 0i64,
+                _ => false,
+            }
+            reach.sometimes("positive_resize_seen", is_pos_resize)
+            let text: str = show_command_with_mutant(cmd, mutant)
+            let reparsed: Result<Command, CommandError> = try Command.parse(text)
+            let cmd_ok: bool = match reparsed {
+                .Ok(c2) => c2 == cmd,
+                .Err(_) => false,
+            }
+            if !reach.always("command_show_parse_roundtrip", cmd_ok) {
+                return verify.Check.Fail {
+                    op: "command_parse",
+                    kind: verify.FailureKind.Custom("command_roundtrip"),
+                    detail: "Command.parse(show(cmd)) did not round-trip",
+                }
+            }
+
+            let short_s: str = "7"
+            let long_s: str = "1234"
+            let rendered: str = render_padded_with_mutant(short_s, long_s, mutant)
+            let pad_ok: bool = rendered == "7   |x\n1234|x"
+            if !reach.always("format_padding_aligned", pad_ok) {
+                return verify.Check.Fail {
+                    op: "format_render",
+                    kind: verify.FailureKind.Custom("column_padding"),
+                    detail: "Format.render failed column alignment",
+                }
+            }
+
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify commands roundtrip properties" {
+    let proof: verify.Proof<verify.StepFrame> = run_commands_campaign(.None, 1u64, 256u64)
+    proof.assert_ok()
+}
+
+test "verify commands fail-first mutation gate" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "drop_empty_quote",
+            run_commands_campaign(.DropEmptyQuote, 1u64, 128u64),
+            verify.BreakOptions {
+                op: .Some("words_line"),
+                kind: .Some(verify.FailureKind.Custom("quote_roundtrip")),
+            },
+        ),
+        verify.breaks(
+            "drop_mixed_quote_escape",
+            run_commands_campaign(.DropMixedQuoteEscape, 1u64, 128u64),
+            verify.BreakOptions {
+                op: .Some("words_line"),
+                kind: .Some(verify.FailureKind.Custom("quote_roundtrip")),
+            },
+        ),
+        verify.breaks(
+            "drop_resize_plus_sign",
+            run_commands_campaign(.DropResizePlusSign, 1u64, 128u64),
+            verify.BreakOptions {
+                op: .Some("command_parse"),
+                kind: .Some(verify.FailureKind.Custom("command_roundtrip")),
+            },
+        ),
+        verify.breaks(
+            "drop_padding_width",
+            run_commands_campaign(.DropPaddingWidth, 1u64, 32u64),
+            verify.BreakOptions {
+                op: .Some("format_render"),
+                kind: .Some(verify.FailureKind.Custom("column_padding")),
+            },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_command_leaf_kernel() -> bool {
+    let ok_dir: bool = direction_from_word("left") == .Some(.Left)
+    let ok_ws: bool = WorkspaceTarget.from_word("next") == .Some(.Next)
+    let ok_ev: bool = EventName.from_word("focus-changed") == .Some(.FocusChanged)
+    let ok_ord: bool = Ordinal.new(3i64).is_some() && Ordinal.new(0i64).is_none()
+    let ok_edge: bool = FocusEdge.new(.Workspace, .WrapAroundAllMonitors).is_none()
+        && FocusEdge.new(.AllMonitorsOuterFrame, .Fail).is_some()
+    let ok_layout: bool = LayoutName.HTiles.mode() == .Some(.Tiles)
+        && LayoutName.HTiles.orientation() == .Some(.Horizontal)
+    ok_dir && ok_ws && ok_ev && ok_ord && ok_edge && ok_layout
+}
+
+test "budget zero heap allocs on hot command leaves" {
+    assert hot_command_leaf_kernel()
+}

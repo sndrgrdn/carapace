@@ -1,0 +1,1072 @@
+namespace gary_wm.config
+
+pub const DEFAULT_BAR_HEIGHT: i64 = 32i64
+pub const MAX_BAR_HEIGHT: u16 = 10000u16
+pub const PALETTE_FILE: str = "palette.toml"
+pub const THEME_FILE: str = "theme.json"
+pub const INSETS_FILE: str = "insets.json"
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct ScreenInsets {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
+}
+
+pub const ScreenInsets.ZERO: ScreenInsets = ScreenInsets {
+    top: 0i64,
+    bottom: 0i64,
+    left: 0i64,
+    right: 0i64,
+}
+
+@inline(always)
+pub fn ScreenInsets.is_empty(s: ScreenInsets) -> bool {
+    s.top <= 0i64 && s.bottom <= 0i64 && s.left <= 0i64 && s.right <= 0i64
+}
+
+@derive(std.Eq)
+pub struct GaryInsets {
+    pub pid: Option<u32>,
+    pub displays: std.OrderedMap<str, ScreenInsets>,
+}
+
+pub fn GaryInsets.default() -> GaryInsets {
+    GaryInsets {
+        pid: .None,
+        displays: std.OrderedMap.new(),
+    }
+}
+
+pub fn GaryInsets.is_empty(g: GaryInsets) -> bool {
+    g.displays.is_empty()
+}
+
+pub fn GaryInsets.for_display(g: GaryInsets, cg_id: u32, uuid: str) -> ScreenInsets {
+    if g.displays.is_empty() {
+        return ScreenInsets.ZERO
+    }
+    let cg_key: str = "cg-$cg_id"
+    if g.displays.get_cloned(cg_key) is .Some(v) {
+        return v
+    }
+    if !uuid.is_empty() {
+        if g.displays.get_cloned(uuid) is .Some(v) {
+            return v
+        }
+    }
+    g.displays.get_cloned("*") ?? ScreenInsets.ZERO
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum GaryMode {
+    Dark,
+    Light,
+}
+
+@derive(std.Eq)
+pub struct GaryPalette {
+    pub mode: GaryMode,
+    pub colors: std.OrderedMap<str, Color>,
+}
+
+pub fn GaryPalette.default() -> GaryPalette {
+    GaryPalette {
+        mode: .Dark,
+        colors: std.OrderedMap.new(),
+    }
+}
+
+pub struct GaryEnv {
+    pub palette: GaryPalette,
+    pub bar_height: i64,
+    pub insets: GaryInsets,
+}
+
+pub fn GaryEnv.default() -> GaryEnv {
+    GaryEnv {
+        palette: GaryPalette.default(),
+        bar_height: DEFAULT_BAR_HEIGHT,
+        insets: GaryInsets.default(),
+    }
+}
+
+pub fn GaryEnv.from_texts(
+    palette_text: Option<str>,
+    theme_text: Option<str>,
+    insets_text: Option<str>,
+) -> GaryEnv {
+    let palette: GaryPalette = match palette_text {
+        .Some(s) => GaryPalette.parse(s),
+        .None => GaryPalette.default(),
+    }
+    let bar_height: i64 = match theme_text {
+        .Some(s) => parse_bar_height(s) ?? DEFAULT_BAR_HEIGHT,
+        .None => DEFAULT_BAR_HEIGHT,
+    }
+    let insets: GaryInsets = match insets_text {
+        .Some(s) => parse_insets(s) ?? GaryInsets.default(),
+        .None => GaryInsets.default(),
+    }
+    GaryEnv {
+        palette: move palette,
+        bar_height: bar_height,
+        insets: move insets,
+    }
+}
+
+pub fn GaryEnv.load_from_dir(dir: str) -> GaryEnv needs { Source } {
+    let palette_text: Option<str> = Source.read_text(std.path.join(dir, PALETTE_FILE))
+    let theme_text: Option<str> = Source.read_text(std.path.join(dir, THEME_FILE))
+    let insets_text: Option<str> = Source.read_text(std.path.join(dir, INSETS_FILE))
+    GaryEnv.from_texts(palette_text, theme_text, insets_text)
+}
+
+impl std.Eq for GaryEnv {
+    fn eq(a: GaryEnv, b: GaryEnv) -> bool {
+        a.palette == b.palette && a.bar_height == b.bar_height && a.insets == b.insets
+    }
+}
+
+pub fn is_palette_key(key: str) -> bool {
+    let b: [u8] = key
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_once_whitespace(text: view str) -> Option<(view str, view str)> {
+    let at: u64 = 0u64
+    let n: u64 = text.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        if gary_wm.types.scalar_is_whitespace(d.c) {
+            let left: view str = text[0u64..at]
+            let right: view str = text[at + d.len..n]
+            return .Some((left, right))
+        }
+        at += d.len
+    }
+    .None
+}
+
+priv fn parse_palette_entry(line: view str) -> Option<(view str, view str)> {
+    let .Some((raw_key, raw_rest)) = gary_wm.types.split_once_byte(line, '=') else {
+        return .None
+    }
+    let key: view str = gary_wm.types.trimming(raw_key, .WhitespacesAndNewlines)
+    if key.is_empty() || !is_palette_key(key) {
+        return .None
+    }
+    let rest: view str = gary_wm.types.trimming(raw_rest, .WhitespacesAndNewlines)
+    let rb: [u8] = rest
+    if !rb.is_empty() && (rb[0] == '"' || rb[0] == '\'') {
+        let quote: u8 = rb[0]
+        let body: view str = rest[1u64..rest.len()]
+        let .Some((val, tail)) = gary_wm.types.split_once_byte(body, quote) else {
+            return .None
+        }
+        let after: view str = gary_wm.types.trimming(tail, .WhitespacesAndNewlines)
+        if !after.is_empty() && !after.starts_with("#") {
+            return .None
+        }
+        return .Some((key, val))
+    }
+    let (val, tail): (view str, view str) = match split_once_whitespace(rest) {
+        .Some((v, t)) => (v, t),
+        .None => (rest, ""),
+    }
+    let after: view str = gary_wm.types.trimming(tail, .WhitespacesAndNewlines)
+    if val.is_empty() || (!after.is_empty() && !after.starts_with("#")) {
+        return .None
+    }
+    .Some((key, val))
+}
+
+priv fn parse_palette_hex(raw: str) -> Option<Color> {
+    let b: [u8] = raw
+    if b.len() == 4u64 && b[0] == '#' {
+        let .Some(r) = hex_nibble(b[1]) else { return .None }
+        let .Some(g) = hex_nibble(b[2]) else { return .None }
+        let .Some(bl) = hex_nibble(b[3]) else { return .None }
+        return .Some(Color.rgb(
+            ((r << 4u32) | r).to_f64() / 255.0,
+            ((g << 4u32) | g).to_f64() / 255.0,
+            ((bl << 4u32) | bl).to_f64() / 255.0,
+        ))
+    }
+    let res: Result<Color, Error> = try Color.from_hex(raw)
+    res.ok()
+}
+
+pub fn is_light(c: Color) -> bool {
+    0.299 * c.red + 0.587 * c.green + 0.114 * c.blue > 0.5
+}
+
+priv fn rgb_u32(hex: u32) -> Color {
+    Color.rgb(
+        ((hex >> 16u32) & 0xFFu32).to_f64() / 255.0,
+        ((hex >> 8u32) & 0xFFu32).to_f64() / 255.0,
+        (hex & 0xFFu32).to_f64() / 255.0,
+    )
+}
+
+priv fn builtin_color(mode: GaryMode, key: str) -> Option<Color> {
+    let hex: u32 = match mode {
+        .Dark => match key {
+            "background" => 0x1a1b26u32,
+            "foreground" => 0xa9b1d6u32,
+            "accent" => 0x7aa2f7u32,
+            "muted" | "dark_foreground" => 0x565f89u32,
+            "bright_foreground" => 0xc0caf5u32,
+            "lighter_background" => 0x24283bu32,
+            "green" => 0x9ece6au32,
+            "red" => 0xf7768eu32,
+            _ => return .None,
+        },
+        .Light => match key {
+            "background" => 0xf4f4f6u32,
+            "foreground" => 0x383a42u32,
+            "accent" => 0x2e6fd9u32,
+            "muted" | "dark_foreground" => 0x80838du32,
+            "bright_foreground" => 0x16171cu32,
+            "lighter_background" => 0xffffffu32,
+            "green" => 0x3d8b40u32,
+            "red" => 0xd73a49u32,
+            _ => return .None,
+        },
+    }
+    .Some(rgb_u32(hex))
+}
+
+pub fn GaryPalette.parse(text: str) -> GaryPalette {
+    let clean: view str = gary_wm.types.strip_utf8_bom(text)
+    let explicit_mode: Option<GaryMode> = .None
+    let colors: std.OrderedMap<str, Color> = std.OrderedMap.new()
+    let lines: Vec<view str> = config_lines(clean)
+    for i in 0u64..lines.len() {
+        let line: view str = gary_wm.types.trimming(lines[i], .WhitespacesAndNewlines)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let .Some((key, val)) = parse_palette_entry(line) else {
+            continue
+        }
+        if key == "mode" {
+            if val == "light" {
+                explicit_mode = .Some(.Light)
+            } else if val == "dark" {
+                explicit_mode = .Some(.Dark)
+            }
+            continue
+        }
+        if parse_palette_hex(val) is .Some(c) {
+            colors.insert(key.to_owned(), c)
+        }
+    }
+    let mode: GaryMode = match explicit_mode {
+        .Some(m) => m,
+        .None => match colors.get_view("background") {
+            .Some(bg) => if is_light(bg) { .Light } else { .Dark },
+            .None => .Dark,
+        },
+    }
+    GaryPalette {
+        mode: mode,
+        colors: move colors,
+    }
+}
+
+pub fn GaryPalette.color(p: GaryPalette, key: str) -> Option<Color> {
+    if p.colors.get_cloned(key) is .Some(c) {
+        return .Some(c)
+    }
+    let alias: Option<Color> = match key {
+        "accent" => p.colors.get_cloned("color4"),
+        "muted" => match p.colors.get_cloned("color8") {
+            .Some(c) => .Some(c),
+            .None => p.colors.get_cloned("dark_foreground"),
+        },
+        "dark_foreground" => p.colors.get_cloned("color8"),
+        "background" | "lighter_background" | "black" => p.colors.get_cloned("color0"),
+        "foreground" | "white" => p.colors.get_cloned("color7"),
+        "bright_foreground" => p.colors.get_cloned("color15"),
+        "red" => p.colors.get_cloned("color1"),
+        "green" => p.colors.get_cloned("color2"),
+        "yellow" => p.colors.get_cloned("color3"),
+        "blue" => p.colors.get_cloned("color4"),
+        "magenta" => p.colors.get_cloned("color5"),
+        "cyan" => p.colors.get_cloned("color6"),
+        _ => .None,
+    }
+    if alias is .Some(c) {
+        return .Some(c)
+    }
+    builtin_color(p.mode, key)
+}
+
+@derive(std.Eq, std.Show)
+pub struct GaryColorRef {
+    pub key: str,
+    pub alpha: Option<f64>,
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    for i in 0u64..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_opacity(w: str) -> Option<f64> {
+    let u: view str = if w.starts_with("-") { w[1u64..w.len()] } else { w }
+    let (hi, lo): (view str, view str) = match gary_wm.types.split_once_byte(u, '.') {
+        .Some((h, l)) => (h, l),
+        .None => (u, "0"),
+    }
+    if !all_ascii_digits(hi) || !all_ascii_digits(lo) {
+        return .None
+    }
+    let res: Result<f64, std.Malformed> = try std.num.parse_f64(w)
+    match res {
+        .Ok(a) => if !std.f64.is_nan(a) && a >= 0.0 && a <= 1.0 { .Some(a + 0.0) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+pub fn parse_gary_color(text: str) -> Option<GaryColorRef> fails { Error } {
+    if !text.starts_with("gary:") {
+        return .None
+    }
+    let rest: view str = text[5u64..text.len()]
+    let (key, opacity): (view str, Option<view str>) = match gary_wm.types.split_once_byte(rest, '/') {
+        .Some((k, o)) => (k, .Some(o)),
+        .None => (rest, .None),
+    }
+    if key.is_empty() || !is_palette_key(key) {
+        fail Error.new("'$text' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'")
+    }
+    let alpha: Option<f64> = match opacity {
+        .None => .None,
+        .Some(w) => match parse_opacity(w) {
+            .Some(a) => .Some(a),
+            .None => fail Error.new("'$text' is not a colour: the opacity must be a number from 0 to 1"),
+        },
+    }
+    .Some(GaryColorRef {
+        key: key.to_owned(),
+        alpha: alpha,
+    })
+}
+
+pub fn parse_gary_bar_expr(text: str) -> Option<i64> {
+    if text == "gary-bar" {
+        return .Some(0i64)
+    }
+    if text.starts_with("gary-bar+") {
+        let rest: view str = text[9u64..text.len()]
+        if !all_ascii_digits(rest) {
+            return .None
+        }
+        let val: i64 = std.num.parse_i64(rest) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        return .Some(val)
+    }
+    if text.starts_with("gary-bar-") {
+        let rest: view str = text[9u64..text.len()]
+        if !all_ascii_digits(rest) {
+            return .None
+        }
+        let val: i64 = std.num.parse_i64(rest) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        if val == std.i64.MIN {
+            return .None
+        }
+        return .Some(-val)
+    }
+    .None
+}
+
+pub fn clamp_inset_edge(raw: f64) -> i64 {
+    if !std.f64.is_finite(raw) || raw <= 0.0 || raw > MAX_BAR_HEIGHT.to_f64() {
+        return 0i64
+    }
+    std.f64.round(raw).to_i64()
+}
+
+pub fn parse_bar_height(json_text: str) -> Option<i64> {
+    let doc: std.json.Value = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(bar) = doc.get_view("bar") else { return .None }
+    let .Some(h_val) = bar.get_view("height") else { return .None }
+    let .Some(height) = h_val.as_f64() else { return .None }
+    if !std.f64.is_finite(height) || height < 0.0 || height > MAX_BAR_HEIGHT.to_f64() {
+        return .None
+    }
+    .Some(std.f64.round(height).to_i64())
+}
+
+priv const MAX_JSON_DEPTH: u64 = 64u64
+
+@derive(std.Copy, std.Eq)
+priv enum PidSlot {
+    Missing,
+    Null,
+    Valid { pid: u32 },
+    Invalid,
+}
+
+@derive(std.Copy)
+priv struct JsonCursor {
+    pos: u64,
+    depth: u64,
+}
+
+priv enum ParsedStr {
+    Slice { start: u64, end: u64 },
+    Owned(str),
+}
+
+@inline(always)
+priv fn parsed_str_eq(src: str, key: ParsedStr, expected: str) -> bool {
+    match key {
+        .Slice { start, end } => src[start..end] == expected,
+        .Owned(s) => s == expected,
+    }
+}
+
+@inline(always)
+priv fn parsed_str_is_empty(key: ParsedStr) -> bool {
+    match key {
+        .Slice { start, end } => start == end,
+        .Owned(s) => s.is_empty(),
+    }
+}
+
+priv fn json_skip_ws(src: str, mut cur: JsonCursor) {
+    let n = src.len()
+    let p = cur.pos
+    while p < n {
+        let c = src.byte(p)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    cur.pos = p
+}
+
+priv fn json_eat_lit(src: str, mut cur: JsonCursor, lit: str) -> bool {
+    let end = cur.pos + lit.len()
+    if end > src.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if src.byte(cur.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    cur.pos = end
+    true
+}
+
+priv fn json_parse_hex4(src: str, mut cur: JsonCursor) -> Option<u32> {
+    if cur.pos + 4u64 > src.len() {
+        return .None
+    }
+    let v: u32 = 0u32
+    for i in 0u64..4u64 {
+        let c = src.byte(cur.pos + i)
+        let d: u32 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u32()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8 + 10u8).to_u32()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        v = (v << 4u32) | d
+    }
+    cur.pos += 4u64
+    .Some(v)
+}
+
+priv fn json_parse_escape(src: str, mut cur: JsonCursor, mut out: std.bytes.Bytes) -> bool {
+    if cur.pos >= src.len() {
+        return false
+    }
+    let c = src.byte(cur.pos)
+    cur.pos += 1u64
+    match c {
+        34u8 => out.push_byte(34u8),
+        92u8 => out.push_byte(92u8),
+        47u8 => out.push_byte(47u8),
+        98u8 => out.push_byte(8u8),
+        102u8 => out.push_byte(12u8),
+        110u8 => out.push_byte(10u8),
+        114u8 => out.push_byte(13u8),
+        116u8 => out.push_byte(9u8),
+        117u8 => {
+            let .Some(code) = json_parse_hex4(src, mut cur) else { return false }
+            if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                if cur.pos + 2u64 > src.len() || src.byte(cur.pos) != 92u8 || src.byte(cur.pos + 1u64) != 117u8 {
+                    return false
+                }
+                cur.pos += 2u64
+                let .Some(low) = json_parse_hex4(src, mut cur) else { return false }
+                if low < 0xDC00u32 || low > 0xDFFFu32 {
+                    return false
+                }
+                let cp = 0x10000u32 + (((code - 0xD800u32) << 10u32) | (low - 0xDC00u32))
+                let _ = out.push_scalar(cp)
+            } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                return false
+            } else {
+                let _ = out.push_scalar(code)
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn json_parse_string(src: str, mut cur: JsonCursor) -> Option<ParsedStr> {
+    let n = src.len()
+    if cur.pos >= n || src.byte(cur.pos) != 34u8 {
+        return .None
+    }
+    cur.pos += 1u64
+    let seg = cur.pos
+    let p = cur.pos
+    while p < n {
+        let c = src.byte(p)
+        if c == 34u8 {
+            cur.pos = p + 1u64
+            return .Some(.Slice { start: seg, end: p })
+        }
+        if c < 32u8 {
+            return .None
+        }
+        if c == 92u8 {
+            let out = std.bytes.Bytes.with_capacity(32u64)
+            out.push_str_range(src, seg, p - seg)
+            cur.pos = p + 1u64
+            if !json_parse_escape(src, mut cur, mut out) {
+                return .None
+            }
+            seg = cur.pos
+            p = cur.pos
+            while p < n {
+                let c2 = src.byte(p)
+                if c2 == 34u8 {
+                    out.push_str_range(src, seg, p - seg)
+                    cur.pos = p + 1u64
+                    let s = out.into_str() catch { std.Malformed { .. } => return .None }
+                    return .Some(.Owned(move s))
+                }
+                if c2 < 32u8 {
+                    return .None
+                }
+                if c2 == 92u8 {
+                    out.push_str_range(src, seg, p - seg)
+                    cur.pos = p + 1u64
+                    if !json_parse_escape(src, mut cur, mut out) {
+                        return .None
+                    }
+                    seg = cur.pos
+                    p = cur.pos
+                } else {
+                    p += 1u64
+                }
+            }
+            return .None
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn json_skip_string(src: str, mut cur: JsonCursor) -> bool {
+    let n = src.len()
+    if cur.pos >= n || src.byte(cur.pos) != 34u8 {
+        return false
+    }
+    cur.pos += 1u64
+    let p = cur.pos
+    while p < n {
+        let c = src.byte(p)
+        if c == 34u8 {
+            cur.pos = p + 1u64
+            return true
+        }
+        if c < 32u8 {
+            return false
+        }
+        if c == 92u8 {
+            cur.pos = p + 1u64
+            let scratch = std.bytes.Bytes.with_capacity(8u64)
+            if !json_parse_escape(src, mut cur, mut scratch) {
+                return false
+            }
+            p = cur.pos
+        } else {
+            p += 1u64
+        }
+    }
+    false
+}
+
+priv fn json_eat_digits(src: str, mut cur: JsonCursor) -> bool {
+    let start = cur.pos
+    let n = src.len()
+    let p = start
+    while p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
+        p += 1u64
+    }
+    cur.pos = p
+    p > start
+}
+
+priv fn json_scan_number(src: str, mut cur: JsonCursor) -> Option<(u64, u64)> {
+    let start = cur.pos
+    let n = src.len()
+    if cur.pos < n && src.byte(cur.pos) == 45u8 {
+        cur.pos += 1u64
+    }
+    if cur.pos >= n {
+        return .None
+    }
+    let first = src.byte(cur.pos)
+    cur.pos += 1u64
+    if first == 48u8 {
+    } else if first >= 49u8 && first <= 57u8 {
+        let _ = json_eat_digits(src, mut cur)
+    } else {
+        return .None
+    }
+    if cur.pos < n && src.byte(cur.pos) == 46u8 {
+        cur.pos += 1u64
+        if !json_eat_digits(src, mut cur) {
+            return .None
+        }
+    }
+    if cur.pos < n && (src.byte(cur.pos) == 101u8 || src.byte(cur.pos) == 69u8) {
+        cur.pos += 1u64
+        if cur.pos < n && (src.byte(cur.pos) == 43u8 || src.byte(cur.pos) == 45u8) {
+            cur.pos += 1u64
+        }
+        if !json_eat_digits(src, mut cur) {
+            return .None
+        }
+    }
+    .Some((start, cur.pos))
+}
+
+priv fn json_skip_value(src: str, mut cur: JsonCursor) -> bool {
+    json_skip_ws(src, mut cur)
+    if cur.pos >= src.len() {
+        return false
+    }
+    match src.byte(cur.pos) {
+        34u8 => json_skip_string(src, mut cur),
+        123u8 => {
+            if cur.depth >= MAX_JSON_DEPTH {
+                return false
+            }
+            cur.pos += 1u64
+            cur.depth += 1u64
+            json_skip_ws(src, mut cur)
+            if cur.pos < src.len() && src.byte(cur.pos) == 125u8 {
+                cur.pos += 1u64
+                cur.depth -= 1u64
+                return true
+            }
+            while true {
+                json_skip_ws(src, mut cur)
+                if !json_skip_string(src, mut cur) { return false }
+                json_skip_ws(src, mut cur)
+                if cur.pos >= src.len() || src.byte(cur.pos) != 58u8 { return false }
+                cur.pos += 1u64
+                if !json_skip_value(src, mut cur) { return false }
+                json_skip_ws(src, mut cur)
+                if cur.pos >= src.len() { return false }
+                if src.byte(cur.pos) == 44u8 {
+                    cur.pos += 1u64
+                    continue
+                }
+                if src.byte(cur.pos) == 125u8 {
+                    cur.pos += 1u64
+                    cur.depth -= 1u64
+                    return true
+                }
+                return false
+            }
+            false
+        }
+        91u8 => {
+            if cur.depth >= MAX_JSON_DEPTH {
+                return false
+            }
+            cur.pos += 1u64
+            cur.depth += 1u64
+            json_skip_ws(src, mut cur)
+            if cur.pos < src.len() && src.byte(cur.pos) == 93u8 {
+                cur.pos += 1u64
+                cur.depth -= 1u64
+                return true
+            }
+            while true {
+                if !json_skip_value(src, mut cur) { return false }
+                json_skip_ws(src, mut cur)
+                if cur.pos >= src.len() { return false }
+                if src.byte(cur.pos) == 44u8 {
+                    cur.pos += 1u64
+                    continue
+                }
+                if src.byte(cur.pos) == 93u8 {
+                    cur.pos += 1u64
+                    cur.depth -= 1u64
+                    return true
+                }
+                return false
+            }
+            false
+        }
+        116u8 => json_eat_lit(src, mut cur, "true"),
+        102u8 => json_eat_lit(src, mut cur, "false"),
+        110u8 => json_eat_lit(src, mut cur, "null"),
+        c if c == 45u8 || (c >= 48u8 && c <= 57u8) => json_scan_number(src, mut cur).is_some(),
+        _ => false,
+    }
+}
+
+priv fn json_parse_pid(src: str, mut cur: JsonCursor) -> Option<PidSlot> {
+    json_skip_ws(src, mut cur)
+    if cur.pos >= src.len() {
+        return .None
+    }
+    let c = src.byte(cur.pos)
+    if c == 110u8 {
+        if !json_eat_lit(src, mut cur, "null") {
+            return .None
+        }
+        return .Some(.Null)
+    }
+    if c >= 49u8 && c <= 57u8 {
+        let p = cur.pos
+        let n = src.len()
+        let val: u64 = 0u64
+        let overflow = false
+        while p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
+            if !overflow {
+                val = val * 10u64 + (src.byte(p) - 48u8).to_u64()
+                if val > 4294967295u64 {
+                    overflow = true
+                }
+            }
+            p += 1u64
+        }
+        if p < n && (src.byte(p) == 46u8 || src.byte(p) == 101u8 || src.byte(p) == 69u8) {
+            if json_scan_number(src, mut cur).is_none() {
+                return .None
+            }
+            return .Some(.Invalid)
+        }
+        cur.pos = p
+        if overflow || val == 0u64 {
+            return .Some(.Invalid)
+        }
+        return .Some(.Valid { pid: val.to_u32() })
+    }
+    if c == 45u8 || c == 48u8 {
+        if json_scan_number(src, mut cur).is_none() {
+            return .None
+        }
+        return .Some(.Invalid)
+    }
+    if !json_skip_value(src, mut cur) {
+        return .None
+    }
+    .Some(.Invalid)
+}
+
+priv fn json_parse_edge(src: str, mut cur: JsonCursor) -> Option<i64> {
+    json_skip_ws(src, mut cur)
+    if cur.pos >= src.len() {
+        return .None
+    }
+    let c = src.byte(cur.pos)
+    if c >= 48u8 && c <= 57u8 {
+        let start = cur.pos
+        let p = start
+        let n = src.len()
+        if c == 48u8 {
+            p += 1u64
+            if p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
+                return .None
+            }
+            if p < n && (src.byte(p) == 46u8 || src.byte(p) == 101u8 || src.byte(p) == 69u8) {
+                let .Some((s, e)) = json_scan_number(src, mut cur) else { return .None }
+                let f: f64 = std.num.parse_f64(src[s..e]) catch {
+                    std.Malformed { .. } => return .Some(0i64)
+                }
+                return .Some(clamp_inset_edge(f))
+            }
+            cur.pos = p
+            return .Some(0i64)
+        }
+        let val: i64 = 0i64
+        let capped = false
+        while p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
+            if !capped {
+                val = val * 10i64 + (src.byte(p) - 48u8).to_i64()
+                if val > MAX_BAR_HEIGHT.to_i64() {
+                    capped = true
+                }
+            }
+            p += 1u64
+        }
+        if p < n && (src.byte(p) == 46u8 || src.byte(p) == 101u8 || src.byte(p) == 69u8) {
+            let .Some((s, e)) = json_scan_number(src, mut cur) else { return .None }
+            let f: f64 = std.num.parse_f64(src[s..e]) catch {
+                std.Malformed { .. } => return .Some(0i64)
+            }
+            return .Some(clamp_inset_edge(f))
+        }
+        cur.pos = p
+        return .Some(if capped { 0i64 } else { val })
+    }
+    if c == 45u8 {
+        if json_scan_number(src, mut cur).is_none() {
+            return .None
+        }
+        return .Some(0i64)
+    }
+    if !json_skip_value(src, mut cur) {
+        return .None
+    }
+    .Some(0i64)
+}
+
+priv fn json_parse_screen_insets(src: str, mut cur: JsonCursor) -> Option<Option<ScreenInsets>> {
+    json_skip_ws(src, mut cur)
+    if cur.pos >= src.len() {
+        return .None
+    }
+    if src.byte(cur.pos) != 123u8 {
+        if !json_skip_value(src, mut cur) {
+            return .None
+        }
+        return .Some(.None)
+    }
+    if cur.depth >= MAX_JSON_DEPTH {
+        return .None
+    }
+    cur.pos += 1u64
+    cur.depth += 1u64
+    let top: i64 = 0i64
+    let bottom: i64 = 0i64
+    let left: i64 = 0i64
+    let right: i64 = 0i64
+    json_skip_ws(src, mut cur)
+    if cur.pos < src.len() && src.byte(cur.pos) == 125u8 {
+        cur.pos += 1u64
+        cur.depth -= 1u64
+        return .Some(.Some(ScreenInsets { top: 0i64, bottom: 0i64, left: 0i64, right: 0i64 }))
+    }
+    while true {
+        json_skip_ws(src, mut cur)
+        let .Some(key) = json_parse_string(src, mut cur) else { return .None }
+        json_skip_ws(src, mut cur)
+        if cur.pos >= src.len() || src.byte(cur.pos) != 58u8 {
+            return .None
+        }
+        cur.pos += 1u64
+        if parsed_str_eq(src, key, "top") {
+            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
+            top = v
+        } else if parsed_str_eq(src, key, "bottom") {
+            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
+            bottom = v
+        } else if parsed_str_eq(src, key, "left") {
+            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
+            left = v
+        } else if parsed_str_eq(src, key, "right") {
+            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
+            right = v
+        } else {
+            if !json_skip_value(src, mut cur) {
+                return .None
+            }
+        }
+        json_skip_ws(src, mut cur)
+        if cur.pos >= src.len() {
+            return .None
+        }
+        if src.byte(cur.pos) == 44u8 {
+            cur.pos += 1u64
+            continue
+        }
+        if src.byte(cur.pos) == 125u8 {
+            cur.pos += 1u64
+            cur.depth -= 1u64
+            return .Some(.Some(ScreenInsets {
+                top: top,
+                bottom: bottom,
+                left: left,
+                right: right,
+            }))
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn parse_insets(json_text: str) -> Option<GaryInsets> {
+    let cur = JsonCursor { pos: 0u64, depth: 0u64 }
+    json_skip_ws(json_text, mut cur)
+    if cur.pos >= json_text.len() || json_text.byte(cur.pos) != 123u8 {
+        return .None
+    }
+    cur.pos += 1u64
+    cur.depth = 1u64
+    let pid_slot: PidSlot = .Missing
+    let displays: Option<std.OrderedMap<str, ScreenInsets>> = .None
+    json_skip_ws(json_text, mut cur)
+    if cur.pos < json_text.len() && json_text.byte(cur.pos) == 125u8 {
+        cur.pos += 1u64
+        cur.depth = 0u64
+    } else {
+        while true {
+            json_skip_ws(json_text, mut cur)
+            let .Some(key) = json_parse_string(json_text, mut cur) else { return .None }
+            json_skip_ws(json_text, mut cur)
+            if cur.pos >= json_text.len() || json_text.byte(cur.pos) != 58u8 {
+                return .None
+            }
+            cur.pos += 1u64
+            if parsed_str_eq(json_text, key, "pid") {
+                let .Some(slot) = json_parse_pid(json_text, mut cur) else { return .None }
+                pid_slot = slot
+            } else if parsed_str_eq(json_text, key, "displays") {
+                json_skip_ws(json_text, mut cur)
+                if cur.pos < json_text.len() && json_text.byte(cur.pos) == 123u8 {
+                    if cur.depth >= MAX_JSON_DEPTH {
+                        return .None
+                    }
+                    cur.pos += 1u64
+                    cur.depth += 1u64
+                    let m: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.with_capacity(4u64)
+                    json_skip_ws(json_text, mut cur)
+                    if cur.pos < json_text.len() && json_text.byte(cur.pos) == 125u8 {
+                        cur.pos += 1u64
+                        cur.depth -= 1u64
+                    } else {
+                        while true {
+                            json_skip_ws(json_text, mut cur)
+                            let .Some(dkey) = json_parse_string(json_text, mut cur) else { return .None }
+                            json_skip_ws(json_text, mut cur)
+                            if cur.pos >= json_text.len() || json_text.byte(cur.pos) != 58u8 {
+                                return .None
+                            }
+                            cur.pos += 1u64
+                            let .Some(ins_opt) = json_parse_screen_insets(json_text, mut cur) else { return .None }
+                            if !parsed_str_is_empty(dkey) {
+                                match ins_opt {
+                                    .Some(ins) if !ins.is_empty() => {
+                                        let owned_id: str = match move dkey {
+                                            .Slice { start, end } => json_text[start..end].clone(),
+                                            .Owned(s) => move s,
+                                        }
+                                        m.insert(move owned_id, ins)
+                                    }
+                                    _ => {
+                                        match dkey {
+                                            .Slice { start, end } => { let _ = m.remove(json_text[start..end]) }
+                                            .Owned(s) => { let _ = m.remove(s) }
+                                        }
+                                    }
+                                }
+                            }
+                            json_skip_ws(json_text, mut cur)
+                            if cur.pos >= json_text.len() {
+                                return .None
+                            }
+                            if json_text.byte(cur.pos) == 44u8 {
+                                cur.pos += 1u64
+                                continue
+                            }
+                            if json_text.byte(cur.pos) == 125u8 {
+                                cur.pos += 1u64
+                                cur.depth -= 1u64
+                                break
+                            }
+                            return .None
+                        }
+                    }
+                    displays = .Some(move m)
+                } else {
+                    if !json_skip_value(json_text, mut cur) {
+                        return .None
+                    }
+                    displays = .None
+                }
+            } else {
+                if !json_skip_value(json_text, mut cur) {
+                    return .None
+                }
+            }
+            json_skip_ws(json_text, mut cur)
+            if cur.pos >= json_text.len() {
+                return .None
+            }
+            if json_text.byte(cur.pos) == 44u8 {
+                cur.pos += 1u64
+                continue
+            }
+            if json_text.byte(cur.pos) == 125u8 {
+                cur.pos += 1u64
+                cur.depth -= 1u64
+                break
+            }
+            return .None
+        }
+    }
+    json_skip_ws(json_text, mut cur)
+    if cur.pos != json_text.len() {
+        return .None
+    }
+    let pid: Option<u32> = match pid_slot {
+        .Missing | .Null => .None,
+        .Valid { pid: n } => .Some(n),
+        .Invalid => return .None,
+    }
+    let .Some(disp_map) = displays else {
+        return .None
+    }
+    .Some(GaryInsets {
+        pid: pid,
+        displays: move disp_map,
+    })
+}

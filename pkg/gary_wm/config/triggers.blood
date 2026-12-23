@@ -1,0 +1,163 @@
+namespace gary_wm.config
+
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct TriggerName {
+    priv value: str,
+}
+
+pub const TriggerName.RULE: str = "a trigger name is ASCII letters, digits, '-' and '_'"
+
+pub fn TriggerName.new(move value: str) -> Option<TriggerName> {
+    let b: [u8] = value
+    if b.is_empty() {
+        return .None
+    }
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok {
+            return .None
+        }
+    }
+    .Some(TriggerName { value: move value })
+}
+
+pub fn TriggerName.as_str(n: TriggerName) -> view str {
+    n.value
+}
+
+impl std.Show for TriggerName {
+    fn show(x: TriggerName, mut s: str) {
+        s.push(x.value)
+    }
+}
+
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct TriggerKey {
+    priv value: str,
+}
+
+pub const TriggerKey.RULE: str = "a trigger key is an ASCII letter or '_', then ASCII letters, digits and '_'"
+
+pub fn TriggerKey.new(move value: str) -> Option<TriggerKey> {
+    let b: [u8] = value
+    if b.is_empty() {
+        return .None
+    }
+    let c0: u8 = b[0]
+    let first_ok: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !first_ok {
+        return .None
+    }
+    for i in 1u64..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+        if !ok {
+            return .None
+        }
+    }
+    .Some(TriggerKey { value: move value })
+}
+
+pub fn TriggerKey.as_str(k: TriggerKey) -> view str {
+    k.value
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+pub fn TriggerKey.variable(k: TriggerKey) -> str {
+    let b: [u8] = k.value
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + b.len())
+    out.push_str("GARY_WM_TRIGGER_")
+    for i in 0u64..b.len() {
+        out.push_byte(ascii_upper_byte(b[i]))
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "GARY_WM_TRIGGER_" }
+}
+
+pub fn TriggerKey.same_variable(a: TriggerKey, b: TriggerKey) -> bool {
+    let ba: [u8] = a.value
+    let bb: [u8] = b.value
+    if ba.len() != bb.len() {
+        return false
+    }
+    for i in 0u64..ba.len() {
+        if ascii_upper_byte(ba[i]) != ascii_upper_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Show for TriggerKey {
+    fn show(x: TriggerKey, mut s: str) {
+        s.push(x.value)
+    }
+}
+
+pub fn duplicate_key(keys: [TriggerKey]) -> Option<TriggerKey> {
+    for i in 0u64..keys.len() {
+        for j in 0u64..i {
+            if keys[j].same_variable(keys[i]) {
+                return .Some(keys[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+@derive(std.Eq)
+pub struct Triggers {
+    priv map: std.OrderedMap<TriggerName, Vec<str>>,
+}
+
+pub fn Triggers.default() -> Triggers {
+    Triggers {
+        map: std.OrderedMap.new(),
+    }
+}
+
+pub fn Triggers.from_pairs(move pairs: Vec<(TriggerName, Vec<str>)>) -> Triggers {
+    pairs.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let m: std.OrderedMap<TriggerName, Vec<str>> = std.OrderedMap.with_capacity(pairs.len())
+    for pair in pairs {
+        m.insert(pair.0.clone(), pair.1.clone())
+    }
+    Triggers { map: move m }
+}
+
+pub fn Triggers.get_view(tr: Triggers, name: TriggerName) -> Option<view Vec<str>> {
+    tr.map.get_view(name)
+}
+
+pub fn Triggers.entries(tr: Triggers) -> Vec<(TriggerName, Vec<str>)> {
+    tr.map.entries()
+}
+
+priv fn read_triggers(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+) -> Triggers fails { Error } {
+    let pairs: Vec<(TriggerName, Vec<str>)> = []
+    let keys: Vec<str> = table_keys(t, spans)
+    for i in 0u64..keys.len() {
+        let key: str = keys[i]
+        let .Some(name) = TriggerName.new(key.clone()) else {
+            fail table_err(t, spans, key, TriggerName.RULE.clone())
+        }
+        let cmds: Vec<str> = table_commands(mut t, spans, key, true)? ?? []
+        pairs.push((move name, move cmds))
+    }
+    let _ = table_done(t, spans, mut warnings)?
+    Triggers.from_pairs(move pairs)
+}

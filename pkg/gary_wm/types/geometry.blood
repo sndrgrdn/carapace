@@ -1,0 +1,306 @@
+namespace gary_wm.types
+
+priv const QBIT: u64 = 1u64 << 51u64
+priv const DNAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
+
+@inline(always)
+priv fn is_sign_negative(x: f64) -> bool {
+    (x.to_bits() >> 63u64) != 0u64
+}
+
+@inline(always)
+priv fn quieten_nan(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() | QBIT)
+}
+
+@inline(always)
+priv fn is_signaling_nan(x: f64) -> bool {
+    x.is_nan() && (x.to_bits() & QBIT) == 0u64
+}
+
+@inline(always)
+priv fn is_quiet_nan(x: f64) -> bool {
+    x.is_nan() && (x.to_bits() & QBIT) != 0u64
+}
+
+@inline(always)
+priv fn propagate_nans(a: f64, b: f64) -> Option<f64> {
+    if is_signaling_nan(a) {
+        .Some(quieten_nan(a))
+    } else if is_signaling_nan(b) {
+        .Some(quieten_nan(b))
+    } else if a.is_nan() {
+        .Some(a)
+    } else if b.is_nan() {
+        .Some(b)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+priv fn fp_result(a: f64, b: f64, r: f64) -> f64 {
+    match propagate_nans(a, b) {
+        .Some(nan) => nan,
+        .None => if r.is_nan() { std.f64.from_bits(DNAN_BITS) } else { r },
+    }
+}
+
+@inline(always)
+priv fn add_cg(a: f64, b: f64) -> f64 {
+    fp_result(a, b, a + b)
+}
+
+@inline(always)
+priv fn sub_cg(a: f64, b: f64) -> f64 {
+    fp_result(a, b, a - b)
+}
+
+@derive(std.Copy)
+priv enum BoundKind {
+    Min,
+    Max,
+}
+
+@inline(always)
+priv fn bound_cg(a0: f64, b0: f64, kind: BoundKind) -> f64 {
+    let id: f64 = match kind {
+        .Min => std.f64.INFINITY,
+        .Max => std.f64.NEG_INFINITY,
+    }
+    let qa: bool = is_quiet_nan(a0)
+    let qb: bool = is_quiet_nan(b0)
+    let a: f64 = if qa && !qb { id } else { a0 }
+    let b: f64 = if !qa && qb { id } else { b0 }
+    if propagate_nans(a, b) is .Some(nan) {
+        return nan
+    }
+    if a == 0.0 && b == 0.0 {
+        let na: bool = is_sign_negative(a)
+        let nb: bool = is_sign_negative(b)
+        let neg: bool = match kind {
+            .Min => na || nb,
+            .Max => na && nb,
+        }
+        return if neg { -0.0 } else { 0.0 }
+    }
+    match kind {
+        .Min => if a < b { a } else { b },
+        .Max => if a < b { b } else { a },
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub const Point.ZERO: Point = Point { x: 0.0, y: 0.0 }
+
+@inline(always)
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x: x, y: y }
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+pub const Size.ZERO: Size = Size { width: 0.0, height: 0.0 }
+
+@inline(always)
+pub fn Size.new(width: f64, height: f64) -> Size {
+    Size { width: width, height: height }
+}
+
+@inline(always)
+pub fn Size.grown_to(s: Size, other: Size) -> Size {
+    Size.new(swift_max(s.width, other.width), swift_max(s.height, other.height))
+}
+
+@derive(std.Copy, std.Show, std.Json)
+pub struct Rect {
+    pub origin: Point,
+    pub size: Size,
+}
+
+pub const Rect.ZERO: Rect = Rect {
+    origin: Point { x: 0.0, y: 0.0 },
+    size: Size { width: 0.0, height: 0.0 },
+}
+
+pub const Rect.NULL: Rect = Rect {
+    origin: Point { x: std.f64.INFINITY, y: std.f64.INFINITY },
+    size: Size { width: 0.0, height: 0.0 },
+}
+
+@inline(always)
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect {
+        origin: Point.new(x, y),
+        size: Size.new(width, height),
+    }
+}
+
+@inline(always)
+pub fn Rect.is_null(r: Rect) -> bool {
+    r.origin.x == std.f64.INFINITY || r.origin.y == std.f64.INFINITY
+}
+
+@inline(always)
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.is_null() || r.size.width == 0.0 || r.size.height == 0.0
+}
+
+@inline(always)
+pub fn Rect.width(r: Rect) -> f64 {
+    r.size.width.abs()
+}
+
+@inline(always)
+pub fn Rect.height(r: Rect) -> f64 {
+    r.size.height.abs()
+}
+
+@inline(always)
+pub fn Rect.min_x(r: Rect) -> f64 {
+    add_cg(r.origin.x, bound_cg(r.size.width, 0.0, .Min))
+}
+
+@inline(always)
+pub fn Rect.min_y(r: Rect) -> f64 {
+    add_cg(r.origin.y, bound_cg(r.size.height, 0.0, .Min))
+}
+
+@inline(always)
+pub fn Rect.max_x(r: Rect) -> f64 {
+    add_cg(r.width(), r.min_x())
+}
+
+@inline(always)
+pub fn Rect.max_y(r: Rect) -> f64 {
+    add_cg(r.height(), r.min_y())
+}
+
+@inline(always)
+pub fn Rect.mid_x(r: Rect) -> f64 {
+    let w: f64 = r.width()
+    add_cg(fp_result(w, 0.5, w * 0.5), r.min_x())
+}
+
+@inline(always)
+pub fn Rect.mid_y(r: Rect) -> f64 {
+    let h: f64 = r.height()
+    add_cg(fp_result(h, 0.5, h * 0.5), r.min_y())
+}
+
+@inline(always)
+pub fn Rect.standardized(r: Rect) -> Rect {
+    if r.is_null() {
+        return Rect.NULL
+    }
+    Rect.new(r.min_x(), r.min_y(), r.width(), r.height())
+}
+
+@derive(std.Copy)
+priv enum CombineMode {
+    Intersect,
+    Union,
+}
+
+priv fn combine_rects(a: Rect, b: Rect, mode: CombineMode) -> (f64, f64, f64, f64) {
+    let lo_kind: BoundKind = match mode {
+        .Intersect => .Max,
+        .Union => .Min,
+    }
+    let hi_kind: BoundKind = match mode {
+        .Intersect => .Min,
+        .Union => .Max,
+    }
+    let x: f64 = bound_cg(a.min_x(), b.min_x(), lo_kind)
+    let y: f64 = bound_cg(a.min_y(), b.min_y(), lo_kind)
+    let rx: f64 = bound_cg(a.max_x(), b.max_x(), hi_kind)
+    let ry: f64 = bound_cg(a.max_y(), b.max_y(), hi_kind)
+    (x, y, sub_cg(rx, x), sub_cg(ry, y))
+}
+
+pub fn Rect.intersection(a: Rect, b: Rect) -> Rect {
+    if a.is_null() || b.is_null() {
+        return Rect.NULL
+    }
+    let (x, y, w, h): (f64, f64, f64, f64) = combine_rects(a, b, .Intersect)
+    if w >= 0.0 && h >= 0.0 {
+        Rect.new(x, y, w, h)
+    } else {
+        Rect.NULL
+    }
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.is_null() {
+        return b
+    }
+    if b.is_null() {
+        return a
+    }
+    let (x, y, w, h): (f64, f64, f64, f64) = combine_rects(a, b, .Union)
+    Rect.new(x, y, w, h)
+}
+
+pub fn Rect.inset_by(r: Rect, dx: f64, dy: f64) -> Rect {
+    if r.is_null() {
+        return r
+    }
+    let s: Rect = r.standardized()
+    let w: f64 = fp_result(s.size.width, dx, std.f64.fma(-2.0, dx, s.size.width))
+    let h: f64 = fp_result(s.size.height, dy, std.f64.fma(-2.0, dy, s.size.height))
+    if w < 0.0 || h < 0.0 {
+        return Rect.NULL
+    }
+    Rect.new(add_cg(dx, s.origin.x), add_cg(dy, s.origin.y), w, h)
+}
+
+pub fn Rect.integral(r: Rect) -> Rect {
+    if r.is_null() {
+        return r
+    }
+    let mx: f64 = r.min_x()
+    let my: f64 = r.min_y()
+    let gx: f64 = r.max_x()
+    let gy: f64 = r.max_y()
+    let x: f64 = if mx.is_nan() { quieten_nan(mx) } else { mx.floor() }
+    let y: f64 = if my.is_nan() { quieten_nan(my) } else { my.floor() }
+    let rx: f64 = if gx.is_nan() { quieten_nan(gx) } else { gx.ceil() }
+    let ry: f64 = if gy.is_nan() { quieten_nan(gy) } else { gy.ceil() }
+    Rect.new(x, y, sub_cg(rx, x), sub_cg(ry, y))
+}
+
+@inline(always)
+pub fn Rect.contains_point(r: Rect, p: Point) -> bool {
+    let in_x: bool = p.x >= r.min_x() && p.x < r.max_x()
+    !r.is_empty() && in_x && p.y >= r.min_y() && p.y < r.max_y()
+}
+
+@inline(always)
+pub fn Rect.contains_rect(r: Rect, other: Rect) -> bool {
+    let x: bool = r.min_x() <= other.min_x() && other.max_x() <= r.max_x()
+    let y: bool = r.min_y() <= other.min_y() && other.max_y() <= r.max_y()
+    other.is_null() || (!r.is_null() && x && y)
+}
+
+@inline(always)
+pub fn Rect.is_close(a: Rect, b: Rect, tol: f64) -> bool {
+    let x: bool = (a.min_x() - b.min_x()).abs() <= tol && (a.max_x() - b.max_x()).abs() <= tol
+    x && (a.min_y() - b.min_y()).abs() <= tol && (a.max_y() - b.max_y()).abs() <= tol
+}
+
+impl std.Eq for Rect {
+    fn eq(a: Rect, b: Rect) -> bool {
+        let sa: Rect = a.standardized()
+        let sb: Rect = b.standardized()
+        sa.origin == sb.origin && sa.size == sb.size
+    }
+}

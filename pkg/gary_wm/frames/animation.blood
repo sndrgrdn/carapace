@@ -1,0 +1,177 @@
+namespace gary_wm.frames
+
+pub const MAX_SUBSTEPS: u64 = 1u64 << 20u64
+pub const MAX_STEP_SECS: f64 = 1.0 / 30.0
+priv const INT_LIMIT: f64 = 9_223_372_036_854_775_808.0
+
+@inline(always)
+priv fn is_sign_positive(x: f64) -> bool {
+    (x.to_bits() >> 63u64) == 0u64
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct AnimationClock {
+    priv last_step: Option<f64>,
+}
+
+pub fn AnimationClock.new() -> AnimationClock {
+    AnimationClock { last_step: .None }
+}
+
+pub fn AnimationClock.advance(mut clock: AnimationClock, now: f64, first_step: f64) -> f64 {
+    let .Some(last) = clock.last_step else {
+        if now.is_finite() {
+            clock.last_step = .Some(now)
+        }
+        return if first_step.is_nan() {
+            0.0
+        } else {
+            std.f64.clamp(first_step, 0.0, MAX_STEP_SECS)
+        }
+    }
+    if !now.is_finite() {
+        return if is_sign_positive(now) && now.is_infinite() {
+            MAX_STEP_SECS
+        } else {
+            0.0
+        }
+    }
+    let latest: f64 = if now > last { now } else { last }
+    clock.last_step = .Some(latest)
+    std.f64.clamp(now - last, 0.0, MAX_STEP_SECS)
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Spring {
+    pub stiffness: f64,
+    pub friction: f64,
+}
+
+pub fn Spring.new(response: f64, damping: f64) -> Spring {
+    let omega: f64 = 2.0 * std.f64.PI / gary_wm.types.swift_max(response, 0.001)
+    let friction: f64 = if omega.is_nan() {
+        omega
+    } else {
+        2.0 * damping * omega
+    }
+    Spring {
+        stiffness: omega * omega,
+        friction: friction,
+    }
+}
+
+pub fn Spring.step(spring: Spring, mut value: f64, mut velocity: f64, target: f64, dt: f64) {
+    let limit: f64 = 0.5 / gary_wm.types.swift_max(std.f64.sqrt(spring.stiffness), spring.friction)
+    let count: f64 = std.f64.ceil(dt / limit)
+    if count.is_nan() || !(count >= -INT_LIMIT && count < INT_LIMIT) {
+        value = target
+        velocity = 0.0
+        return
+    }
+    let steps: u64 = if count < 1.0 { 1u64 } else { count.to_u64() }
+    let h: f64 = dt / steps.to_f64()
+    let capped: u64 = std.num.min<u64>(steps, MAX_SUBSTEPS)
+    for _ in 0u64..capped {
+        let before_v: u64 = value.to_bits()
+        let before_vel: u64 = velocity.to_bits()
+        velocity += (spring.stiffness * (target - value) - spring.friction * velocity) * h
+        value += velocity * h
+        if value.to_bits() == before_v && velocity.to_bits() == before_vel {
+            return
+        }
+    }
+    if steps > MAX_SUBSTEPS {
+        value = target
+        velocity = 0.0
+    }
+}
+
+@inline(always)
+priv fn rect_components(r: gary_wm.types.Rect) -> [f64; 4] {
+    [r.min_x(), r.min_y(), r.width(), r.height()]
+}
+
+@derive(std.Eq, std.Show)
+pub struct FrameAnimation {
+    priv target: gary_wm.types.Rect,
+    priv value: [f64; 4],
+    priv velocity: [f64; 4],
+    priv age: f64,
+}
+
+pub fn FrameAnimation.new(start: gary_wm.types.Rect, target: gary_wm.types.Rect) -> FrameAnimation {
+    FrameAnimation {
+        target: target,
+        value: rect_components(start),
+        velocity: [0.0, 0.0, 0.0, 0.0],
+        age: 0.0,
+    }
+}
+
+@inline(always)
+pub fn FrameAnimation.target(anim: FrameAnimation) -> gary_wm.types.Rect {
+    anim.target
+}
+
+@inline(always)
+pub fn FrameAnimation.value(anim: FrameAnimation) -> [f64; 4] {
+    anim.value
+}
+
+@inline(always)
+pub fn FrameAnimation.velocity(anim: FrameAnimation) -> [f64; 4] {
+    anim.velocity
+}
+
+@inline(always)
+pub fn FrameAnimation.age(anim: FrameAnimation) -> f64 {
+    anim.age
+}
+
+pub fn FrameAnimation.frame(anim: FrameAnimation) -> gary_wm.types.Rect {
+    gary_wm.types.Rect.new(
+        std.f64.round(anim.value[0u64]),
+        std.f64.round(anim.value[1u64]),
+        std.f64.round(anim.value[2u64]),
+        std.f64.round(anim.value[3u64]),
+    )
+}
+
+pub fn FrameAnimation.retarget(mut anim: FrameAnimation, next: gary_wm.types.Rect) {
+    if next != anim.target {
+        anim.target = next
+        anim.age = 0.0
+    }
+}
+
+pub fn FrameAnimation.step(mut anim: FrameAnimation, spring: Spring, dt: f64, timeout: f64) -> bool {
+    if dt >= 0.0 {
+        anim.age += dt
+    }
+    let goal: [f64; 4] = rect_components(anim.target)
+    let settled: bool = true
+    for i in 0u64..4u64 {
+        let v: f64 = anim.value[i]
+        let vel: f64 = anim.velocity[i]
+        spring.step(mut v, mut vel, goal[i], dt)
+        anim.value[i] = v
+        anim.velocity[i] = vel
+        if (v - goal[i]).abs() >= 0.5 || vel.abs() >= 10.0 {
+            settled = false
+        }
+    }
+    let done: bool = settled || anim.age >= timeout
+    if done {
+        anim.value = goal
+        anim.velocity = [0.0, 0.0, 0.0, 0.0]
+    }
+    done
+}
+
+pub fn FrameAnimation.check_invariants(anim: FrameAnimation) -> Result<(), InvariantViolation> {
+    if anim.age >= 0.0 {
+        .Ok(())
+    } else {
+        .Err(.NegativeAge)
+    }
+}

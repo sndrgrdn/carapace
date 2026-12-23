@@ -1,0 +1,582 @@
+namespace gary_wm.config
+
+priv const ACCENT_TOKEN: str = "accent"
+
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct GaryKey {
+    priv value: str,
+}
+
+pub const GaryKey.MAX_LEN: u64 = 48u64
+
+pub fn GaryKey.new(key: str) -> Option<GaryKey> {
+    if key.is_empty() || key.len() > GaryKey.MAX_LEN || !is_palette_key(key) {
+        return .None
+    }
+    .Some(GaryKey { value: key.clone() })
+}
+
+pub fn GaryKey.as_str(k: GaryKey) -> view str {
+    k.value
+}
+
+impl std.Show for GaryKey {
+    fn show(x: GaryKey, mut s: str) {
+        s.push(x.value)
+    }
+}
+
+@derive(std.Eq)
+pub enum ColorSpec {
+    Fixed { color: Color },
+    Accent { alpha: f64 },
+    Gary { key: GaryKey, alpha: Option<f64> },
+}
+
+priv fn with_alpha(color: Color, alpha: Option<f64>) -> Color {
+    match alpha {
+        .Some(a) => Color {
+            red: color.red,
+            green: color.green,
+            blue: color.blue,
+            alpha: a,
+        },
+        .None => color,
+    }
+}
+
+pub fn ColorSpec.parse(text: str) -> ColorSpec fails { Error } {
+    if parse_gary_color(text)? is .Some(r) {
+        let .Some(key) = GaryKey.new(r.key) else {
+            fail Error.new("'$text' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'")
+        }
+        return .Gary {
+            key: move key,
+            alpha: r.alpha,
+        }
+    }
+    if text.starts_with("#") {
+        let c: Color = Color.from_hex(text) catch {
+            Error { .. } => fail Error.new("'$text' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+        }
+        return .Fixed { color: c }
+    }
+    if text == ACCENT_TOKEN {
+        return .Accent { alpha: 1.0 }
+    }
+    if !text.starts_with("accent/") {
+        fail Error.new("'$text' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+    }
+    let w: view str = text[7u64..text.len()]
+    let .Some(alpha) = parse_opacity(w) else {
+        fail Error.new("'$text' is not a colour: the accent's opacity must be a number from 0 to 1")
+    }
+    .Accent { alpha: alpha }
+}
+
+pub fn ColorSpec.resolve_with(spec: ColorSpec, accent: Color, palette: GaryPalette) -> Option<Color> {
+    match spec {
+        .Fixed { color } => .Some(color),
+        .Accent { alpha } => .Some(Color {
+            red: accent.red,
+            green: accent.green,
+            blue: accent.blue,
+            alpha: alpha,
+        }),
+        .Gary { key, alpha } => match palette.color(key.as_str()) {
+            .Some(c) => .Some(with_alpha(c, alpha)),
+            .None => .None,
+        },
+    }
+}
+
+pub fn ColorSpec.resolve(spec: ColorSpec, accent: Color) -> Color {
+    match spec {
+        .Fixed { color } => color,
+        .Accent { alpha } => Color {
+            red: accent.red,
+            green: accent.green,
+            blue: accent.blue,
+            alpha: alpha,
+        },
+        .Gary { key, alpha } => {
+            let base: Color = GaryPalette.default().color(key.as_str()) ?? accent
+            with_alpha(base, alpha)
+        }
+    }
+}
+
+impl std.Show for ColorSpec {
+    fn show(x: ColorSpec, mut s: str) {
+        match x {
+            .Fixed { color } => s.push(color_hex(color)),
+            .Accent { alpha } => {
+                s.push(ACCENT_TOKEN)
+                if alpha != 1.0 {
+                    s.push("/")
+                    s.push(format_alpha(alpha))
+                }
+            }
+            .Gary { key, alpha } => {
+                s.push("gary:")
+                s.push(key.as_str())
+                if alpha is .Some(a) {
+                    s.push("/")
+                    s.push(format_alpha(a))
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub enum ThemeKey {
+    ActiveColor,
+    InactiveColor,
+    Width,
+    ActiveWidth,
+}
+
+pub const ThemeKey.ALL: [ThemeKey; 4] = [
+    .ActiveColor,
+    .InactiveColor,
+    .Width,
+    .ActiveWidth,
+]
+
+pub fn ThemeKey.name(k: ThemeKey) -> str {
+    match k {
+        .ActiveColor => "active-color",
+        .InactiveColor => "inactive-color",
+        .Width => "width",
+        .ActiveWidth => "active-width",
+    }
+}
+
+pub fn ThemeKey.from_name(name: str) -> Option<ThemeKey> {
+    match name {
+        "active-color" => .Some(.ActiveColor),
+        "inactive-color" => .Some(.InactiveColor),
+        "width" => .Some(.Width),
+        "active-width" => .Some(.ActiveWidth),
+        _ => .None,
+    }
+}
+
+impl std.Show for ThemeKey {
+    fn show(x: ThemeKey, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+@derive(std.Eq)
+pub enum ThemeSetting {
+    ActiveColor { spec: ColorSpec },
+    InactiveColor { spec: ColorSpec },
+    Width { width: NonNegativeWidth },
+    ActiveWidth { width: NonNegativeWidth },
+}
+
+pub fn ThemeSetting.key(s: ThemeSetting) -> ThemeKey {
+    match s {
+        .ActiveColor { .. } => .ActiveColor,
+        .InactiveColor { .. } => .InactiveColor,
+        .Width { .. } => .Width,
+        .ActiveWidth { .. } => .ActiveWidth,
+    }
+}
+
+impl std.Show for ThemeSetting {
+    fn show(x: ThemeSetting, mut s: str) {
+        match x {
+            .ActiveColor { spec } | .InactiveColor { spec } => std.Show.show(spec, mut s),
+            .Width { width } | .ActiveWidth { width } => s.push(config_number(width.get())),
+        }
+    }
+}
+
+priv fn parse_theme_width(name: str, input: str) -> NonNegativeWidth fails { Error } {
+    let trimmed: view str = gary_wm.types.trimming(input, .WhitespacesAndNewlines)
+    let v: f64 = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => fail Error.at(name.clone(), WIDTH_ERROR.clone())
+    }
+    NonNegativeWidth.checked(v) catch {
+        Error { message, .. } => fail Error.at(name.clone(), message)
+    }
+}
+
+pub fn ThemeKey.parse(k: ThemeKey, input: str) -> ThemeSetting fails { Error } {
+    let n: str = k.name()
+    match k {
+        .ActiveColor => {
+            let spec: ColorSpec = ColorSpec.parse(input) catch {
+                Error { message, .. } => fail Error.at(n, message)
+            }
+            .ActiveColor { spec: move spec }
+        }
+        .InactiveColor => {
+            let spec: ColorSpec = ColorSpec.parse(input) catch {
+                Error { message, .. } => fail Error.at(n, message)
+            }
+            .InactiveColor { spec: move spec }
+        }
+        .Width => .Width { width: parse_theme_width(n, input)? },
+        .ActiveWidth => .ActiveWidth { width: parse_theme_width(n, input)? },
+    }
+}
+
+@derive(std.Eq)
+pub struct ThemeTable {
+    pub active_color: Option<ColorSpec>,
+    pub inactive_color: Option<ColorSpec>,
+    pub width: Option<NonNegativeWidth>,
+    pub active_width: Option<NonNegativeWidth>,
+}
+
+pub fn ThemeTable.default() -> ThemeTable {
+    ThemeTable {
+        active_color: .None,
+        inactive_color: .None,
+        width: .None,
+        active_width: .None,
+    }
+}
+
+pub fn ThemeTable.get(t: ThemeTable, key: ThemeKey) -> Option<ThemeSetting> {
+    match key {
+        .ActiveColor => match t.active_color {
+            .Some(spec) => .Some(.ActiveColor { spec: spec.clone() }),
+            .None => .None,
+        },
+        .InactiveColor => match t.inactive_color {
+            .Some(spec) => .Some(.InactiveColor { spec: spec.clone() }),
+            .None => .None,
+        },
+        .Width => match t.width {
+            .Some(w) => .Some(.Width { width: w }),
+            .None => .None,
+        },
+        .ActiveWidth => match t.active_width {
+            .Some(w) => .Some(.ActiveWidth { width: w }),
+            .None => .None,
+        },
+    }
+}
+
+pub fn ThemeTable.set(mut t: ThemeTable, move setting: ThemeSetting) {
+    match setting {
+        .ActiveColor { spec } => t.active_color = .Some(move spec),
+        .InactiveColor { spec } => t.inactive_color = .Some(move spec),
+        .Width { width } => t.width = .Some(width),
+        .ActiveWidth { width } => t.active_width = .Some(width),
+    }
+}
+
+pub fn ThemeTable.unset(mut t: ThemeTable, key: ThemeKey) -> bool {
+    match key {
+        .ActiveColor => {
+            let had: bool = t.active_color.is_some()
+            t.active_color = .None
+            had
+        }
+        .InactiveColor => {
+            let had: bool = t.inactive_color.is_some()
+            t.inactive_color = .None
+            had
+        }
+        .Width => {
+            let had: bool = t.width.is_some()
+            t.width = .None
+            had
+        }
+        .ActiveWidth => {
+            let had: bool = t.active_width.is_some()
+            t.active_width = .None
+            had
+        }
+    }
+}
+
+pub fn ThemeTable.is_empty(t: ThemeTable) -> bool {
+    t.active_color.is_none()
+        && t.inactive_color.is_none()
+        && t.width.is_none()
+        && t.active_width.is_none()
+}
+
+pub fn ThemeTable.settings(t: ThemeTable) -> Vec<ThemeSetting> {
+    let out: Vec<ThemeSetting> = []
+    for i in 0u64..4u64 {
+        if t.get(ThemeKey.ALL[i]) is .Some(s) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn read_border_color(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    key: str,
+    env: GaryEnv,
+) -> (Option<Color>, Option<ColorSpec>) fails { Error } {
+    let .Some(s) = table_string(mut t, spans, key)? else {
+        return (.None, .None)
+    }
+    let spec: ColorSpec = ColorSpec.parse(s) catch {
+        Error { message, .. } => fail table_err(t, spans, key, message)
+    }
+    match spec {
+        .Fixed { color } => (.Some(color), .None),
+        .Accent { alpha } => (.None, .Some(.Accent { alpha: alpha })),
+        .Gary { key: gary_key, alpha } => match env.palette.color(gary_key.as_str()) {
+            .Some(c) => (.Some(with_alpha(c, alpha)), .Some(.Gary { key: gary_key.clone(), alpha: alpha })),
+            .None => {
+                table_warn(t, spans, mut warnings, key, "Gary palette has no '${gary_key.as_str()}'; using default", .None)
+                (.None, .None)
+            }
+        },
+    }
+}
+
+priv fn read_color_spec(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    key: str,
+    env: GaryEnv,
+) -> Option<ColorSpec> fails { Error } {
+    let (fixed, spec): (Option<Color>, Option<ColorSpec>) = read_border_color(mut t, spans, mut warnings, key, env)?
+    match fixed {
+        .Some(c) => .Some(.Fixed { color: c }),
+        .None => move spec,
+    }
+}
+
+priv fn read_theme_table(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    env: GaryEnv,
+) -> ThemeTable fails { Error } {
+    let ac: Option<ColorSpec> = read_color_spec(mut t, spans, mut warnings, "active-color", env)?
+    let ic: Option<ColorSpec> = read_color_spec(mut t, spans, mut warnings, "inactive-color", env)?
+    let w: Option<NonNegativeWidth> = read_non_negative_width(mut t, spans, "width")?
+    let aw: Option<NonNegativeWidth> = read_non_negative_width(mut t, spans, "active-width")?
+    let _ = table_done(t, spans, mut warnings)?
+    ThemeTable {
+        active_color: move ac,
+        inactive_color: move ic,
+        width: w,
+        active_width: aw,
+    }
+}
+
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct ThemeName {
+    priv value: str,
+}
+
+pub const ThemeName.AUTO: str = "auto"
+pub const ThemeName.RESERVED: [str; 3] = ["auto", "set", "unset"]
+
+pub fn ThemeName.new(move name: str) -> Option<ThemeName> {
+    if name.is_empty()
+        || name == "auto"
+        || name == "set"
+        || name == "unset"
+        || name.starts_with("-")
+    {
+        return .None
+    }
+    .Some(ThemeName { value: move name })
+}
+
+pub fn ThemeName.as_str(n: ThemeName) -> view str {
+    n.value
+}
+
+impl std.Show for ThemeName {
+    fn show(x: ThemeName, mut s: str) {
+        s.push(x.value)
+    }
+}
+
+@derive(std.Eq)
+pub struct Themes {
+    priv entries: std.OrderedMap<ThemeName, ThemeTable>,
+}
+
+pub fn Themes.default() -> Themes {
+    Themes {
+        entries: std.OrderedMap.new(),
+    }
+}
+
+pub fn Themes.new(move entries: std.OrderedMap<ThemeName, ThemeTable>) -> Themes {
+    let pairs: Vec<(ThemeName, ThemeTable)> = entries.into_entries()
+    pairs.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let sorted: std.OrderedMap<ThemeName, ThemeTable> = std.OrderedMap.with_capacity(pairs.len())
+    for pair in pairs {
+        sorted.insert(pair.0.clone(), pair.1.clone())
+    }
+    Themes { entries: move sorted }
+}
+
+pub fn Themes.get_view(t: Themes, name: ThemeName) -> Option<view ThemeTable> {
+    t.entries.get_view(name)
+}
+
+pub fn Themes.contains(t: Themes, name: ThemeName) -> bool {
+    t.entries.contains(name)
+}
+
+pub fn Themes.names(t: Themes) -> Vec<ThemeName> {
+    t.entries.keys()
+}
+
+pub fn Themes.is_empty(t: Themes) -> bool {
+    t.entries.is_empty()
+}
+
+pub fn Themes.len(t: Themes) -> u64 {
+    t.entries.len()
+}
+
+pub fn Themes.listing(t: Themes) -> str {
+    if t.entries.is_empty() {
+        return "no [themes] are defined"
+    }
+    let out: str = "themes: "
+    let n: u64 = t.entries.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        if t.entries.key_view_at(i) is .Some(name) {
+            out.push("'")
+            out.push(name.as_str())
+            out.push("'")
+        }
+    }
+    out
+}
+
+priv fn read_themes(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    env: GaryEnv,
+) -> Themes fails { Error } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY))
+    let raw: std.OrderedMap<ThemeName, ThemeTable> = std.OrderedMap.new()
+    let keys: Vec<str> = table_keys(t, spans)
+    for i in 0u64..keys.len() {
+        let w: str = keys[i]
+        let .Some(name) = ThemeName.new(w.clone()) else {
+            let msg: str = if w.is_empty() {
+                "a theme needs a name"
+            } else if w.starts_with("-") {
+                "'$w' is not a theme name: a name cannot start with '-'"
+            } else {
+                "'$w' is not a theme name: auto, set and unset are reserved"
+            }
+            fail table_err(t, spans, w, move msg)
+        }
+        let canon: str = gary_wm.types.nfc(w)
+        if !seen.contains_str(canon) {
+            if table_sub(mut t, spans, w, true)? is .Some(sub) {
+                let tbl: ThemeTable = read_theme_table(mut sub, spans, mut warnings, env)?
+                raw.insert(move name, move tbl)
+                seen.insert(move canon, true)
+            }
+        }
+    }
+    let _ = table_done(t, spans, mut warnings)?
+    Themes.new(move raw)
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct Appearance {
+    pub dark: bool,
+    pub increase_contrast: bool,
+}
+
+@derive(std.Eq)
+pub struct ThemeSelection {
+    pub light: Option<ThemeName>,
+    pub dark: Option<ThemeName>,
+    pub high_contrast: Option<ThemeName>,
+}
+
+pub fn ThemeSelection.default() -> ThemeSelection {
+    ThemeSelection {
+        light: .None,
+        dark: .None,
+        high_contrast: .None,
+    }
+}
+
+pub fn ThemeSelection.for_appearance(sel: ThemeSelection, appearance: Appearance) -> Option<ThemeName> {
+    if appearance.increase_contrast {
+        if sel.high_contrast is .Some(hc) {
+            return .Some(hc.clone())
+        }
+    }
+    if appearance.dark {
+        match sel.dark {
+            .Some(d) => .Some(d.clone()),
+            .None => .None,
+        }
+    } else {
+        match sel.light {
+            .Some(l) => .Some(l.clone()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn find_theme_by_text(themes: Themes, raw: str) -> Option<ThemeName> {
+    let n: u64 = themes.entries.len()
+    for i in 0u64..n {
+        if themes.entries.key_view_at(i) is .Some(name) {
+            if gary_wm.types.text_equal(name.as_str(), raw) {
+                return .Some(name.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_theme_slot(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    themes: Themes,
+    key: str,
+) -> Option<ThemeName> fails { Error } {
+    let .Some(w) = table_string(mut t, spans, key)? else { return .None }
+    match find_theme_by_text(themes, w) {
+        .Some(name) => .Some(move name),
+        .None => {
+            table_warn(t, spans, mut warnings, key, "there is no theme '$w' (${themes.listing()}); using [borders]", .None)
+            .None
+        }
+    }
+}
+
+priv fn read_theme_selection(
+    mut t: TableReader,
+    spans: SpanIndex,
+    mut warnings: Vec<Warning>,
+    themes: Themes,
+) -> ThemeSelection fails { Error } {
+    let sel: ThemeSelection = ThemeSelection {
+        light: read_theme_slot(mut t, spans, mut warnings, themes, "light")?,
+        dark: read_theme_slot(mut t, spans, mut warnings, themes, "dark")?,
+        high_contrast: read_theme_slot(mut t, spans, mut warnings, themes, "high-contrast")?,
+    }
+    let _ = table_done(t, spans, mut warnings)?
+    sel
+}

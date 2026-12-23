@@ -1,0 +1,136 @@
+namespace gary_wm.layout
+
+pub enum Op {
+    Insert(gary_wm.types.WindowId),
+    Remove(gary_wm.types.WindowId),
+    Focus(gary_wm.types.WindowId),
+    FocusToward {
+        direction: gary_wm.types.Direction,
+        wrapping: bool,
+    },
+    Move(gary_wm.types.Direction),
+    Join(gary_wm.types.Direction),
+    ResizeBy {
+        delta: f64,
+        along: Option<gary_wm.types.Orientation>,
+    },
+    ResizeTo {
+        id: gary_wm.types.WindowId,
+        size: gary_wm.types.Size,
+        edges: Set<gary_wm.types.Direction>,
+    },
+    SetLayout {
+        mode: Option<gary_wm.types.LayoutMode>,
+        orientation: Option<gary_wm.types.ContainerOrientation>,
+    },
+    ToggleFullscreen,
+    BalanceSizes,
+    Swap(gary_wm.types.WindowId, gary_wm.types.WindowId),
+    Split {
+        target: gary_wm.types.WindowId,
+        id: gary_wm.types.WindowId,
+        side: gary_wm.types.Direction,
+    },
+    Flatten,
+    Rotate(gary_wm.types.Rotation),
+    Replace {
+        old: gary_wm.types.WindowId,
+        new: gary_wm.types.WindowId,
+    },
+    SetDefaultLayout(gary_wm.types.LayoutMode),
+    SetBounds(gary_wm.types.Rect),
+    SetGaps(Gaps),
+    SetAccordionPadding(f64),
+    SetAutoOrientAccordions(bool),
+    SetFullscreenWidth(f64),
+    SetLoneWindowWidth(Option<f64>),
+    SetMinimumSizes(std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>),
+}
+
+@derive(std.Copy, std.Show)
+pub enum Outcome {
+    Done,
+    Changed(bool),
+    Setting(Result<(), SettingError>),
+    Lost,
+}
+
+impl std.Eq for Outcome {
+    fn eq(a: Outcome, b: Outcome) -> bool {
+        match a {
+            .Done => b is .Done,
+            .Changed(x) => match b {
+                .Changed(y) => x == y,
+                _ => false,
+            },
+            .Setting(rx) => match b {
+                .Setting(ry) => match rx {
+                    .Ok(()) => ry is .Ok(()),
+                    .Err(ex) => match ry {
+                        .Err(ey) => ex == ey,
+                        .Ok(()) => false,
+                    },
+                },
+                _ => false,
+            },
+            .Lost => b is .Lost,
+        }
+    }
+}
+
+priv fn done_outcome(r: Result<(), Lost>) -> Outcome {
+    match r {
+        .Ok(()) => .Done,
+        .Err(_) => .Lost,
+    }
+}
+
+priv fn changed_outcome(r: Result<bool, Lost>) -> Outcome {
+    match r {
+        .Ok(b) => .Changed(b),
+        .Err(_) => .Lost,
+    }
+}
+
+pub fn Workspace.apply(mut ws: Workspace, op: Op) -> Outcome {
+    match op {
+        .Insert(id) => done_outcome(ws_transact(mut ws, { w => ws_insert_window(mut w, id) })),
+        .Remove(id) => done_outcome(ws_transact(mut ws, { w => ws_remove_window(mut w, id) })),
+        .Focus(id) => done_outcome(ws_transact(mut ws, { w => ws_focus_window(mut w, id) })),
+        .FocusToward { direction, wrapping } => changed_outcome(ws_transact(mut ws, { w => ws_focus_toward_inner(mut w, direction, wrapping) })),
+        .Move(dir) => changed_outcome(ws_transact(mut ws, { w => ws_move_in_tree(mut w, dir) })),
+        .Join(dir) => changed_outcome(ws_transact(mut ws, { w => ws_join_in_tree(mut w, dir) })),
+        .ResizeBy { delta, along } => changed_outcome(ws_transact(mut ws, { w => ws_resize_focused(mut w, delta, along) })),
+        .ResizeTo { id, size, edges } => changed_outcome(ws_transact(mut ws, { w => ws_resize_window_to(mut w, id, size, edges) })),
+        .SetLayout { mode, orientation } => done_outcome(ws_transact(mut ws, { w => ws_set_layout_inner(mut w, mode, orientation) })),
+        .ToggleFullscreen => done_outcome(ws_transact(mut ws, { w =>
+            w.focus = match w.focus {
+                .Nothing => .Nothing,
+                .Window(id) => .Fullscreen(id),
+                .Fullscreen(id) => .Window(id),
+            }
+            .Some(())
+        })),
+        .BalanceSizes => done_outcome(ws_transact(mut ws, { w =>
+            ws_end_fullscreen(mut w)
+            container_balance(mut w.root)
+            .Some(())
+        })),
+        .Swap(a, b) => changed_outcome(ws_transact(mut ws, { w => ws_swap_windows(mut w, a, b) })),
+        .Split { target, id, side } => changed_outcome(ws_transact(mut ws, { w => ws_split_window(mut w, target, id, side) })),
+        .Flatten => done_outcome(ws_transact(mut ws, { w => ws_flatten_inner(mut w) })),
+        .Rotate(rotation) => changed_outcome(ws_transact(mut ws, { w => ws_rotate_tree(mut w, rotation) })),
+        .Replace { old, new } => done_outcome(ws_transact(mut ws, { w => ws_replace_window(mut w, old, new) })),
+        .SetDefaultLayout(m) => done_outcome(ws_transact(mut ws, { w => ws_set_default_layout_inner(mut w, m) })),
+        .SetBounds(b) => .Setting(ws.set_bounds(b)),
+        .SetGaps(g) => .Setting(ws.set_gaps(g)),
+        .SetAccordionPadding(p) => .Setting(ws.set_accordion_padding(p)),
+        .SetAutoOrientAccordions(a) => {
+            ws.set_auto_orient_accordions(a)
+            .Done
+        },
+        .SetFullscreenWidth(s) => .Setting(ws.set_fullscreen_width(s)),
+        .SetLoneWindowWidth(s) => .Setting(ws.set_lone_window_width(s)),
+        .SetMinimumSizes(s) => .Setting(ws.set_minimum_sizes(s.clone())),
+    }
+}

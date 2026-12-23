@@ -1,0 +1,495 @@
+namespace gary_wm.types
+
+priv const HANGUL_SBASE: u32 = 0xAC00u32
+priv const HANGUL_LBASE: u32 = 0x1100u32
+priv const HANGUL_VBASE: u32 = 0x1161u32
+priv const HANGUL_TBASE: u32 = 0x11A7u32
+priv const HANGUL_LCOUNT: u32 = 19u32
+priv const HANGUL_VCOUNT: u32 = 21u32
+priv const HANGUL_TCOUNT: u32 = 28u32
+priv const HANGUL_NCOUNT: u32 = 588u32
+priv const HANGUL_SCOUNT: u32 = 11172u32
+
+priv fn decompose_scalar(cp: u32, mut out: Vec<u32>) {
+    if cp >= HANGUL_SBASE && cp < HANGUL_SBASE + HANGUL_SCOUNT {
+        let s_index: u32 = cp - HANGUL_SBASE
+        let l: u32 = HANGUL_LBASE + s_index / HANGUL_NCOUNT
+        let v: u32 = HANGUL_VBASE + (s_index % HANGUL_NCOUNT) / HANGUL_TCOUNT
+        let t: u32 = HANGUL_TBASE + s_index % HANGUL_TCOUNT
+        out.push(l)
+        out.push(v)
+        if t != HANGUL_TBASE {
+            out.push(t)
+        }
+        return
+    }
+    let (p0, p1): (u32, u32) = unicode_canon_decomp(cp)
+    if p0 == 0u32 {
+        out.push(cp)
+    } else {
+        decompose_scalar(p0, mut out)
+        if p1 != 0u32 {
+            decompose_scalar(p1, mut out)
+        }
+    }
+}
+
+priv fn compose_pair(a: u32, b: u32) -> u32 {
+    if a >= HANGUL_LBASE && a < HANGUL_LBASE + HANGUL_LCOUNT
+        && b >= HANGUL_VBASE && b < HANGUL_VBASE + HANGUL_VCOUNT
+    {
+        let l_idx: u32 = a - HANGUL_LBASE
+        let v_idx: u32 = b - HANGUL_VBASE
+        return HANGUL_SBASE + (l_idx * HANGUL_VCOUNT + v_idx) * HANGUL_TCOUNT
+    }
+    if a >= HANGUL_SBASE && a < HANGUL_SBASE + HANGUL_SCOUNT
+        && (a - HANGUL_SBASE) % HANGUL_TCOUNT == 0u32
+        && b > HANGUL_TBASE && b < HANGUL_TBASE + HANGUL_TCOUNT
+    {
+        return a + (b - HANGUL_TBASE)
+    }
+    unicode_canon_comp(a, b)
+}
+
+priv fn nfc_fast_check_latin1(text: str) -> bool {
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        if d.c >= 0x00C0u32 {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+pub fn nfc(text: str) -> str {
+    if nfc_fast_check_latin1(text) {
+        return text.clone()
+    }
+    let buf: Vec<u32> = Vec.with_capacity(text.len())
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        decompose_scalar(d.c, mut buf)
+        at += d.len
+    }
+
+    let n: u64 = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        if unicode_ccc(buf[i]) == 0u8 {
+            i += 1u64
+            continue
+        }
+        let run_start: u64 = i
+        while i < n && unicode_ccc(buf[i]) != 0u8 {
+            i += 1u64
+        }
+        let j: u64 = run_start + 1u64
+        while j < i {
+            let key: u32 = buf[j]
+            let key_ccc: u8 = unicode_ccc(key)
+            let k: u64 = j
+            while k > run_start && unicode_ccc(buf[k - 1u64]) > key_ccc {
+                let prev: u32 = buf[k - 1u64]
+                buf[k] = prev
+                k -= 1u64
+            }
+            buf[k] = key
+            j += 1u64
+        }
+    }
+
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let starter_idx: Option<u64> = .None
+    let last_ccc: u8 = 0u8
+    let had_non_starter: bool = false
+    for idx in 0u64..n {
+        let ch: u32 = buf[idx]
+        let ccc: u8 = unicode_ccc(ch)
+        if starter_idx is .Some(s_idx) {
+            let blocked: bool = had_non_starter && (last_ccc >= ccc)
+            if !blocked {
+                let composed: u32 = compose_pair(out[s_idx], ch)
+                if composed != 0u32 {
+                    out[s_idx] = composed
+                    continue
+                }
+            }
+        }
+        if ccc == 0u8 {
+            starter_idx = .Some(out.len())
+            last_ccc = 0u8
+            had_non_starter = false
+        } else {
+            last_ccc = ccc
+            had_non_starter = true
+        }
+        out.push(ch)
+    }
+
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for idx in 0u64..out.len() {
+        bytes.push_scalar(out[idx])
+    }
+    std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn characters(text: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let next: u64 = std.text.next_grapheme(text, at)
+        let seg: view str = text[at..next]
+        out.push(seg)
+        at = next
+    }
+    out
+}
+
+@inline(always)
+pub fn character_count(text: str) -> u64 {
+    std.text.grapheme_count(text)
+}
+
+@inline(always)
+pub fn scalar_is_whitespace(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c)
+}
+
+pub fn is_whitespace(character: str) -> bool {
+    if character.is_empty() {
+        return false
+    }
+    let d: std.text.Decoded = std.text.decode_char(character, 0u64)
+    std.text.is_whitespace(d.c)
+}
+
+pub fn text_equal(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    nfc(a) == nfc(b)
+}
+
+pub fn text_compare(a: str, b: str) -> Ordering {
+    if a == b {
+        .Equal
+    } else if a.starts_with(b) || b.starts_with(a) {
+        std.Ord.cmp(a.len(), b.len())
+    } else {
+        std.Ord.cmp(nfc(a), nfc(b))
+    }
+}
+
+pub fn text_less(a: str, b: str) -> bool {
+    text_compare(a, b) is .Less
+}
+
+pub fn has_prefix(text: str, prefix: str) -> bool {
+    let t_at: u64 = 0u64
+    let p_at: u64 = 0u64
+    let t_len: u64 = text.len()
+    let p_len: u64 = prefix.len()
+    while p_at < p_len {
+        if t_at >= t_len {
+            return false
+        }
+        let t_next: u64 = std.text.next_grapheme(text, t_at)
+        let p_next: u64 = std.text.next_grapheme(prefix, p_at)
+        let tc: view str = text[t_at..t_next]
+        let pc: view str = prefix[p_at..p_next]
+        if !text_equal(tc, pc) {
+            return false
+        }
+        t_at = t_next
+        p_at = p_next
+    }
+    true
+}
+
+priv fn is_cased_scalar(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c || std.text.upper_char(c) != c
+}
+
+priv fn is_case_ignorable(c: u32) -> bool {
+    if c == 0x0027u32 || c == 0x002Eu32 || c == 0x003Au32 || c == 0x00ADu32
+        || c == 0x00B7u32 || c == 0x0387u32 || c == 0x2019u32 || c == 0x2027u32
+    {
+        return true
+    }
+    unicode_ccc(c) != 0u8
+}
+
+pub fn lowercased(text: str) -> str {
+    if !text.contains("\u{0130}") && !text.contains("\u{03A3}") {
+        return std.text.lower(text)
+    }
+    let scalars: Vec<std.text.Char> = Vec.with_capacity(text.len())
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        scalars.push(d.c)
+        at += d.len
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let n: u64 = scalars.len()
+    for i in 0u64..n {
+        let c: std.text.Char = scalars[i]
+        if c == 0x0130u32 {
+            out.push_byte('i')
+            out.push_scalar(0x0307u32)
+        } else if c == 0x03A3u32 {
+            let before_cased: bool = false
+            let bi: u64 = i
+            while bi > 0u64 {
+                bi -= 1u64
+                let prev: std.text.Char = scalars[bi]
+                if !is_case_ignorable(prev) {
+                    before_cased = is_cased_scalar(prev)
+                    break
+                }
+            }
+            let after_cased: bool = false
+            let ai: u64 = i + 1u64
+            while ai < n {
+                let nxt: std.text.Char = scalars[ai]
+                if !is_case_ignorable(nxt) {
+                    after_cased = is_cased_scalar(nxt)
+                    break
+                }
+                ai += 1u64
+            }
+            if before_cased && !after_cased {
+                out.push_scalar(0x03C2u32)
+            } else {
+                out.push_scalar(0x03C3u32)
+            }
+        } else {
+            out.push_scalar(std.text.lower_char(c))
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn split_where(text: view str, omit_empty: bool, is_sep: |view str| -> bool) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let start: u64 = 0u64
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let next: u64 = std.text.next_grapheme(text, at)
+        let ch: view str = text[at..next]
+        if is_sep(ch) {
+            if !omit_empty || at > start {
+                let seg: view str = text[start..at]
+                out.push(seg)
+            }
+            start = next
+        }
+        at = next
+    }
+    if !omit_empty || len > start {
+        let tail: view str = text[start..len]
+        out.push(tail)
+    }
+    out
+}
+
+pub fn split_text(text: view str, sep: str, omit_empty: bool) -> Vec<view str> {
+    split_where(text, omit_empty, { ch => text_equal(ch, sep) })
+}
+
+pub fn split_whitespace(text: view str) -> Vec<view str> {
+    split_where(text, true, { ch => is_whitespace(ch) })
+}
+
+pub fn drop_while(text: view str, pred: |view str| -> bool) -> view str {
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let next: u64 = std.text.next_grapheme(text, at)
+        let ch: view str = text[at..next]
+        if !pred(ch) {
+            break
+        }
+        at = next
+    }
+    text[at..len]
+}
+
+pub fn drop_first(text: view str, count: u64) -> view str {
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    let dropped: u64 = 0u64
+    while dropped < count && at < len {
+        at = std.text.next_grapheme(text, at)
+        dropped += 1u64
+    }
+    text[at..len]
+}
+
+pub fn first_index(text: str, target: str) -> Option<u64> {
+    let at: u64 = 0u64
+    let len: u64 = text.len()
+    while at < len {
+        let next: u64 = std.text.next_grapheme(text, at)
+        let ch: view str = text[at..next]
+        if text_equal(ch, target) {
+            return .Some(at)
+        }
+        at = next
+    }
+    .None
+}
+
+pub struct TextKey {
+    priv spelling: str,
+    priv normalized_cache: Option<str>,
+}
+
+pub fn TextKey.new(move spelling: str) -> TextKey {
+    let norm: str = nfc(spelling)
+    let cache: Option<str> = if norm == spelling { .None } else { .Some(move norm) }
+    TextKey {
+        spelling: move spelling,
+        normalized_cache: move cache,
+    }
+}
+
+pub fn TextKey.as_str(key: TextKey) -> view str {
+    key.spelling
+}
+
+pub fn TextKey.normalized(key: TextKey) -> view str {
+    match key.normalized_cache {
+        .Some(n) => n,
+        .None => key.spelling,
+    }
+}
+
+impl std.Eq for TextKey {
+    fn eq(a: TextKey, b: TextKey) -> bool {
+        a.normalized() == b.normalized()
+    }
+}
+
+impl std.Ord for TextKey {
+    fn cmp(a: TextKey, b: TextKey) -> Ordering {
+        std.Ord.cmp(a.normalized(), b.normalized())
+    }
+    fn unordered(_v: TextKey) -> bool {
+        false
+    }
+}
+
+impl std.Hash for TextKey {
+    fn hash(v: TextKey) -> u64 {
+        std.Hash.hash(v.normalized())
+    }
+}
+
+impl std.Show for TextKey {
+    fn show(x: TextKey, mut s: str) {
+        s.push(x.spelling)
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum CharacterSet {
+    Whitespaces,
+    WhitespacesAndNewlines,
+    Newlines,
+}
+
+@inline(always)
+priv fn is_charset_whitespace(c: u32) -> bool {
+    c == 0x0009u32
+        || c == 0x0020u32
+        || c == 0x00A0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Bu32)
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+@inline(always)
+priv fn is_charset_newline(c: u32) -> bool {
+    c == 0x000Au32
+        || c == 0x000Bu32
+        || c == 0x000Cu32
+        || c == 0x000Du32
+        || c == 0x0085u32
+        || c == 0x2028u32
+        || c == 0x2029u32
+}
+
+@inline(always)
+pub fn CharacterSet.contains(set: CharacterSet, c: u32) -> bool {
+    match set {
+        .Whitespaces => is_charset_whitespace(c),
+        .Newlines => is_charset_newline(c),
+        .WhitespacesAndNewlines => is_charset_whitespace(c) || is_charset_newline(c),
+    }
+}
+
+pub fn trimming(text: view str, set: CharacterSet) -> view str {
+    let start: u64 = 0u64
+    let end: u64 = text.len()
+    while start < end {
+        let d: std.text.Decoded = std.text.decode_char(text, start)
+        if !set.contains(d.c) {
+            break
+        }
+        start += d.len
+    }
+    while end > start {
+        let prev: u64 = std.text.char_start_before(text, end)
+        let d: std.text.Decoded = std.text.decode_char(text, prev)
+        if !set.contains(d.c) {
+            break
+        }
+        end = prev
+    }
+    text[start..end]
+}
+
+@inline(always)
+pub fn strip_utf8_bom_bytes(bytes: [u8]) -> [u8] {
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        bytes[3u64..bytes.len()]
+    } else {
+        bytes
+    }
+}
+
+@inline(always)
+pub fn strip_utf8_bom(text: view str) -> view str {
+    let b: [u8] = text
+    if b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8 {
+        text[3u64..b.len()]
+    } else {
+        text
+    }
+}
+
+pub fn split_once_byte(text: view str, sep: u8) -> Option<(view str, view str)> {
+    if sep >= 0x80u8 {
+        return .None
+    }
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        if b[i] == sep {
+            let left: view str = text[0u64..i]
+            let right: view str = text[i + 1u64..b.len()]
+            return .Some((left, right))
+        }
+    }
+    .None
+}

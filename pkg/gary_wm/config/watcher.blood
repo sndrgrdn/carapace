@@ -1,0 +1,454 @@
+namespace gary_wm.config
+
+pub const MAX_SYMLINKS: u64 = 32u64
+pub const DEBOUNCE_MS: u64 = 100u64
+pub const RETRY_MS: u64 = 500u64
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct FileIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum NodeKind {
+    Directory,
+    Symlink,
+    Other,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct NodeInfo {
+    pub identity: FileIdentity,
+    pub kind: NodeKind,
+}
+
+pub service Namespace {
+    fn lstat(path: str) -> Option<NodeInfo>
+    fn stat(path: str) -> Option<FileIdentity>
+    fn read_link(path: str) -> Option<str>
+    fn observation(path: str) -> Option<FileIdentity>
+}
+
+@derive(std.Eq)
+pub struct WatchPath {
+    pub entries: std.OrderedMap<str, FileIdentity>,
+    pub directories: std.OrderedMap<str, FileIdentity>,
+    pub file: Option<FileIdentity>,
+}
+
+pub fn WatchPath.default() -> WatchPath {
+    WatchPath {
+        entries: std.OrderedMap.new(),
+        directories: std.OrderedMap.new(),
+        file: .None,
+    }
+}
+
+pub fn path_components(path: str) -> Vec<str> {
+    let parts: Vec<str> = path.split("/")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        if !parts[i].is_empty() {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+pub fn parent_path(path: str) -> str {
+    let b: [u8] = path
+    let i: u64 = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            if i == 0u64 {
+                return "/"
+            }
+            let prefix: view str = path[0u64..i]
+            return prefix.to_owned()
+        }
+    }
+    "/"
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    let end: u64 = dir.len()
+    let b: [u8] = dir
+    while end > 0u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let clean: view str = dir[0u64..end]
+    "${clean}/${name}"
+}
+
+pub fn WatchPath.resolve(path: str) -> WatchPath needs { Namespace } {
+    let entries: std.OrderedMap<str, FileIdentity> = std.OrderedMap.new()
+    let directories: std.OrderedMap<str, FileIdentity> = std.OrderedMap.new()
+    if Namespace.stat("/") is .Some(root) {
+        entries.insert("/", root)
+        directories.insert("/", root)
+    }
+    let comps: Vec<str> = path_components(path)
+    let rem: Vec<str> = Vec.with_capacity(comps.len())
+    let ci: u64 = comps.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        rem.push(comps[ci].clone())
+    }
+    let dir: str = "/"
+    let links: u64 = 0u64
+    while !rem.is_empty() {
+        let c: str = rem.pop() catch { NotFound { .. } => break }
+        if c == "." {
+            continue
+        }
+        if c == ".." {
+            dir = parent_path(dir)
+            continue
+        }
+        let name: str = join_path(dir, c)
+        let .Some(info) = Namespace.lstat(name) else { break }
+        entries.insert(name.clone(), info.identity)
+        match info.kind {
+            .Symlink => {
+                links += 1u64
+                if links > MAX_SYMLINKS {
+                    break
+                }
+                let .Some(target) = Namespace.read_link(name) else { break }
+                if target.starts_with("/") {
+                    dir = "/"
+                }
+                let tcomps: Vec<str> = path_components(target)
+                let ti: u64 = tcomps.len()
+                while ti > 0u64 {
+                    ti -= 1u64
+                    rem.push(tcomps[ti].clone())
+                }
+            }
+            .Directory => {
+                directories.insert(name.clone(), info.identity)
+                dir = move name
+            }
+            .Other => break,
+        }
+    }
+    WatchPath {
+        entries: move entries,
+        directories: move directories,
+        file: Namespace.stat(path),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct WatchId {
+    pub raw: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct TimerId {
+    pub raw: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WatchTarget {
+    Directory,
+    File,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Watch {
+    pub id: WatchId,
+    pub path: str,
+    pub identity: FileIdentity,
+    pub target: WatchTarget,
+}
+
+@derive(std.Eq, std.Show)
+pub enum WatcherEffect {
+    Watch { watch: Watch },
+    Unwatch { id: WatchId },
+    ArmTimer { id: TimerId, delay_ms: u64 },
+    CancelTimer,
+    Reload,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WatcherEvent {
+    NodeChanged { id: WatchId },
+    TimerFired { id: TimerId },
+    ObservationFailed { id: WatchId },
+    Stop,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum WatcherTimer {
+    Idle,
+    Reload { id: TimerId },
+    Recovered { id: TimerId },
+    Retry { id: TimerId },
+}
+
+pub struct Watcher {
+    priv path_str: str,
+    priv next_id_value: u64,
+    priv stopped: bool,
+    priv snapshot: WatchPath,
+    priv active_watches: Vec<Watch>,
+    priv timer: WatcherTimer,
+}
+
+pub fn Watcher.start(move path: str) -> (Watcher, Vec<WatcherEffect>) needs { Namespace } {
+    let w: Watcher = Watcher {
+        path_str: move path,
+        next_id_value: 0u64,
+        stopped: false,
+        snapshot: WatchPath.default(),
+        active_watches: [],
+        timer: .Idle,
+    }
+    let fx: Vec<WatcherEffect> = []
+    let _ = w.rewatch(mut fx)
+    (move w, move fx)
+}
+
+pub fn Watcher.path(w: Watcher) -> view str {
+    w.path_str
+}
+
+pub fn Watcher.watches(w: Watcher) -> [Watch] {
+    w.active_watches.view_of()
+}
+
+pub fn Watcher.is_stopped(w: Watcher) -> bool {
+    w.stopped
+}
+
+priv fn Watcher.alloc_id(mut w: Watcher) -> u64 {
+    let id: u64 = w.next_id_value
+    if w.next_id_value < std.u64.MAX {
+        w.next_id_value += 1u64
+    }
+    id
+}
+
+priv fn Watcher.arm_reload(mut w: Watcher, delay_ms: u64, mut fx: Vec<WatcherEffect>) {
+    let id: TimerId = TimerId { raw: w.alloc_id() }
+    w.timer = .Reload { id: id }
+    fx.push(.ArmTimer { id: id, delay_ms: delay_ms })
+}
+
+priv fn Watcher.arm_recovered(mut w: Watcher, delay_ms: u64, mut fx: Vec<WatcherEffect>) {
+    let id: TimerId = TimerId { raw: w.alloc_id() }
+    w.timer = .Recovered { id: id }
+    fx.push(.ArmTimer { id: id, delay_ms: delay_ms })
+}
+
+priv fn Watcher.arm_retry(mut w: Watcher, delay_ms: u64, mut fx: Vec<WatcherEffect>) {
+    let id: TimerId = TimerId { raw: w.alloc_id() }
+    w.timer = .Retry { id: id }
+    fx.push(.ArmTimer { id: id, delay_ms: delay_ms })
+}
+
+priv fn Watcher.namespace_changed(mut w: Watcher, mut fx: Vec<WatcherEffect>) needs { Namespace } {
+    let now: WatchPath = WatchPath.resolve(w.path_str)
+    if now != w.snapshot {
+        w.snapshot = move now
+        w.arm_reload(DEBOUNCE_MS, mut fx)
+    }
+}
+
+priv fn Watcher.rewatch(mut w: Watcher, mut fx: Vec<WatcherEffect>) -> bool needs { Namespace } {
+    let resolved: WatchPath = WatchPath.resolve(w.path_str)
+    let next: Vec<Watch> = []
+    let obs: Set<FileIdentity> = Set.new()
+    let ok: bool = true
+
+    let dirs: Vec<(str, FileIdentity)> = resolved.directories.entries()
+    dirs.sort_by { a, b => gary_wm.types.text_compare(a.0, b.0) }
+    for i in 0u64..dirs.len() {
+        let dir: str = dirs[i].0
+        let id: FileIdentity = dirs[i].1
+        if obs.contains(id) {
+            continue
+        }
+        if Namespace.observation(dir) == .Some(id) {
+            next.push(Watch {
+                id: WatchId { raw: w.alloc_id() },
+                path: dir.clone(),
+                identity: id,
+                target: .Directory,
+            })
+            let _ = obs.insert(id)
+        } else {
+            ok = false
+        }
+    }
+
+    match resolved.file {
+        .Some(id) => {
+            if Namespace.observation(w.path_str) == .Some(id) {
+                next.push(Watch {
+                    id: WatchId { raw: w.alloc_id() },
+                    path: w.path_str.clone(),
+                    identity: id,
+                    target: .File,
+                })
+            } else {
+                ok = false
+            }
+        }
+        .None => ok = false,
+    }
+
+    for i in 0u64..next.len() {
+        fx.push(.Watch { watch: next[i].clone() })
+    }
+    let old: Vec<Watch> = std.mem.replace(mut w.active_watches, move next)
+    for i in 0u64..old.len() {
+        fx.push(.Unwatch { id: old[i].id })
+    }
+    w.snapshot = move resolved
+    if !ok {
+        w.arm_retry(RETRY_MS, mut fx)
+    }
+    w.namespace_changed(mut fx)
+    ok
+}
+
+pub fn Watcher.step(mut w: Watcher, event: WatcherEvent) -> Vec<WatcherEffect> needs { Namespace } {
+    let fx: Vec<WatcherEffect> = []
+    if w.stopped {
+        return fx
+    }
+    match event {
+        .NodeChanged { id } => {
+            let found: Option<Watch> = .None
+            for i in 0u64..w.active_watches.len() {
+                if w.active_watches[i].id == id {
+                    found = .Some(w.active_watches[i].clone())
+                    break
+                }
+            }
+            if found is .Some(watch) {
+                if watch.target is .File && Namespace.stat(w.path_str) == .Some(watch.identity) {
+                    w.arm_reload(DEBOUNCE_MS, mut fx)
+                } else {
+                    w.namespace_changed(mut fx)
+                }
+            }
+        }
+        .TimerFired { id: fired } => match w.timer {
+            .Reload { id: active } | .Recovered { id: active } if active == fired => {
+                w.timer = .Idle
+                let _ = w.rewatch(mut fx)
+                fx.push(.Reload)
+            }
+            .Retry { id: active } if active == fired => {
+                w.timer = .Idle
+                if w.rewatch(mut fx) {
+                    w.arm_recovered(DEBOUNCE_MS, mut fx)
+                }
+            }
+            _ => {}
+        },
+        .ObservationFailed { id } => {
+            let before_len: u64 = w.active_watches.len()
+            let kept: Vec<Watch> = Vec.with_capacity(before_len)
+            for i in 0u64..before_len {
+                if w.active_watches[i].id != id {
+                    kept.push(w.active_watches[i].clone())
+                }
+            }
+            let removed: bool = kept.len() != before_len
+            w.active_watches = move kept
+            let should_retry: bool = match w.timer {
+                .Idle | .Recovered { .. } => true,
+                .Reload { .. } | .Retry { .. } => false,
+            }
+            if removed && should_retry {
+                w.arm_retry(RETRY_MS, mut fx)
+            }
+        }
+        .Stop => {
+            for i in 0u64..w.active_watches.len() {
+                fx.push(.Unwatch { id: w.active_watches[i].id })
+            }
+            w.active_watches = []
+            if !(w.timer is .Idle) {
+                fx.push(.CancelTimer)
+            }
+            w.timer = .Idle
+            w.stopped = true
+        }
+    }
+    fx
+}
+
+pub fn Watcher.check_invariants(w: Watcher) -> Result<(), gary_wm.types.InvariantViolation> {
+    if w.stopped {
+        return .Ok(())
+    }
+    let tid: Option<u64> = match w.timer {
+        .Reload { id } | .Recovered { id } | .Retry { id } => .Some(id.raw),
+        .Idle => .None,
+    }
+    if tid is .Some(i) {
+        if i >= w.next_id_value {
+            return .Err(gary_wm.types.InvariantViolation.new("ConfigWatcher", "unissued timer"))
+        }
+    }
+    let ids: Set<WatchId> = Set.new()
+    let dirs: Set<FileIdentity> = Set.new()
+    let saw_file: bool = false
+    for i in 0u64..w.active_watches.len() {
+        let watch: Watch = w.active_watches[i]
+        if watch.id.raw >= w.next_id_value || !ids.insert(watch.id) {
+            return .Err(gary_wm.types.InvariantViolation.new("ConfigWatcher", "bad watch id"))
+        }
+        match watch.target {
+            .Directory => {
+                if !dirs.insert(watch.identity) {
+                    return .Err(gary_wm.types.InvariantViolation.new("ConfigWatcher", "dup dir"))
+                }
+            }
+            .File => {
+                if saw_file || watch.path != w.path_str {
+                    return .Err(gary_wm.types.InvariantViolation.new("ConfigWatcher", "bad file"))
+                }
+                saw_file = true
+            }
+        }
+    }
+    if w.timer is .Reload { .. } {
+        return .Ok(())
+    }
+    for i in 0u64..w.active_watches.len() {
+        let watch: Watch = w.active_watches[i]
+        let stray: bool = match watch.target {
+            .Directory => match w.snapshot.directories.get_view(watch.path) {
+                .Some(id) => id != watch.identity,
+                .None => true,
+            },
+            .File => w.snapshot.file != .Some(watch.identity),
+        }
+        if stray {
+            return .Err(gary_wm.types.InvariantViolation.new("ConfigWatcher", "stray watch"))
+        }
+    }
+    let all_dirs_watched: bool = for i in 0u64..w.snapshot.directories.len() {
+        if w.snapshot.directories.value_view_at(i) is .Some(id) {
+            if !dirs.contains(id) {
+                break false
+            }
+        }
+    } else {
+        true
+    }
+    let full: bool = all_dirs_watched && w.snapshot.file.is_some() && saw_file
+    if !full && w.timer is .Idle {
+        return .Err(gary_wm.types.InvariantViolation.new("ConfigWatcher", "incomplete without retry"))
+    }
+    .Ok(())
+}

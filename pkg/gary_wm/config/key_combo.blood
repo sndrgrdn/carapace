@@ -1,0 +1,284 @@
+namespace gary_wm.config
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Modifiers {
+    priv bits_value: u8,
+}
+
+pub const Modifiers.NONE: Modifiers = Modifiers { bits_value: 0u8 }
+pub const Modifiers.ALT: Modifiers = Modifiers { bits_value: 1u8 }
+pub const Modifiers.CTRL: Modifiers = Modifiers { bits_value: 2u8 }
+pub const Modifiers.CMD: Modifiers = Modifiers { bits_value: 4u8 }
+pub const Modifiers.SHIFT: Modifiers = Modifiers { bits_value: 8u8 }
+pub const Modifiers.HYPER: Modifiers = Modifiers { bits_value: 0b1111u8 }
+pub const Modifiers.MEH: Modifiers = Modifiers { bits_value: 0b1011u8 }
+
+pub const Modifiers.NAMES: [(str, Modifiers); 4] = [
+    ("alt", Modifiers.ALT),
+    ("ctrl", Modifiers.CTRL),
+    ("cmd", Modifiers.CMD),
+    ("shift", Modifiers.SHIFT),
+]
+
+pub const Modifiers.ALIASES: [(str, Modifiers); 2] = [
+    ("hyper", Modifiers.HYPER),
+    ("meh", Modifiers.MEH),
+]
+
+@inline(always)
+pub fn Modifiers.contains(m: Modifiers, other: Modifiers) -> bool {
+    (m.bits_value & other.bits_value) == other.bits_value
+}
+
+@inline(always)
+pub fn Modifiers.union(m: Modifiers, other: Modifiers) -> Modifiers {
+    Modifiers { bits_value: m.bits_value | other.bits_value }
+}
+
+@inline(always)
+pub fn Modifiers.is_empty(m: Modifiers) -> bool {
+    m.bits_value == 0u8
+}
+
+@inline(always)
+pub fn Modifiers.from_bits_truncate(bits: u8) -> Modifiers {
+    Modifiers { bits_value: bits & 0b1111u8 }
+}
+
+@inline(always)
+pub fn Modifiers.bits(m: Modifiers) -> u8 {
+    m.bits_value
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub enum Key {
+    A, B, C, D, E, F, G, H, I, J, K, L, M,
+    N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Digit0, Digit1, Digit2, Digit3, Digit4,
+    Digit5, Digit6, Digit7, Digit8, Digit9,
+    Section, Minus, Equal,
+    LeftBracket, RightBracket, Backslash, Semicolon, Quote,
+    Comma, Period, Slash, Backtick,
+    Keypad0, Keypad1, Keypad2, Keypad3, Keypad4,
+    Keypad5, Keypad6, Keypad7, Keypad8, Keypad9,
+    KeypadClear, KeypadDecimal, KeypadDivide, KeypadEnter,
+    KeypadEqual, KeypadMinus, KeypadMultiply, KeypadPlus,
+    PageUp, PageDown, Home, End, ForwardDelete,
+    Space, Enter, Esc, Backspace, Tab,
+    Left, Down, Up, Right,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10,
+    F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+}
+
+pub const Key.ALL: [Key; 100] = [
+    .A, .B, .C, .D, .E, .F, .G, .H, .I, .J, .K, .L, .M,
+    .N, .O, .P, .Q, .R, .S, .T, .U, .V, .W, .X, .Y, .Z,
+    .Digit0, .Digit1, .Digit2, .Digit3, .Digit4,
+    .Digit5, .Digit6, .Digit7, .Digit8, .Digit9,
+    .Section, .Minus, .Equal,
+    .LeftBracket, .RightBracket, .Backslash, .Semicolon, .Quote,
+    .Comma, .Period, .Slash, .Backtick,
+    .Keypad0, .Keypad1, .Keypad2, .Keypad3, .Keypad4,
+    .Keypad5, .Keypad6, .Keypad7, .Keypad8, .Keypad9,
+    .KeypadClear, .KeypadDecimal, .KeypadDivide, .KeypadEnter,
+    .KeypadEqual, .KeypadMinus, .KeypadMultiply, .KeypadPlus,
+    .PageUp, .PageDown, .Home, .End, .ForwardDelete,
+    .Space, .Enter, .Esc, .Backspace, .Tab,
+    .Left, .Down, .Up, .Right,
+    .F1, .F2, .F3, .F4, .F5, .F6, .F7, .F8, .F9, .F10,
+    .F11, .F12, .F13, .F14, .F15, .F16, .F17, .F18, .F19, .F20,
+]
+
+pub fn Key.name(k: Key) -> str {
+    match k {
+        .A => "a", .B => "b", .C => "c", .D => "d",
+        .E => "e", .F => "f", .G => "g", .H => "h",
+        .I => "i", .J => "j", .K => "k", .L => "l",
+        .M => "m", .N => "n", .O => "o", .P => "p",
+        .Q => "q", .R => "r", .S => "s", .T => "t",
+        .U => "u", .V => "v", .W => "w", .X => "x",
+        .Y => "y", .Z => "z",
+        .Digit0 => "0", .Digit1 => "1", .Digit2 => "2", .Digit3 => "3",
+        .Digit4 => "4", .Digit5 => "5", .Digit6 => "6", .Digit7 => "7",
+        .Digit8 => "8", .Digit9 => "9",
+        .Section => "section", .Minus => "minus", .Equal => "equal",
+        .LeftBracket => "left-bracket", .RightBracket => "right-bracket",
+        .Backslash => "backslash", .Semicolon => "semicolon", .Quote => "quote",
+        .Comma => "comma", .Period => "period", .Slash => "slash",
+        .Backtick => "backtick",
+        .Keypad0 => "keypad-0", .Keypad1 => "keypad-1", .Keypad2 => "keypad-2",
+        .Keypad3 => "keypad-3", .Keypad4 => "keypad-4", .Keypad5 => "keypad-5",
+        .Keypad6 => "keypad-6", .Keypad7 => "keypad-7", .Keypad8 => "keypad-8",
+        .Keypad9 => "keypad-9", .KeypadClear => "keypad-clear",
+        .KeypadDecimal => "keypad-decimal", .KeypadDivide => "keypad-divide",
+        .KeypadEnter => "keypad-enter", .KeypadEqual => "keypad-equal",
+        .KeypadMinus => "keypad-minus", .KeypadMultiply => "keypad-multiply",
+        .KeypadPlus => "keypad-plus",
+        .PageUp => "page-up", .PageDown => "page-down", .Home => "home",
+        .End => "end", .ForwardDelete => "forward-delete", .Space => "space",
+        .Enter => "enter", .Esc => "esc", .Backspace => "backspace",
+        .Tab => "tab", .Left => "left", .Down => "down", .Up => "up",
+        .Right => "right",
+        .F1 => "f1", .F2 => "f2", .F3 => "f3", .F4 => "f4",
+        .F5 => "f5", .F6 => "f6", .F7 => "f7", .F8 => "f8",
+        .F9 => "f9", .F10 => "f10", .F11 => "f11", .F12 => "f12",
+        .F13 => "f13", .F14 => "f14", .F15 => "f15", .F16 => "f16",
+        .F17 => "f17", .F18 => "f18", .F19 => "f19", .F20 => "f20",
+    }
+}
+
+@inline(always)
+pub fn Key.code(k: Key) -> u16 {
+    match k {
+        .A => 0x00u16, .B => 0x0Bu16, .C => 0x08u16, .D => 0x02u16,
+        .E => 0x0Eu16, .F => 0x03u16, .G => 0x05u16, .H => 0x04u16,
+        .I => 0x22u16, .J => 0x26u16, .K => 0x28u16, .L => 0x25u16,
+        .M => 0x2Eu16, .N => 0x2Du16, .O => 0x1Fu16, .P => 0x23u16,
+        .Q => 0x0Cu16, .R => 0x0Fu16, .S => 0x01u16, .T => 0x11u16,
+        .U => 0x20u16, .V => 0x09u16, .W => 0x0Du16, .X => 0x07u16,
+        .Y => 0x10u16, .Z => 0x06u16,
+        .Digit0 => 0x1Du16, .Digit1 => 0x12u16, .Digit2 => 0x13u16, .Digit3 => 0x14u16,
+        .Digit4 => 0x15u16, .Digit5 => 0x17u16, .Digit6 => 0x16u16, .Digit7 => 0x1Au16,
+        .Digit8 => 0x1Cu16, .Digit9 => 0x19u16,
+        .Section => 0x0Au16, .Minus => 0x1Bu16, .Equal => 0x18u16,
+        .LeftBracket => 0x21u16, .RightBracket => 0x1Eu16,
+        .Backslash => 0x2Au16, .Semicolon => 0x29u16, .Quote => 0x27u16,
+        .Comma => 0x2Bu16, .Period => 0x2Fu16, .Slash => 0x2Cu16,
+        .Backtick => 0x32u16,
+        .Keypad0 => 0x52u16, .Keypad1 => 0x53u16, .Keypad2 => 0x54u16,
+        .Keypad3 => 0x55u16, .Keypad4 => 0x56u16, .Keypad5 => 0x57u16,
+        .Keypad6 => 0x58u16, .Keypad7 => 0x59u16, .Keypad8 => 0x5Bu16,
+        .Keypad9 => 0x5Cu16, .KeypadClear => 0x47u16,
+        .KeypadDecimal => 0x41u16, .KeypadDivide => 0x4Bu16,
+        .KeypadEnter => 0x4Cu16, .KeypadEqual => 0x51u16,
+        .KeypadMinus => 0x4Eu16, .KeypadMultiply => 0x43u16,
+        .KeypadPlus => 0x45u16,
+        .PageUp => 0x74u16, .PageDown => 0x79u16, .Home => 0x73u16,
+        .End => 0x77u16, .ForwardDelete => 0x75u16, .Space => 0x31u16,
+        .Enter => 0x24u16, .Esc => 0x35u16, .Backspace => 0x33u16,
+        .Tab => 0x30u16, .Left => 0x7Bu16, .Down => 0x7Du16, .Up => 0x7Eu16,
+        .Right => 0x7Cu16,
+        .F1 => 0x7Au16, .F2 => 0x78u16, .F3 => 0x63u16, .F4 => 0x76u16,
+        .F5 => 0x60u16, .F6 => 0x61u16, .F7 => 0x62u16, .F8 => 0x64u16,
+        .F9 => 0x65u16, .F10 => 0x6Du16, .F11 => 0x67u16, .F12 => 0x6Fu16,
+        .F13 => 0x69u16, .F14 => 0x6Bu16, .F15 => 0x71u16, .F16 => 0x6Au16,
+        .F17 => 0x40u16, .F18 => 0x4Fu16, .F19 => 0x50u16, .F20 => 0x5Au16,
+    }
+}
+
+pub fn Key.from_name(name: str) -> Option<Key> {
+    match name {
+        "a" => .Some(.A), "b" => .Some(.B), "c" => .Some(.C), "d" => .Some(.D),
+        "e" => .Some(.E), "f" => .Some(.F), "g" => .Some(.G), "h" => .Some(.H),
+        "i" => .Some(.I), "j" => .Some(.J), "k" => .Some(.K), "l" => .Some(.L),
+        "m" => .Some(.M), "n" => .Some(.N), "o" => .Some(.O), "p" => .Some(.P),
+        "q" => .Some(.Q), "r" => .Some(.R), "s" => .Some(.S), "t" => .Some(.T),
+        "u" => .Some(.U), "v" => .Some(.V), "w" => .Some(.W), "x" => .Some(.X),
+        "y" => .Some(.Y), "z" => .Some(.Z),
+        "0" => .Some(.Digit0), "1" => .Some(.Digit1), "2" => .Some(.Digit2), "3" => .Some(.Digit3),
+        "4" => .Some(.Digit4), "5" => .Some(.Digit5), "6" => .Some(.Digit6), "7" => .Some(.Digit7),
+        "8" => .Some(.Digit8), "9" => .Some(.Digit9),
+        "section" => .Some(.Section), "minus" => .Some(.Minus), "equal" => .Some(.Equal),
+        "left-bracket" => .Some(.LeftBracket), "right-bracket" => .Some(.RightBracket),
+        "backslash" => .Some(.Backslash), "semicolon" => .Some(.Semicolon), "quote" => .Some(.Quote),
+        "comma" => .Some(.Comma), "period" => .Some(.Period), "slash" => .Some(.Slash),
+        "backtick" => .Some(.Backtick),
+        "keypad-0" => .Some(.Keypad0), "keypad-1" => .Some(.Keypad1), "keypad-2" => .Some(.Keypad2),
+        "keypad-3" => .Some(.Keypad3), "keypad-4" => .Some(.Keypad4), "keypad-5" => .Some(.Keypad5),
+        "keypad-6" => .Some(.Keypad6), "keypad-7" => .Some(.Keypad7), "keypad-8" => .Some(.Keypad8),
+        "keypad-9" => .Some(.Keypad9), "keypad-clear" => .Some(.KeypadClear),
+        "keypad-decimal" => .Some(.KeypadDecimal), "keypad-divide" => .Some(.KeypadDivide),
+        "keypad-enter" => .Some(.KeypadEnter), "keypad-equal" => .Some(.KeypadEqual),
+        "keypad-minus" => .Some(.KeypadMinus), "keypad-multiply" => .Some(.KeypadMultiply),
+        "keypad-plus" => .Some(.KeypadPlus),
+        "page-up" => .Some(.PageUp), "page-down" => .Some(.PageDown), "home" => .Some(.Home),
+        "end" => .Some(.End), "forward-delete" => .Some(.ForwardDelete), "space" => .Some(.Space),
+        "enter" => .Some(.Enter), "esc" => .Some(.Esc), "backspace" => .Some(.Backspace),
+        "tab" => .Some(.Tab), "left" => .Some(.Left), "down" => .Some(.Down), "up" => .Some(.Up),
+        "right" => .Some(.Right),
+        "f1" => .Some(.F1), "f2" => .Some(.F2), "f3" => .Some(.F3), "f4" => .Some(.F4),
+        "f5" => .Some(.F5), "f6" => .Some(.F6), "f7" => .Some(.F7), "f8" => .Some(.F8),
+        "f9" => .Some(.F9), "f10" => .Some(.F10), "f11" => .Some(.F11), "f12" => .Some(.F12),
+        "f13" => .Some(.F13), "f14" => .Some(.F14), "f15" => .Some(.F15), "f16" => .Some(.F16),
+        "f17" => .Some(.F17), "f18" => .Some(.F18), "f19" => .Some(.F19), "f20" => .Some(.F20),
+        _ => .None,
+    }
+}
+
+impl std.Show for Key {
+    fn show(x: Key, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub struct KeyCombo {
+    pub modifiers: Modifiers,
+    pub key: Key,
+}
+
+@inline(always)
+pub fn KeyCombo.new(modifiers: Modifiers, key: Key) -> KeyCombo {
+    KeyCombo {
+        modifiers: modifiers,
+        key: key,
+    }
+}
+
+priv fn modifier_by_name(name: str) -> Option<Modifiers> {
+    match name {
+        "alt" => .Some(Modifiers.ALT),
+        "ctrl" => .Some(Modifiers.CTRL),
+        "cmd" => .Some(Modifiers.CMD),
+        "shift" => .Some(Modifiers.SHIFT),
+        "hyper" => .Some(Modifiers.HYPER),
+        "meh" => .Some(Modifiers.MEH),
+        _ => .None,
+    }
+}
+
+pub fn KeyCombo.parse(combo: str) -> KeyCombo fails { Error } {
+    let parts: Vec<view str> = gary_wm.types.split_text(combo, "-", false)
+    let modifiers: Modifiers = Modifiers.NONE
+    let first: u64 = 0u64
+    let n: u64 = parts.len()
+    while n > first + 1u64 {
+        let .Some(m) = modifier_by_name(parts[first]) else {
+            break
+        }
+        modifiers = modifiers.union(m)
+        first += 1u64
+    }
+    let key_name: str = ""
+    for i in first..n {
+        if i > first {
+            key_name.push("-")
+        }
+        key_name.push(parts[i])
+    }
+    let .Some(key) = Key.from_name(key_name) else {
+        fail Error.new("unknown key '$key_name' in '$combo', expected modifiers (alt, ctrl, cmd, shift, hyper, meh) and a key name")
+    }
+    KeyCombo {
+        modifiers: modifiers,
+        key: key,
+    }
+}
+
+impl std.Show for KeyCombo {
+    fn show(x: KeyCombo, mut s: str) {
+        if x.modifiers.contains(Modifiers.ALT) {
+            s.push("alt-")
+        }
+        if x.modifiers.contains(Modifiers.CTRL) {
+            s.push("ctrl-")
+        }
+        if x.modifiers.contains(Modifiers.CMD) {
+            s.push("cmd-")
+        }
+        if x.modifiers.contains(Modifiers.SHIFT) {
+            s.push("shift-")
+        }
+        s.push(x.key.name())
+    }
+}

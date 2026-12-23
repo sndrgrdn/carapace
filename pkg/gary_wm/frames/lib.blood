@@ -1,0 +1,112 @@
+namespace gary_wm.frames
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum InvariantViolation {
+    PermitNotMinted,
+    NegativeAge,
+    PassFromTheFuture { window: gary_wm.types.WindowId },
+    NonFiniteEwma { pid: gary_wm.types.Pid },
+    EwmaOutOfRange { pid: gary_wm.types.Pid },
+    BackoffBelowMinimum { pid: gary_wm.types.Pid },
+}
+
+pub fn InvariantViolation.to_types(v: InvariantViolation) -> gary_wm.types.InvariantViolation {
+    gary_wm.types.InvariantViolation.new("gary_wm.frames", "$v")
+}
+
+@derive(std.Eq, std.Show)
+pub struct FrameJob {
+    pub pid: gary_wm.types.Pid,
+    pub id: gary_wm.types.WindowId,
+    pub frame: gary_wm.types.Rect,
+    pub permit: Option<Permit>,
+    pub learn_minimums: bool,
+    pub write_options: WritePlanOptions,
+}
+
+pub fn FrameJob.new(pid: gary_wm.types.Pid, id: gary_wm.types.WindowId, frame: gary_wm.types.Rect) -> FrameJob {
+    FrameJob {
+        pid: pid,
+        id: id,
+        frame: frame,
+        permit: .None,
+        learn_minimums: true,
+        write_options: WritePlanOptions.new(),
+    }
+}
+
+pub fn FrameJob.with_permit(move job: FrameJob, permit: Permit) -> FrameJob {
+    FrameJob {
+        pid: job.pid,
+        id: job.id,
+        frame: job.frame,
+        permit: .Some(permit),
+        learn_minimums: job.learn_minimums,
+        write_options: job.write_options,
+    }
+}
+
+pub fn FrameJob.with_learn_minimums(move job: FrameJob, learn: bool) -> FrameJob {
+    FrameJob {
+        pid: job.pid,
+        id: job.id,
+        frame: job.frame,
+        permit: job.permit,
+        learn_minimums: learn,
+        write_options: job.write_options,
+    }
+}
+
+pub fn FrameJob.with_write_options(move job: FrameJob, options: WritePlanOptions) -> FrameJob {
+    FrameJob {
+        pid: job.pid,
+        id: job.id,
+        frame: job.frame,
+        permit: job.permit,
+        learn_minimums: job.learn_minimums,
+        write_options: options,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Attempts {
+    Skipped,
+    Written,
+    Retried,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FrameResult {
+    pub job: FrameJob,
+    pub target: gary_wm.types.Rect,
+    pub got: Option<gary_wm.types.Rect>,
+    pub attempts: Attempts,
+}
+
+@inline(always)
+pub fn FrameResult.written(r: FrameResult) -> bool {
+    r.attempts != .Skipped
+}
+
+@inline(always)
+pub fn FrameResult.retried(r: FrameResult) -> bool {
+    r.attempts == .Retried
+}
+
+@inline(always)
+pub fn FrameResult.matched(r: FrameResult) -> bool {
+    match r.got {
+        .Some(got) => got.is_close(r.target, 2.0),
+        .None => false,
+    }
+}
+
+pub fn unreadable(results: [FrameResult]) -> Set<gary_wm.types.WindowId> {
+    let out: Set<gary_wm.types.WindowId> = Set.new()
+    for i in 0u64..results.len() {
+        if results[i].got.is_none() {
+            out.insert(results[i].job.id)
+        }
+    }
+    out
+}

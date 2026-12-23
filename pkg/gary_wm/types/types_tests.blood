@@ -1,0 +1,423 @@
+namespace gary_wm.types
+
+priv fn rect_bits(r: Rect) -> [u64; 4] {
+    [
+        r.origin.x.to_bits(),
+        r.origin.y.to_bits(),
+        r.size.width.to_bits(),
+        r.size.height.to_bits(),
+    ]
+}
+
+test "oracle edges" {
+    assert WindowId.new(0u32).is_none()
+    assert SpaceId.new(0u64).is_none()
+    assert Pid.new(-1i32).is_none()
+    assert Pid.new(0i32).is_none()
+    assert WindowId.raw(.None) == 0u32
+    assert WindowId.raw(WindowId.new(7u32)) == 7u32
+    assert SpaceId.raw(.None) == 0u64
+    assert SpaceId.raw(SpaceId.new(9u64)) == 9u64
+    assert Pid.raw(.None) == 0i32
+    assert Pid.raw(Pid.new(42i32)) == 42i32
+
+    let .Some(id) = WindowId.new(12u32) else {
+        assert false
+        return
+    }
+    assert "$id ${id.debug()}" == "12 WindowId(12)"
+    assert WindowId.MIN.get() == 1u32
+    assert WindowId.MAX.get() == std.u32.MAX
+    assert SpaceId.MIN.get() == 1u64
+    assert SpaceId.MAX.get() == std.u64.MAX
+    assert Pid.ONE.get() == 1i32
+    assert Pid.MAX.get() == std.i32.MAX
+
+    for i in 0u64..4u64 {
+        let d: Direction = Direction.ALL[i]
+        assert d.opposite().opposite() == d
+        assert d.opposite().orientation() == d.orientation()
+        assert d.opposite().is_forward() != d.is_forward()
+    }
+    let co: ContainerOrientation = ContainerOrientation.from_orientation(Orientation.Vertical.opposite())
+    assert co == .Horizontal
+
+    let a: Rect = Rect.new(0.0, 0.0, 10.0, 10.0)
+    let mz: u64 = 0x8000_0000_0000_0000u64
+    let snan: f64 = std.f64.from_bits(0x7ff0_0000_0000_0001u64)
+    assert rect_bits(Rect.new(0.0, 0.0, -0.0, -0.0).standardized()) == [0u64, 0u64, 0u64, 0u64]
+    assert Rect.new(-0.0, 0.0, -0.0, 0.0).min_x().to_bits() == mz
+    let sr: [u64; 4] = rect_bits(Rect.new(1.0, 0.0, snan, 0.0).standardized())
+    assert sr == [0x7ff8_0000_0000_0001u64, 0u64, snan.to_bits(), 0u64]
+
+    let ny: Rect = Rect.new(1.0, std.f64.INFINITY, -2.0, -2.0)
+    assert ny.is_null()
+    assert rect_bits(ny.standardized()) == rect_bits(Rect.NULL)
+    assert rect_bits(ny.inset_by(1.0, 1.0)) == rect_bits(ny)
+    assert rect_bits(ny.integral()) == rect_bits(ny)
+
+    let w: Rect = Rect.new(0.0, 0.0, std.f64.INFINITY, 1.0).inset_by(std.f64.MAX, 0.0)
+    assert w.size.width == std.f64.INFINITY
+
+    let t: Rect = a.intersection(Rect.new(10.0, 0.0, 10.0, 10.0))
+    assert t.is_empty()
+    assert !t.is_null()
+    assert a.is_close(Rect.new(1.0, -2.0, 10.0, 12.0), 2.0)
+
+    let g: Size = Size.new(0.0, -0.0).grown_to(Size.new(-0.0, 0.0))
+    assert g.width.to_bits() == mz
+    assert g.height.to_bits() == 0u64
+
+    assert describe_f64(1e16) == "1e+16"
+    assert describe_f64(1e-4) == "0.0001"
+    assert describe_f64(1e-5) == "1e-05"
+    assert describe_f64(-0.0) == "-0.0"
+    assert describe_f64(std.f64.NEG_INFINITY) == "-inf"
+    assert describe_f64(std.f64.NAN) == "nan"
+
+    let dr: str = describe_rect(Rect.new(1.0, std.f64.NAN, -2.0, 1e16))
+    assert dr == "(1.0, nan, -2.0, 1e+16)"
+
+    assert CharacterSet.Whitespaces.contains(0x200Bu32)
+    assert !scalar_is_whitespace(std.text.Char(0x200Bu32))
+    assert trimming(" \u{0301}x\u{200B}", .Whitespaces) == "\u{0301}x"
+    assert text_equal("caf\u{00E9}", "cafe\u{0301}")
+    assert text_less("a\u{1039}", "a\u{1039}\u{093C}")
+    assert lowercased("\u{0130}") == "i\u{0307}"
+    assert first_index("ab=c", "=") == .Some(2u64)
+}
+
+test "geometry operations and edge cases" {
+    let r: Rect = Rect.new(10.0, 20.0, -4.0, -6.0)
+    assert r.min_x() == 6.0
+    assert r.min_y() == 14.0
+    assert r.max_x() == 10.0
+    assert r.max_y() == 20.0
+    assert r.mid_x() == 8.0
+    assert r.mid_y() == 17.0
+    assert r.width() == 4.0
+    assert r.height() == 6.0
+    assert r == Rect.new(6.0, 14.0, 4.0, 6.0)
+
+    assert r.contains_point(Point.new(6.0, 14.0))
+    assert !r.contains_point(Point.new(10.0, 14.0))
+    assert !r.contains_point(Point.new(6.0, 20.0))
+    assert !Rect.ZERO.contains_point(Point.ZERO)
+    assert r.contains_rect(Rect.NULL)
+    assert !Rect.NULL.contains_rect(r)
+    assert r.contains_rect(Rect.new(7.0, 15.0, 2.0, 3.0))
+    assert !r.contains_rect(Rect.new(5.0, 15.0, 2.0, 3.0))
+
+    let u: Rect = Rect.new(0.0, 0.0, 10.0, 10.0).union(Rect.new(5.0, -5.0, 10.0, 10.0))
+    assert u == Rect.new(0.0, -5.0, 15.0, 15.0)
+    assert Rect.NULL.union(u) == u
+    assert u.union(Rect.NULL) == u
+
+    let i: Rect = Rect.new(0.0, 0.0, 10.0, 10.0).intersection(Rect.new(5.0, 5.0, 10.0, 10.0))
+    assert i == Rect.new(5.0, 5.0, 5.0, 5.0)
+    assert Rect.new(0.0, 0.0, 5.0, 5.0).intersection(Rect.new(6.0, 0.0, 5.0, 5.0)).is_null()
+
+    let ins: Rect = Rect.new(10.0, 20.0, 30.0, 40.0).inset_by(5.0, 10.0)
+    assert ins == Rect.new(15.0, 30.0, 20.0, 20.0)
+    assert Rect.new(10.0, 20.0, 10.0, 10.0).inset_by(6.0, 0.0).is_null()
+
+    let frac: Rect = Rect.new(1.2, 2.8, 3.3, 4.4).integral()
+    assert frac == Rect.new(1.0, 2.0, 4.0, 6.0)
+}
+
+test "swift float formatting edge cases" {
+    assert describe_f64(0.0) == "0.0"
+    assert describe_f64(-0.0) == "-0.0"
+    assert describe_f64(std.f64.INFINITY) == "inf"
+    assert describe_f64(std.f64.NEG_INFINITY) == "-inf"
+    assert describe_f64(std.f64.NAN) == "nan"
+    assert describe_f64(1.0) == "1.0"
+    assert describe_f64(-42.5) == "-42.5"
+    assert describe_f64(1000.0) == "1000.0"
+    assert describe_f64(0.1) == "0.1"
+    assert describe_f64(0.0001) == "0.0001"
+    assert describe_f64(0.00001) == "1e-05"
+    assert describe_f64(9_007_199_254_740_992.0) == "9007199254740992.0"
+    assert describe_f64(1e16) == "1e+16"
+    assert describe_f64(-1.5e-7) == "-1.5e-07"
+    assert swift_min(2.0, 1.0) == 1.0
+    assert swift_min(1.0, 2.0) == 1.0
+    assert swift_max(1.0, 2.0) == 2.0
+    assert swift_max(2.0, 1.0) == 2.0
+}
+
+test "unicode nfc and text helpers" {
+    assert nfc("ascii-only") == "ascii-only"
+    assert nfc("cafe\u{0301}") == "caf\u{00E9}"
+    assert text_equal("caf\u{00E9}", "cafe\u{0301}")
+    assert nfc("\u{1100}\u{1161}\u{11A8}") == "\u{AC01}"
+    assert nfc("\u{AC01}") == "\u{AC01}"
+    assert nfc("a\u{0323}\u{0307}") == nfc("a\u{0307}\u{0323}")
+
+    assert character_count("cafe\u{0301}") == 4u64
+    let chars: Vec<view str> = characters("cafe\u{0301}")
+    assert chars.len() == 4u64
+    assert chars[3u64] == "e\u{0301}"
+
+    assert has_prefix("caf\u{00E9}!", "cafe\u{0301}")
+    assert !has_prefix("caf", "cafe")
+
+    assert lowercased("HELLO") == "hello"
+    assert lowercased("\u{0130}") == "i\u{0307}"
+    assert lowercased("\u{039F}\u{0394}\u{03A5}\u{03A3}\u{03A3}\u{0395}\u{03A5}\u{03A3}") == "\u{03BF}\u{03B4}\u{03C5}\u{03C3}\u{03C3}\u{03B5}\u{03C5}\u{03C2}"
+    assert lowercased("\u{03A3}") == "\u{03C3}"
+
+    let parts: Vec<view str> = split_text("a,,b,", ",", true)
+    assert parts.len() == 2u64
+    assert parts[0u64] == "a"
+    assert parts[1u64] == "b"
+
+    let kept: Vec<view str> = split_text("a,,b,", ",", false)
+    assert kept.len() == 4u64
+    assert kept[1u64] == ""
+    assert kept[3u64] == ""
+
+    let ws_parts: Vec<view str> = split_whitespace("  foo\tbar\nbaz ")
+    assert ws_parts.len() == 3u64
+    assert ws_parts[0u64] == "foo"
+    assert ws_parts[1u64] == "bar"
+    assert ws_parts[2u64] == "baz"
+
+    assert drop_while("   abc", { c => is_whitespace(c) }) == "abc"
+    assert drop_first("cafe\u{0301}!", 4u64) == "!"
+    assert first_index("caf\u{00E9}!", "e\u{0301}") == .Some(3u64)
+    assert first_index("abc", "z").is_none()
+
+    let k1: TextKey = TextKey.new("caf\u{00E9}")
+    let k2: TextKey = TextKey.new("cafe\u{0301}")
+    assert k1 == k2
+    assert std.Hash.hash(k1) == std.Hash.hash(k2)
+    assert k1.as_str() == "caf\u{00E9}"
+    assert k2.as_str() == "cafe\u{0301}"
+    assert k2.normalized() == "caf\u{00E9}"
+
+    assert CharacterSet.Newlines.contains(0x000Au32)
+    assert CharacterSet.Newlines.contains(0x2028u32)
+    assert !CharacterSet.Newlines.contains(0x0020u32)
+    assert CharacterSet.WhitespacesAndNewlines.contains(0x0020u32)
+    assert CharacterSet.WhitespacesAndNewlines.contains(0x000Au32)
+    assert trimming("\r\n hello \u{3000}\n", .WhitespacesAndNewlines) == "hello"
+
+    let bom_bytes: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 'o', 'k']
+    let stripped_bytes: [u8] = strip_utf8_bom_bytes(bom_bytes)
+    assert stripped_bytes.len() == 2u64
+    assert stripped_bytes[0u64] == 'o'
+    assert stripped_bytes[1u64] == 'k'
+    let plain_bytes: Vec<u8> = ['o', 'k']
+    assert strip_utf8_bom_bytes(plain_bytes).len() == 2u64
+
+    assert strip_utf8_bom("\u{FEFF}hello") == "hello"
+    assert strip_utf8_bom("hello") == "hello"
+    assert strip_utf8_bom("") == ""
+
+    let .Some((lhs, rhs)) = split_once_byte("k=v=2", '=') else {
+        assert false
+        return
+    }
+    assert lhs == "k"
+    assert rhs == "v=2"
+    assert split_once_byte("no-sep", '=').is_none()
+    assert split_once_byte("caf\u{00E9}", 0xC3u8).is_none()
+}
+
+@derive(std.Copy)
+priv enum GeometryMutant {
+    None,
+    DropTouchingIntersection,
+    SkipInsetCollapse,
+    TruncateIntegralMax,
+}
+
+priv fn eval_intersection(a: Rect, b: Rect, mutant: GeometryMutant) -> Rect {
+    match mutant {
+        .DropTouchingIntersection => {
+            let r: Rect = a.intersection(b)
+            if r.is_empty() { Rect.NULL } else { r }
+        },
+        .None | .SkipInsetCollapse | .TruncateIntegralMax => a.intersection(b),
+    }
+}
+
+priv fn eval_inset(r: Rect, dx: f64, dy: f64, mutant: GeometryMutant) -> Rect {
+    match mutant {
+        .SkipInsetCollapse => {
+            if r.is_null() {
+                return r
+            }
+            let s: Rect = r.standardized()
+            Rect.new(s.origin.x + dx, s.origin.y + dy, s.size.width - 2.0 * dx, s.size.height - 2.0 * dy)
+        },
+        .None | .DropTouchingIntersection | .TruncateIntegralMax => r.inset_by(dx, dy),
+    }
+}
+
+priv fn eval_integral(r: Rect, mutant: GeometryMutant) -> Rect {
+    match mutant {
+        .TruncateIntegralMax => {
+            if r.is_null() {
+                return r
+            }
+            let x: f64 = r.min_x().floor()
+            let y: f64 = r.min_y().floor()
+            let rx: f64 = r.max_x().floor()
+            let ry: f64 = r.max_y().floor()
+            Rect.new(x, y, rx - x, ry - y)
+        },
+        .None | .DropTouchingIntersection | .SkipInsetCollapse => r.integral(),
+    }
+}
+
+priv fn draw_finite_rect(mut t: std.Tape) -> Rect {
+    let x: f64 = t.int_span(-100i64, 100i64).to_f64() * 0.25
+    let y: f64 = t.int_span(-100i64, 100i64).to_f64() * 0.25
+    let w: f64 = t.int_span(-80i64, 80i64).to_f64() * 0.25
+    let h: f64 = t.int_span(-80i64, 80i64).to_f64() * 0.25
+    Rect.new(x, y, w, h)
+}
+
+priv fn run_geometry_campaign(mutant: GeometryMutant, seed: u64, trials: u64) -> verify.Proof<verify.StepFrame> {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "std_idempotent")
+    rt.expect(.Always, "union_contains_both")
+    rt.expect(.Always, "intersection_commutative")
+    rt.expect(.Always, "inset_collapse_null")
+    rt.expect(.Always, "integral_encloses")
+    rt.expect(.Sometimes, "touching_preserved")
+    rt.expect(.Sometimes, "inset_collapsed")
+
+    verify.simulate_with(
+        "geometry_algebra",
+        verify.CampaignOptions { seed: seed, trials: trials, max_steps: 1u64, shrink_replays: 64u64, name: "geometry_algebra" },
+        mut rt,
+        { t, reach =>
+            let a: Rect = draw_finite_rect(mut t)
+            let b: Rect = draw_finite_rect(mut t)
+            let dx: f64 = t.int_span(-10i64, 30i64).to_f64() * 0.5
+            let dy: f64 = t.int_span(-10i64, 30i64).to_f64() * 0.5
+
+            let sa: Rect = a.standardized()
+            let sa2: Rect = sa.standardized()
+            if !reach.always("std_idempotent", sa == sa2 && sa.size.width >= 0.0 && sa.size.height >= 0.0) {
+                return verify.Check.Fail {
+                    op: "standardized",
+                    kind: verify.FailureKind.Custom("idempotence"),
+                    detail: "standardized rect was not idempotent",
+                }
+            }
+
+            let u: Rect = a.union(b)
+            if !reach.always("union_contains_both", u.contains_rect(a) && u.contains_rect(b) && u == b.union(a)) {
+                return verify.Check.Fail {
+                    op: "union",
+                    kind: verify.FailureKind.Custom("containment"),
+                    detail: "union failed containment or commutativity",
+                }
+            }
+
+            let iab: Rect = eval_intersection(a, b, mutant)
+            let iba: Rect = eval_intersection(b, a, mutant)
+            if !reach.always("intersection_commutative", iab == iba && a.contains_rect(iab) && b.contains_rect(iab)) {
+                return verify.Check.Fail {
+                    op: "intersection",
+                    kind: verify.FailureKind.Custom("commutativity"),
+                    detail: "intersection failed commutativity or subset bound",
+                }
+            }
+
+            let touching_b: Rect = Rect.new(sa.max_x(), sa.min_y(), 4.0, sa.height())
+            let touch: Rect = eval_intersection(sa, touching_b, mutant)
+            let touch_ok: bool = !touch.is_null() && touch.is_empty()
+            reach.sometimes("touching_preserved", touch_ok)
+            if !touch_ok {
+                return verify.Check.Fail {
+                    op: "intersection",
+                    kind: verify.FailureKind.Custom("touching_dropped"),
+                    detail: "touching zero-area intersection collapsed to NULL",
+                }
+            }
+
+            let ins: Rect = eval_inset(a, dx, dy, mutant)
+            let collapsed: bool = sa.width() < 2.0 * dx || sa.height() < 2.0 * dy
+            let inset_ok: bool = if collapsed { ins.is_null() } else { !ins.is_null() && ins.width() >= 0.0 && ins.height() >= 0.0 }
+            reach.sometimes("inset_collapsed", collapsed && ins.is_null())
+            if !reach.always("inset_collapse_null", inset_ok) {
+                return verify.Check.Fail {
+                    op: "inset_by",
+                    kind: verify.FailureKind.Custom("collapse_bound"),
+                    detail: "inset_by failed null collapse or non-negative width/height",
+                }
+            }
+
+            let integ: Rect = eval_integral(a, mutant)
+            let integ_ok: bool = integ.contains_rect(a)
+                && integ.min_x() == integ.min_x().floor()
+                && integ.min_y() == integ.min_y().floor()
+                && integ.max_x() == integ.max_x().ceil()
+                && integ.max_y() == integ.max_y().ceil()
+            if !reach.always("integral_encloses", integ_ok) {
+                return verify.Check.Fail {
+                    op: "integral",
+                    kind: verify.FailureKind.Custom("enclosure"),
+                    detail: "integral rect did not enclose input rect",
+                }
+            }
+
+            verify.Check.Pass
+        },
+    )
+}
+
+test "verify geometry algebraic properties" {
+    let proof: verify.Proof<verify.StepFrame> = run_geometry_campaign(.None, 1u64, 128u64)
+    proof.assert_ok()
+}
+
+test "verify geometry fail-first mutation gate" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "drop_touching_intersection",
+            run_geometry_campaign(.DropTouchingIntersection, 1u64, 64u64),
+            verify.BreakOptions {
+                op: .Some("intersection"),
+                kind: .Some(verify.FailureKind.Custom("touching_dropped")),
+            },
+        ),
+        verify.breaks(
+            "skip_inset_collapse",
+            run_geometry_campaign(.SkipInsetCollapse, 1u64, 64u64),
+            verify.BreakOptions {
+                op: .Some("inset_by"),
+                kind: .Some(verify.FailureKind.Custom("collapse_bound")),
+            },
+        ),
+        verify.breaks(
+            "truncate_integral_max",
+            run_geometry_campaign(.TruncateIntegralMax, 1u64, 64u64),
+            verify.BreakOptions {
+                op: .Some("integral"),
+                kind: .Some(verify.FailureKind.Custom("enclosure")),
+            },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_geometry_kernel(a: Rect, b: Rect) -> bool {
+    let u: Rect = a.union(b)
+    let i: Rect = a.intersection(b)
+    let ins: Rect = u.inset_by(4.0, 4.0)
+    let integ: Rect = ins.integral()
+    integ.contains_rect(i) && a.is_close(a.standardized(), 0.0)
+}
+
+test "budget zero heap allocs on hot geometry" {
+    let a: Rect = Rect.new(0.0, 0.0, 100.0, 100.0)
+    let b: Rect = Rect.new(20.0, 20.0, 60.0, 60.0)
+    assert hot_geometry_kernel(a, b)
+}
