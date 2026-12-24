@@ -1580,19 +1580,6 @@ static CGImageRef carapace_make_film_grain_tile(void) {
 }
 @end
 
-static NSImage *carapace_load_splash_bg(void) {
-    static NSImage *s_bg = nil;
-    static dispatch_once_t bg_once;
-    dispatch_once(&bg_once, ^{
-        NSURL *res_url = [[NSBundle mainBundle] resourceURL];
-        if (res_url != nil) {
-            NSURL *bg_url = [res_url URLByAppendingPathComponent:@"carapace-splash-bg.jpg"];
-            s_bg = [[NSImage alloc] initWithContentsOfURL:bg_url];
-        }
-    });
-    return s_bg;
-}
-
 @interface CarapaceSplashBackdropView : NSView
 @end
 
@@ -1608,18 +1595,6 @@ static NSImage *carapace_load_splash_bg(void) {
     // Dead-matte obsidian ground (#090909).
     [[NSColor colorWithSRGBRed:0.0353 green:0.0353 blue:0.0353 alpha:1.0] setFill];
     NSRectFill(b);
-
-    // Real Cycles 3D blood-in-chitin BSP trench plate (aspect-fill).
-    NSImage *bg = carapace_load_splash_bg();
-    if (bg != nil && bg.size.width > 0.0 && bg.size.height > 0.0) {
-        CGFloat sx = b.size.width / bg.size.width;
-        CGFloat sy = b.size.height / bg.size.height;
-        CGFloat sc = sx > sy ? sx : sy;
-        CGFloat dw = bg.size.width * sc;
-        CGFloat dh = bg.size.height * sc;
-        NSRect dst = NSMakeRect((b.size.width - dw) * 0.5, (b.size.height - dh) * 0.5, dw, dh);
-        [bg drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
-    }
 
     // Subtle 35mm monochrome film grain.
     static CGImageRef s_grain = NULL;
@@ -1899,12 +1874,12 @@ void carapace_mac_onboarding_show(
         manifesto_row.spacing = 6.0;
         [manifesto_row setCustomSpacing:2.0 afterView:blood_pill];
 
-        // Recessed semi-translucent obsidian permission plate with 3pt arterial left accent bar.
+        // Recessed obsidian permission plate with 3pt arterial left accent bar.
         NSView *plate = [[NSView alloc] initWithFrame:NSZeroRect];
         plate.translatesAutoresizingMaskIntoConstraints = NO;
         plate.wantsLayer = YES;
-        plate.layer.backgroundColor = [NSColor colorWithSRGBRed:0.035 green:0.035 blue:0.035 alpha:0.82].CGColor;
-        plate.layer.borderColor = [NSColor colorWithSRGBRed:0.55 green:0.04 blue:0.09 alpha:0.45].CGColor;
+        plate.layer.backgroundColor = [NSColor colorWithSRGBRed:0.065 green:0.062 blue:0.062 alpha:1.0].CGColor;
+        plate.layer.borderColor = [NSColor colorWithSRGBRed:0.55 green:0.04 blue:0.09 alpha:0.35].CGColor;
         plate.layer.borderWidth = 1.0;
 
         NSView *accent_bar = [[NSView alloc] initWithFrame:NSZeroRect];
