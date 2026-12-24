@@ -23,7 +23,6 @@ pub fn Wm.swipe_sync_config(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     wm.swipe_transition_abort(mut fx)
     wm.swipe_sync_timeout(mut fx)
     wm.swipe_sync_tap(mut fx)
-    if cfg.interactive && wm.lifecycle.started() { wm.swipe_capture_wallpapers(mut fx) }
 }
 
 pub fn Wm.swipe_sync_tap(mut wm: Wm, mut fx: Vec<Effect>) {
@@ -83,30 +82,6 @@ pub fn Wm.swipe_check_pre_commit_done(mut wm: Wm, mut fx: Vec<Effect>) needs { O
     }
 }
 
-pub fn Wm.swipe_invalidate_wallpapers(mut wm: Wm, clear_slide_snapshots: bool, mut fx: Vec<Effect>) needs { Observe } {
-    if !wm.swipe_interactive_available() { return }
-    fx.push(.ClearSwipeWallpapers)
-    if clear_slide_snapshots && wm.config.swipe.wallpaper == .Slide {
-        wm.swipe_clear_snapshots(mut fx)
-    }
-    wm.swipe_capture_wallpapers(mut fx)
-}
-
-pub fn Wm.swipe_capture_wallpapers(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    if !wm.swipe_interactive_available() { return }
-    for display in wm.displays.displays() {
-        let viewport = swipe_viewport(display.frame, display.visible_area)
-        if !(viewport.width() > 0.0 && viewport.height() > 0.0) { continue }
-        fx.push(.CaptureWallpaper {
-            display: display.uuid.clone(),
-            display_id: display.id,
-            display_frame: display.frame,
-            viewport: viewport,
-            scale: display.backing_scale,
-        })
-    }
-}
-
 pub fn Wm.swipe_handle_frame(mut wm: Wm, device: SwipeDeviceId, move touches: Vec<SwipeTouch>, mut fx: Vec<Effect>) needs { Observe } {
     if !wm.config.swipe.enabled { return }
     if wm.swipe.is_idle() {
@@ -114,7 +89,6 @@ pub fn Wm.swipe_handle_frame(mut wm: Wm, device: SwipeDeviceId, move touches: Ve
         let interactive = wm.swipe_interactive_available()
         wm.swipe.set_interactive(interactive)
         if was_interactive && !interactive { wm.swipe_transition_abort(mut fx) }
-        else if interactive && !was_interactive { wm.swipe_capture_wallpapers(mut fx) }
     }
     let blocked = !wm.enablement.is_enabled() || wm.layout_paused() || wm.drag.dragging().is_some()
     if wm.swipe.step_action(.ContextBlocked(blocked)) is .Some(cancel) { wm.swipe_apply_action(cancel, mut fx) }
@@ -165,7 +139,6 @@ priv fn Wm.build_swipe_session(mut wm: Wm, mut fx: Vec<Effect>) -> Option<SwipeS
         prev: wm.next_swipe_workspace(assigned.view_of(), pos, false),
         next: wm.next_swipe_workspace(assigned.view_of(), pos, true),
         natural: wm.config.swipe.natural,
-        transparent_background: wm.config.swipe.wallpaper == .Fixed,
     })
 }
 
@@ -176,7 +149,6 @@ priv fn Wm.push_capture_workspace(
     viewport: carapace.types.Rect,
     scale: f64,
     workspace: carapace.config.WorkspaceNumber,
-    exclude_desktop: bool,
     mut fx: Vec<Effect>,
 ) {
     let (display_id, display_frame) = match display_by_uuid(wm.displays.displays(), display) {
@@ -185,19 +157,18 @@ priv fn Wm.push_capture_workspace(
     }
     fx.push(.CaptureWorkspace {
         id: id, display: move display, display_id: display_id, display_frame: display_frame,
-        viewport: viewport, scale: scale, workspace: workspace, exclude_desktop: exclude_desktop,
+        viewport: viewport, scale: scale, workspace: workspace,
     })
 }
 
 priv fn Wm.swipe_apply_transition_effects(mut wm: Wm, move effects: Vec<TransitionEffect>, mut fx: Vec<Effect>) needs { Observe } {
-    let exclude_desktop = wm.config.swipe.wallpaper == .Fixed
     for eff in move effects {
         match move eff {
             .CaptureCurrent { id, display, viewport, scale, workspace } =>
-                wm.push_capture_workspace(id, move display, viewport, scale, workspace, exclude_desktop, mut fx),
+                wm.push_capture_workspace(id, move display, viewport, scale, workspace, mut fx),
             .RefreshSnapshot { display, viewport, scale, workspace } => {
                 let id = CaptureId.new(wm.tokens.issue())
-                wm.push_capture_workspace(id, move display, viewport, scale, workspace, exclude_desktop, mut fx)
+                wm.push_capture_workspace(id, move display, viewport, scale, workspace, mut fx)
             }
             .Overlay(cmd) => fx.push(.SwipeOverlay(move cmd)),
             .StartPreCommit { workspace } => { let _ = wm.show_workspace_inner(workspace, .None, false, mut fx) }

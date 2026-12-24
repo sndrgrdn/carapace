@@ -22,9 +22,6 @@ pub fn Wm.apply_config(
             let e = wm.theme_config()
             let theme = wm.theme_input(move e, mut fx)
             wm.hotkeys_step(.ConfigApplied, mut fx)
-            if started && wm.config.swipe.wallpaper != previous.swipe.wallpaper {
-                wm.swipe_clear_snapshots(mut fx)
-            }
             wm.swipe_sync_config(mut fx)
             if started {
                 let ws_plan_changed = wm.config.workspaces != previous.workspaces

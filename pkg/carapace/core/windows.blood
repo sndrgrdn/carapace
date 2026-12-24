@@ -115,6 +115,8 @@ pub struct WindowTable {
 
 pub fn WindowTable.new() -> WindowTable { WindowTable {} }
 pub fn WindowTable.get(t: WindowTable, id: carapace.types.WindowId) -> Option<Window> { t.windows.get_cloned(id) }
+@inline(always)
+pub fn WindowTable.get_view(t: WindowTable, id: carapace.types.WindowId) -> Option<view Window> { t.windows.get_view(id) }
 pub fn WindowTable.contains(t: WindowTable, id: carapace.types.WindowId) -> bool { t.windows.contains(id) }
 
 pub fn WindowTable.ids(t: WindowTable) -> Vec<carapace.types.WindowId> {

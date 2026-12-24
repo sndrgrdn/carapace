@@ -297,7 +297,6 @@ pub struct Swipe {
     pub wrap_around: bool,
     pub skip_empty: bool,
     pub animate: bool,
-    pub wallpaper: SwipeWallpaper,
 }
 
 pub fn Swipe.default() -> Swipe {
@@ -309,7 +308,6 @@ pub fn Swipe.default() -> Swipe {
         wrap_around: false,
         skip_empty: false,
         animate: true,
-        wallpaper: .Fixed,
     }
 }
 
@@ -333,9 +331,6 @@ priv fn read_swipe(
     if table_bool(mut t, spans, "wrap-around")? is .Some(v) { s.wrap_around = v }
     if table_bool(mut t, spans, "skip-empty")? is .Some(v) { s.skip_empty = v }
     if table_bool(mut t, spans, "animate")? is .Some(v) { s.animate = v }
-    if read_enum_word(mut t, spans, "wallpaper", [("fixed", SwipeWallpaper.Fixed), ("slide", .Slide)], "'fixed', 'slide'")? is .Some(w) {
-        s.wallpaper = w
-    }
     table_done(t, spans)?
     s
 }

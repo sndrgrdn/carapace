@@ -425,9 +425,13 @@ priv fn Wm.recover_frame(mut wm: Wm, id: carapace.types.WindowId) needs { Observ
 }
 
 priv fn Wm.coord_handle(mut wm: Wm, move event: WindowEvent, mut fx: Vec<Effect>) needs { Observe } {
-    if match event.window() { .Some(w) => w.is_window_manager() || w.is_dock(), .None => true } { wm.coord_update_overview(mut fx) }
-    let before: Option<Placement> = match event.window() { .Some(w) => wm.coordinator.placement(w.id), .None => .None }
-    let before_ws: Option<carapace.config.WorkspaceNumber> = match event.window() { .Some(w) => wm.virtual_ws.workspace_of(w.id), .None => .None }
+    let (check_overview, wid_opt): (bool, Option<carapace.types.WindowId>) = match event.change {
+        .Added(w) | .Removed(w) | .Updated(w) => (w.is_window_manager() || w.is_dock(), .Some(w.id)),
+        .None => (true, .None),
+    }
+    if check_overview { wm.coord_update_overview(mut fx) }
+    let before: Option<Placement> = match wid_opt { .Some(wid) => wm.coordinator.placement(wid), .None => .None }
+    let before_ws: Option<carapace.config.WorkspaceNumber> = match wid_opt { .Some(wid) => wm.virtual_ws.workspace_of(wid), .None => .None }
     let defer_park = false
     match event.change {
         .Removed(w) => {
@@ -454,12 +458,21 @@ priv fn Wm.coord_handle(mut wm: Wm, move event: WindowEvent, mut fx: Vec<Effect>
     }
     wm.borders_window(event, mut fx)
     wm.focus_on_window(event, before, before_ws, mut fx)
-    if event.cause is .WindowMove | .WindowResize && event.window() is .Some(w) {
-        let is_live = event.change is .Added(_) || event.change is .Updated(_)
-        if is_live && wm.needs_unpark(w.id) { wm.park_observed_frame(w.id, w.frame, mut fx) }
-        if !wm.park_table.is_parked_or_settling(w.id) && wm.virtual_ws.is_window_visible(w.id) {
-            wm.drag_frame_changed(w.id, mut fx)
-            if is_live { wm.recover_frame(w.id) }
+    if event.cause is .WindowMove | .WindowResize {
+        match event.change {
+            .Added(w) | .Updated(w) => {
+                if wm.needs_unpark(w.id) { wm.park_observed_frame(w.id, w.frame, mut fx) }
+                if !wm.park_table.is_parked_or_settling(w.id) && wm.virtual_ws.is_window_visible(w.id) {
+                    wm.drag_frame_changed(w.id, mut fx)
+                    wm.recover_frame(w.id)
+                }
+            }
+            .Removed(w) => {
+                if !wm.park_table.is_parked_or_settling(w.id) && wm.virtual_ws.is_window_visible(w.id) {
+                    wm.drag_frame_changed(w.id, mut fx)
+                }
+            }
+            .None => {}
         }
     }
     wm.focus_handled(event.cause, mut fx)

@@ -615,73 +615,24 @@ test "track4 async multi-lane pass tracker merges real learned minimums" {
         && filters_from_bindings(carapace.core.Bindings.from_config(cfg)) == [carapace.macos.HotkeyFilter { keycode: 0x13u32, mod_mask: HOTKEY_MOD_MASK, mod_value: carapace.core.EventFlags.ALTERNATE }]
 }
 
-test "SwipeCompositor caches, invalidates wallpapers, falls back on missing desktop image, and clears workspace snapshots" {
-    provide { std.sys.Host, carapace.macos.MacBridges } {
-        let tmp_dir: str = carapace.macos.temp_directory()
-        let stamp: u64 = carapace.macos.uptime_nanos()
-        let img_path: str = std.path.join(tmp_dir, "carapace-swipe-comp-${stamp}.png")
-        let png_bytes: [u8; 69] = [
-            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
-            0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
-            0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
-            0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x90u8, 0x77u8, 0x53u8,
-            0xDEu8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x49u8, 0x44u8, 0x41u8,
-            0x54u8, 0x08u8, 0xD7u8, 0x63u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8,
-            0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8, 0x27u8, 0x34u8, 0x27u8,
-            0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8,
-            0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8,
-        ]
-        std.sys.Fs.write(img_path, png_bytes.to_vec())?
-        defer { let _ = try std.sys.Fs.remove(img_path) }
-
+test "SwipeCompositor clears workspace snapshots and bumps generation" {
+    provide { carapace.macos.MacBridges } {
         let .Some(ws1) = carapace.config.WorkspaceNumber.new(1u64) else { assert false; return }
         let comp = SwipeCompositor {
             overlay: .None,
             workspaces: Vec.new_linear<WorkspaceCaptureEntry>(),
-            wallpapers: Vec.new_linear<WallpaperCaptureEntry>(),
             pending: std.OrderedMap.new(),
             next_token: 1u64,
             workspace_gen: 0u64,
-            wallpaper_gen: 0u64,
         }
         let disp = carapace.core.DisplayUuid.new("DISP-TEST")
-
-        match move carapace.macos.load_image_file(img_path) {
-            .Some(img) => store_wallpaper_capture(mut comp.wallpapers, disp, move img),
-            .None => assert false,
-        }
-        assert lookup_wallpaper_handle(comp, disp) != 0u64
-
-        // Fallback path when desktop wallpaper cannot be loaded (invalid display ID 0):
-        // evicts stale wallpaper and queues async ScreenCaptureKit fallback.
-        let frame = carapace.types.Rect.new(0.0, 0.0, 1440.0, 900.0)
-        comp.capture_wallpaper(disp, 0u32, frame, frame, 2.0)
-        assert lookup_wallpaper_handle(comp, disp) == 0u64
-        assert comp.pending.len() == 1u64
-        let poll_evs: Vec<carapace.core.Event> = []
-        comp.poll(mut poll_evs)
-        assert comp.pending.is_empty()
-
-        // clear_wallpapers bumps wallpaper_gen and evicts cached wallpapers.
-        match move carapace.macos.load_image_file(img_path) {
-            .Some(img) => store_wallpaper_capture(mut comp.wallpapers, disp, move img),
-            .None => assert false,
-        }
-        let before_wp_gen = comp.wallpaper_gen
-        comp.clear_wallpapers()
-        assert comp.wallpaper_gen == before_wp_gen + 1u64
-        assert lookup_wallpaper_handle(comp, disp) == 0u64
-
-        match move carapace.macos.load_image_file(img_path) {
-            .Some(img) => store_workspace_capture(mut comp.workspaces, disp, ws1, move img),
-            .None => assert false,
-        }
-        assert lookup_swipe_slot(comp, disp, .Some(ws1), true) is .ImageHandle(_)
+        assert lookup_swipe_slot(comp, disp, .Some(ws1)) == .Backdrop
+        assert lookup_swipe_slot(comp, disp, .None) == .Absent
 
         let before_gen = comp.workspace_gen
         comp.clear_workspace_snapshots()
         assert comp.workspace_gen == before_gen + 1u64
-        assert lookup_swipe_slot(comp, disp, .Some(ws1), true) == .Backdrop
+        assert lookup_swipe_slot(comp, disp, .Some(ws1)) == .Backdrop
 
         comp.close()
     }

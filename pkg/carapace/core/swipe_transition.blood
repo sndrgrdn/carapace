@@ -23,7 +23,6 @@ pub struct SwipeSession {
     pub prev: Option<carapace.config.WorkspaceNumber>,
     pub next: Option<carapace.config.WorkspaceNumber>,
     pub natural: bool,
-    pub transparent_background: bool,
 }
 
 pub fn SwipeSession.valid(s: SwipeSession) -> bool {
@@ -212,7 +211,6 @@ priv fn step_transition_inner(move state: TransitionState, move event: Transitio
             let show = TransitionEffect.Overlay(.Show {
                 display: session.display.clone(), viewport: session.viewport, scale: session.scale,
                 origin: session.origin, prev: session.prev, next: session.next, offset: offset,
-                transparent_background: session.transparent_background,
             })
             if released { begin_release(now, move session, offset, velocity, .Some(timeout), .Some(move show), mut tokens) }
             else { (.Dragging { session: move session, offset: offset, base_offset: 0.0, velocity: velocity }, [.CancelTimeout(timeout), move show]) }

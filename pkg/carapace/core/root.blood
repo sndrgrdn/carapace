@@ -218,11 +218,22 @@ pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
         && pending_flush_all_hidden(wm) && wm.focus.claimed(wm.now) == prev_claim
     { return fx }
 
+    if input.event is .ConfigChanged(.Ok(cfg))
+        && wm.lifecycle == .Running && !wm.phase.is_busy() && fx.is_empty() && wm.lines.is_empty()
+        && wm.outbox.is_empty() && wm.config_error.is_none() && !wm.swipe_transition.is_pre_committing()
+        && pending_flush_all_hidden(wm) && wm.focus.claimed(wm.now) == prev_claim
+        && cfg == wm.config
+    { return fx }
+
     wm.chain.runs = 0
     wm.chain.flood_said = false
     let skip_observe_cache = match input.event {
         .SwipeFrame { .. } => !wm.swipe.is_idle(),
         .DisplayFrame { .. } => wm.frames.running.is_none(),
+        .ConfigChanged(_) => true,
+        .WindowServer(sky) => sky.kind is .WindowMove | .WindowResize,
+        .Command { line, .. } => !wm.displays.displays().is_empty()
+            && (line.starts_with("list-workspaces") || line.starts_with("list-monitors") || line.starts_with("list-themes")),
         _ => false,
     }
     if skip_observe_cache {
@@ -237,38 +248,45 @@ pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
     }
 
     let claim = wm.focus.claimed(wm.now)
-    let reqs = wm.requests
-    map_retain(mut wm.chain.requests, { id, _d => reqs.contains(id) })
+    if !wm.chain.requests.is_empty() {
+        let reqs = wm.requests
+        map_retain(mut wm.chain.requests, { id, _d => reqs.contains(id) })
+    }
     if wm.chain.focus is .Some(pair) && (claim != .Some(pair.0) || !wm.coordinator.table.contains(pair.0)) {
         wm.chain.focus = .None
     }
     fx
 }
 
+priv fn Wm.step_one(mut wm: Wm, move event: Event, prev_claim: Option<carapace.types.WindowId>, mut fx: Vec<Effect>, mut work: std.VecDeque<Event>) needs { Observe } {
+    if wm.lifecycle == .Gone { return }
+    if wm.phase.is_busy() && !wm.answers(event) {
+        if !(event is .DisplayFrame { .. }) && std.mem.replace(mut wm.phase, .Idle) is .Busy { blocker, queued, replies } {
+            queued.push_back(Input { now: wm.now, wall: wm.wall, event: move event })
+            wm.phase = .Busy { blocker: move blocker, queued: move queued, replies: move replies }
+        }
+        return
+    }
+    let is_display_frame = event is .DisplayFrame { .. }
+    let was_swipe_active = !wm.swipe_transition.is_idle()
+    let depth = wm.chain.depth_of(event)
+    let outer_depth = wm.depth
+    wm.depth = depth
+    let fx_start = fx.len()
+    wm.dispatch(move event, mut fx, mut work)
+    if depth > 0 && fx.len() > fx_start { wm.chain.record(fx.view_of()[fx_start..fx.len()], depth) }
+    wm.depth = outer_depth
+    let check_workspaces = !is_display_frame || was_swipe_active || !wm.swipe_transition.is_idle()
+        || !work.is_empty() || wm.focus.claimed(wm.now) != prev_claim
+    wm.settle(mut fx, mut work, check_workspaces)
+}
+
 priv fn Wm.step_body(mut wm: Wm, move first_event: Event, prev_claim: Option<carapace.types.WindowId>, mut fx: Vec<Effect>) needs { Observe } {
     let work: std.VecDeque<Event> = std.VecDeque.new()
-    work.push_back(move first_event)
+    wm.step_one(move first_event, prev_claim, mut fx, mut work)
     while work.pop_front() is .Some(event) {
         if wm.lifecycle == .Gone { break }
-        if wm.phase.is_busy() && !wm.answers(event) {
-            if !(event is .DisplayFrame { .. }) && std.mem.replace(mut wm.phase, .Idle) is .Busy { blocker, queued, replies } {
-                queued.push_back(Input { now: wm.now, wall: wm.wall, event: move event })
-                wm.phase = .Busy { blocker: move blocker, queued: move queued, replies: move replies }
-            }
-            continue
-        }
-        let is_display_frame = event is .DisplayFrame { .. }
-        let was_swipe_active = !wm.swipe_transition.is_idle()
-        let depth = wm.chain.depth_of(event)
-        let outer_depth = wm.depth
-        wm.depth = depth
-        let fx_start = fx.len()
-        wm.dispatch(move event, mut fx, mut work)
-        if depth > 0 && fx.len() > fx_start { wm.chain.record(fx.view_of()[fx_start..fx.len()], depth) }
-        wm.depth = outer_depth
-        let check_workspaces = !is_display_frame || was_swipe_active || !wm.swipe_transition.is_idle()
-            || !work.is_empty() || wm.focus.claimed(wm.now) != prev_claim
-        wm.settle(mut fx, mut work, check_workspaces)
+        wm.step_one(move event, prev_claim, mut fx, mut work)
     }
 }
 
@@ -404,16 +422,12 @@ priv fn Wm.dispatch(mut wm: Wm, move event: Event, mut fx: Vec<Effect>, mut work
         .ActiveSpaceChanged => if started {
             if !wm.sleep_wake.is_layout_suspended() { wm.reconcile_displays(mut fx) }
             wm.recovery_record(mut fx)
-            wm.swipe_invalidate_wallpapers(true, mut fx)
+            wm.swipe_clear_snapshots(mut fx)
         },
         .ScreenParametersChanged => if started {
-            wm.swipe_transition_abort(mut fx)
+            wm.swipe_clear_snapshots(mut fx)
             if !wm.sleep_wake.is_layout_suspended() { wm.reconcile_displays(mut fx) }
             wm.frames_screens_changed(mut fx)
-            wm.swipe_invalidate_wallpapers(true, mut fx)
-        },
-        .DesktopWallpaperChanged => if started {
-            wm.swipe_invalidate_wallpapers(true, mut fx)
         },
         .Power(ev) => if wm.lifecycle == .Running { wm.handle_power(ev, mut fx) },
         .DisplayFrame { timestamp, duration } => {

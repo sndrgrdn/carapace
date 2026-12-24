@@ -447,31 +447,6 @@ pub fn CapturedImage.close(move img: CapturedImage) needs { MacOverlays } {
     }
 }
 
-pub fn load_image_file(path: str) -> Option<CapturedImage> needs { MacOverlays } {
-    let raw: [u8] = path
-    if raw.is_empty() {
-        return .None
-    }
-    let h: u64 = MacOverlays.load_image_file(raw)
-    if h == 0u64 {
-        .None
-    } else {
-        .Some(CapturedImage { handle: h })
-    }
-}
-
-pub fn load_desktop_wallpaper(display_id: u32) -> Option<CapturedImage> needs { MacOverlays } {
-    if display_id == 0u32 {
-        return .None
-    }
-    let h: u64 = MacOverlays.load_desktop_wallpaper(display_id)
-    if h == 0u64 {
-        .None
-    } else {
-        .Some(CapturedImage { handle: h })
-    }
-}
-
 pub fn screen_capture_authorized() -> bool needs { MacOverlays } {
     MacOverlays.capture_authorized() != 0u8
 }
@@ -486,7 +461,6 @@ pub fn capture_rect_async(
     display_frame: carapace.types.Rect,
     rect: carapace.types.Rect,
     scale: f64,
-    exclude_desktop: bool,
 ) needs { MacOverlays } {
     MacOverlays.capture_rect_async(
         token,
@@ -499,29 +473,6 @@ pub fn capture_rect_async(
         rect.min_y(),
         rect.width(),
         rect.height(),
-        scale,
-        if exclude_desktop { 1u8 } else { 0u8 },
-    )
-}
-
-pub fn capture_wallpaper_async(
-    token: u64,
-    display_id: u32,
-    display_frame: carapace.types.Rect,
-    viewport: carapace.types.Rect,
-    scale: f64,
-) needs { MacOverlays } {
-    MacOverlays.capture_wallpaper_async(
-        token,
-        display_id,
-        display_frame.min_x(),
-        display_frame.min_y(),
-        display_frame.width(),
-        display_frame.height(),
-        viewport.min_x(),
-        viewport.min_y(),
-        viewport.width(),
-        viewport.height(),
         scale,
     )
 }
@@ -588,13 +539,10 @@ pub fn SwipeOverlaySession.show(
     curr: SwipeSlot,
     next: SwipeSlot,
     offset: f64,
-    transparent_bg: bool,
-    fixed_wp_img: u64,
 ) needs { MacOverlays } {
     let (pk, pi) = prev.encode()
     let (ck, ci) = curr.encode()
     let (nk, ni) = next.encode()
-    let trans_u8: u8 = if transparent_bg { 1u8 } else { 0u8 }
     MacOverlays.swipe_overlay_show(
         s.handle,
         viewport.min_x(),
@@ -609,8 +557,6 @@ pub fn SwipeOverlaySession.show(
         nk,
         ni,
         offset,
-        trans_u8,
-        fixed_wp_img,
     )
 }
 

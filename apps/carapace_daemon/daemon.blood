@@ -298,7 +298,6 @@ priv fn launch_daemon(
                         (.AppTerminated, .Some(p)) => events.push(.AppTerminated(p)),
                         (.ActiveSpaceChanged, _) => events.push(.ActiveSpaceChanged),
                         (.ScreenParametersChanged, _) => events.push(.ScreenParametersChanged),
-                        (.DesktopWallpaperChanged, _) => events.push(.DesktopWallpaperChanged),
                         _ => {}
                     }
                 }
@@ -368,13 +367,9 @@ priv fn launch_daemon(
                             for m in move w_buf { write_log_line(carapace.core.LogLine.plain(.Warning, move m)) }
                         }
                         .SwipeOverlay(cmd) => swipe_comp.execute_overlay(cmd),
-                        .CaptureWorkspace { id, display, display_id, display_frame, viewport, scale, workspace, exclude_desktop } => {
-                            swipe_comp.capture_workspace(id, display, display_id, display_frame, viewport, scale, workspace, exclude_desktop)
+                        .CaptureWorkspace { id, display, display_id, display_frame, viewport, scale, workspace } => {
+                            swipe_comp.capture_workspace(id, display, display_id, display_frame, viewport, scale, workspace)
                         }
-                        .CaptureWallpaper { display, display_id, display_frame, viewport, scale } => {
-                            swipe_comp.capture_wallpaper(display, display_id, display_frame, viewport, scale)
-                        }
-                        .ClearSwipeWallpapers => swipe_comp.clear_wallpapers(),
                         .ClearSwipeSnapshots => swipe_comp.clear_workspace_snapshots(),
                         .RequestScreenCaptureAccess => { let _ = carapace.macos.request_screen_capture_access() }
                         .WatchWindows(ids) => carapace.macos.Connection.main_connection().watch_windows(ids),

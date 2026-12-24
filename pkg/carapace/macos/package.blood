@@ -22,7 +22,6 @@ Package {
                 "Foundation",
                 "AppKit",
                 "CoreGraphics",
-                "ImageIO",
                 "QuartzCore",
                 "ApplicationServices",
                 "ScreenCaptureKit",

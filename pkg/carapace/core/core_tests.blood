@@ -400,7 +400,6 @@ test "240hz interactions: animated layout, borders, resize, workspace switch, an
         prev: .None,
         next: .Some(ws(2)),
         natural: true,
-        transparent_background: true,
     }
     let cid = CaptureId { token: toks.issue() }
     let _ = st.step(.Begin { now: now, session: session, capture_id: cid, dx: 0.02, velocity_x: 0.4 }, mut toks)
@@ -424,78 +423,6 @@ test "240hz interactions: animated layout, borders, resize, workspace switch, an
         if st.is_idle() { swipe_settled = true; break }
     }
     assert swipe_settled
-}
-
-test "swipe wallpaper fixed vs slide modes and native wallpaper invalidation" {
-    let d = Driver.new(WorldConfig.default())
-    d.world.screen_capture_authorized = true
-    d.world.apply(.WriteConfig("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'fixed'\n"))
-    d.world.apply(.GrantAccessibility)
-    let _ = d.launch()
-    let _ = d.settle_ms(200)
-    assert d.wm.config.swipe.wallpaper == .Fixed
-
-    let fixed_screen_fx = d.step_wm(.ScreenParametersChanged)
-    let saw_fixed_clear_wp = false
-    let saw_fixed_capture = false
-    let saw_fixed_clear_snaps = false
-    for eff in fixed_screen_fx {
-        if eff is .ClearSwipeWallpapers { saw_fixed_clear_wp = true }
-        if eff is .CaptureWallpaper { .. } { saw_fixed_capture = true }
-        if eff is .ClearSwipeSnapshots { saw_fixed_clear_snaps = true }
-    }
-    assert saw_fixed_clear_wp && saw_fixed_capture && !saw_fixed_clear_snaps
-
-    let wp_change_fixed = d.step_wm(.DesktopWallpaperChanged)
-    let saw_wp_clear = false
-    let saw_wp_recapture = false
-    for eff in wp_change_fixed {
-        if eff is .ClearSwipeWallpapers { saw_wp_clear = true }
-        if eff is .CaptureWallpaper { .. } { saw_wp_recapture = true }
-    }
-    assert saw_wp_clear && saw_wp_recapture
-
-    let space_change_fixed = d.step_wm(.ActiveSpaceChanged)
-    let saw_space_clear = false
-    let saw_space_recapture = false
-    for eff in space_change_fixed {
-        if eff is .ClearSwipeWallpapers { saw_space_clear = true }
-        if eff is .CaptureWallpaper { .. } { saw_space_recapture = true }
-    }
-    assert saw_space_clear && saw_space_recapture
-
-    let slide_cfg = carapace.config.Config.parse("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
-    let slide_fx = d.step_wm(.ConfigChanged(.Ok(slide_cfg)))
-    let saw_slide_capture = false
-    let saw_clear_on_mode_switch = false
-    for eff in slide_fx {
-        if eff is .CaptureWallpaper { .. } { saw_slide_capture = true }
-        if eff is .ClearSwipeSnapshots { saw_clear_on_mode_switch = true }
-    }
-    assert saw_slide_capture && saw_clear_on_mode_switch
-
-    let same_mode_cfg = carapace.config.Config.parse("workspaces = 4\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
-    for eff in d.step_wm(.ConfigChanged(.Ok(same_mode_cfg))) {
-        assert !(eff is .ClearSwipeSnapshots)
-    }
-
-    let wp_change_slide = d.step_wm(.DesktopWallpaperChanged)
-    let saw_slide_wp_clear = false
-    let saw_slide_snaps_clear = false
-    let saw_slide_wp_recapture = false
-    for eff in wp_change_slide {
-        if eff is .ClearSwipeWallpapers { saw_slide_wp_clear = true }
-        if eff is .ClearSwipeSnapshots { saw_slide_snaps_clear = true }
-        if eff is .CaptureWallpaper { .. } { saw_slide_wp_recapture = true }
-    }
-    assert saw_slide_wp_clear && saw_slide_snaps_clear && saw_slide_wp_recapture
-
-    let back_fixed_cfg = carapace.config.Config.parse("workspaces = 4\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'fixed'\n")?
-    let saw_clear_back_fixed = false
-    for eff in d.step_wm(.ConfigChanged(.Ok(back_fixed_cfg))) {
-        if eff is .ClearSwipeSnapshots { saw_clear_back_fixed = true }
-    }
-    assert saw_clear_back_fixed && d.wm.check_invariants().is_ok()
 }
 
 test "standalone border colors and themes apply and reload cleanly" {

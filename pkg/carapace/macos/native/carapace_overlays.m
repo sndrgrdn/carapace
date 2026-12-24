@@ -1,10 +1,10 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
-#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <fcntl.h>
+#import <malloc/malloc.h>
 #import <math.h>
 #import <os/lock.h>
 #import <stdbool.h>
@@ -229,7 +229,6 @@ void carapace_mac_cover_panel_destroy(uint64_t handle) {
 typedef struct {
     void *panel_retained;
     void *root_retained;
-    void *wp_retained;
     void *strip_retained;
     void *prev_retained;
     void *curr_retained;
@@ -255,7 +254,6 @@ static void apply_swipe_slot(
     uint8_t kind,
     uint64_t cg_img_handle,
     double scale,
-    uint8_t transparent_bg,
     CGColorRef backdrop
 ) {
     double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
@@ -266,25 +264,14 @@ static void apply_swipe_slot(
     } else if (kind == 1u) {
         layer.contents = nil;
         layer.contentsScale = s;
-        if (transparent_bg != 0u) {
-            layer.backgroundColor = NULL;
-            layer.opaque = NO;
-            layer.hidden = YES;
-        } else {
-            layer.backgroundColor = backdrop;
-            layer.opaque = YES;
-            layer.hidden = NO;
-        }
+        layer.backgroundColor = backdrop;
+        layer.opaque = YES;
+        layer.hidden = NO;
     } else {
         layer.contents = (__bridge id)(CGImageRef)(uintptr_t)cg_img_handle;
         layer.contentsScale = s;
-        if (transparent_bg != 0u) {
-            layer.backgroundColor = NULL;
-            layer.opaque = NO;
-        } else {
-            layer.backgroundColor = backdrop;
-            layer.opaque = YES;
-        }
+        layer.backgroundColor = backdrop;
+        layer.opaque = YES;
         layer.hidden = NO;
     }
 }
@@ -293,8 +280,8 @@ uint64_t carapace_mac_swipe_overlay_create(int32_t level) {
     @autoreleasepool {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
-        panel.opaque = NO;
-        panel.backgroundColor = [NSColor clearColor];
+        panel.opaque = YES;
+        panel.backgroundColor = [NSColor blackColor];
         panel.level = (NSWindowLevel)level;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorStationary |
@@ -312,25 +299,19 @@ uint64_t carapace_mac_swipe_overlay_create(int32_t level) {
         panel.contentView = view;
         CGColorRef black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
         CGColorRef backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
-        CALayer *wp_l = [CALayer layer];
         CALayer *strip = [CALayer layer];
         CALayer *prev_l = make_swipe_sublayer(backdrop);
         CALayer *curr_l = make_swipe_sublayer(backdrop);
         CALayer *next_l = make_swipe_sublayer(backdrop);
-        if (wp_l == nil || strip == nil || prev_l == nil || curr_l == nil || next_l == nil) {
+        if (strip == nil || prev_l == nil || curr_l == nil || next_l == nil) {
             CGColorRelease(black);
             CGColorRelease(backdrop);
             [panel close];
             return 0u;
         }
-        wp_l.contentsGravity = kCAGravityResizeAspectFill;
-        wp_l.masksToBounds = YES;
-        wp_l.opaque = YES;
-        wp_l.hidden = YES;
         root.masksToBounds = YES;
         root.backgroundColor = black;
         strip.masksToBounds = NO;
-        [root addSublayer:wp_l];
         [root addSublayer:strip];
         [strip addSublayer:prev_l];
         [strip addSublayer:curr_l];
@@ -345,7 +326,6 @@ uint64_t carapace_mac_swipe_overlay_create(int32_t level) {
         }
         h->panel_retained = (__bridge_retained void *)panel;
         h->root_retained = (__bridge_retained void *)root;
-        h->wp_retained = (__bridge_retained void *)wp_l;
         h->strip_retained = (__bridge_retained void *)strip;
         h->prev_retained = (__bridge_retained void *)prev_l;
         h->curr_retained = (__bridge_retained void *)curr_l;
@@ -363,16 +343,13 @@ void carapace_mac_swipe_overlay_show(
     uint8_t prev_kind, uint64_t prev_img,
     uint8_t curr_kind, uint64_t curr_img,
     uint8_t next_kind, uint64_t next_img,
-    double offset,
-    uint8_t transparent_bg,
-    uint64_t fixed_wp_img
+    double offset
 ) {
     if (handle == 0u || w <= 0.0 || h <= 0.0) return;
     SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
     @autoreleasepool {
         CarapaceOverlayPanel *panel = (__bridge CarapaceOverlayPanel *)ov->panel_retained;
         CALayer *root = (__bridge CALayer *)ov->root_retained;
-        CALayer *wp_l = (__bridge CALayer *)ov->wp_retained;
         CALayer *strip = (__bridge CALayer *)ov->strip_retained;
         CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
@@ -380,70 +357,29 @@ void carapace_mac_swipe_overlay_show(
 
         ov->width = w;
         ov->height = h;
-        NSRect panel_r = cg_to_appkit_rect(x, y, w, h);
-        [panel setFrame:panel_r display:NO];
-        NSScreen *scr = nil;
-        double best_area = 0.0;
-        for (NSScreen *cand in [NSScreen screens]) {
-            NSRect inter = NSIntersectionRect(cand.frame, panel_r);
-            double area = inter.size.width * inter.size.height;
-            if (area > best_area) {
-                best_area = area;
-                scr = cand;
-            }
-        }
-        if (scr == nil) scr = panel.screen;
-        CGRect wp_r = CGRectMake(0.0, 0.0, w, h);
-        if (scr != nil) {
-            NSRect sf = scr.frame;
-            wp_r = CGRectMake(sf.origin.x - panel_r.origin.x,
-                              sf.origin.y - panel_r.origin.y,
-                              sf.size.width,
-                              sf.size.height);
-        }
+        [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
+        CGColorRef black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+        CGColorRef backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
 
-        bool has_fixed_wp = (transparent_bg != 0u && fixed_wp_img != 0u);
-        CGColorRef black = NULL;
-        CGColorRef backdrop = NULL;
-        if (transparent_bg != 0u && !has_fixed_wp) {
-            panel.opaque = NO;
-            panel.backgroundColor = [NSColor clearColor];
-        } else {
-            panel.opaque = YES;
-            panel.backgroundColor = [NSColor blackColor];
-            black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
-            backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
-        }
-
-        double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
         double off = isfinite(offset) ? offset : 0.0;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         CGRect root_r = CGRectMake(0.0, 0.0, w, h);
         root.frame = root_r;
-        root.backgroundColor = (transparent_bg != 0u && !has_fixed_wp) ? NULL : black;
-        wp_l.frame = wp_r;
-        if (has_fixed_wp) {
-            wp_l.contents = (__bridge id)(CGImageRef)(uintptr_t)fixed_wp_img;
-            wp_l.contentsScale = s;
-            wp_l.hidden = NO;
-        } else {
-            wp_l.contents = nil;
-            wp_l.hidden = YES;
-        }
+        root.backgroundColor = black;
         strip.transform = CATransform3DMakeTranslation(0.0, 0.0, 0.0);
         strip.frame = root_r;
-        apply_swipe_slot(prev_l, prev_kind, prev_img, scale, transparent_bg, backdrop);
-        apply_swipe_slot(curr_l, curr_kind, curr_img, scale, transparent_bg, backdrop);
-        apply_swipe_slot(next_l, next_kind, next_img, scale, transparent_bg, backdrop);
+        apply_swipe_slot(prev_l, prev_kind, prev_img, scale, backdrop);
+        apply_swipe_slot(curr_l, curr_kind, curr_img, scale, backdrop);
+        apply_swipe_slot(next_l, next_kind, next_img, scale, backdrop);
         prev_l.frame = CGRectMake(-w, 0.0, w, h);
         curr_l.frame = CGRectMake(0.0, 0.0, w, h);
         next_l.frame = CGRectMake(w, 0.0, w, h);
         strip.transform = CATransform3DMakeTranslation(-off * w, 0.0, 0.0);
         [CATransaction commit];
         [CATransaction flush];
-        if (black != NULL) CGColorRelease(black);
-        if (backdrop != NULL) CGColorRelease(backdrop);
+        CGColorRelease(black);
+        CGColorRelease(backdrop);
 
         ov->last_offset = off;
         ov->has_last_offset = true;
@@ -479,20 +415,20 @@ void carapace_mac_swipe_overlay_hide(uint64_t handle) {
     ov->has_last_offset = false;
     @autoreleasepool {
         CarapaceOverlayPanel *panel = (__bridge CarapaceOverlayPanel *)ov->panel_retained;
-        CALayer *wp_l = (__bridge CALayer *)ov->wp_retained;
         CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
         CALayer *next_l = (__bridge CALayer *)ov->next_retained;
         [panel orderOut:nil];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        wp_l.contents = nil; wp_l.hidden = YES;
         prev_l.contents = nil; prev_l.hidden = YES;
         curr_l.contents = nil; curr_l.hidden = YES;
         next_l.contents = nil; next_l.hidden = YES;
         [CATransaction commit];
         [CATransaction flush];
+        [panel setFrame:NSMakeRect(-9999.0, -9999.0, 1.0, 1.0) display:NO];
     }
+    malloc_zone_pressure_relief(NULL, 0u);
 }
 
 void carapace_mac_swipe_overlay_destroy(uint64_t handle) {
@@ -502,12 +438,11 @@ void carapace_mac_swipe_overlay_destroy(uint64_t handle) {
     @autoreleasepool {
         CarapaceOverlayPanel *panel = (__bridge_transfer CarapaceOverlayPanel *)ov->panel_retained;
         CALayer *root = (__bridge_transfer CALayer *)ov->root_retained;
-        CALayer *wp_l = (__bridge_transfer CALayer *)ov->wp_retained;
         CALayer *strip = (__bridge_transfer CALayer *)ov->strip_retained;
         CALayer *prev_l = (__bridge_transfer CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge_transfer CALayer *)ov->curr_retained;
         CALayer *next_l = (__bridge_transfer CALayer *)ov->next_retained;
-        (void)root; (void)wp_l; (void)strip; (void)prev_l; (void)curr_l; (void)next_l;
+        (void)root; (void)strip; (void)prev_l; (void)curr_l; (void)next_l;
         [panel close];
     }
     free(ov);
@@ -617,95 +552,6 @@ void carapace_mac_capture_image_release(uint64_t handle) {
     CGImageRelease((CGImageRef)(uintptr_t)handle);
 }
 
-static uint64_t load_image_from_file_url(NSURL *url, bool reject_multi_frame) {
-    if (url == nil || !url.isFileURL) {
-        return 0u;
-    }
-    NSURL *resolved = [url URLByResolvingSymlinksInPath];
-    if (resolved == nil || !resolved.isFileURL) {
-        return 0u;
-    }
-    NSString *path = resolved.path;
-    if (path == nil || path.length == 0u) {
-        return 0u;
-    }
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL is_dir = NO;
-    if (![fm fileExistsAtPath:path isDirectory:&is_dir] || is_dir) {
-        return 0u;
-    }
-    if (![fm isReadableFileAtPath:path]) {
-        return 0u;
-    }
-    NSNumber *is_regular = nil;
-    if (![resolved getResourceValue:&is_regular forKey:NSURLIsRegularFileKey error:nil] ||
-        is_regular == nil || !is_regular.boolValue) {
-        return 0u;
-    }
-    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)resolved, NULL);
-    if (src == NULL) {
-        return 0u;
-    }
-    size_t count = CGImageSourceGetCount(src);
-    if (count == 0u || (reject_multi_frame && count != 1u)) {
-        CFRelease(src);
-        return 0u;
-    }
-    NSDictionary *opts = @{
-        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
-        (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
-        (__bridge id)kCGImageSourceShouldCacheImmediately : @YES,
-        (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @3840,
-    };
-    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0u, (__bridge CFDictionaryRef)opts);
-    if (img == NULL) {
-        img = CGImageSourceCreateImageAtIndex(src, 0u, NULL);
-    }
-    CFRelease(src);
-    if (img == NULL) {
-        return 0u;
-    }
-    return (uint64_t)(uintptr_t)img;
-}
-
-uint64_t carapace_mac_load_image_file(const uint8_t *path_ptr, uint64_t path_len) {
-    if (path_ptr == NULL || path_len == 0u || path_len > 65536u) {
-        return 0u;
-    }
-    @autoreleasepool {
-        NSString *raw = [[NSString alloc] initWithBytes:path_ptr
-                                                 length:(NSUInteger)path_len
-                                               encoding:NSUTF8StringEncoding];
-        if (raw == nil || raw.length == 0u) {
-            return 0u;
-        }
-        NSString *expanded = [raw stringByExpandingTildeInPath];
-        NSURL *url = [NSURL fileURLWithPath:expanded];
-        return load_image_from_file_url(url, false);
-    }
-}
-
-uint64_t carapace_mac_load_desktop_wallpaper(uint32_t display_id) {
-    if (display_id == 0u) {
-        return 0u;
-    }
-    @autoreleasepool {
-        NSScreen *target = nil;
-        for (NSScreen *scr in [NSScreen screens]) {
-            id num = scr.deviceDescription[@"NSScreenNumber"];
-            if ([num isKindOfClass:[NSNumber class]] && [(NSNumber *)num unsignedIntValue] == display_id) {
-                target = scr;
-                break;
-            }
-        }
-        if (target == nil) {
-            return 0u;
-        }
-        NSURL *url = [[NSWorkspace sharedWorkspace] desktopImageURLForScreen:target];
-        return load_image_from_file_url(url, true);
-    }
-}
-
 enum {
     CAPTURE_RING_CAP = 32u,
     CAPTURE_RING_MASK = CAPTURE_RING_CAP - 1u,
@@ -722,37 +568,11 @@ static uint32_t g_cap_head = 0u;
 static uint32_t g_cap_tail = 0u;
 static uint32_t g_cap_len = 0u;
 
-typedef enum {
-    CAPTURE_MODE_WINDOWS_ONLY = 0,
-    CAPTURE_MODE_SLIDE_WORKSPACE = 1,
-    CAPTURE_MODE_WALLPAPER_ONLY = 2,
-} CaptureMode;
-
 static double clamp_capture_dim(double pts, double scale) {
     double px = round(pts * scale);
     if (px < 1.0) px = 1.0;
     if (px > 16384.0) px = 16384.0;
     return px;
-}
-
-static CGImageRef create_transparent_1x1_image(void) {
-    uint8_t px[4] = { 0u, 0u, 0u, 0u };
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    if (cs == NULL) return NULL;
-    CGContextRef ctx = CGBitmapContextCreate(
-        px,
-        1u,
-        1u,
-        8u,
-        4u,
-        cs,
-        (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
-    );
-    CGColorSpaceRelease(cs);
-    if (ctx == NULL) return NULL;
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return img;
 }
 
 static SCScreenshotConfiguration *make_screenshot_config(
@@ -807,18 +627,17 @@ static void capture_filtered_async(
     uint32_t display_id,
     double df_x, double df_y, double df_w, double df_h,
     double vp_x, double vp_y, double vp_w, double vp_h,
-    double scale,
-    CaptureMode mode
+    double scale
 ) {
-    double cap_w = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? df_w : vp_w;
-    double cap_h = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? df_h : vp_h;
-    double lx = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? 0.0 : (vp_x - df_x);
-    double ly = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? 0.0 : (vp_y - df_y);
+    (void)df_w;
+    (void)df_h;
+    double lx = vp_x - df_x;
+    double ly = vp_y - df_y;
     if (lx < 0.0) lx = 0.0;
     if (ly < 0.0) ly = 0.0;
-    CGRect local_rect = CGRectMake(lx, ly, cap_w, cap_h);
-    size_t pw = (size_t)clamp_capture_dim(cap_w, scale);
-    size_t ph = (size_t)clamp_capture_dim(cap_h, scale);
+    CGRect local_rect = CGRectMake(lx, ly, vp_w, vp_h);
+    size_t pw = (size_t)clamp_capture_dim(vp_w, scale);
+    size_t ph = (size_t)clamp_capture_dim(vp_h, scale);
     pid_t my_pid = getpid();
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
@@ -839,61 +658,18 @@ static void capture_filtered_async(
             capture_push_result(token, NULL);
             return;
         }
-        if (mode == CAPTURE_MODE_WINDOWS_ONLY) {
-            NSMutableArray<SCWindow *> *included = [NSMutableArray array];
-            for (SCWindow *win in content.windows) {
-                if (win.windowLayer < 0 || win.windowLayer >= 20) continue;
-                if (win.owningApplication != nil) {
-                    if (win.owningApplication.processID == my_pid) continue;
-                    if ([win.owningApplication.bundleIdentifier isEqualToString:@"com.apple.dock"]) continue;
-                }
-                if (!CGRectIntersectsRect(win.frame, target_disp.frame)) continue;
-                [included addObject:win];
-            }
-            if (included.count == 0u) {
-                CGImageRef empty_img = create_transparent_1x1_image();
-                capture_push_result(token, empty_img);
-                if (empty_img != NULL) CGImageRelease(empty_img);
-                return;
-            }
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp includingWindows:included];
-            if (@available(macOS 14.2, *)) {
-                filter.includeMenuBar = NO;
-            }
-            SCStreamConfiguration *scfg = [[SCStreamConfiguration alloc] init];
-            scfg.width = pw;
-            scfg.height = ph;
-            scfg.sourceRect = local_rect;
-            scfg.showsCursor = NO;
-            scfg.backgroundColor = CGColorGetConstantColor(kCGColorClear);
-            scfg.scalesToFit = NO;
-            if (@available(macOS 14.0, *)) {
-                scfg.captureResolution = SCCaptureResolutionBest;
-                [SCScreenshotManager captureImageWithFilter:filter
-                                              configuration:scfg
-                                          completionHandler:^(CGImageRef img, NSError *shot_err) {
-                    (void)shot_err;
-                    capture_push_result(token, img);
-                }];
-            } else {
-                capture_push_result(token, NULL);
-            }
-            return;
-        }
-
         NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
         for (SCWindow *win in content.windows) {
-            bool drop = (mode == CAPTURE_MODE_WALLPAPER_ONLY)
-                ? (win.windowLayer >= 0)
-                : (win.owningApplication != nil && win.owningApplication.processID == my_pid);
-            if (drop) [excluded addObject:win];
+            if (win.owningApplication != nil && win.owningApplication.processID == my_pid) {
+                [excluded addObject:win];
+            }
         }
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
         if (@available(macOS 14.2, *)) {
             filter.includeMenuBar = NO;
         }
         if (@available(macOS 26.0, *)) {
-            SCScreenshotConfiguration *cfg = make_screenshot_config(cap_w, cap_h, scale, true, local_rect);
+            SCScreenshotConfiguration *cfg = make_screenshot_config(vp_w, vp_h, scale, true, local_rect);
             [SCScreenshotManager captureScreenshotWithFilter:filter
                                                configuration:cfg
                                            completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
@@ -925,8 +701,7 @@ void carapace_mac_capture_rect_async(
     uint32_t display_id,
     double df_x, double df_y, double df_w, double df_h,
     double x, double y, double w, double h,
-    double scale,
-    uint8_t exclude_desktop
+    double scale
 ) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0 ||
         !CGPreflightScreenCaptureAccess()) {
@@ -938,10 +713,7 @@ void carapace_mac_capture_rect_async(
         if (display_id != 0u &&
             isfinite(df_x) && isfinite(df_y) && isfinite(df_w) && isfinite(df_h) &&
             df_w > 0.0 && df_h > 0.0) {
-            CaptureMode mode = (exclude_desktop != 0u)
-                ? CAPTURE_MODE_WINDOWS_ONLY
-                : CAPTURE_MODE_SLIDE_WORKSPACE;
-            capture_filtered_async(token, display_id, df_x, df_y, df_w, df_h, x, y, w, h, s, mode);
+            capture_filtered_async(token, display_id, df_x, df_y, df_w, df_h, x, y, w, h, s);
             return;
         }
         if (@available(macOS 26.0, *)) {
@@ -955,28 +727,5 @@ void carapace_mac_capture_rect_async(
         } else {
             capture_push_result(token, NULL);
         }
-    }
-}
-
-void carapace_mac_capture_wallpaper_async(
-    uint64_t token,
-    uint32_t display_id,
-    double df_x, double df_y, double df_w, double df_h,
-    double vp_x, double vp_y, double vp_w, double vp_h,
-    double scale
-) {
-    (void)vp_x;
-    (void)vp_y;
-    (void)vp_w;
-    (void)vp_h;
-    if (display_id == 0u ||
-        !isfinite(df_x) || !isfinite(df_y) || !isfinite(df_w) || !isfinite(df_h) || df_w <= 0.0 || df_h <= 0.0 ||
-        !CGPreflightScreenCaptureAccess()) {
-        capture_push_result(token, NULL);
-        return;
-    }
-    double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
-    @autoreleasepool {
-        capture_filtered_async(token, display_id, df_x, df_y, df_w, df_h, df_x, df_y, df_w, df_h, s, CAPTURE_MODE_WALLPAPER_ONLY);
     }
 }

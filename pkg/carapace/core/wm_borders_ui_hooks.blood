@@ -201,7 +201,7 @@ pub fn Wm.borders_window(mut wm: Wm, e: WindowEvent, mut fx: Vec<Effect>) {
                     } else { 0.0 }
                     let w_rect = expanded_border_rect(w.frame, w_pad)
                     active.borders.for_each { other_id, b =>
-                        if other_id != w.id && b is .Shown { drawn, .. } && wm.coordinator.table.get(other_id) is .Some(other) {
+                        if other_id != w.id && b is .Shown { drawn, .. } && wm.coordinator.table.get_view(other_id) is .Some(other) {
                             if !w_rect.intersection(expanded_border_rect(other.frame, drawn.width)).is_empty() { extra.push(other_id) }
                         }
                     }
@@ -238,17 +238,17 @@ pub fn Wm.borders_flush(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     if work.refocus { wm.borders_refocus(mut fx) }
     if work.all { wm.borders_sync_all(mut fx); return }
     for wid in work.ids.items_view() {
-        if wm.coordinator.table.get(wid) is .Some(w) { wm.sync_border(w, true, mut fx) }
+        if wm.coordinator.table.get_view(wid) is .Some(w) { wm.sync_border(w, true, mut fx) }
     }
     for wid in work.moved.items_view() {
         if work.ids.contains(wid) { continue }
-        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        let Some(w) = wm.coordinator.table.get_view(wid) else { continue }
         let visible = wm.virtual_ws.is_window_visible(wid)
             && !wm.park_table.is_parked_or_settling(wid)
             && !wm.close_watch.is_border_suppressed(wid)
         if !visible { wm.sync_border(w, true, mut fx); continue }
         let followed: Option<BorderRequest> = match wm.borders.active {
-            .Some(active) => match active.borders.get_cloned(wid) {
+            .Some(active) => match active.borders.get_view(wid) {
                 .Some(.Shown { border, scale, drawn }) =>
                     if drawn.size == w.frame.size && border_backing_scale(wm.displays.displays(), w.frame) == scale {
                         .Some(.Follow { border: border.handle, frame: w.frame, width: drawn.width })

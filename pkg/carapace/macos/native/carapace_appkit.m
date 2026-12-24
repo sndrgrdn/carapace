@@ -962,9 +962,8 @@ uint64_t carapace_mac_workspace_observer_create(void) {
         if (h == NULL) return 0u;
         NSNotificationCenter *ws_c = [[NSWorkspace sharedWorkspace] notificationCenter];
         NSNotificationCenter *def_c = [NSNotificationCenter defaultCenter];
-        NSNotificationCenter *dist_c = [NSDistributedNotificationCenter defaultCenter];
-        NSMutableArray *tokens = [NSMutableArray arrayWithCapacity:8];
-        NSMutableArray *centers = [NSMutableArray arrayWithCapacity:8];
+        NSMutableArray *tokens = [NSMutableArray arrayWithCapacity:7];
+        NSMutableArray *centers = [NSMutableArray arrayWithCapacity:7];
 
         NSArray<NSNotificationName> *ws_names = @[
             NSWorkspaceDidActivateApplicationNotification,
@@ -988,10 +987,6 @@ uint64_t carapace_mac_workspace_observer_create(void) {
         notif_add(tokens, centers, def_c, NSApplicationDidChangeScreenParametersNotification, ^(NSNotification *note) {
             (void)note;
             obs_queue_push(q, 6u, 0u, 0);
-        });
-        notif_add(tokens, centers, dist_c, @"com.apple.desktop", ^(NSNotification *note) {
-            (void)note;
-            obs_queue_push(q, 7u, 0u, 0);
         });
         h->tokens_retained = (__bridge_retained void *)tokens;
         h->centers_retained = (__bridge_retained void *)centers;

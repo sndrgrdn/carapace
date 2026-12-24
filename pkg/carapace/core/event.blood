@@ -164,7 +164,6 @@ pub enum Event {
     AppTerminated(carapace.types.Pid),
     ActiveSpaceChanged,
     ScreenParametersChanged,
-    DesktopWallpaperChanged,
     Power(PowerEvent),
     HotkeyMatched { commands: Vec<str> },
     CloseHint(CloseHintKind),

@@ -554,31 +554,20 @@ test "keys, combos, workspace plan, swipe, and diff predicates" {
     assert !base.swipe.wrap_around
     assert !base.swipe.skip_empty
     assert base.swipe.animate
-    assert base.swipe.wallpaper == .Fixed
 
     let enabled_swipe: Config = parse_ok(
-        "[swipe]\nenabled = true\nfingers = 4\nnatural = false\nthreshold = 0.12\nwrap-around = true\nskip-empty = true\nwallpaper = 'slide'\n",
+        "[swipe]\nenabled = true\nfingers = 4\nnatural = false\nthreshold = 0.12\nwrap-around = true\nskip-empty = true\n",
     )
     assert enabled_swipe.swipe.enabled
     assert enabled_swipe.swipe.fingers == 4u8
     assert !enabled_swipe.swipe.natural
     assert std.f64.abs(enabled_swipe.swipe.threshold - 0.12) < 1e-12
-    assert enabled_swipe.swipe.wallpaper == .Slide
-    let fixed_swipe: Config = parse_ok("[swipe]\nwallpaper = 'fixed'\n")
-    assert fixed_swipe.swipe.wallpaper == .Fixed
-    assert SwipeWallpaper.Fixed.name() == "fixed"
-    assert SwipeWallpaper.Slide.name() == "slide"
     assert !enabled_swipe.requires_window_update(base)
     let _ = parse_err("[swipe]\nfingers = 2\n")
     let _ = parse_err("[swipe]\nfingers = 5\n")
     let _ = parse_err("[swipe]\nthreshold = 0.01\n")
     let _ = parse_err("[swipe]\nthreshold = 0.6\n")
     let _ = parse_err("[swipe]\nthreshold = nan\n")
-    let bad_wp: Error = parse_err("[swipe]\nwallpaper = 'parallax'\n")
-    assert bad_wp.path == "swipe.wallpaper"
-    assert bad_wp.message == "'parallax' is not one of 'fixed', 'slide'"
-    let bad_wp_type: Error = parse_err("[swipe]\nwallpaper = true\n")
-    assert bad_wp_type.path == "swipe.wallpaper"
 
     assert !base.requires_retrack(base)
     assert !base.requires_refit(base)
