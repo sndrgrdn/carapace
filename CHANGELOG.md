@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.1
+
 ### Performance
 
 - Batched `Connection.window_infos` and window corner-radius queries into a single `SLSWindowQueryWindows` Mach IPC (`80 -> 1` IPC on 40-window reconcile).
