@@ -98,8 +98,8 @@
         "enabled": { "type": "boolean", "default": true, "description": "Draw a border around windows." },
         "width": { "type": "number", "minimum": 0, "maximum": 100, "default": 4, "description": "Border width in points. Used for inactive windows, and for the focused window when active-width is omitted. 0 hides the border." },
         "active-width": { "type": "number", "minimum": 0, "maximum": 100, "description": "Focused window border width in points. Omitted uses width." },
-        "active-color": { "$ref": "#/definitions/themeColor", "default": "#d61e38", "description": "Colour of the focused window's border." },
-        "inactive-color": { "$ref": "#/definitions/themeColor", "default": "#3a3937", "description": "Colour of other windows' borders." },
+        "active-color": { "$ref": "#/definitions/themeColor", "default": "#dc1f3a", "description": "Colour of the focused window's border." },
+        "inactive-color": { "$ref": "#/definitions/themeColor", "default": "#736e69", "description": "Colour of other windows' borders." },
         "order": {
           "type": "string",
           "enum": ["below", "above"],

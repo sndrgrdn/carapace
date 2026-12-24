@@ -45,6 +45,9 @@ trap 'rm -rf "$ICON_OUT"' EXIT
 xcrun actool "$PWD/Resources/Carapace.icon" --compile "$ICON_OUT" --platform macosx --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" \
   --app-icon Carapace --include-all-app-icons --output-partial-info-plist "$ICON_OUT/partial.plist" >/dev/null
 cp "$ICON_OUT/Assets.car" "$ICON_OUT/Carapace.icns" "$APP/Contents/Resources/"
+if [[ -d Resources/Fonts ]]; then
+  cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"
+fi
 plutil -replace CFBundleIconFile -string Carapace "$APP/Contents/Info.plist"
 plutil -replace CFBundleIconName -string Carapace "$APP/Contents/Info.plist"
 

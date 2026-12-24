@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <dlfcn.h>
@@ -1326,136 +1327,162 @@ uint64_t carapace_mac_onboarding_create(void) {
     }
 }
 
-@interface CarapaceBloodDripView : NSView
+static void carapace_register_bundled_fonts_once(void) {
+    static dispatch_once_t once_tok;
+    dispatch_once(&once_tok, ^{
+        NSURL *res_url = [[NSBundle mainBundle] resourceURL];
+        if (res_url == nil) return;
+        NSURL *fonts_dir = [res_url URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
+        NSArray<NSString *> *names = @[@"anton.ttf", @"openmono-brand-700.ttf", @"openmono-kinky-400.ttf"];
+        for (NSString *fname in names) {
+            NSURL *furl = [fonts_dir URLByAppendingPathComponent:fname];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:furl.path]) {
+                CTFontManagerRegisterFontsForURL((__bridge CFURLRef)furl, kCTFontManagerScopeProcess, NULL);
+            }
+        }
+    });
+}
+
+static NSFont *carapace_font_or_fallback(NSString *ps_name, CGFloat size, NSFont *fallback) {
+    NSFont *f = [NSFont fontWithName:ps_name size:size];
+    return f != nil ? f : fallback;
+}
+
+static CGImageRef carapace_make_film_grain_tile(void) {
+    const size_t dim = 128u;
+    uint8_t *buf = (uint8_t *)calloc(dim * dim * 4u, 1u);
+    if (buf == NULL) return NULL;
+    uint32_t state = 0x5E7E1995u;
+    for (size_t i = 0u; i < dim * dim; i++) {
+        state ^= state << 13u;
+        state ^= state >> 17u;
+        state ^= state << 5u;
+        uint8_t v = (uint8_t)(state & 0xFFu);
+        size_t off = i * 4u;
+        buf[off + 0u] = v;
+        buf[off + 1u] = v;
+        buf[off + 2u] = v;
+        buf[off + 3u] = 11u;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, dim, dim, 8u, dim * 4u, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGImageRef img = ctx != NULL ? CGBitmapContextCreateImage(ctx) : NULL;
+    if (ctx != NULL) CGContextRelease(ctx);
+    if (cs != NULL) CGColorSpaceRelease(cs);
+    free(buf);
+    return img;
+}
+
+@interface CarapaceSplashBackdropView : NSView
 @end
 
-@implementation CarapaceBloodDripView
+@implementation CarapaceSplashBackdropView
 - (BOOL)isFlipped {
     return YES;
 }
 
-- (void)layout {
-    [super layout];
-    if (self.layer == nil) return;
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
-    if (w <= 0.0 || h <= 0.0) return;
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
 
-    self.layer.sublayers = nil;
+    // Dead-matte obsidian ground (#090909).
+    [[NSColor colorWithSRGBRed:0.0353 green:0.0353 blue:0.0353 alpha:1.0] setFill];
+    NSRectFill(b);
 
-    // Asymmetric organic blood-drip silhouette across the top edge.
-    CGFloat base_h = 8.0;
-    CGMutablePathRef path = CGPathCreateMutable();
-    CGPathMoveToPoint(path, NULL, 0.0, 0.0);
-    CGPathAddLineToPoint(path, NULL, w, 0.0);
-    CGPathAddLineToPoint(path, NULL, w, base_h);
-
-    static const struct {
-        CGFloat x_frac;
-        CGFloat half_w;
-        CGFloat depth;
-    } kDrips[] = {
-        {0.93, 9.0, 22.0},
-        {0.84, 6.0, 34.0},
-        {0.73, 10.0, 17.0},
-        {0.61, 7.5, 42.0},
-        {0.48, 8.5, 20.0},
-        {0.35, 6.5, 31.0},
-        {0.21, 9.5, 25.0},
-        {0.09, 7.0, 38.0},
-    };
-    const size_t drip_count = sizeof(kDrips) / sizeof(kDrips[0]);
-    for (size_t i = 0u; i < drip_count; i++) {
-        CGFloat cx = w * kDrips[i].x_frac;
-        CGFloat hw = kDrips[i].half_w;
-        CGFloat tip = base_h + kDrips[i].depth;
-        CGFloat right_x = cx + hw;
-        CGFloat left_x = cx - hw;
-        CGFloat bulb_w = hw * 0.52;
-        CGPathAddLineToPoint(path, NULL, right_x + hw * 0.6, base_h);
-        CGPathAddCurveToPoint(path, NULL,
-                              right_x, base_h,
-                              cx + bulb_w * 0.9, base_h + kDrips[i].depth * 0.45,
-                              cx + bulb_w, tip - bulb_w * 1.1);
-        CGPathAddCurveToPoint(path, NULL,
-                              cx + bulb_w, tip,
-                              cx - bulb_w, tip,
-                              cx - bulb_w, tip - bulb_w * 1.1);
-        CGPathAddCurveToPoint(path, NULL,
-                              cx - bulb_w * 0.9, base_h + kDrips[i].depth * 0.45,
-                              left_x, base_h,
-                              left_x - hw * 0.6, base_h);
+    // Subtle 35mm monochrome film grain.
+    static CGImageRef s_grain = NULL;
+    static dispatch_once_t grain_once;
+    dispatch_once(&grain_once, ^{
+        s_grain = carapace_make_film_grain_tile();
+    });
+    if (s_grain != NULL) {
+        CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
+        CGContextSaveGState(cg);
+        CGContextDrawTiledImage(cg, CGRectMake(0.0, 0.0, 128.0, 128.0), s_grain);
+        CGContextRestoreGState(cg);
     }
-    CGPathAddLineToPoint(path, NULL, 0.0, base_h);
-    CGPathCloseSubpath(path);
 
-    CAShapeLayer *mask = [CAShapeLayer layer];
-    mask.frame = self.bounds;
-    mask.path = path;
-    CGPathRelease(path);
+    // Venous hairline rim (#8c0a17 @ 0.55) + rectilinear BSP corner ticks (#dc1f3a).
+    NSColor *venous = [NSColor colorWithSRGBRed:0.55 green:0.04 blue:0.09 alpha:0.55];
+    [venous setStroke];
+    NSBezierPath *rim = [NSBezierPath bezierPathWithRect:NSInsetRect(b, 0.5, 0.5)];
+    rim.lineWidth = 1.0;
+    [rim stroke];
 
-    CAGradientLayer *grad = [CAGradientLayer layer];
-    grad.frame = self.bounds;
-    grad.colors = @[
-        (id)[NSColor colorWithSRGBRed:0xd6 / 255.0 green:0x1e / 255.0 blue:0x38 / 255.0 alpha:1.0].CGColor,
-        (id)[NSColor colorWithSRGBRed:0x9e / 255.0 green:0x10 / 255.0 blue:0x24 / 255.0 alpha:1.0].CGColor,
-        (id)[NSColor colorWithSRGBRed:0x66 / 255.0 green:0x08 / 255.0 blue:0x16 / 255.0 alpha:1.0].CGColor,
-    ];
-    grad.locations = @[@0.0, @0.65, @1.0];
-    grad.startPoint = CGPointMake(0.5, 0.0);
-    grad.endPoint = CGPointMake(0.5, 1.0);
-    grad.mask = mask;
-    [self.layer addSublayer:grad];
-
-    // Viscous falling droplets from the three deepest drips (respects Reduce Motion).
-    if (![[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion]) {
-        static const struct {
-            CGFloat x_frac;
-            CGFloat start_y;
-            CGFloat radius;
-            CFTimeInterval duration;
-            CFTimeInterval delay;
-        } kDrops[] = {
-            {0.61, 46.0, 2.8, 3.2, 0.0},
-            {0.09, 42.0, 2.4, 3.8, 1.4},
-            {0.84, 38.0, 2.2, 4.1, 2.3},
-        };
-        const size_t drop_count = sizeof(kDrops) / sizeof(kDrops[0]);
-        for (size_t i = 0u; i < drop_count; i++) {
-            CGFloat r = kDrops[i].radius;
-            CAShapeLayer *drop = [CAShapeLayer layer];
-            CGMutablePathRef dp = CGPathCreateMutable();
-            CGPathMoveToPoint(dp, NULL, r, 0.0);
-            CGPathAddCurveToPoint(dp, NULL, r * 2.0, r * 1.4, r * 2.0, r * 2.8, r, r * 2.8);
-            CGPathAddCurveToPoint(dp, NULL, 0.0, r * 2.8, 0.0, r * 1.4, r, 0.0);
-            CGPathCloseSubpath(dp);
-            drop.path = dp;
-            CGPathRelease(dp);
-            drop.fillColor = [NSColor colorWithSRGBRed:0xd6 / 255.0 green:0x1e / 255.0 blue:0x38 / 255.0 alpha:0.95].CGColor;
-            drop.frame = CGRectMake(w * kDrops[i].x_frac - r, kDrops[i].start_y, r * 2.0, r * 2.8);
-            drop.opacity = 0.0f;
-
-            CABasicAnimation *fall = [CABasicAnimation animationWithKeyPath:@"position.y"];
-            fall.fromValue = @(kDrops[i].start_y);
-            fall.toValue = @(h + 18.0);
-            fall.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.55f :0.05f :0.85f :0.35f];
-
-            CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-            fade.values = @[@0.0, @0.95, @0.95, @0.0];
-            fade.keyTimes = @[@0.0, @0.18, @0.72, @1.0];
-
-            CAAnimationGroup *grp = [CAAnimationGroup animation];
-            grp.animations = @[fall, fade];
-            grp.duration = kDrops[i].duration;
-            grp.beginTime = CACurrentMediaTime() + kDrops[i].delay;
-            grp.repeatCount = HUGE_VALF;
-            grp.removedOnCompletion = NO;
-            [drop addAnimation:grp forKey:@"carapace_drip"];
-            [self.layer addSublayer:drop];
-        }
-    }
+    NSColor *arterial = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.85];
+    [arterial setFill];
+    const CGFloat t = 14.0;
+    const CGFloat w = 1.5;
+    const CGFloat m = 10.0;
+    // Top-right, bottom-left, bottom-right editorial crop ticks (skip top-left for macOS traffic light).
+    NSRectFill(NSMakeRect(b.size.width - m - t, m, t, w));
+    NSRectFill(NSMakeRect(b.size.width - m - w, m, w, t));
+    NSRectFill(NSMakeRect(m, b.size.height - m - w, t, w));
+    NSRectFill(NSMakeRect(m, b.size.height - m - t, w, t));
+    NSRectFill(NSMakeRect(b.size.width - m - t, b.size.height - m - w, t, w));
+    NSRectFill(NSMakeRect(b.size.width - m - w, b.size.height - m - t, w, t));
 }
 @end
+
+static NSView *carapace_make_stamp_pill(NSString *label, CGFloat tilt_rad) {
+    NSColor *arterial = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1.0];
+    NSColor *obsidian = [NSColor colorWithSRGBRed:0.0353 green:0.0353 blue:0.0353 alpha:1.0];
+    NSFont *font = carapace_font_or_fallback(
+        @"OpenMono-Bold", 11.0, [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightBold]
+    );
+    NSTextField *tf = [NSTextField labelWithString:label];
+    tf.font = font;
+    tf.textColor = obsidian;
+    tf.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSView *wrap = [[NSView alloc] initWithFrame:NSZeroRect];
+    wrap.wantsLayer = YES;
+    wrap.layer.backgroundColor = arterial.CGColor;
+    wrap.layer.cornerRadius = 1.5;
+    if (tilt_rad != 0.0) {
+        wrap.layer.transform = CATransform3DMakeRotation(tilt_rad, 0.0, 0.0, 1.0);
+    }
+    [wrap addSubview:tf];
+    [NSLayoutConstraint activateConstraints:@[
+        [tf.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:2.5],
+        [tf.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-2.5],
+        [tf.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:7.0],
+        [tf.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-7.0],
+    ]];
+    return wrap;
+}
+
+static NSView *carapace_make_wordmark(void) {
+    NSFont *anton = carapace_font_or_fallback(
+        @"Anton-Regular", 44.0, [NSFont systemFontOfSize:40.0 weight:NSFontWeightBlack]
+    );
+    NSColor *arterial = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1.0];
+    NSColor *ghost_col = [NSColor colorWithSRGBRed:0.45 green:0.02 blue:0.05 alpha:0.35];
+
+    NSTextField *ghost = [NSTextField labelWithString:@"CARAPACE"];
+    ghost.font = anton;
+    ghost.textColor = ghost_col;
+    ghost.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *front = [NSTextField labelWithString:@"CARAPACE"];
+    front.font = anton;
+    front.textColor = arterial;
+    front.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSView *box = [[NSView alloc] initWithFrame:NSZeroRect];
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:ghost];
+    [box addSubview:front];
+    [NSLayoutConstraint activateConstraints:@[
+        [front.topAnchor constraintEqualToAnchor:box.topAnchor],
+        [front.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
+        [front.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-2.0],
+        [front.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-2.0],
+        [ghost.topAnchor constraintEqualToAnchor:front.topAnchor constant:2.0],
+        [ghost.leadingAnchor constraintEqualToAnchor:front.leadingAnchor constant:2.0],
+    ]];
+    return box;
+}
 
 static NSButton *carapace_make_blood_button(
     NSString *title,
@@ -1467,26 +1494,32 @@ static NSButton *carapace_make_blood_button(
     btn.bordered = NO;
     btn.wantsLayer = YES;
     btn.tag = (NSInteger)tag;
-    btn.layer.cornerRadius = 6.0;
+    btn.layer.cornerRadius = 2.0;
     btn.layer.masksToBounds = YES;
+    NSColor *arterial = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1.0];
+    NSColor *obsidian = [NSColor colorWithSRGBRed:0.0353 green:0.0353 blue:0.0353 alpha:1.0];
+    NSColor *bone = [NSColor colorWithSRGBRed:0.91 green:0.89 blue:0.86 alpha:1.0];
+    NSColor *venous = [NSColor colorWithSRGBRed:0.55 green:0.04 blue:0.09 alpha:0.55];
     if (primary) {
         btn.keyEquivalent = @"\r";
-        btn.layer.backgroundColor = [NSColor colorWithSRGBRed:0xd6 / 255.0 green:0x1e / 255.0 blue:0x38 / 255.0 alpha:1.0].CGColor;
+        btn.layer.backgroundColor = arterial.CGColor;
     } else {
-        btn.layer.backgroundColor = [NSColor colorWithSRGBRed:0x1c / 255.0 green:0x1b / 255.0 blue:0x1a / 255.0 alpha:1.0].CGColor;
-        btn.layer.borderColor = [NSColor colorWithSRGBRed:0x3a / 255.0 green:0x39 / 255.0 blue:0x37 / 255.0 alpha:1.0].CGColor;
+        btn.layer.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.08 alpha:1.0].CGColor;
+        btn.layer.borderColor = venous.CGColor;
         btn.layer.borderWidth = 1.0;
     }
+    NSFont *btn_font = carapace_font_or_fallback(
+        @"OpenMono-Bold", 12.0, [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightBold]
+    );
+    NSString *display_title = primary ? [title uppercaseString] : title;
     NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: primary
-            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0]
-            : [NSColor colorWithSRGBRed:0xd8 / 255.0 green:0xd5 / 255.0 blue:0xd0 / 255.0 alpha:1.0],
+        NSFontAttributeName: btn_font,
+        NSForegroundColorAttributeName: primary ? obsidian : bone,
     };
-    btn.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:attrs];
-    [btn.heightAnchor constraintEqualToConstant:34.0].active = YES;
+    btn.attributedTitle = [[NSAttributedString alloc] initWithString:display_title attributes:attrs];
+    [btn.heightAnchor constraintEqualToConstant:36.0].active = YES;
     NSSize text_sz = [btn.attributedTitle size];
-    [btn.widthAnchor constraintEqualToConstant:ceil(text_sz.width) + 32.0].active = YES;
+    [btn.widthAnchor constraintEqualToConstant:ceil(text_sz.width) + 34.0].active = YES;
     return btn;
 }
 
@@ -1500,13 +1533,15 @@ void carapace_mac_onboarding_show(
     if (handle == 0u) return;
     OnboardingHandle *h = (OnboardingHandle *)(uintptr_t)handle;
     @autoreleasepool {
+        carapace_register_bundled_fonts_once();
+
         NSWindow *win = nil;
         CarapaceUiOnboardingHandler *handler = nil;
-        NSColor *obsidian = [NSColor colorWithSRGBRed:0x0b / 255.0 green:0x0b / 255.0 blue:0x0b / 255.0 alpha:1.0];
-        NSColor *crimson = [NSColor colorWithSRGBRed:0xd6 / 255.0 green:0x1e / 255.0 blue:0x38 / 255.0 alpha:1.0];
-        NSColor *bone = [NSColor colorWithSRGBRed:0xf0 / 255.0 green:0xee / 255.0 blue:0xeb / 255.0 alpha:1.0];
-        NSColor *muted_body = [NSColor colorWithSRGBRed:0xc4 / 255.0 green:0xbf / 255.0 blue:0xb8 / 255.0 alpha:1.0];
-        NSColor *chitin = [NSColor colorWithSRGBRed:0x78 / 255.0 green:0x74 / 255.0 blue:0x70 / 255.0 alpha:1.0];
+        NSColor *obsidian = [NSColor colorWithSRGBRed:0.0353 green:0.0353 blue:0.0353 alpha:1.0];
+        NSColor *arterial = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1.0];
+        NSColor *venous = [NSColor colorWithSRGBRed:0.55 green:0.04 blue:0.09 alpha:0.55];
+        NSColor *bone = [NSColor colorWithSRGBRed:0.91 green:0.89 blue:0.86 alpha:1.0];
+        NSColor *catalog = [NSColor colorWithSRGBRed:0.45 green:0.43 blue:0.41 alpha:0.65];
 
         if (h->window_retained == NULL) {
             handler = [[CarapaceUiOnboardingHandler alloc] init];
@@ -1530,67 +1565,69 @@ void carapace_mac_onboarding_show(
             handler = (__bridge CarapaceUiOnboardingHandler *)h->handler_retained;
         }
 
-        const CGFloat content_w = 468.0;
-        NSView *root = [[NSView alloc] initWithFrame:NSZeroRect];
+        const CGFloat content_w = 540.0;
+        const CGFloat inner_w = content_w - 64.0;
+        CarapaceSplashBackdropView *root = [[CarapaceSplashBackdropView alloc] initWithFrame:NSZeroRect];
         root.wantsLayer = YES;
-        root.layer.backgroundColor = obsidian.CGColor;
 
-        // Dripping crimson top edge overlay (spans full width, sits behind titlebar buttons).
-        CarapaceBloodDripView *drip = [[CarapaceBloodDripView alloc] initWithFrame:NSZeroRect];
-        drip.translatesAutoresizingMaskIntoConstraints = NO;
-        drip.wantsLayer = YES;
-        [root addSubview:drip];
+        NSFont *kinky_body = carapace_font_or_fallback(
+            @"OpenMonoKinky-Regular", 12.5, [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular]
+        );
+        NSFont *kinky_meta = carapace_font_or_fallback(
+            @"OpenMonoKinky-Regular", 10.0, [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightRegular]
+        );
+        NSFont *brand_sub = carapace_font_or_fallback(
+            @"OpenMono-Bold", 13.0, [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightBold]
+        );
 
-        // Brand badge row: CARAPACE + ACCESSIBILITY pill (card-style crimson highlight).
-        NSTextField *brand = [NSTextField labelWithString:@"CARAPACE"];
-        brand.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightBlack];
-        brand.textColor = crimson;
-
-        NSTextField *pill_lbl = [NSTextField labelWithString:@" ACCESSIBILITY "];
-        pill_lbl.font = [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightBold];
-        pill_lbl.textColor = obsidian;
-        pill_lbl.wantsLayer = YES;
-        pill_lbl.layer.backgroundColor = crimson.CGColor;
-        pill_lbl.layer.cornerRadius = 3.0;
-        pill_lbl.layer.masksToBounds = YES;
-
-        NSStackView *badge_row = [NSStackView stackViewWithViews:@[brand, pill_lbl]];
-        badge_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        badge_row.alignment = NSLayoutAttributeCenterY;
-        badge_row.spacing = 8.0;
-
-        NSTextField *heading = [NSTextField labelWithString:carapace_nsstring_from_slice(title_ptr, title_len)];
-        heading.font = [NSFont systemFontOfSize:17.0 weight:NSFontWeightBold];
-        heading.textColor = bone;
-
-        NSStackView *title_col = [NSStackView stackViewWithViews:@[badge_row, heading]];
-        title_col.orientation = NSUserInterfaceLayoutOrientationVertical;
-        title_col.alignment = NSLayoutAttributeLeading;
-        title_col.spacing = 4.0;
-
+        // Hero lockup: Concept A nautilus emblem + Anton CARAPACE wordmark with +2px ghost echo.
         NSImageView *icon_view = [[NSImageView alloc] initWithFrame:NSZeroRect];
         icon_view.image = [[NSApplication sharedApplication] applicationIconImage];
         icon_view.imageScaling = NSImageScaleProportionallyUpOrDown;
-        [icon_view.widthAnchor constraintEqualToConstant:48.0].active = YES;
-        [icon_view.heightAnchor constraintEqualToConstant:48.0].active = YES;
+        [icon_view.widthAnchor constraintEqualToConstant:72.0].active = YES;
+        [icon_view.heightAnchor constraintEqualToConstant:72.0].active = YES;
 
-        NSStackView *header_row = [NSStackView stackViewWithViews:@[icon_view, title_col]];
-        header_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        header_row.alignment = NSLayoutAttributeCenterY;
-        header_row.spacing = 14.0;
+        NSView *wordmark = carapace_make_wordmark();
+        NSTextField *micro_tag = [NSTextField labelWithString:@"CARAPACE // MACOS TILING EXOSKELETON // ZERO UNSAFE"];
+        micro_tag.font = kinky_meta;
+        micro_tag.textColor = catalog;
 
-        // Crimson hairline divider.
+        NSStackView *wordmark_col = [NSStackView stackViewWithViews:@[wordmark, micro_tag]];
+        wordmark_col.orientation = NSUserInterfaceLayoutOrientationVertical;
+        wordmark_col.alignment = NSLayoutAttributeLeading;
+        wordmark_col.spacing = 2.0;
+
+        NSStackView *hero_row = [NSStackView stackViewWithViews:@[icon_view, wordmark_col]];
+        hero_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        hero_row.alignment = NSLayoutAttributeCenterY;
+        hero_row.spacing = 16.0;
+
+        // Venous hairline divider.
         NSView *rule = [[NSView alloc] initWithFrame:NSZeroRect];
         rule.wantsLayer = YES;
-        rule.layer.backgroundColor = [NSColor colorWithSRGBRed:0xd6 / 255.0 green:0x1e / 255.0 blue:0x38 / 255.0 alpha:0.35].CGColor;
+        rule.layer.backgroundColor = venous.CGColor;
         [rule.heightAnchor constraintEqualToConstant:1.0].active = YES;
-        [rule.widthAnchor constraintEqualToConstant:content_w - 48.0].active = YES;
+        [rule.widthAnchor constraintEqualToConstant:inner_w].active = YES;
+
+        // Editorial crimson stamp strip (exact blood-lang.org alternating ±0.008 rad tilt).
+        NSStackView *stamp_row = [NSStackView stackViewWithViews:@[
+            carapace_make_stamp_pill(@"ACCESSIBILITY REQUIRED", -0.008),
+            carapace_make_stamp_pill(@"SIP STAYS ON", 0.008),
+            carapace_make_stamp_pill(@"WRITTEN IN BLOOD", -0.008),
+        ]];
+        stamp_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        stamp_row.alignment = NSLayoutAttributeCenterY;
+        stamp_row.spacing = 8.0;
+
+        NSTextField *heading = [NSTextField labelWithString:carapace_nsstring_from_slice(title_ptr, title_len)];
+        heading.font = brand_sub;
+        heading.textColor = bone;
 
         NSTextField *body = [NSTextField wrappingLabelWithString:carapace_nsstring_from_slice(body_ptr, body_len)];
-        body.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular];
-        body.textColor = muted_body;
-        body.preferredMaxLayoutWidth = content_w - 48.0;
-        [body.widthAnchor constraintEqualToConstant:content_w - 48.0].active = YES;
+        body.font = kinky_body;
+        body.textColor = bone;
+        body.preferredMaxLayoutWidth = inner_w;
+        [body.widthAnchor constraintEqualToConstant:inner_w].active = YES;
 
         NSMutableArray<NSView *> *btns = [NSMutableArray array];
         if (btn1_ptr != NULL && btn1_len > 0u) {
@@ -1603,45 +1640,40 @@ void carapace_mac_onboarding_show(
         btn_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         btn_row.spacing = 10.0;
 
-        // Live waiting indicator footer.
+        // Footer: pulsing arterial square + muted catalog status.
         NSView *dot = [[NSView alloc] initWithFrame:NSZeroRect];
         dot.wantsLayer = YES;
-        dot.layer.backgroundColor = crimson.CGColor;
-        dot.layer.cornerRadius = 3.5;
-        [dot.widthAnchor constraintEqualToConstant:7.0].active = YES;
-        [dot.heightAnchor constraintEqualToConstant:7.0].active = YES;
+        dot.layer.backgroundColor = arterial.CGColor;
+        [dot.widthAnchor constraintEqualToConstant:6.0].active = YES;
+        [dot.heightAnchor constraintEqualToConstant:6.0].active = YES;
         if (![[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion]) {
             CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
             pulse.fromValue = @1.0;
-            pulse.toValue = @0.25;
-            pulse.duration = 1.1;
+            pulse.toValue = @0.2;
+            pulse.duration = 1.2;
             pulse.autoreverses = YES;
             pulse.repeatCount = HUGE_VALF;
             pulse.removedOnCompletion = NO;
             [dot.layer addAnimation:pulse forKey:@"carapace_pulse"];
         }
-        NSTextField *status_lbl = [NSTextField labelWithString:@"waiting for grant — resumes automatically"];
-        status_lbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
-        status_lbl.textColor = chitin;
+        NSTextField *status_lbl = [NSTextField labelWithString:@"waiting for grant // resumes automatically"];
+        status_lbl.font = kinky_meta;
+        status_lbl.textColor = catalog;
 
         NSStackView *footer_row = [NSStackView stackViewWithViews:@[dot, status_lbl]];
         footer_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         footer_row.alignment = NSLayoutAttributeCenterY;
-        footer_row.spacing = 7.0;
+        footer_row.spacing = 8.0;
 
-        NSStackView *stack = [NSStackView stackViewWithViews:@[header_row, rule, body, btn_row, footer_row]];
+        NSStackView *stack = [NSStackView stackViewWithViews:@[hero_row, rule, stamp_row, heading, body, btn_row, footer_row]];
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         stack.orientation = NSUserInterfaceLayoutOrientationVertical;
         stack.alignment = NSLayoutAttributeLeading;
         stack.spacing = 14.0;
-        stack.edgeInsets = NSEdgeInsetsMake(54.0, 24.0, 22.0, 24.0);
+        stack.edgeInsets = NSEdgeInsetsMake(34.0, 32.0, 26.0, 32.0);
         [root addSubview:stack];
 
         [NSLayoutConstraint activateConstraints:@[
-            [drip.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [drip.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-            [drip.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-            [drip.heightAnchor constraintEqualToConstant:76.0],
             [stack.topAnchor constraintEqualToAnchor:root.topAnchor],
             [stack.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
             [stack.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],

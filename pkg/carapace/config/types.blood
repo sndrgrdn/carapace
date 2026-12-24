@@ -35,8 +35,8 @@ outer = 8                       # or { top = 8, bottom = 8, left = 8, right = 8 
 enabled = true
 width = 4
 # active-width = 4              # focused window only; omitted uses width
-active-color = '#d61e38'        # '#rrggbb', '#rrggbbaa', '#rrggbb/<opacity>', 'accent', or 'accent/<opacity>'
-inactive-color = '#3a3937'
+active-color = '#dc1f3a'        # '#rrggbb', '#rrggbbaa', '#rrggbb/<opacity>', 'accent', or 'accent/<opacity>'
+inactive-color = '#736e69'
 order = 'below'                 # below | above (a click-through ring over the window)
 exclude-apps = []               # bundle IDs whose windows get no border
 
@@ -52,8 +52,8 @@ exclude-apps = []               # bundle IDs whose windows get no border
 # width = 3
 #
 # [themes.night]
-# active-color = '#d61e38/0.85'
-# inactive-color = '#3a393780'
+# active-color = '#dc1f3a/0.85'
+# inactive-color = '#736e6980'
 # width = 3
 
 [animations]
