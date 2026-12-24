@@ -48,6 +48,9 @@ cp "$ICON_OUT/Assets.car" "$ICON_OUT/Carapace.icns" "$APP/Contents/Resources/"
 if [[ -f Resources/carapace-relic.png ]]; then
   cp Resources/carapace-relic.png "$APP/Contents/Resources/carapace-relic.png"
 fi
+if [[ -f Resources/carapace-splash-bg.jpg ]]; then
+  cp Resources/carapace-splash-bg.jpg "$APP/Contents/Resources/carapace-splash-bg.jpg"
+fi
 if [[ -d Resources/Fonts ]]; then
   cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"
 fi

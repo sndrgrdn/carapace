@@ -119,9 +119,9 @@ priv fn menu_openings_chosen(m: MenuOpenings, tag: i64) -> Option<carapace.core.
 
 priv fn accessibility_onboarding_body(needs_protection_override: bool) -> str {
     if needs_protection_override {
-        "Carapace moves and tiles windows through the Accessibility API. Turn Carapace on under System Settings > Privacy & Security > Accessibility, and allow all-apps control under System Settings > Privacy & Security > System & App Protection Override. This window moves on by itself once it is allowed."
+        "01  Privacy & Security › Accessibility\n    Enable Carapace.\n\n02  Privacy & Security › System & App Protection Override\n    Allow all-apps control.\n\nDismisses automatically once granted."
     } else {
-        "Carapace moves and tiles windows through the Accessibility API. Turn Carapace on under Privacy & Security, Accessibility. This window moves on by itself once it is allowed."
+        "01  Privacy & Security › Accessibility\n    Enable Carapace.\n\nDismisses automatically once granted."
     }
 }
 
