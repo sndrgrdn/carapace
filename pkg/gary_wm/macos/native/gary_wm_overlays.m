@@ -381,7 +381,17 @@ void gary_wm_mac_swipe_overlay_show(
         ov->height = h;
         NSRect panel_r = cg_to_appkit_rect(x, y, w, h);
         [panel setFrame:panel_r display:NO];
-        NSScreen *scr = panel.screen;
+        NSScreen *scr = nil;
+        double best_area = 0.0;
+        for (NSScreen *cand in [NSScreen screens]) {
+            NSRect inter = NSIntersectionRect(cand.frame, panel_r);
+            double area = inter.size.width * inter.size.height;
+            if (area > best_area) {
+                best_area = area;
+                scr = cand;
+            }
+        }
+        if (scr == nil) scr = panel.screen;
         CGRect wp_r = CGRectMake(0.0, 0.0, w, h);
         if (scr != nil) {
             NSRect sf = scr.frame;
