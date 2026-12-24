@@ -779,3 +779,53 @@ test "main runloop wake source and scheduled timer wake immediately" {
         schedule_next_wake(-1.0)
     }
 }
+
+priv fn assert_no_image(move opt: Option<CapturedImage>) needs { MacOverlays, std.test.Asserts } {
+    match move opt {
+        .None => {}
+        .Some(img) => {
+            img.close()
+            assert false
+        }
+    }
+}
+
+test "load_image_file decodes valid PNG and rejects invalid paths" {
+    provide { std.sys.Host, MacBridges } {
+        assert_no_image(load_image_file(""))
+        assert_no_image(load_image_file("/nonexistent/gary-wm-missing-wallpaper.png"))
+
+        let tmp_dir: str = temp_directory()
+        let pid_now: u64 = uptime_nanos()
+        let bad_path: str = std.path.join(tmp_dir, "gary-wm-bad-img-${pid_now}.png")
+        let good_path: str = std.path.join(tmp_dir, "gary-wm-good-img-${pid_now}.png")
+
+        let bad_bytes: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        std.sys.Fs.write(bad_path, bad_bytes.to_vec())?
+        defer { let _ = try std.sys.Fs.remove(bad_path) }
+        assert_no_image(load_image_file(bad_path))
+
+        // Valid 1x1 opaque black PNG (69 bytes).
+        let png_bytes: [u8; 69] = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+            0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x90u8, 0x77u8, 0x53u8,
+            0xDEu8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x49u8, 0x44u8, 0x41u8,
+            0x54u8, 0x08u8, 0xD7u8, 0x63u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8,
+            0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8, 0x27u8, 0x34u8, 0x27u8,
+            0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8,
+            0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+        ]
+        std.sys.Fs.write(good_path, png_bytes.to_vec())?
+        defer { let _ = try std.sys.Fs.remove(good_path) }
+
+        match load_image_file(good_path) {
+            .Some(img) => {
+                assert img.raw_handle() != 0u64
+                img.close()
+            }
+            .None => assert false,
+        }
+    }
+}

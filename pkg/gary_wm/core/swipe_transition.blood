@@ -23,6 +23,7 @@ pub struct SwipeSession {
     pub prev: Option<gary_wm.config.WorkspaceNumber>,
     pub next: Option<gary_wm.config.WorkspaceNumber>,
     pub natural: bool,
+    pub transparent_background: bool,
 }
 
 pub fn SwipeSession.valid(s: SwipeSession) -> bool {
@@ -426,6 +427,7 @@ priv fn step_transition_inner(
                 prev: session.prev,
                 next: session.next,
                 offset: offset,
+                transparent_background: session.transparent_background,
             })
             if released {
                 begin_release(now, move session, offset, velocity, .Some(timeout), .Some(move show), mut tokens)

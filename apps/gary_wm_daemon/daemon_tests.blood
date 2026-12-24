@@ -1144,3 +1144,186 @@ test "track4 async multi-lane pass tracker merges real learned minimums" {
         assert filters[0u64].mod_value == gary_wm.core.EventFlags.ALTERNATE
     }
 }
+
+priv fn daemon_test_push_str(mut buf: std.bytes.Bytes, s: view str) {
+    let raw: [u8] = s
+    buf.push_u32_le(raw.len().to_u32())
+    buf.push_bytes(raw)
+}
+
+priv fn daemon_test_push_f64(mut buf: std.bytes.Bytes, v: f64) {
+    buf.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn daemon_test_frame(tag: u8, body: [u8]) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + body.len())
+    buf.push_u32_le((2u64 + body.len()).to_u32())
+    buf.push_byte(gary_wm.config.WIRE_VERSION)
+    buf.push_byte(tag)
+    buf.push_bytes(body)
+    buf.into_vec()
+}
+
+priv fn daemon_test_accept_retry(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.os.Libc } {
+    for _ in 0u64..16u64 {
+        let retry: bool = false
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.os.unix_accept(listener)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EINVAL {
+                    retry = true
+                }
+                .None
+            }
+        }
+        if move accepted is .Some(fd) {
+            return .Some(move fd)
+        }
+        if !retry {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn daemon_test_read_frames(fd: std.os.Fd, mut dec: gary_wm.config.GaryBusDecoder, want: u64) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    while out.len() < want {
+        while dec.next_frame() is .Ok(.Some(f)) {
+            out.push(move f)
+            if out.len() >= want {
+                return out
+            }
+        }
+        let n_res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.recv(fd, mut buf)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match n_res {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                if dec.push_bytes(buf[0u64..n]).is_err() {
+                    break
+                }
+            }
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+test "gary_bus binary socket round-trip, wallpaper delivery, outbound updates, and framing recovery" {
+    provide { std.sys.Host, std.os.Libc, gary_wm.macos.MacBridges } {
+        let stamp: u64 = gary_wm.macos.uptime_nanos()
+        let sock_path: str = "/tmp/gwm-bus-test-${stamp}.sock"
+        let _ = try std.sys.Fs.remove(sock_path)
+        let listener = std.os.unix_listen(sock_path, 8i32)?
+        defer {
+            let _ = try std.sys.Fs.remove(sock_path)
+        }
+
+        let src = GaryBusSource.new(sock_path.clone())
+        let evs: Vec<gary_wm.core.Event> = []
+        let warns: Vec<str> = []
+        src.poll(1_000_000_000u64, mut evs, mut warns)
+        assert evs.is_empty()
+        assert warns.is_empty()
+
+        let peer_opt = daemon_test_accept_retry(listener)
+        assert peer_opt.is_some()
+        if move peer_opt is .Some(peer) {
+            let srv_dec = gary_wm.config.GaryBusDecoder.new()
+            let init_frames = daemon_test_read_frames(peer, mut srv_dec, 2u64)
+            assert init_frames.len() == 2u64
+            assert init_frames[0u64] == gary_wm.config.encode_hello("gary-wm")
+            assert init_frames[1u64] == gary_wm.config.encode_subscribe_wm()
+
+            let welcome_body = std.bytes.Bytes.new()
+            welcome_body.push_u64_le(11u64)
+            let welcome_frame = daemon_test_frame(gary_wm.config.TAG_MSG_WELCOME, welcome_body.view_of())
+
+            let wp_body = std.bytes.Bytes.new()
+            daemon_test_push_str(mut wp_body, "/tmp/wall-main.png")
+            wp_body.push_byte(0u8)
+            wp_body.push_byte(0u8)
+            wp_body.push_u32_le(1u32)
+            daemon_test_push_str(mut wp_body, "cg-2")
+            daemon_test_push_str(mut wp_body, "/tmp/wall-ext.png")
+            wp_body.push_byte(0u8)
+            wp_body.push_byte(0u8)
+            wp_body.push_u64_le(5u64)
+            let wp_frame = daemon_test_frame(gary_wm.config.TAG_MSG_WALLPAPER, wp_body.view_of())
+
+            let insets_body = std.bytes.Bytes.new()
+            insets_body.push_u32_le(1u32)
+            daemon_test_push_str(mut insets_body, "cg-1")
+            daemon_test_push_f64(mut insets_body, 32.0)
+            daemon_test_push_f64(mut insets_body, 0.0)
+            daemon_test_push_f64(mut insets_body, 0.0)
+            daemon_test_push_f64(mut insets_body, 0.0)
+            let insets_frame = daemon_test_frame(gary_wm.config.TAG_MSG_INSETS, insets_body.view_of())
+
+            assert write_all_blocking(peer, welcome_frame)
+            assert write_all_blocking(peer, wp_frame[0u64..7u64])
+            src.poll(1_010_000_000u64, mut evs, mut warns)
+            assert evs.is_empty()
+            assert write_all_blocking(peer, wp_frame[7u64..wp_frame.len()])
+            assert write_all_blocking(peer, insets_frame)
+            src.poll(1_020_000_000u64, mut evs, mut warns)
+            assert warns.is_empty()
+            assert evs.len() == 2u64
+            assert evs[0u64] is .GaryWallpaper(_)
+            if evs[0u64] is .GaryWallpaper(wp) {
+                assert wp.generation == 5u64
+                assert wp.static_path_for(1u32, "") == "/tmp/wall-main.png"
+                assert wp.static_path_for(2u32, "") == "/tmp/wall-ext.png"
+            }
+            assert evs[1u64] is .GaryInsets(_)
+
+            let ws_entries: Vec<gary_wm.config.GaryBusWorkspaceEntry> = [
+                gary_wm.config.GaryBusWorkspaceEntry {
+                    id: "1",
+                    monitor: "1",
+                    focused: true,
+                    visible: true,
+                    occupied: true,
+                },
+            ]
+            src.send_workspaces(ws_entries)
+            src.send_focus(.Some(gary_wm.config.GaryBusFocusInfo {
+                window_id: 99u32,
+                workspace: "1",
+                app_name: "Ghostty",
+                bundle_id: "com.mitchellh.ghostty",
+                title: "",
+            }))
+            let pushed = daemon_test_read_frames(peer, mut srv_dec, 2u64)
+            assert pushed.len() == 2u64
+            assert pushed[0u64] == gary_wm.config.encode_update_workspaces(ws_entries)
+            assert pushed[1u64] == gary_wm.config.encode_update_focus(.Some(gary_wm.config.GaryBusFocusInfo {
+                window_id: 99u32,
+                workspace: "1",
+                app_name: "Ghostty",
+                bundle_id: "com.mitchellh.ghostty",
+                title: "",
+            }))
+
+            evs.clear()
+            warns.clear()
+            let bad_hdr: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+            assert write_all_blocking(peer, bad_hdr)
+            src.poll(1_030_000_000u64, mut evs, mut warns)
+            assert !warns.is_empty()
+            assert evs.len() == 1u64
+            assert evs[0u64] == .GaryBusDisconnected
+
+            std.os.close_quiet(move peer)
+        }
+        src.close()
+        std.os.close_quiet(move listener)
+    }
+}

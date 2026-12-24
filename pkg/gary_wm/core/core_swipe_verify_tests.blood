@@ -425,6 +425,7 @@ priv fn make_transition_session(origin_u64: u64, wrap_around: bool, natural: boo
         prev: prev,
         next: next,
         natural: natural,
+        transparent_background: true,
     }
 }
 

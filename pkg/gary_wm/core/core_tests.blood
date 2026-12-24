@@ -521,6 +521,7 @@ test "240hz interactions: animated layout, borders, resize, workspace switch, an
         prev: .None,
         next: .Some(ws2),
         natural: true,
+        transparent_background: true,
     }
     let cid = CaptureId { token: toks.issue() }
     let _ = st.step(.Begin { now: now, session: session, capture_id: cid, dx: 0.02, velocity_x: 0.4 }, mut toks)
@@ -549,4 +550,168 @@ test "240hz interactions: animated layout, borders, resize, workspace switch, an
         }
     }
     assert swipe_settled
+}
+
+test "swipe wallpaper fixed vs slide modes and garyd wallpaper generation caching" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.screen_capture_authorized = true
+    d.world.apply(.WriteConfig("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'fixed'\n"))
+    d.world.apply(.GrantAccessibility)
+    let _ = d.launch()
+    let _ = d.settle_ms(200)
+    assert d.wm.config.swipe.wallpaper == .Fixed
+
+    let fixed_fx = provide {
+        SimClock(d.world),
+        SimWindowServer(d.world),
+        SimDisplays(d.world),
+        SimPointer(d.world),
+        SimApps(d.world),
+        SimSettings(d.world),
+        SimAxQuery(d.world),
+    } {
+        d.wm.step(Input {
+            now: d.world.now,
+            wall: d.world.wall,
+            event: .ScreenParametersChanged,
+        })
+    }
+    for eff in fixed_fx {
+        assert !(eff is .CaptureWallpaper { .. })
+        assert !(eff is .LoadWallpaperImage { .. })
+    }
+
+    let slide_cfg = gary_wm.config.Config.parse("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
+    let slide_no_garyd_fx = provide {
+        SimClock(d.world),
+        SimWindowServer(d.world),
+        SimDisplays(d.world),
+        SimPointer(d.world),
+        SimApps(d.world),
+        SimSettings(d.world),
+        SimAxQuery(d.world),
+    } {
+        d.wm.step(Input {
+            now: d.world.now,
+            wall: d.world.wall,
+            event: .ConfigChanged(.Ok(slide_cfg)),
+        })
+    }
+    let saw_capture_fallback = false
+    for eff in slide_no_garyd_fx {
+        if eff is .CaptureWallpaper { .. } {
+            saw_capture_fallback = true
+        }
+        assert !(eff is .LoadWallpaperImage { .. })
+    }
+    assert saw_capture_fallback
+
+    let wp1 = gary_wm.config.GaryWallpaper {
+        static_path: "/tmp/wall-default.png",
+        video_path: .None,
+        fit: .Fill,
+        displays: std.OrderedMap.new(),
+        generation: 1u64,
+    }
+    let wp1_fx = provide {
+        SimClock(d.world),
+        SimWindowServer(d.world),
+        SimDisplays(d.world),
+        SimPointer(d.world),
+        SimApps(d.world),
+        SimSettings(d.world),
+        SimAxQuery(d.world),
+    } {
+        d.wm.step(Input {
+            now: d.world.now,
+            wall: d.world.wall,
+            event: .GaryWallpaper(wp1.clone()),
+        })
+    }
+    let loaded_paths: Vec<(str, u64)> = []
+    for eff in wp1_fx {
+        assert !(eff is .CaptureWallpaper { .. })
+        if eff is .LoadWallpaperImage { path, generation, .. } {
+            loaded_paths.push((path.clone(), generation))
+        }
+    }
+    assert loaded_paths.len() == 1u64
+    assert loaded_paths[0u64].0 == "/tmp/wall-default.png"
+    assert loaded_paths[0u64].1 == 1u64
+
+    let same_gen_fx = provide {
+        SimClock(d.world),
+        SimWindowServer(d.world),
+        SimDisplays(d.world),
+        SimPointer(d.world),
+        SimApps(d.world),
+        SimSettings(d.world),
+        SimAxQuery(d.world),
+    } {
+        d.wm.step(Input {
+            now: d.world.now,
+            wall: d.world.wall,
+            event: .ScreenParametersChanged,
+        })
+    }
+    for eff in same_gen_fx {
+        assert !(eff is .LoadWallpaperImage { .. })
+        assert !(eff is .CaptureWallpaper { .. })
+    }
+
+    let wp2 = gary_wm.config.GaryWallpaper {
+        static_path: "/tmp/wall-next.png",
+        video_path: .None,
+        fit: .Fill,
+        displays: std.OrderedMap.new(),
+        generation: 2u64,
+    }
+    let wp2_fx = provide {
+        SimClock(d.world),
+        SimWindowServer(d.world),
+        SimDisplays(d.world),
+        SimPointer(d.world),
+        SimApps(d.world),
+        SimSettings(d.world),
+        SimAxQuery(d.world),
+    } {
+        d.wm.step(Input {
+            now: d.world.now,
+            wall: d.world.wall,
+            event: .GaryWallpaper(wp2),
+        })
+    }
+    let saw_gen2 = false
+    for eff in wp2_fx {
+        if eff is .LoadWallpaperImage { path, generation, .. } {
+            if path == "/tmp/wall-next.png" && generation == 2u64 {
+                saw_gen2 = true
+            }
+        }
+    }
+    assert saw_gen2
+
+    let disc_fx = provide {
+        SimClock(d.world),
+        SimWindowServer(d.world),
+        SimDisplays(d.world),
+        SimPointer(d.world),
+        SimApps(d.world),
+        SimSettings(d.world),
+        SimAxQuery(d.world),
+    } {
+        d.wm.step(Input {
+            now: d.world.now,
+            wall: d.world.wall,
+            event: .GaryBusDisconnected,
+        })
+    }
+    let saw_fallback_after_disc = false
+    for eff in disc_fx {
+        if eff is .CaptureWallpaper { .. } {
+            saw_fallback_after_disc = true
+        }
+    }
+    assert saw_fallback_after_disc
+    assert d.wm.check_invariants().is_ok()
 }

@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <fcntl.h>
@@ -275,7 +276,14 @@ static CALayer *make_swipe_sublayer(CGColorRef backdrop) {
     return layer;
 }
 
-static void apply_swipe_slot(CALayer *layer, uint8_t kind, uint64_t cg_img_handle, double scale) {
+static void apply_swipe_slot(
+    CALayer *layer,
+    uint8_t kind,
+    uint64_t cg_img_handle,
+    double scale,
+    uint8_t transparent_bg,
+    CGColorRef backdrop
+) {
     double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
     if (kind == 0u) {
         layer.contents = nil;
@@ -284,10 +292,25 @@ static void apply_swipe_slot(CALayer *layer, uint8_t kind, uint64_t cg_img_handl
     } else if (kind == 1u) {
         layer.contents = nil;
         layer.contentsScale = s;
-        layer.hidden = NO;
+        if (transparent_bg != 0u) {
+            layer.backgroundColor = NULL;
+            layer.opaque = NO;
+            layer.hidden = YES;
+        } else {
+            layer.backgroundColor = backdrop;
+            layer.opaque = YES;
+            layer.hidden = NO;
+        }
     } else {
         layer.contents = (__bridge id)(CGImageRef)(uintptr_t)cg_img_handle;
         layer.contentsScale = s;
+        if (transparent_bg != 0u) {
+            layer.backgroundColor = NULL;
+            layer.opaque = NO;
+        } else {
+            layer.backgroundColor = backdrop;
+            layer.opaque = YES;
+        }
         layer.hidden = NO;
     }
 }
@@ -296,9 +319,9 @@ uint64_t gary_wm_mac_swipe_overlay_create(int32_t level) {
     @autoreleasepool {
         GaryWmOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
-        panel.opaque = YES;
+        panel.opaque = NO;
         panel.sharingType = NSWindowSharingNone;
-        panel.backgroundColor = [NSColor blackColor];
+        panel.backgroundColor = [NSColor clearColor];
         panel.level = (NSWindowLevel)level;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorStationary |
@@ -359,7 +382,8 @@ void gary_wm_mac_swipe_overlay_show(
     uint8_t prev_kind, uint64_t prev_img,
     uint8_t curr_kind, uint64_t curr_img,
     uint8_t next_kind, uint64_t next_img,
-    double offset
+    double offset,
+    uint8_t transparent_bg
 ) {
     if (handle == 0u || w <= 0.0 || h <= 0.0) return;
     SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
@@ -375,22 +399,37 @@ void gary_wm_mac_swipe_overlay_show(
         ov->height = h;
         [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
 
+        CGColorRef black = NULL;
+        CGColorRef backdrop = NULL;
+        if (transparent_bg != 0u) {
+            panel.opaque = NO;
+            panel.backgroundColor = [NSColor clearColor];
+        } else {
+            panel.opaque = YES;
+            panel.backgroundColor = [NSColor blackColor];
+            black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+            backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
+        }
+
         double off = isfinite(offset) ? offset : 0.0;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         CGRect root_r = CGRectMake(0.0, 0.0, w, h);
         root.frame = root_r;
+        root.backgroundColor = transparent_bg != 0u ? NULL : black;
         strip.transform = CATransform3DMakeTranslation(0.0, 0.0, 0.0);
         strip.frame = root_r;
-        apply_swipe_slot(prev_l, prev_kind, prev_img, scale);
-        apply_swipe_slot(curr_l, curr_kind, curr_img, scale);
-        apply_swipe_slot(next_l, next_kind, next_img, scale);
+        apply_swipe_slot(prev_l, prev_kind, prev_img, scale, transparent_bg, backdrop);
+        apply_swipe_slot(curr_l, curr_kind, curr_img, scale, transparent_bg, backdrop);
+        apply_swipe_slot(next_l, next_kind, next_img, scale, transparent_bg, backdrop);
         prev_l.frame = CGRectMake(-w, 0.0, w, h);
         curr_l.frame = CGRectMake(0.0, 0.0, w, h);
         next_l.frame = CGRectMake(w, 0.0, w, h);
         strip.transform = CATransform3DMakeTranslation(-off * w, 0.0, 0.0);
         [CATransaction commit];
         [CATransaction flush];
+        if (black != NULL) CGColorRelease(black);
+        if (backdrop != NULL) CGColorRelease(backdrop);
 
         ov->last_offset = off;
         ov->has_last_offset = true;
@@ -559,6 +598,35 @@ uint8_t gary_wm_mac_capture_request_access(void) {
 void gary_wm_mac_capture_image_release(uint64_t handle) {
     if (handle == 0u) return;
     CGImageRelease((CGImageRef)(uintptr_t)handle);
+}
+
+uint64_t gary_wm_mac_load_image_file(const uint8_t *path_ptr, uint64_t path_len) {
+    if (path_ptr == NULL || path_len == 0u || path_len > 65536u) {
+        return 0u;
+    }
+    @autoreleasepool {
+        NSString *raw = [[NSString alloc] initWithBytes:path_ptr
+                                                 length:(NSUInteger)path_len
+                                               encoding:NSUTF8StringEncoding];
+        if (raw == nil || raw.length == 0u) {
+            return 0u;
+        }
+        NSString *expanded = [raw stringByExpandingTildeInPath];
+        NSURL *url = [NSURL fileURLWithPath:expanded];
+        if (url == nil) {
+            return 0u;
+        }
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (src == NULL) {
+            return 0u;
+        }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0u, NULL);
+        CFRelease(src);
+        if (img == NULL) {
+            return 0u;
+        }
+        return (uint64_t)(uintptr_t)img;
+    }
 }
 
 enum {

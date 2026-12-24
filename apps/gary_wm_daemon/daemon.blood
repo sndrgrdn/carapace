@@ -422,6 +422,26 @@ priv fn launch_daemon(
     }
     let gary_bus_path = default_garyd_socket_path()
     let bus_stop = std.sync.Atomic.new(false)
+    let bus_out_ch: std.sync.Channel<BusOutMsg> = std.sync.Channel.unbounded()
+    let bus_wake_handoff: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1u64)
+    let bus_wake_pair: Option<(std.os.Fd, std.os.Fd)> = try {
+        .Some(std.os.unix_pair_nonblocking()?)
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+    let bus_wake_tx: Option<std.os.Fd> = match move bus_wake_pair {
+        .Some((rx, tx)) => {
+            match bus_wake_handoff.try_send(move rx) {
+                .Ok(()) => .Some(move tx),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    std.os.close_quiet(move item)
+                    std.os.close_quiet(move tx)
+                    .None
+                }
+            }
+        }
+        .None => .None,
+    }
     let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)
     let raw_req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
     let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
@@ -476,7 +496,7 @@ priv fn launch_daemon(
             run_io_worker(io_ch, worker_out_ch)
         }
         let gary_bus_task = fork {
-            run_gary_bus_worker(gary_bus_path.clone(), bus_stop, worker_out_ch)
+            run_gary_bus_worker(gary_bus_path.clone(), bus_stop, worker_out_ch, bus_out_ch, bus_wake_handoff)
         }
 
         let socket_opt: Option<SocketBridge> = match ready_ch.recv_timeout(2_000_000_000u64) {
@@ -511,6 +531,9 @@ priv fn launch_daemon(
         let swipe_comp = SwipeCompositor.new()
         let passes = gary_wm.frames.LatestPasses.new()
         let cmd_tokens = gary_wm.core.Tokens.new()
+        let last_bus_workspaces: Option<Vec<gary_wm.config.GaryBusWorkspaceEntry>> = .None
+        let last_bus_focus: Option<gary_wm.config.GaryBusFocusInfo> = .None
+        let sent_initial_bus_focus: bool = false
 
         let events: Vec<gary_wm.core.Event> = [.Launched(move launch)]
         let running = true
@@ -737,6 +760,9 @@ priv fn launch_daemon(
                         .CaptureWallpaper { display, display_id, display_frame, viewport, scale } => {
                             swipe_comp.capture_wallpaper(display, display_id, display_frame, viewport, scale)
                         }
+                        .LoadWallpaperImage { display, path, generation } => {
+                            swipe_comp.load_wallpaper_image(display, path, generation)
+                        }
                         .RequestScreenCaptureAccess => {
                             let _ = gary_wm.macos.request_screen_capture_access()
                         }
@@ -756,6 +782,27 @@ priv fn launch_daemon(
                         }
                         .Reply { id, reply } => reply_socket(mut socket_opt, id, move reply),
                         .Notice(n) => {
+                            if n.event == .Workspaces {
+                                if n.fields.get_view("workspaces") is .Some(.Workspaces(items)) {
+                                    let entries: Vec<gary_wm.config.GaryBusWorkspaceEntry> = Vec.with_capacity(items.len())
+                                    for item in items {
+                                        entries.push(gary_wm.config.GaryBusWorkspaceEntry {
+                                            id: item.id.clone(),
+                                            monitor: item.monitor.clone(),
+                                            focused: item.focused,
+                                            visible: item.visible,
+                                            occupied: item.occupied,
+                                        })
+                                    }
+                                    if last_bus_workspaces != .Some(entries.clone()) {
+                                        last_bus_workspaces = .Some(entries.clone())
+                                        let _ = bus_out_ch.try_send(.UpdateWorkspaces(move entries))
+                                        if bus_wake_tx is .Some(wtx) {
+                                            notify_bus_wake(wtx)
+                                        }
+                                    }
+                                }
+                            }
                             let cur = std.mem.replace(mut socket_opt, .None)
                             if move cur is .Some(sb) {
                                 let sb_mut = move sb
@@ -865,10 +912,25 @@ priv fn launch_daemon(
                         }
                     }
                 }
+                if running && core.lifecycle == .Running {
+                    let cur_focus = core.focused_bus_info()
+                    if !sent_initial_bus_focus || cur_focus != last_bus_focus {
+                        sent_initial_bus_focus = true
+                        last_bus_focus = cur_focus.clone()
+                        let _ = bus_out_ch.try_send(.UpdateFocus(move cur_focus))
+                        if bus_wake_tx is .Some(wtx) {
+                            notify_bus_wake(wtx)
+                        }
+                    }
+                }
             }
         }
 
         bus_stop.store(true, .Relaxed)
+        std.sync.Channel.close(bus_out_ch)
+        if bus_wake_tx is .Some(wtx) {
+            notify_bus_wake(wtx)
+        }
         std.sync.Channel.close(raw_req_ch)
         std.sync.Channel.close(frame_ch0)
         std.sync.Channel.close(frame_ch1)
@@ -906,6 +968,13 @@ priv fn launch_daemon(
         io_task.join()
         gary_bus_task.join()
     }
+    if move bus_wake_tx is .Some(wtx) {
+        std.os.close_quiet(move wtx)
+    }
+    std.sync.Channel.close_drain(move bus_wake_handoff, { move fd =>
+        std.os.close_quiet(move fd)
+    })
+    std.sync.Channel.release(move bus_out_ch)
     let _ = std.sync.Mutex.into_inner(move shared_writes)
     let _ = std.sync.Mutex.into_inner(move shared_resp)
     let _ = std.sync.Mutex.into_inner(move shared_breaker)

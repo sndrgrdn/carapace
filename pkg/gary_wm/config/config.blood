@@ -429,6 +429,7 @@ pub struct Swipe {
     pub wrap_around: bool,
     pub skip_empty: bool,
     pub animate: bool,
+    pub wallpaper: SwipeWallpaper,
 }
 
 pub fn Swipe.default() -> Swipe {
@@ -440,7 +441,19 @@ pub fn Swipe.default() -> Swipe {
         wrap_around: false,
         skip_empty: false,
         animate: true,
+        wallpaper: .Fixed,
     }
+}
+
+priv fn read_swipe_wallpaper(mut t: TableReader, spans: SpanIndex, key: str) -> Option<SwipeWallpaper> fails { Error } {
+    let .Some(raw) = table_string(mut t, spans, key)? else { return .None }
+    if gary_wm.types.text_equal("fixed", raw) {
+        return .Some(.Fixed)
+    }
+    if gary_wm.types.text_equal("slide", raw) {
+        return .Some(.Slide)
+    }
+    fail table_err(t, spans, key, "'$raw' is not one of 'fixed', 'slide'")
 }
 
 priv fn read_swipe(
@@ -466,6 +479,7 @@ priv fn read_swipe(
     if table_bool(mut t, spans, "wrap-around")? is .Some(v) { s.wrap_around = v }
     if table_bool(mut t, spans, "skip-empty")? is .Some(v) { s.skip_empty = v }
     if table_bool(mut t, spans, "animate")? is .Some(v) { s.animate = v }
+    if read_swipe_wallpaper(mut t, spans, "wallpaper")? is .Some(w) { s.wallpaper = w }
     let _ = table_done(t, spans, mut warnings)?
     s
 }

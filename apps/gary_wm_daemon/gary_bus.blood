@@ -1,6 +1,5 @@
 namespace gary_wm_daemon
 
-priv const GARY_BUS_MAX_LINE_BYTES: u64 = 1024u64 * 1024u64
 priv const GARY_BUS_CLIENT_NAME: str = "gary-wm"
 
 priv fn default_garyd_socket_path() -> str needs { std.sys.Env } {
@@ -18,7 +17,7 @@ priv fn default_garyd_socket_path() -> str needs { std.sys.Env } {
 
 priv linear enum BusConn {
     Disconnected,
-    Connected { fd: std.os.Fd, buf: Vec<u8> },
+    Connected { fd: std.os.Fd, decoder: gary_wm.config.GaryBusDecoder },
 }
 
 pub linear struct GaryBusSource {
@@ -27,6 +26,8 @@ pub linear struct GaryBusSource {
     priv conn: BusConn,
     priv next_attempt_ns: u64,
     priv last_displays: Option<Vec<gary_wm.config.GaryBusDisplay>>,
+    priv last_workspaces_frame: Option<Vec<u8>>,
+    priv last_focus_frame: Option<Vec<u8>>,
     priv stopped: bool,
 }
 
@@ -37,11 +38,13 @@ pub fn GaryBusSource.new(move socket_path: str) -> GaryBusSource {
         conn: .Disconnected,
         next_attempt_ns: 0u64,
         last_displays: .None,
+        last_workspaces_frame: .None,
+        last_focus_frame: .None,
         stopped: false,
     }
 }
 
-priv fn write_all_nonblocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc } {
+priv fn write_all_blocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc } {
     let sent: u64 = 0u64
     while sent < data.len() {
         let res: Result<u64, std.os.Errno> = try {
@@ -59,7 +62,30 @@ priv fn write_all_nonblocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.
     true
 }
 
-priv fn try_connect_bus(socket_path: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+priv fn send_best_effort(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc } {
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.send(fd, data[sent..data.len()])?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match res {
+            .Ok(0u64) => return false,
+            .Ok(n) => sent += n,
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(e) if e.code == std.os.EAGAIN => return true,
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn try_connect_bus(
+    socket_path: str,
+    last_workspaces: Option<Vec<u8>>,
+    last_focus: Option<Vec<u8>>,
+) -> Option<std.os.Fd> needs { std.os.Libc } {
     let fd_res: Result<std.os.Fd, std.os.Errno> = try {
         .Ok(std.os.unix_connect(socket_path)?)
     } catch {
@@ -67,15 +93,13 @@ priv fn try_connect_bus(socket_path: str) -> Option<std.os.Fd> needs { std.os.Li
     }
     let .Ok(fd) = move fd_res else { return .None }
     let _ = gary_wm.socket.set_nosigpipe(fd)
-    let hello = gary_wm.config.encode_hello(GARY_BUS_CLIENT_NAME)
-    let hello_b: [u8] = hello
-    if !write_all_nonblocking(fd, hello_b) {
+    let hello: Vec<u8> = gary_wm.config.encode_hello(GARY_BUS_CLIENT_NAME)
+    if !write_all_blocking(fd, hello) {
         std.os.close_quiet(move fd)
         return .None
     }
-    let sub = gary_wm.config.encode_subscribe_wm()
-    let sub_b: [u8] = sub
-    if !write_all_nonblocking(fd, sub_b) {
+    let sub: Vec<u8> = gary_wm.config.encode_subscribe_wm()
+    if !write_all_blocking(fd, sub) {
         std.os.close_quiet(move fd)
         return .None
     }
@@ -87,32 +111,63 @@ priv fn try_connect_bus(socket_path: str) -> Option<std.os.Fd> needs { std.os.Li
             return .None
         }
     }
+    if last_workspaces is .Some(ws_frame) {
+        let _ = send_best_effort(fd, ws_frame)
+    }
+    if last_focus is .Some(focus_frame) {
+        let _ = send_best_effort(fd, focus_frame)
+    }
     .Some(move fd)
-}
-
-priv fn extract_line(mut buf: Vec<u8>) -> Option<str> {
-    let nl_pos: Option<u64> = .None
-    for i in 0u64..buf.len() {
-        if buf[i] == 10u8 {
-            nl_pos = .Some(i)
-            break
-        }
-    }
-    let .Some(nl) = nl_pos else { return .None }
-    let slice = buf.slice(0u64, nl)
-    let rest = if nl + 1u64 < buf.len() { buf.slice(nl + 1u64, buf.len()) } else { [] }
-    buf = move rest
-    let utf8_res = try std.text.from_utf8(slice)
-    match utf8_res {
-        .Ok(text) => .Some(text),
-        .Err(_) => .None,
-    }
 }
 
 priv fn close_bus_conn(move c: BusConn) needs { std.os.Libc } {
     match move c {
         .Disconnected => {}
         .Connected { fd, .. } => std.os.close_quiet(move fd),
+    }
+}
+
+priv fn notify_bus_wake(wake_fd: std.os.Fd) needs { std.os.Libc } {
+    let ping: [u8; 1] = [1u8]
+    let _ = try { std.os.send(wake_fd, ping)? } catch { std.os.Errno { .. } => 0u64 }
+}
+
+priv fn drain_bus_wake(wake_fd: std.os.Fd) needs { std.os.Libc } {
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        let res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.recv(wake_fd, mut buf)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
+        }
+        match res {
+            .Ok(0u64) => break,
+            .Ok(_) => continue,
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn GaryBusSource.send_workspaces(
+    mut src: GaryBusSource,
+    entries: [gary_wm.config.GaryBusWorkspaceEntry],
+) needs { std.os.Libc } {
+    let frame: Vec<u8> = gary_wm.config.encode_update_workspaces(entries)
+    src.last_workspaces_frame = .Some(frame.clone())
+    if src.conn is .Connected { fd, .. } {
+        let _ = send_best_effort(fd, frame)
+    }
+}
+
+pub fn GaryBusSource.send_focus(
+    mut src: GaryBusSource,
+    focus: Option<gary_wm.config.GaryBusFocusInfo>,
+) needs { std.os.Libc } {
+    let frame: Vec<u8> = gary_wm.config.encode_update_focus(focus)
+    src.last_focus_frame = .Some(frame.clone())
+    if src.conn is .Connected { fd, .. } {
+        let _ = send_best_effort(fd, frame)
     }
 }
 
@@ -134,11 +189,11 @@ pub fn GaryBusSource.poll(
                 if src.next_attempt_ns > 0u64 {
                     let _ = src.reconnect.step(.BackoffElapsed)
                 }
-                match try_connect_bus(src.socket_path) {
+                match try_connect_bus(src.socket_path, src.last_workspaces_frame, src.last_focus_frame) {
                     .Some(fd) => {
                         let _ = src.reconnect.step(.Connected { client: 1u64 })
                         src.last_displays = .None
-                        .Connected { fd: move fd, buf: [] }
+                        .Connected { fd: move fd, decoder: gary_wm.config.GaryBusDecoder.new() }
                     }
                     .None => {
                         let fx = src.reconnect.step(.ConnectFailed)
@@ -152,8 +207,8 @@ pub fn GaryBusSource.poll(
                 }
             }
         }
-        .Connected { fd, buf } => {
-            let b = move buf
+        .Connected { fd, decoder } => {
+            let dec = move decoder
             let chunk: [u8; 4096] = [0u8; 4096]
             let disconnected = false
             loop {
@@ -168,10 +223,8 @@ pub fn GaryBusSource.poll(
                         break
                     }
                     .Ok(n) => {
-                        for i in 0u64..n {
-                            b.push(chunk[i])
-                        }
-                        if b.len() > GARY_BUS_MAX_LINE_BYTES {
+                        if dec.push_bytes(chunk[0u64..n]).is_err() {
+                            out_warnings.push("garyd bus: framing overflow")
                             disconnected = true
                             break
                         }
@@ -184,28 +237,49 @@ pub fn GaryBusSource.poll(
                     }
                 }
             }
-            while extract_line(mut b) is .Some(line) {
-                let parsed = try gary_wm.config.parse_bus_message(line)
-                if parsed is .Ok(msg) {
-                    match move msg {
-                        .Theme { palette, preview } => {
-                            out_events.push(.GaryTheme { palette: move palette, preview: preview })
-                        }
-                        .Insets { insets } => {
-                            out_events.push(.GaryInsets(move insets))
-                        }
-                        .Displays { displays } => {
-                            if src.last_displays is .Some(prev) {
-                                if prev != displays {
-                                    out_events.push(.ScreenParametersChanged)
+            while !disconnected {
+                match dec.next_frame() {
+                    .Ok(.Some(frame)) => {
+                        let parsed = try gary_wm.config.decode_bus_message(frame)
+                        match move parsed {
+                            .Ok(msg) => match move msg {
+                                .Theme { palette, preview } => {
+                                    out_events.push(.GaryTheme { palette: move palette, preview: preview })
                                 }
+                                .Insets { insets } => {
+                                    out_events.push(.GaryInsets(move insets))
+                                }
+                                .Displays { displays } => {
+                                    if src.last_displays is .Some(prev) {
+                                        if prev != displays {
+                                            out_events.push(.ScreenParametersChanged)
+                                        }
+                                    }
+                                    src.last_displays = .Some(move displays)
+                                }
+                                .Wallpaper { static_path, video_path, fit, displays, generation } => {
+                                    out_events.push(.GaryWallpaper(gary_wm.config.GaryWallpaper {
+                                        static_path: move static_path,
+                                        video_path: move video_path,
+                                        fit: fit,
+                                        displays: move displays,
+                                        generation: generation,
+                                    }))
+                                }
+                                .Error { message } => {
+                                    out_warnings.push("garyd bus: $message")
+                                }
+                                .Welcome { .. } | .Pong | .Ignored => {}
                             }
-                            src.last_displays = .Some(move displays)
+                            .Err(err) => {
+                                out_warnings.push("garyd bus: malformed message: ${std.text.show(err)}")
+                            }
                         }
-                        .Error { message } => {
-                            out_warnings.push("garyd bus: $message")
-                        }
-                        .Welcome { .. } | .Pong | .Ignored => {}
+                    }
+                    .Ok(.None) => break,
+                    .Err(err) => {
+                        out_warnings.push("garyd bus: framing error: ${std.text.show(err)}")
+                        disconnected = true
                     }
                 }
             }
@@ -223,7 +297,7 @@ pub fn GaryBusSource.poll(
                 }
                 .Disconnected
             } else {
-                .Connected { fd: move fd, buf: move b }
+                .Connected { fd: move fd, decoder: move dec }
             }
         }
     }
@@ -231,11 +305,21 @@ pub fn GaryBusSource.poll(
     close_bus_conn(move prev)
 }
 
-pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32) needs { std.os.Libc, std.sys.Clock } {
+pub fn GaryBusSource.wait_next(
+    src: GaryBusSource,
+    now_ns: u64,
+    max_ms: i32,
+    wake_fd: Option<std.os.BorrowedFd>,
+) needs { std.os.Libc, std.sys.Clock } {
     match src.conn {
         .Connected { fd, .. } => {
             let batch: std.os.PollBatch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
-            let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), max_ms)? } catch { std.os.Errno { .. } => 0i32 }
+            let count: u64 = 1u64
+            if wake_fd is .Some(wfd) {
+                batch.items[1u64] = std.os.PollFd.new(wfd, std.os.POLLIN)
+                count = 2u64
+            }
+            let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), max_ms)? } catch { std.os.Errno { .. } => 0i32 }
         }
         .Disconnected => {
             let sleep_ms: i64 = if src.next_attempt_ns > now_ns {
@@ -246,7 +330,15 @@ pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32) nee
             } else {
                 50i64
             }
-            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
+            match wake_fd {
+                .Some(wfd) => {
+                    let batch: std.os.PollBatch = std.os.poll_batch_fd(wfd, std.os.POLLIN)
+                    let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), sleep_ms.to_i32())? } catch { std.os.Errno { .. } => 0i32 }
+                }
+                .None => {
+                    std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
+                }
+            }
         }
     }
 }

@@ -225,6 +225,8 @@ pub struct Wm {
     pub disk_gary_insets: Option<gary_wm.config.GaryInsets>,
     pub gary_theme_authority: GaryThemeAuthority,
     pub gary_insets_authority: GaryInsetsAuthority,
+    pub gary_wallpaper: Option<gary_wm.config.GaryWallpaper>,
+    pub loaded_wallpaper_gen: std.OrderedMap<DisplayUuid, (u64, str)>,
     pub config_error: Option<gary_wm.config.Error>,
     pub config_path: str,
     pub socket_path: str,
@@ -283,6 +285,8 @@ pub fn Wm.new() -> Wm {
         disk_gary_insets: .None,
         gary_theme_authority: .Disk,
         gary_insets_authority: .Disk,
+        gary_wallpaper: .None,
+        loaded_wallpaper_gen: std.OrderedMap.new(),
         config_error: .None,
         config_path: "",
         socket_path: "",
@@ -676,6 +680,7 @@ priv fn Wm.dispatch(
         }
         .GaryTheme { palette, preview } => wm.apply_gary_theme(move palette, preview, mut fx),
         .GaryInsets(insets) => wm.apply_gary_insets(move insets, mut fx),
+        .GaryWallpaper(wallpaper) => wm.apply_gary_wallpaper(move wallpaper, mut fx),
         .GaryBusDisconnected => wm.handle_gary_bus_disconnected(mut fx),
         .Appearance(s) => { let _ = wm.theme_step(.Appearance(s), mut fx) }
         .SocketFailed(why) => fx.push(log_effect(.Warning, "socket: $why")),

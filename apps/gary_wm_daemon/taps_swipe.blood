@@ -278,6 +278,8 @@ priv linear struct WorkspaceCaptureEntry {
 
 priv linear struct WallpaperCaptureEntry {
     display: gary_wm.core.DisplayUuid,
+    generation: Option<u64>,
+    path: str,
     image: gary_wm.macos.CapturedImage,
 }
 
@@ -338,6 +340,23 @@ pub fn SwipeCompositor.capture_wallpaper(
     gary_wm.macos.capture_wallpaper_async(tok, display_id, display_frame, viewport, scale)
 }
 
+pub fn SwipeCompositor.load_wallpaper_image(
+    mut c: SwipeCompositor,
+    display: gary_wm.core.DisplayUuid,
+    path: str,
+    generation: u64,
+) needs { gary_wm.macos.MacOverlays } {
+    for i in 0u64..c.wallpapers.len() {
+        let entry = c.wallpapers[i]
+        if entry.display == display && entry.generation == .Some(generation) && entry.path == path {
+            return
+        }
+    }
+    if gary_wm.macos.load_image_file(path) is .Some(img) {
+        store_wallpaper_capture(mut c.wallpapers, display, .Some(generation), path, move img)
+    }
+}
+
 priv fn close_ws_entries(move entries: Vec<WorkspaceCaptureEntry>) needs { gary_wm.macos.MacOverlays } {
     for entry in move entries {
         let WorkspaceCaptureEntry { image, .. } = move entry
@@ -376,19 +395,21 @@ priv fn store_workspace_capture(
 priv fn store_wallpaper_capture(
     mut list: Vec<WallpaperCaptureEntry>,
     display: gary_wm.core.DisplayUuid,
+    generation: Option<u64>,
+    path: str,
     move img: gary_wm.macos.CapturedImage,
 ) needs { gary_wm.macos.MacOverlays } {
     let kept: Vec<WallpaperCaptureEntry> = Vec.new_linear<WallpaperCaptureEntry>()
     let old = std.mem.replace(mut list, Vec.new_linear<WallpaperCaptureEntry>())
     for entry in move old {
-        let WallpaperCaptureEntry { display: d, image } = move entry
+        let WallpaperCaptureEntry { display: d, generation: g, path: p, image } = move entry
         if d == display {
             image.close()
         } else {
-            kept.push_linear(WallpaperCaptureEntry { display: d, image: move image })
+            kept.push_linear(WallpaperCaptureEntry { display: d, generation: g, path: move p, image: move image })
         }
     }
-    kept.push_linear(WallpaperCaptureEntry { display: display.clone(), image: move img })
+    kept.push_linear(WallpaperCaptureEntry { display: display.clone(), generation: generation, path: path.clone(), image: move img })
     let empty_old = std.mem.replace(mut list, move kept)
     close_wp_entries(move empty_old)
 }
@@ -409,7 +430,7 @@ pub fn SwipeCompositor.poll(
                 out_events.push(.WorkspaceCaptured { id: id, ok: false })
             }
             (.Some(.Wallpaper { display }), .Some(img)) => {
-                store_wallpaper_capture(mut c.wallpapers, display, move img)
+                store_wallpaper_capture(mut c.wallpapers, display, .None, "", move img)
             }
             (.Some(.Wallpaper { .. }), .None) => {}
             (.None, .Some(img)) => img.close(),
@@ -422,6 +443,7 @@ priv fn lookup_swipe_slot(
     c: SwipeCompositor,
     display: gary_wm.core.DisplayUuid,
     ws_opt: Option<gary_wm.config.WorkspaceNumber>,
+    transparent_background: bool,
 ) -> gary_wm.macos.SwipeSlot {
     let .Some(ws) = ws_opt else { return .Absent }
     for i in 0u64..c.workspaces.len() {
@@ -430,10 +452,12 @@ priv fn lookup_swipe_slot(
             return .ImageHandle(entry.image.raw_handle())
         }
     }
-    for i in 0u64..c.wallpapers.len() {
-        let entry = c.wallpapers[i]
-        if entry.display == display {
-            return .ImageHandle(entry.image.raw_handle())
+    if !transparent_background {
+        for i in 0u64..c.wallpapers.len() {
+            let entry = c.wallpapers[i]
+            if entry.display == display {
+                return .ImageHandle(entry.image.raw_handle())
+            }
         }
     }
     .Backdrop
@@ -444,21 +468,21 @@ pub fn SwipeCompositor.execute_overlay(
     cmd: gary_wm.core.SwipeOverlayCommand,
 ) needs { gary_wm.macos.MacOverlays } {
     let prev_slot_h: gary_wm.macos.SwipeSlot = match cmd {
-        .Show { display, prev, .. } => lookup_swipe_slot(c, display, prev),
+        .Show { display, prev, transparent_background, .. } => lookup_swipe_slot(c, display, prev, transparent_background),
         .Update { .. } | .Hide => .Absent,
     }
     let curr_slot_h: gary_wm.macos.SwipeSlot = match cmd {
-        .Show { display, origin, .. } => lookup_swipe_slot(c, display, .Some(origin)),
+        .Show { display, origin, transparent_background, .. } => lookup_swipe_slot(c, display, .Some(origin), transparent_background),
         .Update { .. } | .Hide => .Absent,
     }
     let next_slot_h: gary_wm.macos.SwipeSlot = match cmd {
-        .Show { display, next, .. } => lookup_swipe_slot(c, display, next),
+        .Show { display, next, transparent_background, .. } => lookup_swipe_slot(c, display, next, transparent_background),
         .Update { .. } | .Hide => .Absent,
     }
     if c.overlay is .Some(ov) {
         match cmd {
-            .Show { viewport, scale, offset, .. } => {
-                ov.show(viewport, scale, prev_slot_h, curr_slot_h, next_slot_h, offset)
+            .Show { viewport, scale, offset, transparent_background, .. } => {
+                ov.show(viewport, scale, prev_slot_h, curr_slot_h, next_slot_h, offset, transparent_background)
             }
             .Update { offset } => ov.update(offset),
             .Hide => ov.hide(),

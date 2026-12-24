@@ -123,15 +123,60 @@ pub fn Wm.apply_gary_insets(
     wm.set_gary_insets(move insets, mut fx)
 }
 
+pub fn Wm.apply_gary_wallpaper(
+    mut wm: Wm,
+    move wallpaper: gary_wm.config.GaryWallpaper,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    if wm.gary_wallpaper is .Some(prev) {
+        if prev == wallpaper {
+            return
+        }
+    }
+    wm.gary_wallpaper = .Some(move wallpaper)
+    if wm.lifecycle.started() {
+        wm.swipe_capture_wallpapers(mut fx)
+    }
+}
+
 pub fn Wm.handle_gary_bus_disconnected(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     wm.gary_theme_authority = .Disk
     wm.gary_insets_authority = .Disk
+    wm.gary_wallpaper = .None
+    wm.loaded_wallpaper_gen = std.OrderedMap.new()
     if wm.disk_gary_palette is .Some(disk_palette) {
         wm.set_gary_palette(disk_palette.clone(), mut fx)
     }
     if wm.disk_gary_insets is .Some(disk_insets) {
         wm.set_gary_insets(disk_insets.clone(), mut fx)
     }
+    if wm.lifecycle.started() && wm.config.swipe.wallpaper == .Slide {
+        wm.swipe_capture_wallpapers(mut fx)
+    }
+}
+
+pub fn Wm.focused_bus_info(wm: Wm) -> Option<gary_wm.config.GaryBusFocusInfo> {
+    let .Some(wid) = wm.focus.last else { return .None }
+    let .Some(w) = wm.coordinator.table.windows.get_view(wid) else { return .None }
+    let ws: str = match wm.virtual_ws.workspace_of(wid) {
+        .Some(n) => "${n.get()}",
+        .None => "",
+    }
+    let app_name: str = match w.app_name {
+        .Some(n) => n.clone(),
+        .None => "",
+    }
+    let bundle_id: str = match w.bundle_id {
+        .Some(b) => b.clone(),
+        .None => "",
+    }
+    .Some(gary_wm.config.GaryBusFocusInfo {
+        window_id: wid.get(),
+        workspace: move ws,
+        app_name: move app_name,
+        bundle_id: move bundle_id,
+        title: "",
+    })
 }
 
 pub fn Wm.start_reload(mut wm: Wm, move to: ReplyTo, mut fx: Vec<Effect>) {

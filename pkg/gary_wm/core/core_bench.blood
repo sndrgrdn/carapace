@@ -371,6 +371,7 @@ pub fn bench_swipe_frame_240hz(mut b: std.perf.Bencher) -> u64 {
         prev: .None,
         next: .Some(ws2),
         natural: true,
+        transparent_background: true,
     }
     let cid = CaptureId { token: toks.issue() }
     let _ = st.step(.Begin { now: now, session: session, capture_id: cid, dx: 0.05, velocity_x: 0.2 }, mut toks)

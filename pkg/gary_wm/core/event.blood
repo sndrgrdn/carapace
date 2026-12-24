@@ -181,6 +181,7 @@ pub enum Event {
     ConfigChanged(Result<gary_wm.config.Config, gary_wm.config.Error>),
     GaryTheme { palette: gary_wm.config.GaryPalette, preview: bool },
     GaryInsets(gary_wm.config.GaryInsets),
+    GaryWallpaper(gary_wm.config.GaryWallpaper),
     GaryBusDisconnected,
     Appearance(AppearanceSample),
     SocketFailed(str),

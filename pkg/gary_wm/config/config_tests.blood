@@ -705,20 +705,31 @@ test "keys, combos, workspace plan, swipe, and diff predicates" {
     assert !base.swipe.wrap_around
     assert !base.swipe.skip_empty
     assert base.swipe.animate
+    assert base.swipe.wallpaper == .Fixed
 
     let enabled_swipe: Config = parse_ok(
-        "[swipe]\nenabled = true\nfingers = 4\nnatural = false\nthreshold = 0.12\nwrap-around = true\nskip-empty = true\n",
+        "[swipe]\nenabled = true\nfingers = 4\nnatural = false\nthreshold = 0.12\nwrap-around = true\nskip-empty = true\nwallpaper = 'slide'\n",
     )
     assert enabled_swipe.swipe.enabled
     assert enabled_swipe.swipe.fingers == 4u8
     assert !enabled_swipe.swipe.natural
     assert std.f64.abs(enabled_swipe.swipe.threshold - 0.12) < 1e-12
+    assert enabled_swipe.swipe.wallpaper == .Slide
+    let fixed_swipe: Config = parse_ok("[swipe]\nwallpaper = 'fixed'\n")
+    assert fixed_swipe.swipe.wallpaper == .Fixed
+    assert SwipeWallpaper.Fixed.name() == "fixed"
+    assert SwipeWallpaper.Slide.name() == "slide"
     assert !enabled_swipe.requires_window_update(base)
     let _ = parse_err("[swipe]\nfingers = 2\n")
     let _ = parse_err("[swipe]\nfingers = 5\n")
     let _ = parse_err("[swipe]\nthreshold = 0.01\n")
     let _ = parse_err("[swipe]\nthreshold = 0.6\n")
     let _ = parse_err("[swipe]\nthreshold = nan\n")
+    let bad_wp: Error = parse_err("[swipe]\nwallpaper = 'parallax'\n")
+    assert bad_wp.path == "swipe.wallpaper"
+    assert bad_wp.message == "'parallax' is not one of 'fixed', 'slide'"
+    let bad_wp_type: Error = parse_err("[swipe]\nwallpaper = true\n")
+    assert bad_wp_type.path == "swipe.wallpaper"
 
     assert !base.requires_retrack(base)
     assert !base.requires_refit(base)
@@ -853,27 +864,121 @@ test "parse_insets hostile inputs and gary color specs" {
     assert GaryKey.new("a_valid-key123").is_some()
 }
 
-test "gary_bus codec and reconnect state machine" {
-    let hello: str = encode_hello("gary-wm")
-    let parsed_hello: std.json.Value = std.json.Value.parse(hello) catch {
-        std.json.Bad { .. } => { assert false; .Null }
-    }
-    assert parsed_hello.get_view("type") is .Some(v) && v.as_str() == .Some("hello")
-    assert parsed_hello.get_view("name") is .Some(v) && v.as_str() == .Some("gary-wm")
+priv fn test_push_str(mut buf: std.bytes.Bytes, s: view str) {
+    let raw: [u8] = s
+    buf.push_u32_le(raw.len().to_u32())
+    buf.push_bytes(raw)
+}
 
-    let sub: str = encode_subscribe_wm()
-    let parsed_sub: std.json.Value = std.json.Value.parse(sub) catch {
-        std.json.Bad { .. } => { assert false; .Null }
-    }
-    assert parsed_sub.get_view("type") is .Some(v) && v.as_str() == .Some("setSubscriptions")
+priv fn test_push_f64(mut buf: std.bytes.Bytes, v: f64) {
+    buf.push_u64_le(std.f64.to_bits(v))
+}
 
-    let welcome: GaryBusMessage = parse_bus_message("{\"type\":\"welcome\",\"client\":7}")?
+priv fn test_build_frame(tag: u8, body: [u8]) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + body.len())
+    buf.push_u32_le((2u64 + body.len()).to_u32())
+    buf.push_byte(WIRE_VERSION)
+    buf.push_byte(tag)
+    buf.push_bytes(body)
+    buf.into_vec()
+}
+
+test "gary_bus binary codec, streaming decoder, and reconnect state machine" {
+    let hello: Vec<u8> = encode_hello("gary-wm")
+    assert std.bytes.load_u32_le(hello, 0u64) == 13u32
+    assert hello[4u64] == WIRE_VERSION
+    assert hello[5u64] == TAG_REQ_HELLO
+    assert std.bytes.load_u32_le(hello, 6u64) == 7u32
+
+    let sub: Vec<u8> = encode_subscribe_wm()
+    assert std.bytes.load_u32_le(sub, 0u64) == 10u32
+    assert sub[4u64] == WIRE_VERSION
+    assert sub[5u64] == TAG_REQ_SET_SUBSCRIPTIONS
+    assert std.bytes.load_u32_le(sub, 6u64) == 4u32
+    assert sub[10u64] == TOPIC_THEME
+    assert sub[11u64] == TOPIC_DISPLAYS
+    assert sub[12u64] == TOPIC_INSETS
+    assert sub[13u64] == TOPIC_WALLPAPER
+
+    let ws_frame: Vec<u8> = encode_update_workspaces([
+        GaryBusWorkspaceEntry {
+            id: "1",
+            monitor: "1",
+            focused: true,
+            visible: true,
+            occupied: true,
+        },
+        GaryBusWorkspaceEntry {
+            id: "2",
+            monitor: "1",
+            focused: false,
+            visible: false,
+            occupied: false,
+        },
+    ])
+    assert ws_frame[4u64] == WIRE_VERSION
+    assert ws_frame[5u64] == TAG_REQ_UPDATE_WORKSPACES
+    assert std.bytes.load_u32_le(ws_frame, 6u64) == 2u32
+
+    let focus_none: Vec<u8> = encode_update_focus(.None)
+    assert focus_none.len() == 7u64
+    assert focus_none[5u64] == TAG_REQ_UPDATE_FOCUS
+    assert focus_none[6u64] == 0u8
+
+    let focus_some: Vec<u8> = encode_update_focus(.Some(GaryBusFocusInfo {
+        window_id: 42u32,
+        workspace: "1",
+        app_name: "Ghostty",
+        bundle_id: "com.mitchellh.ghostty",
+        title: "shell",
+    }))
+    assert focus_some[4u64] == WIRE_VERSION
+    assert focus_some[5u64] == TAG_REQ_UPDATE_FOCUS
+    assert focus_some[6u64] == 1u8
+    assert std.bytes.load_u32_le(focus_some, 7u64) == 42u32
+
+    let welcome_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    welcome_body.push_u64_le(7u64)
+    let welcome_frame: Vec<u8> = test_build_frame(TAG_MSG_WELCOME, welcome_body.view_of())
+    let welcome: GaryBusMessage = decode_bus_message(welcome_frame)?
     assert welcome == .Welcome { client: 7u64 }
 
-    let dark_msg: GaryBusMessage = parse_bus_message(
-        "{\"type\":\"theme\",\"preview\":true,\"theme\":{\"colors\":{\"background\":{\"r\":0.1,\"g\":0.1,\"b\":0.15,\"a\":1.0},\"accent\":{\"r\":0.5,\"g\":0.6,\"b\":0.95,\"a\":1.0}}}}",
-    )?
-    match dark_msg {
+    let pong_frame: Vec<u8> = test_build_frame(TAG_MSG_PONG, [])
+    assert decode_bus_message(pong_frame)? == .Pong
+
+    let err_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    test_push_str(mut err_body, "bad request")
+    let err_frame: Vec<u8> = test_build_frame(TAG_MSG_ERROR, err_body.view_of())
+    assert decode_bus_message(err_frame)? == .Error { message: "bad request" }
+
+    let theme_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    theme_body.push_byte(0u8)
+    theme_body.push_u32_le(2u32)
+    test_push_str(mut theme_body, "background")
+    test_push_f64(mut theme_body, 0.1)
+    test_push_f64(mut theme_body, 0.1)
+    test_push_f64(mut theme_body, 0.15)
+    test_push_f64(mut theme_body, 1.0)
+    test_push_str(mut theme_body, "accent")
+    test_push_f64(mut theme_body, 0.5)
+    test_push_f64(mut theme_body, 0.6)
+    test_push_f64(mut theme_body, 0.95)
+    test_push_f64(mut theme_body, 1.0)
+    test_push_str(mut theme_body, "SF Pro")
+    test_push_f64(mut theme_body, 13.0)
+    test_push_f64(mut theme_body, 15.0)
+    test_push_f64(mut theme_body, 2.0)
+    test_push_f64(mut theme_body, 12.0)
+    test_push_f64(mut theme_body, 12.0)
+    test_push_f64(mut theme_body, 6.0)
+    test_push_f64(mut theme_body, 14.0)
+    test_push_f64(mut theme_body, 32.0)
+    test_push_f64(mut theme_body, 10.0)
+    theme_body.push_byte(1u8)
+    test_push_f64(mut theme_body, 0.28)
+    theme_body.push_byte(1u8)
+    let theme_frame: Vec<u8> = test_build_frame(TAG_MSG_THEME, theme_body.view_of())
+    match decode_bus_message(theme_frame)? {
         .Theme { palette, preview } => {
             assert preview
             assert palette.mode is .Dark
@@ -882,10 +987,20 @@ test "gary_bus codec and reconnect state machine" {
         _ => assert false,
     }
 
-    let insets_msg: GaryBusMessage = parse_bus_message(
-        "{\"type\":\"insets\",\"insets\":{\"cg-1\":{\"top\":32,\"bottom\":0,\"left\":0,\"right\":0},\"cg-2\":{\"top\":0,\"bottom\":0,\"left\":0,\"right\":0}}}",
-    )?
-    match insets_msg {
+    let insets_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    insets_body.push_u32_le(2u32)
+    test_push_str(mut insets_body, "cg-1")
+    test_push_f64(mut insets_body, 32.0)
+    test_push_f64(mut insets_body, 0.0)
+    test_push_f64(mut insets_body, 0.0)
+    test_push_f64(mut insets_body, 0.0)
+    test_push_str(mut insets_body, "cg-2")
+    test_push_f64(mut insets_body, 0.0)
+    test_push_f64(mut insets_body, 0.0)
+    test_push_f64(mut insets_body, 0.0)
+    test_push_f64(mut insets_body, 0.0)
+    let insets_frame: Vec<u8> = test_build_frame(TAG_MSG_INSETS, insets_body.view_of())
+    match decode_bus_message(insets_frame)? {
         .Insets { insets } => {
             assert insets.displays.len() == 1u64
             assert insets.for_display(1u32, "").top == 32i64
@@ -893,22 +1008,103 @@ test "gary_bus codec and reconnect state machine" {
         _ => assert false,
     }
 
-    let disp_msg: GaryBusMessage = parse_bus_message(
-        "{\"type\":\"displays\",\"displays\":[{\"id\":\"cg-1\",\"index\":0,\"band\":32.0,\"refresh_rate\":120,\"notch\":{\"left\":760.0,\"right\":968.0}}]}",
-    )?
-    match disp_msg {
+    let disp_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    disp_body.push_u32_le(1u32)
+    test_push_str(mut disp_body, "cg-1")
+    disp_body.push_u64_le(0u64)
+    test_push_f64(mut disp_body, 0.0)
+    test_push_f64(mut disp_body, 0.0)
+    test_push_f64(mut disp_body, 1728.0)
+    test_push_f64(mut disp_body, 1117.0)
+    test_push_f64(mut disp_body, 32.0)
+    disp_body.push_byte(1u8)
+    test_push_f64(mut disp_body, 760.0)
+    test_push_f64(mut disp_body, 968.0)
+    disp_body.push_u32_le(120u32)
+    let disp_frame: Vec<u8> = test_build_frame(TAG_MSG_DISPLAYS, disp_body.view_of())
+    match decode_bus_message(disp_frame)? {
         .Displays { displays } => {
             assert displays.len() == 1u64
+            assert displays[0].id == "cg-1"
             assert displays[0].refresh_rate == 120u32
             assert displays[0].notch == .Some((760.0, 968.0))
         }
         _ => assert false,
     }
 
-    let ign: GaryBusMessage = parse_bus_message("{\"type\":\"action\",\"action\":\"gary-launcher:toggle\"}")?
-    assert ign == .Ignored
-    let bad_bus: Result<GaryBusMessage, BusParseError> = try parse_bus_message("{not json")
-    assert bad_bus.is_err()
+    let wp_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    test_push_str(mut wp_body, "/tmp/default.png")
+    wp_body.push_byte(1u8)
+    test_push_str(mut wp_body, "/tmp/loop.mp4")
+    wp_body.push_byte(0u8)
+    wp_body.push_u32_le(1u32)
+    test_push_str(mut wp_body, "cg-2")
+    test_push_str(mut wp_body, "/tmp/second.png")
+    wp_body.push_byte(0u8)
+    wp_body.push_byte(1u8)
+    wp_body.push_byte(1u8)
+    wp_body.push_u64_le(9u64)
+    let wp_frame: Vec<u8> = test_build_frame(TAG_MSG_WALLPAPER, wp_body.view_of())
+    match decode_bus_message(wp_frame)? {
+        .Wallpaper { static_path, video_path, fit, displays, generation } => {
+            assert static_path == "/tmp/default.png"
+            assert video_path == .Some("/tmp/loop.mp4")
+            assert fit == .Fill
+            assert generation == 9u64
+            let wp = GaryWallpaper {
+                static_path: static_path,
+                video_path: video_path,
+                fit: fit,
+                displays: displays,
+                generation: generation,
+            }
+            assert wp.static_path_for(2u32, "uuid-2") == "/tmp/second.png"
+            assert wp.static_path_for(1u32, "uuid-1") == "/tmp/default.png"
+        }
+        _ => assert false,
+    }
+
+    let action_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    test_push_str(mut action_body, "gary-launcher:toggle")
+    let action_frame: Vec<u8> = test_build_frame(TAG_MSG_ACTION, action_body.view_of())
+    assert decode_bus_message(action_frame)? == .Ignored
+
+    let dec: GaryBusDecoder = GaryBusDecoder.new()
+    assert dec.check_invariants().is_ok()
+    assert dec.push_bytes(welcome_frame[0u64..5u64]).is_ok()
+    assert dec.next_frame() == .Ok(.None)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    combined.push_bytes(welcome_frame[5u64..welcome_frame.len()])
+    combined.push_bytes(pong_frame)
+    assert dec.push_bytes(combined.view_of()).is_ok()
+    assert dec.next_frame() == .Ok(.Some(welcome_frame.clone()))
+    assert dec.next_frame() == .Ok(.Some(pong_frame.clone()))
+    assert dec.next_frame() == .Ok(.None)
+    assert dec.buffered_len() == 0u64
+    assert dec.check_invariants().is_ok()
+
+    let bad_len_dec: GaryBusDecoder = GaryBusDecoder.new()
+    let short_hdr: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    assert bad_len_dec.push_bytes(short_hdr).is_ok()
+    assert bad_len_dec.next_frame() == .Err(.FrameTooShort)
+    assert bad_len_dec.is_failed()
+    assert bad_len_dec.check_invariants().is_ok()
+    bad_len_dec.reset()
+    assert !bad_len_dec.is_failed()
+
+    let bad_ver: Vec<u8> = pong_frame.clone()
+    bad_ver[4u64] = 99u8
+    let bad_ver_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(bad_ver)
+    assert bad_ver_res == .Err(.UnsupportedVersion)
+
+    let bad_tag: Vec<u8> = test_build_frame(0xFEu8, [])
+    let bad_tag_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(bad_tag)
+    assert bad_tag_res == .Err(.UnknownTag)
+
+    let trailing: Vec<u8> = pong_frame.clone()
+    trailing.push(0u8)
+    let trailing_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(trailing)
+    assert trailing_res == .Err(.TrailingBytes)
 
     let sm: GaryBusReconnect = GaryBusReconnect.new()
     assert sm.check_invariants().is_ok()

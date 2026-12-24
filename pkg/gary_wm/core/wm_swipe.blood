@@ -111,19 +111,52 @@ pub fn Wm.swipe_capture_wallpapers(mut wm: Wm, mut fx: Vec<Effect>) needs { Obse
     if !wm.swipe_interactive_available() {
         return
     }
+    if wm.config.swipe.wallpaper == .Fixed {
+        return
+    }
     let ds = wm.displays.displays()
     for i in 0..ds.len() {
         let display = ds[i]
         let visible = effective_visible_area(display, wm.config.gary_insets)
         let viewport = swipe_viewport(display.frame, visible)
         if viewport.width() > 0.0 && viewport.height() > 0.0 {
-            fx.push(.CaptureWallpaper {
-                display: display.uuid.clone(),
-                display_id: display.id,
-                display_frame: display.frame,
-                viewport: viewport,
-                scale: display.backing_scale,
-            })
+            let static_opt: Option<(u64, str)> = match wm.gary_wallpaper {
+                .Some(wp) => {
+                    let p: str = wp.static_path_for(display.id, display.uuid.as_str())
+                    if !p.is_empty() {
+                        .Some((wp.generation, move p))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+            match move static_opt {
+                .Some((gen, path)) => {
+                    let already_loaded: bool = match wm.loaded_wallpaper_gen.get_view(display.uuid) {
+                        .Some(prev) => prev.0 == gen && prev.1 == path,
+                        .None => false,
+                    }
+                    if !already_loaded {
+                        wm.loaded_wallpaper_gen.insert(display.uuid.clone(), (gen, path.clone()))
+                        fx.push(.LoadWallpaperImage {
+                            display: display.uuid.clone(),
+                            path: move path,
+                            generation: gen,
+                        })
+                    }
+                }
+                .None => {
+                    let _ = wm.loaded_wallpaper_gen.remove(display.uuid)
+                    fx.push(.CaptureWallpaper {
+                        display: display.uuid.clone(),
+                        display_id: display.id,
+                        display_frame: display.frame,
+                        viewport: viewport,
+                        scale: display.backing_scale,
+                    })
+                }
+            }
         }
     }
 }
@@ -227,6 +260,7 @@ priv fn Wm.build_swipe_session(mut wm: Wm, mut fx: Vec<Effect>) -> Option<SwipeS
         prev: prev,
         next: next,
         natural: wm.config.swipe.natural,
+        transparent_background: wm.config.swipe.wallpaper == .Fixed,
     })
 }
 

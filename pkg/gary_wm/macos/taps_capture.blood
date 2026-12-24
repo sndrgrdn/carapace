@@ -469,6 +469,19 @@ pub fn CapturedImage.close(move img: CapturedImage) needs { MacOverlays } {
     }
 }
 
+pub fn load_image_file(path: str) -> Option<CapturedImage> needs { MacOverlays } {
+    let raw: [u8] = path
+    if raw.is_empty() {
+        return .None
+    }
+    let h: u64 = MacOverlays.load_image_file(raw)
+    if h == 0u64 {
+        .None
+    } else {
+        .Some(CapturedImage { handle: h })
+    }
+}
+
 pub fn screen_capture_authorized() -> bool needs { MacOverlays } {
     MacOverlays.capture_authorized() != 0u8
 }
@@ -565,10 +578,12 @@ pub fn SwipeOverlaySession.show(
     curr: SwipeSlot,
     next: SwipeSlot,
     offset: f64,
+    transparent_bg: bool,
 ) needs { MacOverlays } {
     let (pk, pi) = prev.encode()
     let (ck, ci) = curr.encode()
     let (nk, ni) = next.encode()
+    let trans_u8: u8 = if transparent_bg { 1u8 } else { 0u8 }
     MacOverlays.swipe_overlay_show(
         s.handle,
         viewport.min_x(),
@@ -583,6 +598,7 @@ pub fn SwipeOverlaySession.show(
         nk,
         ni,
         offset,
+        trans_u8,
     )
 }
 

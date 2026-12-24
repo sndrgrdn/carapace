@@ -139,6 +139,7 @@ pub enum SwipeOverlayCommand {
         prev: Option<gary_wm.config.WorkspaceNumber>,
         next: Option<gary_wm.config.WorkspaceNumber>,
         offset: f64,
+        transparent_background: bool,
     },
     Update {
         offset: f64,
@@ -168,6 +169,11 @@ pub enum Effect {
         display_frame: gary_wm.types.Rect,
         viewport: gary_wm.types.Rect,
         scale: f64,
+    },
+    LoadWallpaperImage {
+        display: DisplayUuid,
+        path: str,
+        generation: u64,
     },
     RequestScreenCaptureAccess,
     WatchWindows(Vec<gary_wm.types.WindowId>),

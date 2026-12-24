@@ -11,6 +11,11 @@ priv enum WorkerMsg {
     ActivateApp(gary_wm.types.Pid),
 }
 
+priv enum BusOutMsg {
+    UpdateWorkspaces(Vec<gary_wm.config.GaryBusWorkspaceEntry>),
+    UpdateFocus(Option<gary_wm.config.GaryBusFocusInfo>),
+}
+
 priv enum FrameLaneMsg {
     Apply {
         token: u64,
@@ -661,16 +666,38 @@ priv fn run_io_worker(
     }
 }
 
+priv fn drain_bus_out_msgs(
+    bus_out_ch: view std.sync.Channel<BusOutMsg>,
+    mut src: GaryBusSource,
+) needs { std.os.Libc } {
+    while bus_out_ch.try_recv() is .Ok(out_msg) {
+        match move out_msg {
+            .UpdateWorkspaces(entries) => src.send_workspaces(entries),
+            .UpdateFocus(focus) => src.send_focus(focus),
+        }
+    }
+}
+
 priv fn run_gary_bus_worker(
     socket_path: str,
     stop_flag: std.sync.Atomic<bool>,
     out_ch: view std.sync.Channel<WorkerMsg>,
+    bus_out_ch: view std.sync.Channel<BusOutMsg>,
+    wake_handoff_ch: view std.sync.Channel<std.os.Fd>,
 ) needs { std.os.Libc, std.sys.Clock, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.Utility)
+    let wake_rx: Option<std.os.Fd> = match wake_handoff_ch.try_recv() {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => .None,
+    }
     let src = GaryBusSource.new(socket_path.clone())
     let evs: Vec<gary_wm.core.Event> = []
     let warns: Vec<str> = []
     while !stop_flag.load(.Relaxed) {
+        if wake_rx is .Some(wfd) {
+            drain_bus_wake(wfd)
+        }
+        drain_bus_out_msgs(bus_out_ch, mut src)
         evs.clear()
         warns.clear()
         let now_ns = gary_wm.macos.uptime_nanos()
@@ -683,9 +710,14 @@ priv fn run_gary_bus_worker(
         for w in move taken_warns {
             push_worker_msg(out_ch, .Warning(move w))
         }
+        drain_bus_out_msgs(bus_out_ch, mut src)
         if !stop_flag.load(.Relaxed) {
-            src.wait_next(gary_wm.macos.uptime_nanos(), 1000i32)
+            let wake_borrowed: Option<std.os.BorrowedFd> = std.os.borrow_fd_opt(wake_rx)
+            src.wait_next(gary_wm.macos.uptime_nanos(), 1000i32, wake_borrowed)
         }
     }
     src.close()
+    if move wake_rx is .Some(wfd) {
+        std.os.close_quiet(move wfd)
+    }
 }
