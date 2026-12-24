@@ -151,7 +151,7 @@ pub fn Wm.borders_created(mut wm: Wm, id: RequestId, border: Option<CreatedBorde
                 active.borders.insert(w, next_b)
             }
         })
-        match wm.coordinator.table.get(w) { .Some(win) => wm.sync_border(win, true, mut fx), .None => drop_border(mut wm.borders, mut fx, w) }
+        match wm.coordinator.table.get_view(w) { .Some(win) => wm.sync_border(win, true, mut fx), .None => drop_border(mut wm.borders, mut fx, w) }
     } else if border is .Some(b) {
         fx.push(.Request(.Border(.Destroy(b.handle))))
     }
@@ -223,7 +223,7 @@ pub fn Wm.borders_window(mut wm: Wm, e: WindowEvent, mut fx: Vec<Effect>) {
 
 pub fn Wm.borders_arrived(mut wm: Wm, ids: [carapace.types.WindowId], mut fx: Vec<Effect>) needs { Observe } {
     if wm.borders.active.is_none() { return }
-    for id in ids { if wm.coordinator.table.get(id) is .Some(w) { wm.sync_border(w, true, mut fx) } }
+    for id in ids { if wm.coordinator.table.get_view(id) is .Some(w) { wm.sync_border(w, true, mut fx) } }
 }
 
 pub fn Wm.borders_overview(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
@@ -281,13 +281,13 @@ priv fn Wm.borders_sync_all(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
 }
 
 priv fn Wm.borders_refocus(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    let id = WindowServer.focused_window()
+    let id = wm.cached_focused_window()
     let old_opt = with_opt(mut wm.borders.active, { mut a =>
         if id != a.focused { let prev = a.focused; a.focused = id; Option.Some(prev) } else { Option.None }
     })
     if old_opt is .Some(.Some(old)) {
-        if old is .Some(wid) && wm.coordinator.table.get(wid) is .Some(w) { wm.sync_border(w, false, mut fx) }
-        if id is .Some(wid) && wm.coordinator.table.get(wid) is .Some(w) { wm.sync_border(w, true, mut fx) }
+        if old is .Some(wid) && wm.coordinator.table.get_view(wid) is .Some(w) { wm.sync_border(w, false, mut fx) }
+        if id is .Some(wid) && wm.coordinator.table.get_view(wid) is .Some(w) { wm.sync_border(w, true, mut fx) }
     }
 }
 
@@ -300,7 +300,7 @@ priv fn Wm.ui_workspace(wm: Wm) -> Option<carapace.config.WorkspaceNumber> needs
 }
 
 pub fn Wm.wants_status_refresh(wm: Wm) -> bool { !wm.sleep_wake.is_layout_suspended() && (wm.config.status_item || !wm.hotkeys.active()) }
-pub fn Wm.wants_tiler_scan(wm: Wm) -> bool { !wm.sleep_wake.is_layout_suspended() }
+pub fn Wm.wants_tiler_scan(wm: Wm) -> bool { wm.wants_other_tilers_scan() }
 priv fn Wm.wants_other_tilers_scan(wm: Wm) -> bool { !wm.sleep_wake.is_layout_suspended() && (wm.config.status_item || !wm.ui.other_tilers.is_empty()) }
 
 priv fn sync_ui_timer(cur: Option<Token>, want: bool, kind: TimerKind, interval: std.time.Duration, mut tokens: Tokens, mut fx: Vec<Effect>) -> Option<Token> {

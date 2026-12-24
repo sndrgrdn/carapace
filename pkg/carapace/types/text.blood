@@ -125,18 +125,26 @@ pub fn scalar_is_whitespace(c: std.text.Char) -> bool {
     std.text.is_whitespace(c)
 }
 
+@inline(always)
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+@inline(always)
 pub fn text_equal(a: str, b: str) -> bool {
-    a == b || nfc(a) == nfc(b)
+    if a == b { return true }
+    if is_ascii_str(a) && is_ascii_str(b) { return false }
+    nfc(a) == nfc(b)
 }
 
 pub fn text_compare(a: str, b: str) -> Ordering {
-    if a == b {
-        .Equal
-    } else if a.starts_with(b) || b.starts_with(a) {
-        std.Ord.cmp(a.len(), b.len())
-    } else {
-        std.Ord.cmp(nfc(a), nfc(b))
-    }
+    if a == b { return .Equal }
+    if is_ascii_str(a) && is_ascii_str(b) { return std.Ord.cmp(a, b) }
+    if a.starts_with(b) || b.starts_with(a) { return std.Ord.cmp(a.len(), b.len()) }
+    std.Ord.cmp(nfc(a), nfc(b))
 }
 
 pub fn text_less(a: str, b: str) -> bool {

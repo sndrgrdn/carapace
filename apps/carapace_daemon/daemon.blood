@@ -247,6 +247,7 @@ priv fn launch_daemon(
         let events: Vec<carapace.core.Event> = [.Launched(move launch)]
         let running = true
         let quit_deadline_ns: Option<u64> = .None
+        let last_housekeeping_ns: u64 = 0u64
 
         carapace.macos.finish_launching()
         let _ = app_machine.step(.DidFinishLaunching)
@@ -259,6 +260,8 @@ priv fn launch_daemon(
             } else { 0.0 }
             let _ = carapace.macos.wait_runloop_once(wait_s)
             let now_ns = carapace.macos.uptime_nanos()
+            let do_housekeeping = last_housekeeping_ns == 0u64 || now_ns >= last_housekeeping_ns + 50_000_000u64
+            if do_housekeeping { last_housekeeping_ns = now_ns }
 
             if app_delegate is .Some(dg) {
                 while dg.pop() is .Some(dev) {
@@ -270,7 +273,7 @@ priv fn launch_daemon(
                 write_log_line(carapace.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
                 running = false
             }
-            if sig_watcher is .Some(sw) {
+            if do_housekeeping && sig_watcher is .Some(sw) {
                 if (try { sw.wait(.Some(0i64))? } catch { carapace.macos.OsError { .. } => .TimedOut }) is .Signals(sigs) {
                     for s in sigs {
                         for act in app_machine.step(.Signal(s.number())) {
@@ -325,9 +328,11 @@ priv fn launch_daemon(
             swipe_comp.poll(mut events)
             ui.poll_events(mut events, mut warnings)
 
-            if move std.mem.replace(mut cfg_watch, .None) is .Some(cw) {
-                if cw.poll() is .Some(res) { events.push(.ConfigChanged(move res)) }
-                if move std.mem.replace(mut cfg_watch, .Some(move cw)) is .Some(old) { old.close() }
+            if do_housekeeping {
+                if move std.mem.replace(mut cfg_watch, .None) is .Some(cw) {
+                    if cw.poll() is .Some(res) { events.push(.ConfigChanged(move res)) }
+                    if move std.mem.replace(mut cfg_watch, .Some(move cw)) is .Some(old) { old.close() }
+                }
             }
             if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
                 sb.poll_commands(req_ch, left_ch, mut cmd_tokens, mut events)
@@ -349,7 +354,7 @@ priv fn launch_daemon(
             let batch_wall = if batch.is_empty() { carapace.core.WallTime.from_micros(0i64) } else { current_wall_time() }
             for ev in move batch {
                 if !running { break }
-                let input = carapace.core.Input { now: carapace.core.Instant.from_nanos(carapace.macos.uptime_nanos()), wall: batch_wall, event: move ev }
+                let input = carapace.core.Input { now: carapace.core.Instant.from_nanos(now_ns), wall: batch_wall, event: move ev }
                 let effects = provide {
                     MacClock, MacWindowServer(obs_state), MacDisplays, MacPointer,
                     MacApps(obs_state), MacSettings(obs_state), MacAxQuery(obs_state, shared_resp),
@@ -358,7 +363,7 @@ priv fn launch_daemon(
                 for effect in move effects {
                     match move effect {
                         .Log(line) => write_log_line(line),
-                        .Timer(cmd) => if timers.execute(cmd, carapace.macos.uptime_nanos()) is .Some(id) { events.push(.Timer(id)) },
+                        .Timer(cmd) => if timers.execute(cmd, now_ns) is .Some(id) { events.push(.Timer(id)) },
                         .StartHotkeyTap => hotkeys.start(mut events),
                         .Hotkeys(cmd) => hotkeys.apply(move cmd),
                         .SwipeTap(on) => {

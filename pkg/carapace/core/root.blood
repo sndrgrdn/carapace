@@ -164,9 +164,17 @@ pub struct Wm {
     pub follower: Follower = Follower.new(),
     pub direct: DirectSwitch = DirectSwitch.new(),
     pub commands: Commands = Commands.new(),
+    pub step_focused: Option<Option<carapace.types.WindowId>> = .None,
 }
 
 pub fn Wm.new() -> Wm { Wm {} }
+
+pub fn Wm.cached_focused_window(mut wm: Wm) -> Option<carapace.types.WindowId> needs { WindowServer } {
+    if wm.step_focused is .Some(cached) { return cached }
+    let id = WindowServer.focused_window()
+    wm.step_focused = .Some(id)
+    id
+}
 
 pub fn log_effect(level: Level, move message: str) -> Effect { .Log(LogLine.plain(level, move message)) }
 
@@ -227,11 +235,12 @@ pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
 
     wm.chain.runs = 0
     wm.chain.flood_said = false
+    wm.step_focused = .None
     let skip_observe_cache = match input.event {
         .SwipeFrame { .. } => !wm.swipe.is_idle(),
         .DisplayFrame { .. } => wm.frames.running.is_none(),
         .ConfigChanged(_) => true,
-        .WindowServer(sky) => sky.kind is .WindowMove | .WindowResize,
+        .WindowServer(sky) => sky.kind is .WindowMove | .WindowResize | .WindowReorder,
         .Command { line, .. } => !wm.displays.displays().is_empty()
             && (line.starts_with("list-workspaces") || line.starts_with("list-monitors") || line.starts_with("list-themes")),
         _ => false,
@@ -246,6 +255,7 @@ pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
             CachedApps(obs_cache), CachedSettings(obs_cache), CachedAxQuery(obs_cache),
         } { wm.step_body(move input.event, prev_claim, mut fx) }
     }
+    wm.step_focused = .None
 
     let claim = wm.focus.claimed(wm.now)
     if !wm.chain.requests.is_empty() {

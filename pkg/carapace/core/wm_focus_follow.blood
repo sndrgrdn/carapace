@@ -127,7 +127,7 @@ pub fn Wm.focus_window(mut wm: Wm, pid: carapace.types.Pid, id: carapace.types.W
 
 pub fn Wm.sync_focus(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     wm.check_release_fallback(mut fx)
-    let id = WindowServer.focused_window()
+    let id = wm.cached_focused_window()
     let deferring = wm.focus.claimed(wm.now) is .Some(c) && Option.Some(c) != id
     if id != wm.focus.last {
         wm.focus.display_before = match wm.displays.focused_display(wm.virtual_ws, .Window(wm.focus.last)) {
