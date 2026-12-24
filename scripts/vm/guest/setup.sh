@@ -1,8 +1,8 @@
 #!/bin/bash
-# Prepares a fresh guest for live gary-wm checks. Runs inside the VM only, sent by scripts/vm-setup.sh over ssh:
+# Prepares a fresh guest for live carapace checks. Runs inside the VM only, sent by scripts/vm-setup.sh over ssh:
 #   bash -s -- <expected macOS major> <bundle id>... < setup.sh
-# Grants the permissions gary-wm and the check scripts need, sets the Dock up for
-# Spaces work, keeps the guest awake, and builds the helper tools from ~/gary-wm-vm/tools/*.swift.
+# Grants the permissions carapace and the check scripts need, sets the Dock up for
+# Spaces work, keeps the guest awake, and builds the helper tools from ~/carapace-vm/tools/*.swift.
 set -u
 [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ] || { echo "refusing: not inside a virtual machine" >&2; exit 97; }
 
@@ -14,7 +14,7 @@ say() { echo "guest: $*"; }
 
 version="$(sw_vers -productVersion)"
 if [ "${version%%.*}" != "$major" ]; then
-  echo "guest runs macOS $version, not $major: use an image of macOS $major (GARY_WM_VM_IMAGE)" >&2
+  echo "guest runs macOS $version, not $major: use an image of macOS $major (CARAPACE_VM_IMAGE)" >&2
   exit 1
 fi
 say "macOS $version ($(sw_vers -buildVersion)), $(uname -m)"
@@ -27,7 +27,7 @@ done
 
 # sudo without a prompt where the image allows it; else the password on standard input.
 sudo_() {
-  if sudo -n true 2>/dev/null; then sudo "$@"; else echo "${GARY_WM_VM_PASSWORD:-admin}" | sudo -S "$@"; fi
+  if sudo -n true 2>/dev/null; then sudo "$@"; else echo "${CARAPACE_VM_PASSWORD:-admin}" | sudo -S "$@"; fi
 }
 
 # Permissions: the ssh session's responsible process (sshd-keygen-wrapper) for everything a check posts or reads,
@@ -92,11 +92,11 @@ defaults write com.apple.TextEdit RichText -int 0
 defaults write com.apple.TextEdit NSShowAppCentricOpenPanelInsteadOfUntitledFile -bool false
 
 # The helper tools: keys, click, drag.
-mkdir -p ~/gary-wm-vm/bin
-for source in ~/gary-wm-vm/tools/*.swift; do
+mkdir -p ~/carapace-vm/bin
+for source in ~/carapace-vm/tools/*.swift; do
   [ -e "$source" ] || continue
   name="$(basename "$source" .swift)"
-  if swiftc -O "$source" -o ~/gary-wm-vm/bin/"$name" 2>&1 | grep -i error; then
+  if swiftc -O "$source" -o ~/carapace-vm/bin/"$name" 2>&1 | grep -i error; then
     fail=1
   else
     say "built $name"

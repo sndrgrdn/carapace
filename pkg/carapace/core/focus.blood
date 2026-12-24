@@ -1,0 +1,193 @@
+namespace carapace.core
+
+pub const FOCUS_CLAIM_DURATION: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+pub const FOCUS_SYNC_DELAY: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+pub const REFOCUS_CHECK_DELAY: std.time.Duration = std.time.Duration { ns: 150_000_000 }
+
+@derive(std.Eq, std.Show)
+pub struct KeyboardWin {
+    pub id: Option<carapace.types.WindowId>,
+    pub pid: Option<carapace.types.Pid>,
+    pub workspace: Option<carapace.config.WorkspaceNumber>,
+    pub display: Option<DisplayUuid>,
+    pub visible: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LeavingWin {
+    pub id: carapace.types.WindowId,
+    pub pid: carapace.types.Pid,
+    pub workspace: carapace.config.WorkspaceNumber,
+    pub display: Option<DisplayUuid>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Repair {
+    pub leaving: LeavingWin,
+    pub removed: bool,
+    pub input: InputCounters,
+}
+
+pub fn Repair.allows(r: Repair, kb_opt: Option<KeyboardWin>, cur: InputCounters) -> bool {
+    let .Some(kb) = kb_opt else { return false }
+    if r.input != cur || r.input.dragged {
+        return false
+    }
+    kb.id.is_none()
+        || kb.id == .Some(r.leaving.id)
+        || (kb.workspace.is_some() && !kb.visible)
+        || (r.removed
+            && kb.pid == .Some(r.leaving.pid)
+            && kb.workspace.is_some()
+            && kb.workspace != .Some(r.leaving.workspace)
+            && kb.display.is_some()
+            && r.leaving.display.is_some()
+            && kb.display != r.leaving.display)
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ClaimState {
+    None,
+    Active { window: carapace.types.WindowId, until: Instant },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SyncState {
+    Idle,
+    Armed(Token),
+}
+
+@derive(std.Eq, std.Show)
+pub enum RefocusState {
+    Idle,
+    WaitingTimer { repair: Repair, token: Token },
+    WaitingTabRelease { repair: Repair, deadline: Instant },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum FocusLoss {
+    None,
+    Lost { window: carapace.types.WindowId, input: InputCounters },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum IgnoredFocus {
+    None,
+    Suppressed { window: carapace.types.WindowId, input: InputCounters },
+}
+
+@derive(std.Eq, std.Show)
+pub struct FocusTracker {
+    pub last: Option<carapace.types.WindowId>,
+    pub display_before: Option<DisplayUuid>,
+    pub claim: ClaimState,
+    pub sync: SyncState,
+    pub refocus: RefocusState,
+    pub loss: FocusLoss,
+    pub ignored: IgnoredFocus,
+    pub minimized: Set<carapace.types.WindowId>,
+    pub requests: Set<RequestId>,
+}
+
+pub fn FocusTracker.new() -> FocusTracker {
+    FocusTracker {
+        last: .None,
+        display_before: .None,
+        claim: .None,
+        sync: .Idle,
+        refocus: .Idle,
+        loss: .None,
+        ignored: .None,
+        minimized: Set.new(),
+        requests: Set.new(),
+    }
+}
+
+@inline(always)
+pub fn FocusTracker.last_focused(f: FocusTracker) -> Option<carapace.types.WindowId> {
+    f.last
+}
+
+pub fn FocusTracker.display_before_focus(f: FocusTracker) -> Option<DisplayUuid> {
+    f.display_before.clone()
+}
+
+@inline(always)
+pub fn FocusTracker.claimed(f: FocusTracker, now: Instant) -> Option<carapace.types.WindowId> {
+    match f.claim {
+        .Active { window, until } if now.as_nanos() < until.as_nanos() => .Some(window),
+        .None | .Active { .. } => .None,
+    }
+}
+
+pub fn FocusTracker.pending_in(f: FocusTracker, now: Instant, table: WindowTable) -> Option<carapace.types.WindowId> {
+    match f.claimed(now) {
+        .Some(w) if table.contains(w) => .Some(w),
+        _ => .None,
+    }
+}
+
+pub fn FocusTracker.check_invariants(
+    f: FocusTracker,
+    tokens: Tokens,
+    table: WindowTable,
+) -> Result<(), carapace.types.InvariantViolation> {
+    if f.sync is .Armed(tok) {
+        if !tokens.issued(tok) {
+            return .Err(carapace.types.InvariantViolation.new("FocusTracker", "sync_token"))
+        }
+    }
+    if f.refocus is .WaitingTimer { token, .. } {
+        if !tokens.issued(token) {
+            return .Err(carapace.types.InvariantViolation.new("FocusTracker", "refocus_token"))
+        }
+    }
+    let min_items = f.minimized.items_view()
+    for i in 0..min_items.len() {
+        if !table.contains(min_items[i]) {
+            return .Err(carapace.types.InvariantViolation.new("FocusTracker", "minimized"))
+        }
+    }
+    let req_items = f.requests.items_view()
+    for i in 0..req_items.len() {
+        if !tokens.issued(req_items[i].token) {
+            return .Err(carapace.types.InvariantViolation.new("FocusTracker", "requests"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn query_kb_window(virtual_ws: VirtualWorkspaces) -> Option<KeyboardWin> needs { Apps, AxQuery, WindowServer } {
+    let .Some(front) = Apps.frontmost() else { return .None }
+    let .Known(id) = AxQuery.keyboard_window(front) else { return .None }
+    let pid: Option<carapace.types.Pid> = match id {
+        .Some(w) => {
+            let info_opt = try { WindowServer.window(w)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+            match info_opt {
+                .Some(info) => .Some(info.pid),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+    let workspace: Option<carapace.config.WorkspaceNumber> = match id {
+        .Some(w) => virtual_ws.workspace_of(w),
+        .None => .None,
+    }
+    let visible = match workspace {
+        .Some(ws) => virtual_ws.is_workspace_visible(ws),
+        .None => false,
+    }
+    let display: Option<DisplayUuid> = if visible {
+        match workspace {
+            .Some(ws) => match virtual_ws.display_of(ws) {
+                .Some(d) => .Some(d.to_owned()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    .Some(KeyboardWin { id: id, pid: pid, workspace: workspace, display: move display, visible: visible })
+}

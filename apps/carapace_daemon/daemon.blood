@@ -1,0 +1,497 @@
+namespace carapace_daemon
+
+priv const WATCHED_SIGNALS: [carapace.macos.Signal; 3] = [.Terminate, .Interrupt, .Hangup]
+priv const IDLE_WAIT_SECS: f64 = 60.0
+
+priv fn support_directory(home: str) -> str { std.path.join(home, "Library/Application Support/carapace") }
+priv fn journal_path(home: str) -> str { std.path.join(support_directory(home), "journal.json") }
+
+priv fn appearance_sample(a: carapace.macos.Appearance) -> carapace.core.AppearanceSample {
+    carapace.core.AppearanceSample {
+        dark: a.dark,
+        accent: carapace.config.Color { red: a.accent_rgba[0u64], green: a.accent_rgba[1u64], blue: a.accent_rgba[2u64], alpha: a.accent_rgba[3u64] },
+        increase_contrast: a.increase_contrast,
+    }
+}
+
+priv fn load_config(path: str) -> Result<carapace.config.Config, carapace.config.Error> needs { std.sys.Fs } {
+    provide { FsSource } {
+        carapace.config.write_default_if_missing(path)
+        try carapace.config.Config.load(path)
+    }
+}
+
+priv fn perform_file(path: str, op: carapace.core.FileOp) -> Result<carapace.core.FileReply, carapace.core.FileError> needs { std.sys.Fs, carapace.macos.MacSys } {
+    match op {
+        .Read => try { .Ok(.Contents(std.sys.Fs.read(path)?)) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .Err(.NotFound),
+            std.sys.IoError { kind, path: p } => .Err(.Io("${std.text.show(kind)}: $p")),
+        },
+        .Remove => try { std.sys.Fs.remove(path)?; .Ok(.Done) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .Ok(.Done),
+            std.sys.IoError { kind, path: p } => .Err(.Io("${std.text.show(kind)}: $p")),
+        },
+        .Write(bytes) => {
+            if path.is_empty() || path.ends_with("/") { return .Err(.Io("no file name")) }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+            if parent_opt is .Some(p) && !p.is_empty() {
+                try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { kind, path: dp } => return .Err(.Io("${std.text.show(kind)}: $dp")) }
+            }
+            try { carapace.macos.write_atomic_0600(path, bytes)?; .Ok(.Done) } catch { carapace.macos.OsError { errno } => .Err(.Io("errno $errno")) }
+        }
+    }
+}
+
+priv fn write_log_line(line: carapace.core.LogLine) needs { std.sys.Stdio, carapace.macos.MacSys } {
+    let text = match line.stamp {
+        .TimeOfDay => "${carapace.macos.local_time_stamp()} ${line.message}\n",
+        .Plain => "${line.message}\n",
+    }
+    match line.level {
+        .Debug => {}
+        .Info => { let b: [u8] = text; let _ = (try std.sys.Stdio.write_out(b)).is_ok() }
+        .Warning => std.sys.Stdio.eprintln(line.message),
+    }
+}
+
+pub struct TimerWheel { priv armed: std.OrderedMap<carapace.core.TimerId, u64> = std.OrderedMap.new() }
+
+pub fn TimerWheel.new() -> TimerWheel { TimerWheel {} }
+
+pub fn TimerWheel.execute(mut w: TimerWheel, cmd: carapace.core.TimerCommand, now_ns: u64) -> Option<carapace.core.TimerId> {
+    match cmd {
+        .Cancel(id) => { let _ = w.armed.remove(id); .None }
+        .Arm { id, after } => {
+            let _ = w.armed.remove(id)
+            let delay_ns: u64 = if after.ns > 0i64 { after.ns.to_u64() } else { 0u64 }
+            if delay_ns == 0u64 { return .Some(id) }
+            w.armed.insert(id, sat_add_u64(now_ns, delay_ns))
+            .None
+        }
+    }
+}
+
+pub fn TimerWheel.drain_due(mut w: TimerWheel, now_ns: u64) -> Vec<carapace.core.TimerId> {
+    let due: Vec<carapace.core.TimerId> = []
+    if w.armed.is_empty() { return due }
+    w.armed.for_each { id, at => if at <= now_ns { due.push(id) } }
+    for id in due { let _ = w.armed.remove(id) }
+    due
+}
+
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+pub fn TimerWheel.next_deadline_ns(w: TimerWheel) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    w.armed.for_each { _id, at => earliest = min_opt_u64(earliest, .Some(at)) }
+    earliest
+}
+
+pub fn TimerWheel.clear(mut w: TimerWheel) { w.armed = std.OrderedMap.new() }
+
+priv fn next_wait_timeout_secs(now_ns: u64, timers: TimerWheel, quit_deadline_ns: Option<u64>, cfg_deadline_ns: Option<u64>) -> f64 {
+    let .Some(dl) = min_opt_u64(min_opt_u64(timers.next_deadline_ns(), quit_deadline_ns), cfg_deadline_ns) else { return IDLE_WAIT_SECS }
+    if dl <= now_ns { return 0.0 }
+    ((dl - now_ns).to_f64() / 1_000_000_000.0).min(IDLE_WAIT_SECS)
+}
+
+priv fn execute_spawn_request(req: carapace.core.SpawnRequest, exe_path: str) -> carapace.core.Completion needs { carapace.macos.MacSys, std.sys.Env } {
+    let b = std.bytes.Bytes.new()
+    if !req.env.contains("PATH") {
+        let prefixed = build_spawn_path(exe_path, std.sys.Env.var("PATH"))
+        b.push_str("export PATH='"); b.push_str(prefixed.replace("'", "'\\''")); b.push_str("'; ")
+    }
+    req.env.for_each { k, v =>
+        let val = if k == "PATH" { build_spawn_path(exe_path, .Some(v.clone())) } else { v.clone() }
+        b.push_str("export "); b.push_str(k); b.push_str("='"); b.push_str(val.replace("'", "'\\''")); b.push_str("'; ")
+    }
+    b.push_str(req.command)
+    let result: Result<carapace.types.Pid, carapace.core.SpawnError> = match carapace.macos.spawn_shell_command(bytes_into_str(move b)) {
+        .Some(pid) => .Ok(pid),
+        .None => .Err(.Failed("spawn failed")),
+    }
+    .Spawned { id: req.id, result: result }
+}
+
+priv fn execute_scan_request(req: carapace.core.ScanRequest) -> carapace.core.Completion needs { carapace.macos.MacSys } {
+    match req {
+        .OtherTilers(id) => {
+            let pids = try { carapace.macos.all_pids()? } catch { carapace.macos.OsError { .. } => [] }
+            let names: Vec<str> = []
+            for p in pids { if carapace.macos.process_name(p) is .Some(n) { names.push(n) } }
+            .OtherTilers { id: id, names: other_tilers(names) }
+        }
+    }
+}
+
+priv fn apply_app_actions(
+    acts: [AppAction],
+    now_ns: u64,
+    mut events: Vec<carapace.core.Event>,
+    mut quit_deadline_ns: Option<u64>,
+    mut running: bool,
+) needs { std.sys.Stdio, carapace.macos.MacSys, carapace.macos.MacAppKit } {
+    for act in acts {
+        match act {
+            .Deliver(c) => events.push(.TerminateRequested(c)),
+            .AnswerNow => { carapace.macos.reply_should_terminate(true); running = false }
+            .ArmDeadline(_tok, dur) => {
+                let d_ns: u64 = if dur.ns > 0i64 { dur.ns.to_u64() } else { 0u64 }
+                quit_deadline_ns = .Some(sat_add_u64(now_ns, d_ns))
+            }
+            .Abort => { write_log_line(carapace.core.LogLine.plain(.Warning, "driver: stopping without the core's exit")); running = false }
+            .StartDriver | .AnswerLater | .ReplyTerminate | .Terminate => {}
+        }
+    }
+}
+
+priv fn launch_daemon(
+    paths: Paths,
+    home: str,
+    assistive_flag: std.sync.Atomic<bool>,
+) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, carapace.macos.MacBridges, EnhancedUiBackend } {
+    let _ = carapace.macos.set_activation_policy(.Accessory)
+    let .Some(obs_state) = MacObserveState.new() else { return .Failure }
+    let sig_watcher: Option<carapace.macos.SignalWatcher> = try { .Some(carapace.macos.SignalWatcher.new(WATCHED_SIGNALS)?) } catch { carapace.macos.OsError { .. } => .None }
+    let app_delegate = carapace.macos.AppDelegateGuard.install(.Later)
+    let app_machine = AppMachine.new()
+    let config = load_config(paths.config)
+
+    let (appearance_obs, sample): (Option<carapace.macos.AppearanceObserver>, carapace.core.AppearanceSample) = match move carapace.macos.AppearanceObserver.start() {
+        .Some((obs, raw_app)) => (.Some(move obs), appearance_sample(raw_app)),
+        .None => (.None, appearance_sample(carapace.macos.read_appearance())),
+    }
+
+    let sky_opt: Option<carapace.macos.SkyObserverSession> = match move (try carapace.macos.SkyObserverSession.start()) { .Ok(s) => .Some(move s), .Err(_) => .None }
+    let launch = carapace.core.LaunchInfo {
+        config_path: paths.config.clone(),
+        socket_path: paths.socket.clone(),
+        config: move config,
+        support_directory: support_directory(home),
+        journal_path: journal_path(home),
+        window_server_events: sky_opt.is_some(),
+        appearance: sample,
+    }
+
+    let ws_obs = carapace.macos.WorkspaceObserver.new()
+    let power_obs = carapace.macos.PowerObserver.new()
+    let disp_reconfig: Option<carapace.macos.DisplayReconfigObserver> = try { .Some(carapace.macos.DisplayReconfigObserver.new()?) } catch { carapace.macos.CgError { .. } => .None }
+    let display_link = carapace.macos.DisplayLinkSession.new()
+    let cfg_watch: Option<ConfigWatchSource> = try { .Some(ConfigWatchSource.start(paths.config)?) } catch { carapace.macos.OsError { .. } => .None }
+
+    let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)
+    let raw_req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+    let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+    let left_ch: std.sync.Channel<carapace.socket.SubscriberId> = std.sync.Channel.unbounded()
+    let worker_out_ch: std.sync.Channel<WorkerMsg> = std.sync.Channel.unbounded()
+    let frame_ch0: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let frame_ch1: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let frame_ch2: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let frame_ch3: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
+    let lanes = FrameLanes { s0: frame_ch0.sink(), s1: frame_ch1.sink(), s2: frame_ch2.sink(), s3: frame_ch3.sink() }
+    let ax_ch: std.sync.Channel<AxWorkerMsg> = std.sync.Channel.unbounded()
+    let focus_ch: std.sync.Channel<FocusWorkerMsg> = std.sync.Channel.unbounded()
+    let io_ch: std.sync.Channel<IoJob> = std.sync.Channel.unbounded()
+
+    let shared_writes = std.sync.Mutex.new(carapace.frames.FrameWrites.new())
+    let shared_resp = std.sync.Mutex.new(carapace.frames.Responsiveness.new())
+    let shared_breaker = std.sync.Mutex.new(carapace.macos.FocusCircuitBreaker.new())
+    let pass_trackers = std.sync.Mutex.new(std.OrderedMap.new<u64, PassTracker>())
+    let focus_gen = std.sync.Atomic.new(0u64)
+    let cancel_gen = std.sync.Atomic.new(0u64)
+    let next_pass_token: u64 = 1u64
+
+    scope {
+        let socket_task = fork { run_socket_server_task(carapace.socket.ServerConfig.new(paths.socket.clone()), ready_ch.sink(), raw_req_ch.sink(), left_ch.sink()) }
+        let socket_wake_task = fork { run_socket_wake_relay(raw_req_ch, req_ch) }
+        let frame_task0 = fork { run_frame_lane_worker(frame_ch0, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
+        let frame_task1 = fork { run_frame_lane_worker(frame_ch1, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
+        let frame_task2 = fork { run_frame_lane_worker(frame_ch2, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
+        let frame_task3 = fork { run_frame_lane_worker(frame_ch3, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
+        let ax_task = fork { run_ax_worker(ax_ch, worker_out_ch, shared_writes, shared_resp) }
+        let focus_task = fork { run_focus_worker(focus_ch, worker_out_ch, focus_gen, shared_resp, shared_breaker) }
+        let io_task = fork { run_io_worker(io_ch, worker_out_ch) }
+
+        let socket_opt: Option<SocketBridge> = match ready_ch.recv_timeout(2_000_000_000u64) {
+            .Ok(ready) => { let sb = SocketBridge.from_ready(move ready); sb.open(); .Some(move sb) }
+            .Err(_) => .None,
+        }
+
+        let exe_path: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => std.sys.Env.arg(0u64) ?? "carapace-daemon" }
+        let watchdog: Option<carapace.macos.RecoveryWatchdog> = try {
+            .Some(carapace.macos.RecoveryWatchdog.spawn(exe_path, launch.journal_path)?)
+        } catch {
+            carapace.macos.OsError { errno } => {
+                write_log_line(carapace.core.LogLine.plain(.Warning, "recovery: watchdog not started: errno $errno"))
+                .None
+            }
+        }
+
+        let core = carapace.core.Wm.new()
+        let timers = TimerWheel.new()
+        let borders = BorderWorker.new()
+        let ui = AppUi.new()
+        let hotkeys = HotkeyTaps.new()
+        let swipe_tap = SwipeTap.new()
+        let swipe_comp = SwipeCompositor.new()
+        let passes = carapace.frames.LatestPasses.new()
+        let cmd_tokens = carapace.core.Tokens.new()
+
+        let events: Vec<carapace.core.Event> = [.Launched(move launch)]
+        let running = true
+        let quit_deadline_ns: Option<u64> = .None
+
+        carapace.macos.finish_launching()
+        let _ = app_machine.step(.DidFinishLaunching)
+
+        while running {
+            let wait_s = if events.is_empty() {
+                let cfg_dl: Option<u64> = .None
+                if cfg_watch is .Some(cw) { cfg_dl = cw.next_deadline_ns() }
+                next_wait_timeout_secs(carapace.macos.uptime_nanos(), timers, quit_deadline_ns, cfg_dl)
+            } else { 0.0 }
+            let _ = carapace.macos.wait_runloop_once(wait_s)
+            let now_ns = carapace.macos.uptime_nanos()
+
+            if app_delegate is .Some(dg) {
+                while dg.pop() is .Some(dev) {
+                    let app_ev: AppEvent = match dev { .DidFinishLaunching => .DidFinishLaunching, .ShouldTerminate => .ShouldTerminate }
+                    apply_app_actions(app_machine.step(app_ev), now_ns, mut events, mut quit_deadline_ns, mut running)
+                }
+            }
+            if quit_deadline_ns is .Some(dl) && now_ns >= dl {
+                write_log_line(carapace.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
+                running = false
+            }
+            if sig_watcher is .Some(sw) {
+                if (try { sw.wait(.Some(0i64))? } catch { carapace.macos.OsError { .. } => .TimedOut }) is .Signals(sigs) {
+                    for s in sigs {
+                        for act in app_machine.step(.Signal(s.number())) {
+                            if act is .Terminate { apply_app_actions(app_machine.step(.ShouldTerminate), now_ns, mut events, mut quit_deadline_ns, mut running) }
+                            else if act is .Abort { write_log_line(carapace.core.LogLine.plain(.Warning, "driver: stopping without the core's exit")); running = false }
+                        }
+                    }
+                }
+            }
+            if sky_opt is .Some(sky) {
+                while sky.pop() is .Some(item) {
+                    match item {
+                        .Event(ev) => events.push(.WindowServer(map_sky_event(ev))),
+                        .NotificationsDropped { count, .. } => events.push(.NotificationsDropped { dropped: count }),
+                    }
+                }
+            }
+            if ws_obs is .Some(wo) {
+                while wo.pop() is .Some(pair) {
+                    match pair {
+                        (.AppActivated, .Some(p)) => events.push(.AppActivated(p)),
+                        (.AppHidden, .Some(p)) => events.push(.AppHidden(p)),
+                        (.AppUnhidden, .Some(p)) => events.push(.AppUnhidden(p)),
+                        (.AppLaunched, .Some(p)) => events.push(.AppLaunched(p)),
+                        (.AppTerminated, .Some(p)) => events.push(.AppTerminated(p)),
+                        (.ActiveSpaceChanged, _) => events.push(.ActiveSpaceChanged),
+                        (.ScreenParametersChanged, _) => events.push(.ScreenParametersChanged),
+                        (.DesktopWallpaperChanged, _) => events.push(.DesktopWallpaperChanged),
+                        _ => {}
+                    }
+                }
+            }
+            if power_obs is .Some(po) { while po.pop() is .Some(ev) { events.push(.Power(map_power_event(ev))) } }
+            if disp_reconfig is .Some(dr) { while dr.pop() is .Some(_) { events.push(.ScreenParametersChanged) } }
+            if appearance_obs is .Some(ao) {
+                while ao.pop_changed() is .Some(a) {
+                    let (vo, sc) = carapace.macos.assistive_technology()
+                    assistive_flag.store(vo || sc, .SeqCst)
+                    events.push(.Appearance(appearance_sample(a)))
+                }
+            }
+            if display_link is .Some(dl) {
+                let latest_tick: Option<(u64, u64)> = .None
+                while dl.pop_tick() is .Some(tick) { latest_tick = .Some(tick) }
+                if latest_tick is .Some(tick) {
+                    events.push(.DisplayFrame { timestamp: carapace.core.Instant.from_nanos(tick.0), duration: std.time.Duration { ns: tick.1.to_i64() } })
+                }
+            }
+
+            let warnings: Vec<str> = []
+            hotkeys.poll(mut events)
+            swipe_tap.poll(mut events)
+            swipe_comp.poll(mut events)
+            ui.poll_events(mut events, mut warnings)
+
+            if move std.mem.replace(mut cfg_watch, .None) is .Some(cw) {
+                if cw.poll() is .Some(res) { events.push(.ConfigChanged(move res)) }
+                if move std.mem.replace(mut cfg_watch, .Some(move cw)) is .Some(old) { old.close() }
+            }
+            if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
+                sb.poll_commands(req_ch, left_ch, mut cmd_tokens, mut events)
+                for line in sb.warnings() { write_log_line(line) }
+                if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
+            }
+            for w_msg in move warnings { write_log_line(carapace.core.LogLine.plain(.Warning, move w_msg)) }
+            for tid in timers.drain_due(now_ns) { events.push(.Timer(tid)) }
+
+            while worker_out_ch.try_recv() is .Ok(wmsg) {
+                match move wmsg {
+                    .Completed(comp) => events.push(.Completed(move comp)),
+                    .Warning(msg) => write_log_line(carapace.core.LogLine.plain(.Warning, move msg)),
+                    .ActivateApp(pid) => { let _ = carapace.macos.activate_app(pid) }
+                }
+            }
+
+            let batch = std.mem.take(mut events)
+            let batch_wall = if batch.is_empty() { carapace.core.WallTime.from_micros(0i64) } else { current_wall_time() }
+            for ev in move batch {
+                if !running { break }
+                let input = carapace.core.Input { now: carapace.core.Instant.from_nanos(carapace.macos.uptime_nanos()), wall: batch_wall, event: move ev }
+                let effects = provide {
+                    MacClock, MacWindowServer(obs_state), MacDisplays, MacPointer,
+                    MacApps(obs_state), MacSettings(obs_state), MacAxQuery(obs_state, shared_resp),
+                } { core.step(move input) }
+
+                for effect in move effects {
+                    match move effect {
+                        .Log(line) => write_log_line(line),
+                        .Timer(cmd) => if timers.execute(cmd, carapace.macos.uptime_nanos()) is .Some(id) { events.push(.Timer(id)) },
+                        .StartHotkeyTap => hotkeys.start(mut events),
+                        .Hotkeys(cmd) => hotkeys.apply(move cmd),
+                        .SwipeTap(on) => {
+                            let w_buf: Vec<str> = []
+                            swipe_tap.set_enabled(on, mut w_buf)
+                            for m in move w_buf { write_log_line(carapace.core.LogLine.plain(.Warning, move m)) }
+                        }
+                        .SwipeOverlay(cmd) => swipe_comp.execute_overlay(cmd),
+                        .CaptureWorkspace { id, display, display_id, display_frame, viewport, scale, workspace, exclude_desktop } => {
+                            swipe_comp.capture_workspace(id, display, display_id, display_frame, viewport, scale, workspace, exclude_desktop)
+                        }
+                        .CaptureWallpaper { display, display_id, display_frame, viewport, scale } => {
+                            swipe_comp.capture_wallpaper(display, display_id, display_frame, viewport, scale)
+                        }
+                        .ClearSwipeWallpapers => swipe_comp.clear_wallpapers(),
+                        .ClearSwipeSnapshots => swipe_comp.clear_workspace_snapshots(),
+                        .RequestScreenCaptureAccess => { let _ = carapace.macos.request_screen_capture_access() }
+                        .WatchWindows(ids) => carapace.macos.Connection.main_connection().watch_windows(ids),
+                        .Status(view) => ui.status(view),
+                        .Menu(model) => ui.populate_menu(model),
+                        .Placeholders(view) => ui.placeholders(view),
+                        .Covers(covers) => borders.set_covers(covers),
+                        .DisplayLink(cmd) => if display_link is .Some(dl) {
+                            match cmd { .Start => dl.start(), .Stop => dl.stop(), .Drop => dl.invalidate() }
+                        },
+                        .Reply { id, reply } => {
+                            if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
+                                sb.reply(id, move reply)
+                                if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
+                            }
+                        }
+                        .Notice(n) => {
+                            if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
+                                sb.publish(n)
+                                if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
+                            }
+                        }
+                        .FrameGate(gate) => shared_writes.with { mut w => w = gate },
+                        .FramePasses(p) => passes = p,
+                        .Onboarding(view) => ui.onboarding(view),
+                        .Open(target) => ui.open(target),
+                        .LoginItem(on) => {
+                            let w_buf: Vec<str> = []
+                            ui.login_item(on, mut w_buf)
+                            for m in move w_buf { write_log_line(carapace.core.LogLine.plain(.Warning, move m)) }
+                        }
+                        .Beep => ui.beep(),
+                        .Exit => { timers.clear(); running = false; break }
+                        .Request(req) => match move req {
+                            .Ax(r) => { let _ = ax_ch.try_send(.Request(r)) }
+                            .Focus(.Window { id, pid, window, same_app }) => {
+                                let gen = focus_gen.fetch_add(1u64, .SeqCst) + 1u64
+                                let _ = focus_ch.try_send(.Job(FocusJob { id: id, pid: pid, window: window, same_app: same_app, gen: gen }))
+                            }
+                            .Focus(.Activate(pid)) => { let _ = carapace.macos.activate_app(pid) }
+                            .Focus(.Raise(plan)) => {
+                                let permit = plan.permit
+                                let targets = resolve_raise_targets(plan, shared_writes.with { w => w }, passes)
+                                if !targets.is_empty() { let _ = ax_ch.try_send(.Raise(RaiseJob { permit: permit, targets: move targets })) }
+                            }
+                            .Frames(.Apply(pass)) => dispatch_frame_apply(pass, shared_resp, pass_trackers, mut next_pass_token, lanes, mut events),
+                            .Frames(.Step { permit, jobs }) => dispatch_frame_step(permit, jobs, shared_resp, lanes),
+                            .Frames(.Forget(pid)) => {
+                                lanes_send_pid(lanes, pid, .ForgetPid(pid))
+                                let _ = ax_ch.try_send(.ForgetPid(pid))
+                                let _ = focus_ch.try_send(.ForgetPid(pid))
+                            }
+                            .Frames(.ForgetWindow(w)) => {
+                                lanes_broadcast_forget_window(lanes, w)
+                                let _ = ax_ch.try_send(.ForgetWindow(w))
+                                let _ = focus_ch.try_send(.ForgetWindow(w))
+                            }
+                            .Frames(.ForgetMinimums) => lanes_broadcast_forget_minimums(lanes),
+                            .Frames(.Cancel) => { let _ = cancel_gen.fetch_add(1u64, .SeqCst); lanes_broadcast_cancel(lanes) }
+                            .Border(breq) => if borders.execute(breq) is .Some(comp) { events.push(.Completed(move comp)) },
+                            .Spawn(sreq) => events.push(.Completed(execute_spawn_request(sreq, exe_path))),
+                            .File(freq) => { let _ = io_ch.try_send(.File(freq)) }
+                            .LoadConfig(id) => { let _ = io_ch.try_send(.LoadConfig { id: id, path: paths.config.clone() }) }
+                            .Scan(sreq) => { let _ = io_ch.try_send(.Scan(sreq)) }
+                        },
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(raw_req_ch)
+        std.sync.Channel.close(frame_ch0); std.sync.Channel.close(frame_ch1)
+        std.sync.Channel.close(frame_ch2); std.sync.Channel.close(frame_ch3)
+        std.sync.Channel.close(ax_ch)
+        std.sync.Channel.close(focus_ch)
+        std.sync.Channel.close(io_ch)
+        hotkeys.close(); swipe_tap.close(); swipe_comp.close(); borders.close(); ui.close()
+        if move socket_opt is .Some(sb) { sb.close() }
+        if move cfg_watch is .Some(cw) { cw.close() }
+        if move sig_watcher is .Some(sw) { sw.close() }
+        if move display_link is .Some(dl) { dl.close() }
+        if move disp_reconfig is .Some(dr) { dr.close() }
+        if move power_obs is .Some(po) { po.close() }
+        if move ws_obs is .Some(wo) { wo.close() }
+        if move sky_opt is .Some(sky) { sky.close() }
+        if move appearance_obs is .Some(ao) { ao.close() }
+        if move watchdog is .Some(wd) { let _wd_res = try wd.shutdown_and_wait() }
+        if move app_delegate is .Some(dg) { dg.close() }
+        socket_task.join(); socket_wake_task.join()
+        frame_task0.join(); frame_task1.join(); frame_task2.join(); frame_task3.join()
+        ax_task.join(); focus_task.join(); io_task.join()
+    }
+    let _ = std.sync.Mutex.into_inner(move shared_writes)
+    let _ = std.sync.Mutex.into_inner(move shared_resp)
+    let _ = std.sync.Mutex.into_inner(move shared_breaker)
+    let _ = std.sync.Mutex.into_inner(move pass_trackers)
+    std.sync.Channel.release(move worker_out_ch)
+    lanes_release(move lanes)
+    std.sync.Channel.release(move frame_ch0); std.sync.Channel.release(move frame_ch1)
+    std.sync.Channel.release(move frame_ch2); std.sync.Channel.release(move frame_ch3)
+    std.sync.Channel.release(move ax_ch)
+    std.sync.Channel.release(move focus_ch)
+    std.sync.Channel.release(move io_ch)
+    std.sync.Channel.close_drain(move ready_ch, { move r =>
+        let SocketReady { stopper: s0, publisher: p0 } = move r
+        carapace.socket.Stopper.close(move s0)
+        carapace.socket.Publisher.close(move p0)
+    })
+    std.sync.Channel.close_drain(move raw_req_ch, { move req =>
+        let SocketReq { client, .. } = move req
+        let _ = reply_and_close_client(move client, .Reply { reply: carapace.socket.Reply.error(carapace.socket.NO_REPLY) })
+    })
+    std.sync.Channel.close_drain(move req_ch, { move req =>
+        let SocketReq { client, .. } = move req
+        let _ = reply_and_close_client(move client, .Reply { reply: carapace.socket.Reply.error(carapace.socket.NO_REPLY) })
+    })
+    std.sync.Channel.release(move left_ch)
+    carapace.macos.reply_should_terminate(true)
+    .Success
+}

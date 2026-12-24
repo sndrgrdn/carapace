@@ -1,0 +1,874 @@
+namespace carapace.layout
+
+@inline(always)
+priv fn rect_extent(r: carapace.types.Rect, axis: carapace.types.Orientation) -> f64 {
+    match axis {
+        .Horizontal => r.width(),
+        .Vertical => r.height(),
+    }
+}
+
+@inline(always)
+priv fn step_index(i: u64, fwd: bool) -> Option<u64> {
+    if fwd {
+        .Some(i + 1u64)
+    } else if i > 0u64 {
+        .Some(i - 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn pair_node(axis: carapace.types.Orientation, move first: Node, move second: Node) -> Node {
+    let children: Vec<Node> = [move first, move second]
+    .Container(container_with_children(
+        carapace.types.ContainerOrientation.from_orientation(axis),
+        .Tiles,
+        move children,
+    ))
+}
+
+pub fn Workspace.insert(mut ws: Workspace, id: carapace.types.WindowId) {
+    let _: Outcome = ws.apply(.Insert(id))
+}
+
+pub fn Workspace.remove(mut ws: Workspace, id: carapace.types.WindowId) {
+    let _: Outcome = ws.apply(.Remove(id))
+}
+
+pub fn Workspace.set_default_layout(mut ws: Workspace, mode: carapace.types.LayoutMode) {
+    let _: Outcome = ws.apply(.SetDefaultLayout(mode))
+}
+
+pub fn Workspace.replace(mut ws: Workspace, old: carapace.types.WindowId, new: carapace.types.WindowId) {
+    let _: Outcome = ws.apply(.Replace { old: old, new: new })
+}
+
+pub fn Workspace.flatten(mut ws: Workspace) {
+    let _: Outcome = ws.apply(.Flatten)
+}
+
+pub fn Workspace.focus(mut ws: Workspace, id: carapace.types.WindowId) {
+    let _: Outcome = ws.apply(.Focus(id))
+}
+
+pub fn Workspace.balance_sizes(mut ws: Workspace) {
+    let _: Outcome = ws.apply(.BalanceSizes)
+}
+
+pub fn Workspace.set_mode(mut ws: Workspace, mode: carapace.types.LayoutMode) {
+    let _: Outcome = ws.apply(.SetLayout { mode: .Some(mode), orientation: .None })
+}
+
+pub fn Workspace.set_orientation(mut ws: Workspace, orientation: carapace.types.ContainerOrientation) {
+    let _: Outcome = ws.apply(.SetLayout { mode: .None, orientation: .Some(orientation) })
+}
+
+pub fn Workspace.toggle_fullscreen(mut ws: Workspace) {
+    let _: Outcome = ws.apply(.ToggleFullscreen)
+}
+
+pub fn Workspace.focus_toward(mut ws: Workspace, direction: carapace.types.Direction, wrapping: bool) -> bool {
+    ws.apply(.FocusToward { direction: direction, wrapping: wrapping }) == .Changed(true)
+}
+
+pub fn Workspace.swap(mut ws: Workspace, first: carapace.types.WindowId, second: carapace.types.WindowId) -> bool {
+    ws.apply(.Swap(first, second)) == .Changed(true)
+}
+
+pub fn Workspace.split(
+    mut ws: Workspace,
+    target: carapace.types.WindowId,
+    id: carapace.types.WindowId,
+    side: carapace.types.Direction,
+) -> bool {
+    ws.apply(.Split { target: target, id: id, side: side }) == .Changed(true)
+}
+
+pub fn Workspace.move_focused(mut ws: Workspace, direction: carapace.types.Direction) -> bool {
+    ws.apply(.Move(direction)) == .Changed(true)
+}
+
+pub fn Workspace.join(mut ws: Workspace, direction: carapace.types.Direction) -> bool {
+    ws.apply(.Join(direction)) == .Changed(true)
+}
+
+pub fn Workspace.rotate(mut ws: Workspace, rotation: carapace.types.Rotation) -> bool {
+    ws.apply(.Rotate(rotation)) == .Changed(true)
+}
+
+pub fn Workspace.resize_by(mut ws: Workspace, delta: f64, along: Option<carapace.types.Orientation>) -> bool {
+    ws.apply(.ResizeBy { delta: delta, along: along }) == .Changed(true)
+}
+
+pub fn Workspace.can_split(ws: Workspace, target: carapace.types.WindowId, id: carapace.types.WindowId) -> bool {
+    id != target && ws.contains(id) && ws.contains(target)
+}
+
+pub fn Workspace.resize_to(
+    mut ws: Workspace,
+    id: carapace.types.WindowId,
+    size: carapace.types.Size,
+    edges: Set<carapace.types.Direction>,
+) -> bool {
+    match ws_transact(mut ws, { w => ws_resize_window_to(mut w, id, size, edges) }) {
+        .Ok(changed) => changed,
+        .Err(_) => false,
+    }
+}
+
+priv fn edge_window_in(
+    ws: Workspace,
+    c: Container,
+    path: [u64],
+    layout: Layout,
+    side: carapace.types.Direction,
+) -> Option<carapace.types.WindowId> {
+    if c.is_empty() {
+        return .None
+    }
+    let .Some(ax) = ws_axis_of_container_in(ws, path, layout) else {
+        return .None
+    }
+    let idx: u64 = if ax != side.orientation() {
+        c.active_index()
+    } else if side.is_forward() {
+        c.len() - 1u64
+    } else {
+        0u64
+    }
+    match c.entries[idx].node {
+        .Window(id) => .Some(id),
+        .Container(inner) => {
+            let next: Vec<u64> = child_path(path, idx)
+            edge_window_in(ws, inner, next.view_of(), layout, side)
+        },
+    }
+}
+
+pub fn Workspace.edge_window(ws: Workspace, side: carapace.types.Direction) -> Option<carapace.types.WindowId> {
+    let layout: Layout = ws.tiled_layout()
+    let empty: Vec<u64> = []
+    edge_window_in(ws, ws.root, empty.view_of(), layout, side)
+}
+
+pub fn Workspace.neighbor(
+    ws: Workspace,
+    id: carapace.types.WindowId,
+    direction: carapace.types.Direction,
+) -> Option<carapace.types.WindowId> {
+    let tiled: Layout = ws.tiled_layout()
+    let empty: Vec<u64> = []
+    let resolved: Container = ws_resolving_auto(ws, ws.root, empty.view_of(), tiled)
+    let layout: Layout = Layout.empty()
+    container_lay_out_as_tiles(resolved, ws.settings.bounds, mut layout)
+    let .Some(from) = layout.frames.get_cloned(id) else {
+        return .None
+    }
+    let best_id: Option<carapace.types.WindowId> = .None
+    let best_dist: f64 = 0.0
+    for i in 0u64..layout.order.len() {
+        let other: carapace.types.WindowId = layout.order[i]
+        if other == id {
+            continue
+        }
+        let .Some(to) = layout.frames.get_cloned(other) else {
+            continue
+        }
+        let dist: f64 = match direction {
+            .Left => from.mid_x() - to.mid_x(),
+            .Right => to.mid_x() - from.mid_x(),
+            .Up => from.mid_y() - to.mid_y(),
+            .Down => to.mid_y() - from.mid_y(),
+        }
+        let overlaps: bool = match direction.orientation() {
+            .Horizontal => num_min(from.max_y(), to.max_y()) > num_max(from.min_y(), to.min_y()),
+            .Vertical => num_min(from.max_x(), to.max_x()) > num_max(from.min_x(), to.min_x()),
+        }
+        if dist > 0.0 && overlaps {
+            let better: bool = match best_id {
+                .None => true,
+                .Some(_) => dist < best_dist,
+            }
+            if better {
+                best_id = .Some(other)
+                best_dist = dist
+            }
+        }
+    }
+    best_id
+}
+
+priv fn ws_split_last(path: [u64]) -> Option<(Vec<u64>, u64)> {
+    if path.len() == 0u64 { return .None }
+    .Some((copy_path(parent_path(path)), path[path.len() - 1u64]))
+}
+
+priv fn ws_insert_window_at(mut ws: Workspace, path: [u64], id: carapace.types.WindowId, idx: u64) -> Option<()> {
+    match container_with_at_mut(mut ws.root, path, { c => container_insert_node(mut c, .Window(id), idx) }) {
+        .Some(.Some(())) => .Some(()),
+        _ => .None,
+    }
+}
+
+priv fn ws_remove_at(mut ws: Workspace, path: [u64], idx: u64) -> Option<Node> {
+    match container_with_at_mut(mut ws.root, path, { c => container_remove_node(mut c, idx) }) {
+        .Some(.Some(n)) => .Some(move n),
+        _ => .None,
+    }
+}
+
+priv fn ws_refocus(mut ws: Workspace) -> Option<()> {
+    match ws.focused() {
+        .Some(f) => ws_focus_window(mut ws, f),
+        .None => .Some(()),
+    }
+}
+
+priv fn ws_insert_window(mut ws: Workspace, id: carapace.types.WindowId) -> Option<()> {
+    if ws.contains(id) { return .Some(()) }
+    let .Some((focused, path)) = ws_focused_path(ws) else {
+        let end: u64 = ws.root.len()
+        let .Some(()) = container_insert_node(mut ws.root, .Window(id), end) else { return .None }
+        return ws_focus_window(mut ws, id)
+    }
+    let layout: Layout = ws.tiled_layout()
+    let leaf: carapace.types.Rect = layout.frames.get_cloned(focused) ?? ws_inset_bounds(ws)
+    let axis: carapace.types.Orientation = if leaf.width() >= leaf.height() { .Horizontal } else { .Vertical }
+    let .Some((pp, idx)) = ws_split_last(path.view_of()) else { return .None }
+    let .Some(parent_copy) = ws.root.container_at(pp.view_of()) else { return .None }
+    let joins: bool = parent_copy.axis(ws.rect_at(pp.view_of(), layout)) == axis || parent_copy.len() == 1u64
+    let res: Option<Option<()>> = container_with_at_mut(mut ws.root, pp.view_of(), { p =>
+        if p.len() == 1u64 && p.orientation != .Auto {
+            p.orientation = carapace.types.ContainerOrientation.from_orientation(axis)
+        }
+        if joins || p.mode == .Accordion {
+            container_insert_node(mut p, .Window(id), idx + 1u64)
+        } else {
+            container_replace_node(mut p, idx, pair_node(axis, .Window(focused), .Window(id)))
+        }
+    })
+    match res { .Some(.Some(())) => ws_focus_window(mut ws, id), _ => .None }
+}
+
+priv fn ws_remove_window(mut ws: Workspace, id: carapace.types.WindowId) -> Option<()> {
+    let .Some(path) = ws.root.path_of(id) else { return .Some(()) }
+    let .Some((pp, idx)) = ws_split_last(path.view_of()) else { return .None }
+    let .Some(_) = ws_remove_at(mut ws, pp.view_of(), idx) else { return .None }
+    ws_normalize_tree(mut ws)
+    if ws.focused() == .Some(id) {
+        ws.focus = .Nothing
+        let next_opt: Option<carapace.types.WindowId> = match ws.root.most_recent_window() {
+            .Some(w) => .Some(w),
+            .None => {
+                let wins: Vec<carapace.types.WindowId> = ws.root.windows()
+                if wins.is_empty() { .None } else { .Some(wins[0u64]) }
+            },
+        }
+        if next_opt is .Some(next) {
+            let .Some(()) = ws_focus_window(mut ws, next) else { return .None }
+        }
+    }
+    .Some(())
+}
+
+priv fn ws_replace_window(
+    mut ws: Workspace,
+    old: carapace.types.WindowId,
+    new: carapace.types.WindowId,
+) -> Option<()> {
+    let .Some(path) = ws.root.path_of(old) else {
+        return .Some(())
+    }
+    if ws.contains(new) {
+        return .Some(())
+    }
+    let .Some(()) = ws_leaf_replace(mut ws, path.view_of(), .Window(new)) else {
+        return .None
+    }
+    ws.focus = match ws.focus {
+        .Window(id) => if id == old { .Window(new) } else { .Window(id) },
+        .Fullscreen(id) => if id == old { .Fullscreen(new) } else { .Fullscreen(id) },
+        .Nothing => .Nothing,
+    }
+    let _: Option<carapace.types.Size> = ws.settings.minimum_sizes.remove(old)
+    .Some(())
+}
+
+priv fn ws_set_default_layout_inner(mut ws: Workspace, mode: carapace.types.LayoutMode) -> Option<()> {
+    if ws.default_layout == mode {
+        return .Some(())
+    }
+    let ids: Vec<carapace.types.WindowId> = ws.root.windows()
+    ws.default_layout = mode
+    ws_rebuild(mut ws, ids.view_of())
+}
+
+priv fn ws_flatten_inner(mut ws: Workspace) -> Option<()> {
+    ws_end_fullscreen(mut ws)
+    let ids: Vec<carapace.types.WindowId> = ws.root.windows()
+    ws_rebuild(mut ws, ids.view_of())
+}
+
+priv fn ws_focus_window(mut ws: Workspace, id: carapace.types.WindowId) -> Option<()> {
+    let .Some(path) = ws.root.path_of(id) else {
+        return .Some(())
+    }
+    ws.focus = match ws.focus {
+        .Fullscreen(cur) => if cur == id { .Fullscreen(id) } else { .Window(id) },
+        .Window(_) | .Nothing => .Window(id),
+    }
+    for depth in 0u64..path.len() {
+        let idx: u64 = path[depth]
+        let prefix: [u64] = path.view_of()[0u64..depth]
+        let ok: Option<bool> = container_with_at_mut(mut ws.root, prefix, { c =>
+            c.set_active(idx).is_ok()
+        })
+        if ok != .Some(true) {
+            return .None
+        }
+    }
+    .Some(())
+}
+
+priv fn ws_focus_toward_inner(
+    mut ws: Workspace,
+    dir: carapace.types.Direction,
+    wrapping: bool,
+) -> Option<bool> {
+    let .Some(focused) = ws.focused() else {
+        return .Some(false)
+    }
+    let target: Option<carapace.types.WindowId> = match ws.neighbor(focused, dir) {
+        .Some(t) => .Some(t),
+        .None => if wrapping { ws.edge_window(dir.opposite()) } else { .None },
+    }
+    match target {
+        .Some(t) => {
+            if t != focused {
+                let .Some(()) = ws_focus_window(mut ws, t) else {
+                    return .None
+                }
+                .Some(true)
+            } else {
+                .Some(false)
+            }
+        },
+        .None => .Some(false),
+    }
+}
+
+priv fn ws_set_layout_inner(
+    mut ws: Workspace,
+    mode: Option<carapace.types.LayoutMode>,
+    orientation: Option<carapace.types.ContainerOrientation>,
+) -> Option<()> {
+    ws_end_fullscreen(mut ws)
+    let .Some(focused) = ws.focused() else {
+        return .Some(())
+    }
+    let .Some(path) = ws.root.path_of(focused) else {
+        return .Some(())
+    }
+    let auto: bool = ws.settings.auto_orient_accordions
+    let pp: Vec<u64> = copy_path(parent_path(path.view_of()))
+    let res: Option<()> = container_with_at_mut(mut ws.root, pp.view_of(), { c =>
+        if mode is .Some(m) {
+            if m == .Accordion
+                && c.mode != .Accordion
+                && auto
+                && c.choice != .Chosen
+            {
+                c.orientation = .Auto
+            }
+            c.mode = m
+        }
+        if orientation is .Some(o) {
+            c.orientation = o
+            c.choice = .Chosen
+        }
+    })
+    if res.is_none() {
+        return .None
+    }
+    ws_normalize_tree(mut ws)
+    .Some(())
+}
+
+priv fn ws_swap_windows(
+    mut ws: Workspace,
+    first: carapace.types.WindowId,
+    second: carapace.types.WindowId,
+) -> Option<bool> {
+    if first == second {
+        return .Some(false)
+    }
+    let .Some(a) = ws.root.path_of(first) else {
+        return .Some(false)
+    }
+    let .Some(b) = ws.root.path_of(second) else {
+        return .Some(false)
+    }
+    let .Some(()) = ws_leaf_replace(mut ws, a.view_of(), .Window(second)) else {
+        return .None
+    }
+    let .Some(()) = ws_leaf_replace(mut ws, b.view_of(), .Window(first)) else {
+        return .None
+    }
+    let .Some(()) = ws_refocus(mut ws) else { return .None }
+    .Some(true)
+}
+
+priv fn ws_split_window(
+    mut ws: Workspace,
+    target: carapace.types.WindowId,
+    id: carapace.types.WindowId,
+    side: carapace.types.Direction,
+) -> Option<bool> {
+    if !ws.can_split(target, id) { return .Some(false) }
+    let .Some(path) = ws.root.path_of(id) else { return .Some(false) }
+    let .Some(dest) = ws.root.path_of(target) else { return .Some(false) }
+    ws_end_fullscreen(mut ws)
+    let .Some(()) = ws_detach(mut ws, path.view_of(), mut dest) else { return .None }
+    let (a, b) = if side.is_forward() { (target, id) } else { (id, target) }
+    let .Some(()) = ws_leaf_replace(mut ws, dest.view_of(), pair_node(side.orientation(), .Window(a), .Window(b))) else { return .None }
+    ws_normalize_tree(mut ws)
+    let .Some(()) = ws_refocus(mut ws) else { return .None }
+    .Some(true)
+}
+
+priv fn ws_move_in_tree(mut ws: Workspace, dir: carapace.types.Direction) -> Option<bool> {
+    ws_end_fullscreen(mut ws)
+    let .Some((focused, path)) = ws_focused_path(ws) else {
+        return .Some(false)
+    }
+    if path.is_empty() {
+        return .None
+    }
+    let axis: carapace.types.Orientation = dir.orientation()
+    let fwd: bool = dir.is_forward()
+    let layout: Layout = ws.tiled_layout()
+    let pp: Vec<u64> = copy_path(parent_path(path.view_of()))
+    let idx: u64 = path[path.len() - 1u64]
+
+    let .Some(parent_copy) = ws.root.container_at(pp.view_of()) else {
+        return .None
+    }
+    let pp_axis: carapace.types.Orientation = parent_copy.axis(ws.rect_at(pp.view_of(), layout))
+    let sib_idx_opt: Option<u64> = match step_index(idx, fwd) {
+        .Some(s) => if s < parent_copy.len() { .Some(s) } else { .None },
+        .None => .None,
+    }
+
+    let anc_opt: Option<u64> = .None
+    let d_limit: u64 = sat_sub_u64(path.len(), 1u64)
+    let d_scan: u64 = d_limit
+    while d_scan > 0u64 {
+        d_scan -= 1u64
+        if ws_axis_of_container_in(ws, path.view_of()[0u64..d_scan], layout) == .Some(axis) {
+            anc_opt = .Some(d_scan)
+            break
+        }
+    }
+
+    let empty_path: Vec<u64> = []
+    let .Some(root_axis) = ws_axis_of_container_in(ws, empty_path.view_of(), layout) else {
+        return .None
+    }
+
+    if pp_axis == axis && sib_idx_opt is .Some(sib) {
+        if parent_copy.child(sib) is .Some(.Window(other)) {
+            return ws_swap_windows(mut ws, focused, other)
+        }
+        let dest: Vec<u64> = child_path(pp.view_of(), sib)
+        loop {
+            let descend: Option<u64> = match container_node_at(ws.root, dest.view_of()) {
+                .Some(.Container(c)) => {
+                    let .Some(dest_ax) = ws_axis_of_container_in(ws, dest.view_of(), layout) else {
+                        return .None
+                    }
+                    if dest_ax != axis {
+                        .Some(c.active_index())
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+            match descend {
+                .Some(next_idx) => dest.push(next_idx),
+                .None => break,
+            }
+        }
+        let .Some(()) = ws_detach(mut ws, path.view_of(), mut dest) else {
+            return .None
+        }
+        let dest_is_container: bool = match container_node_at(ws.root, dest.view_of()) {
+            .Some(.Container(_)) => true,
+            _ => false,
+        }
+        if dest_is_container {
+            let ins_ok: Option<Option<()>> = container_with_at_mut(mut ws.root, dest.view_of(), { c =>
+                container_insert_node(mut c, .Window(focused), if fwd { 0u64 } else { c.len() })
+            })
+            if !(ins_ok is .Some(.Some(()))) { return .None }
+        } else {
+            let .Some((dest_pp, dest_last)) = ws_split_last(dest.view_of()) else { return .None }
+            let .Some(()) = ws_insert_window_at(mut ws, dest_pp.view_of(), focused, dest_last + 1u64) else { return .None }
+        }
+    } else if anc_opt is .Some(d) {
+        let outer: Vec<u64> = copy_path(path.view_of()[0u64..(d + 1u64)])
+        let .Some(()) = ws_detach(mut ws, path.view_of(), mut outer) else { return .None }
+        let .Some((outer_pp, outer_last)) = ws_split_last(outer.view_of()) else { return .None }
+        let at: u64 = outer_last + (if fwd { 1u64 } else { 0u64 })
+        let .Some(()) = ws_insert_window_at(mut ws, outer_pp.view_of(), focused, at) else { return .None }
+    } else if ws.root.len() > 1u64 && (root_axis != axis || ws.root.mode() == .Accordion) {
+        let .Some(_) = ws_remove_at(mut ws, pp.view_of(), idx) else { return .None }
+        let co: carapace.types.ContainerOrientation = carapace.types.ContainerOrientation.from_orientation(axis)
+        let old: Container = std.mem.replace(mut ws.root, Container.empty(co))
+        ws.root = container_with_children(co, .Tiles, [.Container(move old)])
+        let .Some(()) = container_insert_node(mut ws.root, .Window(focused), if fwd { 1u64 } else { 0u64 }) else { return .None }
+    } else {
+        return .Some(false)
+    }
+    ws_normalize_tree(mut ws)
+    let .Some(()) = ws_focus_window(mut ws, focused) else { return .None }
+    .Some(true)
+}
+
+priv fn ws_rotate_tree(mut ws: Workspace, rotation: carapace.types.Rotation) -> Option<bool> {
+    if ws.root.len() < 2u64 { return .Some(false) }
+    ws_end_fullscreen(mut ws)
+    let layout: Layout = ws.tiled_layout()
+    let path: Vec<u64> = []
+    container_rotate_with(mut ws.root, mut path, layout, ws_inset_bounds(ws), rotation)
+    ws_normalize_tree(mut ws)
+    let .Some(()) = ws_refocus(mut ws) else { return .None }
+    .Some(true)
+}
+
+priv fn ws_join_in_tree(mut ws: Workspace, dir: carapace.types.Direction) -> Option<bool> {
+    ws_end_fullscreen(mut ws)
+    let .Some((focused, path)) = ws_focused_path(ws) else {
+        return .Some(false)
+    }
+    let fwd: bool = dir.is_forward()
+    let layout: Layout = ws.tiled_layout()
+    let depth_opt: Option<u64> = .None
+    let d_scan: u64 = path.len()
+    while d_scan > 0u64 {
+        d_scan -= 1u64
+        let pre: [u64] = path.view_of()[0u64..d_scan]
+        let idx: u64 = path[d_scan]
+        if ws_axis_of_container_in(ws, pre, layout) == .Some(dir.orientation()) {
+            if step_index(idx, fwd) is .Some(next_idx) {
+                if ws.root.container_at(pre) is .Some(c) {
+                    if next_idx < c.len() {
+                        depth_opt = .Some(d_scan)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let .Some(depth) = depth_opt else {
+        return .Some(false)
+    }
+    let target: Vec<u64> = copy_path(path.view_of()[0u64..depth])
+    let .Some(stepped) = step_index(path[depth], fwd) else {
+        return .None
+    }
+    target.push(stepped)
+    let .Some(()) = ws_detach(mut ws, path.view_of(), mut target) else {
+        return .None
+    }
+    let across: carapace.types.Orientation = dir.orientation().opposite()
+    let target_node_opt: Option<Node> = container_node_at(ws.root, target.view_of())
+    let .Some(target_node) = target_node_opt else {
+        return .None
+    }
+    let target_is_container: bool = target_node is .Container(_)
+    if target_is_container && ws_axis_of_container(ws, target.view_of()) == .Some(across) {
+        let ins_ok: Option<Option<()>> = container_with_at_mut(mut ws.root, target.view_of(), { c =>
+            let at: u64 = if fwd { 0u64 } else { c.len() }
+            container_insert_node(mut c, .Window(focused), at)
+        })
+        if !(ins_ok is .Some(.Some(()))) {
+            return .None
+        }
+    } else {
+        let pair: Node = if fwd {
+            pair_node(across, .Window(focused), move target_node)
+        } else {
+            pair_node(across, move target_node, .Window(focused))
+        }
+        let .Some(()) = ws_leaf_replace(mut ws, target.view_of(), move pair) else {
+            return .None
+        }
+    }
+    ws_normalize_tree(mut ws)
+    let .Some(()) = ws_focus_window(mut ws, focused) else {
+        return .None
+    }
+    .Some(true)
+}
+
+priv fn ws_resize_focused(
+    mut ws: Workspace,
+    delta: f64,
+    axis: Option<carapace.types.Orientation>,
+) -> Option<bool> {
+    ws_end_fullscreen(mut ws)
+    let .Some((focused, path)) = ws_focused_path(ws) else {
+        return .Some(false)
+    }
+    let layout: Layout = ws.tiled_layout()
+    while !path.is_empty() {
+        let idx: u64 = try { path.pop()? } catch { std.NotFound => return .None }
+        let .Some(p_copy) = ws.root.container_at(path.view_of()) else {
+            return .None
+        }
+        let rect: carapace.types.Rect = ws.rect_at(path.view_of(), layout)
+        let along: carapace.types.Orientation = p_copy.axis(rect)
+        let want: carapace.types.Orientation = axis ?? along
+        if p_copy.mode() != .Tiles || p_copy.len() <= 1u64 || want != along {
+            continue
+        }
+        let gap: f64 = ws.settings.gaps.inner(along)
+        let avail: f64 = rect_extent(rect, along) - gap * (p_copy.len() - 1u64).to_f64()
+        if !avail.is_finite() || avail <= 0.0 {
+            continue
+        }
+        let ratios: Vec<f64> = p_copy.ratios()
+        if idx >= ratios.len() {
+            return .None
+        }
+        let old: f64 = ratios[idx]
+        let .Some(lower) = ws_child_floor(ws, p_copy, idx, along, gap, avail, old) else {
+            return .None
+        }
+        let others: Vec<f64> = Vec.with_capacity(ratios.len() - 1u64)
+        for i in 0u64..ratios.len() {
+            if i != idx {
+                others.push(ratios[i])
+            }
+        }
+        let .Some(min_other) = num_seq_min(others.view_of()) else {
+            return .None
+        }
+        let upper: f64 = num_max(old, 1.0 - MINIMUM_RATIO * (1.0 - old) / min_other)
+        let new_ratio: f64 = num_min(num_max(old + delta / avail, lower), upper)
+        if !((new_ratio - old).abs() > 1e-9) {
+            return .Some(false)
+        }
+        let old_root: Container = ws.root.clone()
+        let old_frame: Option<carapace.types.Rect> = ws.tiled_layout().frames.get_cloned(focused)
+        let other_sum: f64 = num_sum(others.view_of())
+        if other_sum <= 0.0 {
+            return .Some(false)
+        }
+        let scale: f64 = (1.0 - new_ratio) / other_sum
+        let mapped: Option<()> = container_with_at_mut(mut ws.root, path.view_of(), { c =>
+            container_map_ratios(mut c, { i, r => if i == idx { new_ratio } else { r * scale } })
+        })
+        if mapped.is_none() {
+            return .None
+        }
+        let new_frame: Option<carapace.types.Rect> = ws.tiled_layout().frames.get_cloned(focused)
+        if new_frame == old_frame {
+            ws.root = move old_root
+            return .Some(false)
+        }
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn first_edge_for_axis(
+    edges: Set<carapace.types.Direction>,
+    axis: carapace.types.Orientation,
+) -> Option<carapace.types.Direction> {
+    for i in 0u64..4u64 {
+        let d: carapace.types.Direction = carapace.types.Direction.ALL[i]
+        if d.orientation() == axis && edges.contains(d) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+priv fn ws_resize_window_to(
+    mut ws: Workspace,
+    id: carapace.types.WindowId,
+    size: carapace.types.Size,
+    edges: Set<carapace.types.Direction>,
+) -> Option<bool> {
+    if ws.fullscreen().is_some() {
+        return .Some(false)
+    }
+    let .Some(frame) = ws.tiled_layout().frames.get_cloned(id) else {
+        return .Some(false)
+    }
+    let did: bool = false
+    let axes: [carapace.types.Orientation; 2] = [.Horizontal, .Vertical]
+    for i in 0u64..2u64 {
+        let axis: carapace.types.Orientation = axes[i]
+        let delta: f64 = match axis {
+            .Horizontal => size.width - frame.width(),
+            .Vertical => size.height - frame.height(),
+        }
+        if !(delta.abs() >= 0.5) {
+            continue
+        }
+        let edge: Option<carapace.types.Direction> = first_edge_for_axis(edges, axis)
+        let .Some(changed) = ws_resize_along(mut ws, id, delta, axis, edge) else {
+            return .None
+        }
+        if changed {
+            did = true
+        }
+    }
+    .Some(did)
+}
+
+priv fn ws_resize_along(
+    mut ws: Workspace,
+    id: carapace.types.WindowId,
+    delta: f64,
+    axis: carapace.types.Orientation,
+    edge: Option<carapace.types.Direction>,
+) -> Option<bool> {
+    let .Some(path) = ws.root.path_of(id) else {
+        return .Some(false)
+    }
+    let layout: Layout = ws.tiled_layout()
+    let gap: f64 = ws.settings.gaps.inner(axis)
+    while !path.is_empty() {
+        let idx: u64 = try { path.pop()? } catch { std.NotFound => return .None }
+        let .Some(p_copy) = ws.root.container_at(path.view_of()) else {
+            return .None
+        }
+        let nbrs: Vec<u64> = []
+        match edge {
+            .Some(e) => {
+                if e.is_forward() {
+                    if idx + 1u64 < p_copy.len() {
+                        nbrs.push(idx + 1u64)
+                    }
+                } else if idx > 0u64 {
+                    nbrs.push(idx - 1u64)
+                }
+            },
+            .None => {
+                if idx > 0u64 {
+                    nbrs.push(idx - 1u64)
+                }
+                if idx + 1u64 < p_copy.len() {
+                    nbrs.push(idx + 1u64)
+                }
+            },
+        }
+        let rect: carapace.types.Rect = ws.rect_at(path.view_of(), layout)
+        if p_copy.mode() != .Tiles || nbrs.is_empty() || p_copy.axis(rect) != axis {
+            continue
+        }
+        let avail: f64 = rect_extent(rect, axis) - gap * (p_copy.len() - 1u64).to_f64()
+        if !avail.is_finite() || avail <= 0.0 {
+            continue
+        }
+        let orig: Vec<f64> = p_copy.ratios()
+        let ratios: Vec<f64> = orig.clone()
+        let share: f64 = delta / avail / nbrs.len().to_f64()
+        for k in 0u64..nbrs.len() {
+            let n: u64 = nbrs[k]
+            let s: f64 = if share > 0.0 {
+                let .Some(fl) = ws_child_floor(ws, p_copy, n, axis, gap, avail, orig[n]) else {
+                    return .None
+                }
+                num_min(share, ratios[n] - fl)
+            } else {
+                let .Some(fl) = ws_child_floor(ws, p_copy, idx, axis, gap, avail, orig[idx]) else {
+                    return .None
+                }
+                num_max(share, fl - ratios[idx])
+            }
+            ratios[idx] = ratios[idx] + s
+            ratios[n] = ratios[n] - s
+        }
+        let any_changed: bool = for i in 0u64..ratios.len() {
+            if (ratios[i] - orig[i]).abs() > 1e-9 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_changed {
+            return .Some(false)
+        }
+        let set_ok: Option<bool> = container_with_at_mut(mut ws.root, path.view_of(), { c =>
+            c.set_ratios(ratios.view_of()).is_ok()
+        })
+        if set_ok != .Some(true) {
+            return .None
+        }
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn ws_child_floor(
+    ws: Workspace,
+    p: Container,
+    i: u64,
+    axis: carapace.types.Orientation,
+    gap: f64,
+    avail: f64,
+    old: f64,
+) -> Option<f64> {
+    let .Some(ch) = p.child(i) else { return .None }
+    let s: f64 = node_min_extent(ch, axis, gap, ws.settings.accordion_padding, ws.settings.minimum_sizes)
+    .Some(num_min(old, num_max(MINIMUM_RATIO, s / avail)))
+}
+
+priv fn ws_leaf_replace(mut ws: Workspace, path: [u64], move node: Node) -> Option<()> {
+    if path.len() == 0u64 { return .None }
+    container_replace_at(mut ws.root, parent_path(path), path[path.len() - 1u64], move node)
+}
+
+priv fn ws_focused_path(ws: Workspace) -> Option<(carapace.types.WindowId, Vec<u64>)> {
+    let .Some(f) = ws.focused() else { return .None }
+    let .Some(p) = ws.root.path_of(f) else { return .None }
+    .Some((f, move p))
+}
+
+priv fn ws_normalize_tree(mut ws: Workspace) {
+    container_normalize(mut ws.root)
+    if ws.root.len() == 1u64 && ws.root.child(0u64) is .Some(.Container(_)) {
+        if container_remove_node(mut ws.root, 0u64) is .Some(.Container(only)) {
+            ws.root = move only
+        }
+    }
+}
+
+priv fn ws_detach(mut ws: Workspace, path: [u64], mut other: Vec<u64>) -> Option<()> {
+    if path.len() == 0u64 { return .None }
+    let level: u64 = path.len() - 1u64
+    let idx: u64 = path[level]
+    let prefix: [u64] = path[0u64..level]
+    let .Some(_) = ws_remove_at(mut ws, prefix, idx) else { return .None }
+    if other.len() > level {
+        let prefix_matches: bool = for i in 0u64..level {
+            if other[i] != prefix[i] { break false }
+        } else { true }
+        if prefix_matches && other[level] > idx { other[level] = other[level] - 1u64 }
+    }
+    .Some(())
+}
+
+priv fn ws_rebuild(mut ws: Workspace, ids: [carapace.types.WindowId]) -> Option<()> {
+    let mode: carapace.types.LayoutMode = ws.default_layout
+    let children: Vec<Node> = Vec.with_capacity(ids.len())
+    for id in ids { children.push(.Window(id)) }
+    ws.root = container_with_children(root_orientation(mode, ws.settings.auto_orient_accordions), mode, move children)
+    ws_refocus(mut ws)
+}

@@ -1,0 +1,270 @@
+namespace carapace.core
+
+pub const APP_SWITCHER_WINDOW: std.time.Duration = std.time.Duration { ns: 350_000_000 }
+pub const PENDING_FOLLOW_WINDOW: std.time.Duration = std.time.Duration { ns: 1_750_000_000 }
+pub const SAME_DISPLAY_BOUNCE: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+pub const CROSS_DISPLAY_BOUNCE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+pub const POST_PARK_STALE_FOCUS: std.time.Duration = std.time.Duration { ns: 750_000_000 }
+pub const GONE_WINDOW: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+pub const SIBLING_HANDOFF: std.time.Duration = std.time.Duration { ns: 1_500_000_000 }
+pub const FOLLOW_WINDOW_GRACE: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+pub const FOLLOW_POLL_INTERVAL: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+pub const LOOP_FOLLOWS: u64 = 4
+pub const LOOP_WINDOW: std.time.Duration = std.time.Duration { ns: 3_000_000_000 }
+pub const LOOP_PAUSE: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+pub const FINDER_BUNDLE: str = "com.apple.finder"
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DirectSwitchEvent { AppSwitcherCommitted(Instant), DockClicked(Instant) }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct DirectSwitch {
+    pub app_switcher_at: Option<Instant> = .None,
+    pub dock_click_at: Option<Instant> = .None,
+}
+
+pub fn DirectSwitch.new() -> DirectSwitch { DirectSwitch {} }
+
+priv fn later_of(old: Option<Instant>, now: Instant) -> Option<Instant> {
+    let l = match old { .Some(o) if o > now => o, _ => now }
+    if l > Instant.ZERO { .Some(l) } else { .None }
+}
+
+priv fn is_fresh_switch(at: Option<Instant>, now: Instant) -> bool {
+    match at { .Some(t) => match now.checked_since(t) { .Some(age) => age < APP_SWITCHER_WINDOW, .None => false }, .None => false }
+}
+
+pub fn DirectSwitch.step(mut ds: DirectSwitch, event: DirectSwitchEvent) {
+    match event {
+        .AppSwitcherCommitted(now) => { ds.app_switcher_at = later_of(ds.app_switcher_at, now) }
+        .DockClicked(now) => { ds.dock_click_at = later_of(ds.dock_click_at, now) }
+    }
+}
+
+pub fn DirectSwitch.consume(mut ds: DirectSwitch, now: Instant, bundle: Option<str>) -> bool {
+    let is_finder = bundle == .Some(FINDER_BUNDLE)
+    let sw = is_fresh_switch(ds.app_switcher_at, now)
+    let dock = is_fresh_switch(ds.dock_click_at, now)
+    ds.app_switcher_at = .None
+    ds.dock_click_at = .None
+    sw || (dock && !is_finder)
+}
+
+pub fn DirectSwitch.check_invariants(ds: DirectSwitch, now: Instant) -> Result<(), carapace.types.InvariantViolation> {
+    if ds.app_switcher_at is .Some(at) { check_inv(at > Instant.ZERO && at <= now, "DirectSwitch", "app_switcher_at out of bounds")? }
+    if ds.dock_click_at is .Some(at) { check_inv(at > Instant.ZERO && at <= now, "DirectSwitch", "dock_click_at out of bounds")? }
+    .Ok(())
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum TrackedFront { Uninstalled, Installed(Option<carapace.types.Pid>) }
+
+@derive(std.Eq, std.Show)
+pub enum SwitchOrigin {
+    None,
+    ArrivalPending { at: Instant, display: Option<DisplayUuid> },
+    Settled { at: Instant, display: Option<DisplayUuid> },
+}
+
+@derive(std.Eq, std.Show)
+pub enum SwitchEvent {
+    OwnSwitch { at: Instant, display: Option<DisplayUuid> },
+    ConsumeArrival { now: Instant, direct: bool },
+}
+
+pub fn SwitchOrigin.step(mut so: SwitchOrigin, move event: SwitchEvent) -> bool {
+    match (std.mem.replace(mut so, .None), move event) {
+        (_, .OwnSwitch { at, display }) => { so = .ArrivalPending { at: at, display: move display }; false }
+        (.ArrivalPending { at, display }, .ConsumeArrival { now, direct: false }) => {
+            so = .Settled { at: at, display: move display }
+            match now.checked_since(at) { .Some(age) => age < SAME_DISPLAY_BOUNCE, .None => false }
+        }
+        (state, .ConsumeArrival { .. }) => { so = move state; false }
+    }
+}
+
+pub fn SwitchOrigin.bounce_suppressed(so: SwitchOrigin, activation_at: Instant, target_display: DisplayUuid) -> bool {
+    let (at, disp) = match so {
+        .None => return false,
+        .ArrivalPending { at, display } | .Settled { at, display } => (at, display.clone()),
+    }
+    let .Some(age) = activation_at.checked_since(at) else { return false }
+    let window = match disp { .Some(d) if d != target_display => CROSS_DISPLAY_BOUNCE, _ => SAME_DISPLAY_BOUNCE }
+    age < window
+}
+
+pub fn SwitchOrigin.check_invariants(so: SwitchOrigin, now: Instant) -> Result<(), carapace.types.InvariantViolation> {
+    match so {
+        .None => .Ok(()),
+        .ArrivalPending { at, .. } | .Settled { at, .. } => check_inv(at <= now, "Follower", "switch timestamp is in the future"),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum LoopGuard { Watching { recent: Vec<(Instant, str)> }, Paused { until: Instant } }
+
+@derive(std.Eq, std.Show)
+pub enum LoopEvent { Check(Instant), Record { now: Instant, text: str } }
+
+@derive(std.Eq, std.Show)
+pub enum LoopOutcome { Allowed, Paused, Tripped(str) }
+
+pub fn LoopGuard.step(mut lg: LoopGuard, move event: LoopEvent) -> LoopOutcome {
+    match (std.mem.replace(mut lg, .Watching { recent: [] }), move event) {
+        (.Watching { recent }, .Check(_)) => { lg = .Watching { recent: move recent }; .Allowed }
+        (.Paused { until }, .Check(now)) => if now < until { lg = .Paused { until: until }; .Paused } else { .Allowed },
+        (.Paused { until }, .Record { .. }) => { lg = .Paused { until: until }; .Paused }
+        (.Watching { recent }, .Record { now, text }) => {
+            let kept: Vec<(Instant, str)> = []
+            for pair in recent { if now.saturating_since(pair.0) < LOOP_WINDOW { kept.push((pair.0, pair.1.clone())) } }
+            kept.push((now, move text))
+            if kept.len() >= LOOP_FOLLOWS {
+                let trail: Vec<str> = Vec.with_capacity(kept.len())
+                for pair in kept { trail.push("${now.saturating_since(pair.0).ns / 1_000_000} ms ago: ${pair.1}") }
+                let msg = "activate: ${kept.len()} follows in ${LOOP_WINDOW.ns / 1_000_000_000} s look like a loop; not following for ${LOOP_PAUSE.ns / 1_000_000_000} s\n  ${std.text.join(trail, "\n  ")}"
+                lg = .Paused { until: now.saturating_add(LOOP_PAUSE) }
+                .Tripped(move msg)
+            } else {
+                lg = .Watching { recent: move kept }
+                .Allowed
+            }
+        }
+    }
+}
+
+pub fn LoopGuard.check_invariants(lg: LoopGuard, now: Instant) -> Result<(), carapace.types.InvariantViolation> {
+    if lg is .Watching { recent } {
+        check_inv(recent.len() < LOOP_FOLLOWS, "Follower", "loop-guard recent >= LOOP_FOLLOWS")?
+        for i in 0..recent.len() {
+            check_inv(recent[i].0 <= now, "Follower", "loop-guard timestamp in future")?
+            if i > 0 { check_inv(recent[i - 1].0 <= recent[i].0, "Follower", "loop-guard history unsorted")? }
+        }
+    }
+    .Ok(())
+}
+
+@derive(std.Eq, std.Show)
+pub struct GraceFollow {
+    pub pid: carapace.types.Pid,
+    pub name: str,
+    pub prev: Option<carapace.types.Pid>,
+    pub origin: Option<carapace.config.WorkspaceNumber>,
+    pub at: Instant,
+    pub direct: bool,
+    pub token: Token,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingFollow {
+    pub pid: carapace.types.Pid,
+    pub name: str,
+    pub origin: Option<carapace.config.WorkspaceNumber>,
+    pub direct: bool,
+    pub deadline: Instant,
+    pub poll: Token,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FollowPhase { Idle, Grace(GraceFollow), Polling(PendingFollow) }
+
+@derive(std.Eq, std.Show)
+pub enum FollowPhaseEvent {
+    BeginGrace(GraceFollow),
+    BeginPolling(PendingFollow),
+    SupersededByActivation,
+    OwnSwitch,
+    Clear,
+    AbortPoll,
+    WindowArrived,
+    GraceFired(Token),
+    PollFired(Token),
+    RearmPoll(Token),
+}
+
+@derive(std.Eq, std.Show)
+pub enum FollowPhaseEffect {
+    None,
+    Cancel(TimerKind, Token),
+    CancelAndLog { kind: TimerKind, token: Token, message: str },
+    RunGrace(GraceFollow),
+    RunPoll(PendingFollow),
+}
+
+priv fn cancel_phase(prev: FollowPhase) -> FollowPhaseEffect {
+    match prev {
+        .Idle => .None,
+        .Grace(old) => .Cancel(.FollowGrace, old.token),
+        .Polling(old) => .Cancel(.FollowPoll, old.poll),
+    }
+}
+
+pub fn FollowPhase.step(mut fp: FollowPhase, move event: FollowPhaseEvent) -> FollowPhaseEffect {
+    let cur = std.mem.replace(mut fp, .Idle)
+    match move event {
+        .BeginGrace(g) => { fp = .Grace(move g); cancel_phase(cur) }
+        .BeginPolling(p) => { fp = .Polling(move p); cancel_phase(cur) }
+        .SupersededByActivation => match move cur {
+            .Grace(old) => .CancelAndLog { kind: .FollowGrace, token: old.token, message: "activate ${old.name}: not followed, another app was activated" },
+            .Polling(old) => .Cancel(.FollowPoll, old.poll),
+            .Idle => .None,
+        },
+        .OwnSwitch => match move cur {
+            .Grace(old) => .CancelAndLog { kind: .FollowGrace, token: old.token, message: "activate ${old.name}: not followed, the workspace changed meanwhile" },
+            .Polling(old) => .Cancel(.FollowPoll, old.poll),
+            .Idle => .None,
+        },
+        .Clear => cancel_phase(cur),
+        .WindowArrived => match move cur {
+            .Polling(old) => .Cancel(.FollowPoll, old.poll),
+            other => { fp = move other; .None }
+        },
+        .AbortPoll => match move cur {
+            .Polling(_) => .None,
+            other => { fp = move other; .None }
+        },
+        .GraceFired(tok) => match move cur {
+            .Grace(g) if g.token == tok => .RunGrace(move g),
+            other => { fp = move other; .None }
+        },
+        .PollFired(tok) => match move cur {
+            .Polling(p) if p.poll == tok => { let copy = p.clone(); fp = .Polling(move p); .RunPoll(move copy) }
+            other => { fp = move other; .None }
+        },
+        .RearmPoll(next) => match move cur {
+            .Polling(p) => { p.poll = next; fp = .Polling(move p); .None }
+            other => { fp = move other; .None }
+        },
+    }
+}
+
+pub fn FollowPhase.check_invariants(fp: FollowPhase, now: Instant, tokens: Tokens) -> Result<(), carapace.types.InvariantViolation> {
+    match fp {
+        .Idle => .Ok(()),
+        .Grace(g) => check_inv(g.at <= now && tokens.issued(g.token), "Follower", "invalid GraceFollow state"),
+        .Polling(p) => check_inv(tokens.issued(p.poll), "Follower", "invalid PendingFollow token"),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Follower {
+    pub switch: SwitchOrigin = .None,
+    pub last_gone: Option<(carapace.types.Pid, Instant)> = .None,
+    pub last_closed: std.OrderedMap<carapace.types.Pid, Instant> = std.OrderedMap.new(),
+    pub last_parked: std.OrderedMap<carapace.types.Pid, Instant> = std.OrderedMap.new(),
+    pub active: TrackedFront = .Uninstalled,
+    pub phase: FollowPhase = .Idle,
+    pub loop_guard: LoopGuard = .Watching { recent: [] },
+}
+
+pub fn Follower.new() -> Follower { Follower {} }
+
+pub fn Follower.check_invariants(f: Follower, now: Instant, tokens: Tokens) -> Result<(), carapace.types.InvariantViolation> {
+    f.switch.check_invariants(now)?
+    f.phase.check_invariants(now, tokens)?
+    f.loop_guard.check_invariants(now)?
+    if f.last_gone is .Some(pair) { check_inv(pair.1 <= now, "Follower", "last_gone timestamp in future")? }
+    let bad = false
+    f.last_closed.for_each { _pid, at => if at > now { bad = true } }
+    f.last_parked.for_each { _pid, at => if at > now { bad = true } }
+    check_inv(!bad, "Follower", "suppression timestamp is in the future")
+}

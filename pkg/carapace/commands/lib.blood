@@ -1,0 +1,147 @@
+namespace carapace.commands
+
+@derive(std.Eq, std.Hash)
+pub struct CommandError {
+    pub input: str,
+    pub message: str,
+}
+
+pub fn CommandError.new(input: str, move message: str) -> CommandError {
+    CommandError {
+        input: input.clone(),
+        message: move message,
+    }
+}
+
+impl std.Show for CommandError {
+    fn show(x: CommandError, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+@derive(std.Eq, std.Hash)
+pub struct FormatError {
+    pub input: str,
+    pub message: str,
+}
+
+pub fn FormatError.new(input: str, move message: str) -> FormatError {
+    FormatError {
+        input: input.clone(),
+        message: move message,
+    }
+}
+
+impl std.Show for FormatError {
+    fn show(x: FormatError, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+priv fn expected_list(kind: str, got: str, all: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("unknown ")
+    out.push_str(kind)
+    out.push_str(" '")
+    out.push_str(got)
+    out.push_str("', expected one of: ")
+    for i in 0u64..all.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(all[i])
+    }
+    out.into_str_lossy()
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub enum FindingLevel { Error, Warning }
+
+pub fn FindingLevel.as_str(l: FindingLevel) -> str {
+    match l { .Error => "error", .Warning => "warning" }
+}
+
+impl std.Show for FindingLevel {
+    fn show(x: FindingLevel, mut s: str) { s.push(x.as_str()) }
+}
+
+@derive(std.Eq)
+pub struct ConfigFinding {
+    pub level: FindingLevel,
+    pub message: str,
+}
+
+impl std.Show for ConfigFinding {
+    fn show(x: ConfigFinding, mut s: str) {
+        std.Show.show(x.level, mut s)
+        s.push(": ")
+        s.push(x.message)
+    }
+}
+
+priv fn check_command_list(cmds: [str], place: str, mut out: Vec<ConfigFinding>) {
+    for i in 0u64..cmds.len() {
+        let res: Result<Command, CommandError> = try Command.parse(cmds[i])
+        if res is .Err(e) {
+            out.push(ConfigFinding {
+                level: .Error,
+                message: "$place: ${e.message}",
+            })
+        }
+    }
+}
+
+priv fn sort_binding_order(mut entries: Vec<(str, u64)>) {
+    entries.sort_by { a, b => carapace.types.text_compare(a.0, b.0) }
+}
+
+pub fn check_config(config: carapace.config.Config) -> Vec<ConfigFinding> {
+    let out: Vec<ConfigFinding> = []
+    for i in 0u64..config.warnings.len() {
+        out.push(ConfigFinding {
+            level: .Warning,
+            message: std.text.show(config.warnings[i]),
+        })
+    }
+    if config.bindings.is_empty() {
+        out.push(ConfigFinding {
+            level: .Warning,
+            message: "no [bindings]: no key bindings are active",
+        })
+    }
+
+    let binding_order: Vec<(str, u64)> = Vec.with_capacity(config.bindings.len())
+    for i in 0u64..config.bindings.len() {
+        if config.bindings.key_view_at(i) is .Some(combo) {
+            binding_order.push((std.text.show(combo), i))
+        }
+    }
+    sort_binding_order(mut binding_order)
+    for i in 0u64..binding_order.len() {
+        let combo: str = binding_order[i].0
+        let idx: u64 = binding_order[i].1
+        if config.bindings.value_view_at(idx) is .Some(cmds) {
+            check_command_list(cmds.as_slice(), "bindings.$combo", mut out)
+        }
+    }
+
+    for i in 0u64..config.rules.len() {
+        check_command_list(config.rules[i].run.as_slice(), "rules[$i].run", mut out)
+    }
+
+    check_command_list(config.hooks.startup.view_of(), "hooks.startup", mut out)
+    check_command_list(config.hooks.workspace_changing.view_of(), "hooks.workspace-changing", mut out)
+    check_command_list(config.hooks.workspace_changed.view_of(), "hooks.workspace-changed", mut out)
+    check_command_list(config.hooks.focus_changed.view_of(), "hooks.focus-changed", mut out)
+    check_command_list(config.hooks.focused_display_changed.view_of(), "hooks.focused-display-changed", mut out)
+    check_command_list(config.hooks.display_changed.view_of(), "hooks.display-changed", mut out)
+    check_command_list(config.hooks.theme_changed.view_of(), "hooks.theme-changed", mut out)
+
+    let trigger_entries: Vec<(carapace.config.TriggerName, Vec<str>)> = config.triggers.entries()
+    for i in 0u64..trigger_entries.len() {
+        let tname: view str = trigger_entries[i].0.as_str()
+        check_command_list(trigger_entries[i].1.view_of(), "triggers.$tname", mut out)
+    }
+
+    out
+}

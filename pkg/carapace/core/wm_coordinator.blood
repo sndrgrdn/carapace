@@ -1,0 +1,914 @@
+namespace carapace.core
+
+priv const COORDINATOR_SETTLE_LIMIT: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+priv const COORDINATOR_CLASSIFY_RETRY: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+
+priv fn default_layout_mode(cfg: carapace.config.Config) -> carapace.types.LayoutMode {
+    if cfg.default_layout == .Accordion { .Accordion } else { .Tiles }
+}
+
+priv fn coord_refused(mut fx: Vec<Effect>, what: str, ws_num: carapace.config.WorkspaceNumber, err: str) {
+    fx.push(.Log(LogLine.plain(.Warning, "coordinator: $what of workspace ${ws_num.get()} refused: $err")))
+}
+
+priv fn apply_workspace_widths(mut ws: carapace.layout.Workspace, cfg: carapace.config.Config, ws_num: carapace.config.WorkspaceNumber, mut fx: Vec<Effect>) {
+    if ws.set_fullscreen_width(cfg.fullscreen_width.get()) is .Err(e) { coord_refused(mut fx, "fullscreen width", ws_num, "$e") }
+    if ws.set_lone_window_width(.Some(cfg.lone_window_share().get())) is .Err(e) { coord_refused(mut fx, "lone window width", ws_num, "$e") }
+}
+
+priv fn cancel_tracked_timers(id: carapace.types.WindowId, tracked: Tracked, mut fx: Vec<Effect>) {
+    tracked.cancel_timers(id, mut fx)
+}
+
+priv fn listed_as_live_normal_candidate(id: carapace.types.WindowId, pid: carapace.types.Pid) -> bool needs { WindowServer } {
+    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => return true }
+    for w in listed {
+        if w.id == id && w.pid == pid && w.level == 0 && w.alpha.is_finite() && w.alpha > 0.0 { return true }
+    }
+    false
+}
+
+priv fn Wm.table_step(mut wm: Wm, move input: TableInput) -> TableStep needs { Observe } {
+    let retire: RetirePolicy = if wm.sleep_wake.retire_inaccessible_paused(wm.now) { .PauseInaccessible } else { .Normal }
+    wm.coordinator.table.step_with_policy(wm.now, wm.wall, mut wm.tokens, move input, retire)
+}
+
+pub fn Wm.coord_seed(mut wm: Wm, subscribed: bool, mut fx: Vec<Effect>) needs { Observe } {
+    if subscribed {
+        let step = wm.table_step(.Seed)
+        for e in move step.effects { fx.push(move e) }
+        wm.coord_update_overview(mut fx)
+    }
+}
+
+pub fn Wm.coord_start_tiling(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.subscribed {
+        for id in wm.coordinator.table.ids() {
+            if wm.coordinator.table.get(id) is .Some(w) { wm.coord_track_window(w, mut fx) }
+        }
+        wm.sync_focus(mut fx)
+    } else {
+        wm.coord_reconcile(mut fx)
+    }
+}
+
+pub fn Wm.coord_window_server(mut wm: Wm, event: SkyEvent, mut fx: Vec<Effect>) needs { Observe } {
+    let kind = event.kind
+    let ev_pid = event.pid
+    let ev_win = event.window
+    let step = wm.table_step(.Sky(event))
+    let trigger_pid: Option<carapace.types.Pid> = match ev_pid {
+        .Some(p) => .Some(p),
+        .None => match ev_win {
+            .Some(wid) => match wm.coordinator.table.get(wid) { .Some(w) => .Some(w.pid), .None => .None },
+            .None => .None,
+        },
+    }
+    let prev_hint = std.mem.replace(mut wm.coordinator.rescue_pid_hint, trigger_pid)
+    wm.coord_take_in(move step, mut fx)
+    if kind is .WindowCreate | .WindowUpdate | .WindowUnhide { wm.rescue_offscreen_modals(mut fx) }
+    wm.coordinator.rescue_pid_hint = prev_hint
+}
+
+pub fn Wm.coord_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    match id.kind {
+        .MoveSettle(_) => { let s = wm.table_step(.Timer(id)); wm.coord_take_in(move s, mut fx) }
+        .ClassifyRetry(w) => wm.coord_classify_retry(w, id.token, mut fx),
+        .TabRelease(w) => wm.coord_tab_release(w, id.token, mut fx),
+        .OverviewSettle => wm.coord_overview_settled(id.token, mut fx),
+        .ParkRestoreRetry(w) => wm.park_restore_retry_tick(w, id.token, mut fx),
+        _ => {}
+    }
+}
+
+pub fn Wm.coord_completion(mut wm: Wm, c: Completion, mut fx: Vec<Effect>) needs { Observe } {
+    if c is .Ax { id, result } { wm.coord_classified(id, result, mut fx) }
+}
+
+pub fn Wm.coord_reconcile(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    wm.coord_configure_workspaces(mut fx)
+    let s = wm.table_step(.Reconcile)
+    wm.coord_take_in(move s, mut fx)
+    wm.coord_retrack_needed(.None, mut fx)
+    wm.coord_fit_to_displays(mut fx)
+    let vws = wm.virtual_ws
+    map_retain(mut wm.coordinator.workspaces, { ws, tree => !(vws.display_of(ws).is_none() && tree.is_empty()) })
+    wm.coordinator.mark_all_flush(.Animate)
+    if wm.tiling().is_on() && !wm.coordinator.overview_active() { wm.park_hidden_workspaces(mut fx) }
+    wm.sync_focus(mut fx)
+}
+
+pub fn Wm.coord_reconcile_drift(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let check_frame = wm.frames.running.is_none() && wm.frames.in_flight.is_empty() && wm.drag.dragging().is_none()
+    let step = wm.table_step(.ReconcileDrift { check_frame: check_frame })
+    if step.published.is_empty() && step.effects.is_empty() { return }
+    wm.coord_take_in(move step, mut fx)
+    wm.coord_fit_to_displays(mut fx)
+    if wm.tiling().is_on() && !wm.coordinator.overview_active() { wm.park_hidden_workspaces(mut fx) }
+    wm.sync_focus(mut fx)
+}
+
+pub fn Wm.coord_reconcile_windows(mut wm: Wm, move only: Option<Vec<carapace.types.WindowId>>, mut fx: Vec<Effect>) needs { Observe } {
+    let retrack = only.clone()
+    let input: TableInput = match move only { .Some(ids) => .ReconcileIds(move ids), .None => .Reconcile }
+    let s = wm.table_step(move input)
+    wm.coord_take_in(move s, mut fx)
+    wm.coord_retrack_needed(move retrack, mut fx)
+}
+
+priv fn Wm.needs_reconcile_track(wm: Wm, w: Window) -> bool {
+    if !wm.is_manageable(w) || wm.close_watch.is_closing(w.id) { return false }
+    let Some(ws) = wm.virtual_ws.workspace_of(w.id) else { return true }
+    match wm.coordinator.tracked.get_view(w.id) {
+        .None | .Some(.Settling { .. } | .Tiling(.Untiled { .. } | .Held { .. } | .Tiled { departing: .Some(_), .. })) => true,
+        .Some(.Tiling(.Tiled { workspace, departing: .None, .. })) => workspace != ws || w.sticky,
+        .Some(.Classifying { .. } | .Floating { .. }) => false,
+    }
+}
+
+priv fn Wm.coord_retrack_needed(mut wm: Wm, move only: Option<Vec<carapace.types.WindowId>>, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() { return }
+    let candidates: Vec<carapace.types.WindowId> = []
+    match move only {
+        .Some(ids) => for id in ids { if wm.coordinator.table.get(id) is .Some(w) && wm.needs_reconcile_track(w) { candidates.push(id) } },
+        .None => wm.coordinator.table.windows.for_each { wid, w => if wm.needs_reconcile_track(w) { candidates.push(wid) } },
+    }
+    for id in candidates { if wm.coordinator.table.get(id) is .Some(w) { wm.coord_track_window(w, mut fx) } }
+}
+
+pub fn Wm.place_tiled_in_workspace(
+    mut wm: Wm,
+    wid: carapace.types.WindowId,
+    to: carapace.config.WorkspaceNumber,
+    departing: Option<Departing>,
+    tabs: TabEligibility,
+    snap_dest: bool,
+    mut fx: Vec<Effect>,
+) -> bool needs { Observe } {
+    if wm.ensure_workspace_tree(to, mut fx).is_some() {
+        let _ = wm.coordinator.insert_in_workspace(to, wid)
+        wm.coordinator.tracked.insert(wid, .Tiling(.Tiled { workspace: to, departing: departing, tabs: tabs }))
+        if snap_dest { wm.coordinator.mark_flush(to, .Snap) }
+        true
+    } else {
+        if departing is .Some(d) { cancel_timer(mut fx, .TabRelease(wid), d.release) }
+        wm.coordinator.tracked.insert(wid, .Tiling(.Untiled { tabs: tabs }))
+        wm.coord_settle_tabs(wid, mut fx)
+        wm.check_release_fallback(mut fx)
+        false
+    }
+}
+
+pub fn Wm.migrate_tiled_window(
+    mut wm: Wm,
+    wid: carapace.types.WindowId,
+    from: carapace.config.WorkspaceNumber,
+    to: carapace.config.WorkspaceNumber,
+    departing: Option<Departing>,
+    tabs: TabEligibility,
+    snap_dest: bool,
+    mut fx: Vec<Effect>,
+) -> bool needs { Observe } {
+    let _ = wm.coordinator.remove_from_workspace(from, wid)
+    wm.place_tiled_in_workspace(wid, to, departing, tabs, snap_dest, mut fx)
+}
+
+pub fn Wm.apply_reconcile_delta(mut wm: Wm, move delta: ReconcileDelta, topology_changed: bool, mut fx: Vec<Effect>) needs { Observe } {
+    wm.covers_displays_rev = wm.covers_displays_rev.wrapping_add(1)
+    let migrated_list: Vec<(carapace.types.WindowId, carapace.config.WorkspaceNumber, carapace.config.WorkspaceNumber)> = []
+    delta.migrated_windows.for_each { wid, pair => migrated_list.push((wid, pair.0, pair.1)) }
+    for (wid, from, to) in migrated_list {
+        if wm.coordinator.tracked.get_view(wid) is .Some(.Tiling(.Tiled { workspace, departing, tabs })) && workspace == from {
+            let _ = wm.migrate_tiled_window(wid, from, to, departing, tabs, false, mut fx)
+        }
+    }
+    let displays_empty = wm.displays.displays().is_empty()
+    let ws_count = wm.virtual_ws.workspace_count()
+    let stale: Vec<carapace.config.WorkspaceNumber> = []
+    wm.coordinator.workspaces.for_each { ws, _tree =>
+        if (if displays_empty { ws.get() > ws_count } else { wm.virtual_ws.display_of(ws).is_none() }) { stale.push(ws) }
+    }
+    for ws in stale {
+        let stranded: Vec<carapace.types.WindowId> = []
+        wm.coordinator.tracked.for_each { wid, t => if t is .Tiling(.Tiled { workspace, .. }) && workspace == ws { stranded.push(wid) } }
+        for wid in stranded {
+            if wm.drag.dragging() == .Some(wid) { wm.drag_cancel(mut fx) }
+            let tabs: TabEligibility = match wm.coordinator.tracked.get_view(wid) {
+                .Some(prev) => { cancel_tracked_timers(wid, prev, mut fx); prev.tab_eligibility() }
+                .None => .Eligible,
+            }
+            wm.coordinator.tracked.insert(wid, .Tiling(.Untiled { tabs: tabs }))
+            wm.coord_settle_tabs(wid, mut fx)
+        }
+        let _ = wm.coordinator.workspaces.remove(ws)
+        let _ = wm.coordinator.pending_flush.remove(ws)
+        wm.frames_forget_workspace(ws, mut fx)
+    }
+    if topology_changed { wm.coordinator.mark_all_flush(.Snap) }
+    wm.coord_fit_to_displays(mut fx)
+    if topology_changed || !delta.reassigned.is_empty() { wm.carry_floats_with_workspaces(mut fx) }
+    if wm.drag.dragging() is .Some(w) && !wm.virtual_ws.is_window_visible(w) { wm.drag_cancel(mut fx) }
+    for ws in delta.newly_visible.items_view() {
+        if wm.coordinator.workspaces.contains(ws) { wm.coordinator.mark_flush(ws, .Snap) }
+        if wm.workspace_display(ws) is .Some(display) {
+            let wins = wm.virtual_ws.windows_on(ws)
+            wm.show_workspace_windows(ws, wins.view_of(), display, mut fx)
+        }
+    }
+    let migrated_visible: std.OrderedMap<carapace.config.WorkspaceNumber, Vec<carapace.types.WindowId>> = std.OrderedMap.new()
+    for (wid, _from, to) in migrated_list {
+        if !delta.newly_visible.contains(to) && wm.virtual_ws.is_workspace_visible(to) {
+            let cur = migrated_visible.get_cloned(to) ?? []
+            cur.push(wid)
+            migrated_visible.insert(to, move cur)
+        }
+    }
+    migrated_visible.for_each { ws, wins =>
+        if wm.workspace_display(ws) is .Some(display) { wm.show_workspace_windows(ws, wins.view_of(), display, mut fx) }
+    }
+    for ws in delta.newly_hidden.items_view() { wm.frames_forget_workspace(ws, mut fx) }
+    let to_park: Set<carapace.config.WorkspaceNumber> = delta.newly_hidden.clone()
+    delta.reassigned.for_each { ws, _pair => if !wm.virtual_ws.is_workspace_visible(ws) { let _ = to_park.insert(ws) } }
+    if topology_changed {
+        wm.virtual_ws.workspaces().for_each { ws, _disp => if !wm.virtual_ws.is_workspace_visible(ws) { let _ = to_park.insert(ws) } }
+    }
+    let park_batches: Vec<(Vec<carapace.types.WindowId>, DisplayInfo)> = []
+    for ws in to_park.items_view() {
+        if wm.workspace_display(ws) is .Some(display) && !wm.display_suspended(display.uuid) {
+            let wins = wm.virtual_ws.windows_on(ws)
+            if !wins.is_empty() { park_batches.push((move wins, move display)) }
+        }
+    }
+    if !park_batches.is_empty() { wm.park_workspaces_batch(move park_batches, topology_changed, mut fx) }
+    wm.sync_focus(mut fx)
+}
+
+pub fn Wm.coord_update_config(mut wm: Wm, prev: carapace.config.Config, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    let retrack = wm.config.requires_retrack(prev)
+    let refit = wm.config.requires_refit(prev)
+    if retrack {
+        wm.coord_configure_workspaces(mut fx)
+        for id in wm.coordinator.table.ids() {
+            if wm.coordinator.table.get(id) is .Some(w) { wm.coord_track_window(w, mut fx) }
+        }
+    }
+    if retrack || refit { wm.coord_fit_to_displays(mut fx) }
+    if retrack { wm.coordinator.mark_all_flush(.Animate) }
+    retrack || refit
+}
+
+pub fn Wm.coord_tiling_changed(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.tiling().is_on() { wm.coord_reconcile(mut fx) }
+}
+
+pub fn Wm.flush(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.coordinator.pending_flush.is_empty() || !wm.lifecycle.started() || wm.recovery.mode().is_none() || wm.layout_paused() { return }
+    let ready: Vec<(carapace.config.WorkspaceNumber, FlushMode)> = []
+    let kept: std.OrderedMap<carapace.config.WorkspaceNumber, FlushMode> = std.OrderedMap.new()
+    wm.coordinator.pending_flush.for_each { ws, mode =>
+        if wm.coordinator.workspaces.contains(ws) {
+            if wm.virtual_ws.is_workspace_visible(ws) { ready.push((ws, mode)) } else { kept.insert(ws, mode) }
+        }
+    }
+    wm.coordinator.pending_flush = move kept
+    if !wm.tiling().is_on() { return }
+    for (ws, mode) in ready { wm.flush_workspace_with_mode(ws, mode, mut fx) }
+}
+
+pub fn Wm.flush_workspace(mut wm: Wm, ws_num: carapace.config.WorkspaceNumber, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.lifecycle.started() || wm.recovery.mode().is_none() || wm.layout_paused() || !wm.tiling().is_on() || !wm.virtual_ws.is_workspace_visible(ws_num) { return }
+    let mode = wm.coordinator.pending_flush.remove(ws_num) ?? .Animate
+    wm.flush_workspace_with_mode(ws_num, mode, mut fx)
+}
+
+priv fn Wm.flush_workspace_with_mode(mut wm: Wm, ws_num: carapace.config.WorkspaceNumber, mode: FlushMode, mut fx: Vec<Effect>) needs { Observe } {
+    let sizes = match wm.coordinator.workspaces.get_view(ws_num) { .Some(ws) => wm.workspace_minimum_sizes(ws), .None => return }
+    let _ = wm.coordinator.set_workspace_minimum_sizes(ws_num, move sizes)
+    let drag = wm.drag.dragging()
+    let Some(layout) = wm.coordinator.workspace_layout_excluding(ws_num, drag) else { return }
+    let front: Option<carapace.types.WindowId> = match wm.coordinator.workspace_focused(ws_num) {
+        .Some(f) if Option.Some(f) != drag => .Some(f),
+        _ => .None,
+    }
+    let targets: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    layout.frames.for_each { wid, target => targets.push((wid, target)) }
+    for (wid, target) in targets {
+        if wm.needs_unpark(wid) { let _ = wm.begin_unpark(wid, target, mut fx) }
+        let _ = wm.pre_park_frames.remove(wid)
+    }
+    let pids: std.OrderedMap<carapace.types.WindowId, carapace.types.Pid> = std.OrderedMap.new()
+    let starts: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect> = std.OrderedMap.new()
+    let need_starts = mode != .Snap && wm.config.animations.enabled
+    for wid in layout.order {
+        if wm.coordinator.table.get(wid) is .Some(w) {
+            pids.insert(wid, w.pid)
+            if need_starts { starts.insert(wid, w.frame) }
+        }
+    }
+    wm.frames_apply(PendingWrite { workspace: ws_num, layout: move layout, pids: move pids, front: front }, starts, mode, mut fx)
+}
+
+pub fn Wm.ensure_workspace_tree(mut wm: Wm, ws_num: carapace.config.WorkspaceNumber, mut fx: Vec<Effect>) -> Option<carapace.config.WorkspaceNumber> needs { Observe } {
+    let d = wm.workspace_display(ws_num)?
+    if wm.display_suspended(d.uuid) || !wm.config.default_tiling { return .None }
+    if !wm.coordinator.workspaces.contains(ws_num) {
+        let cfg = wm.config
+        let spec = carapace.layout.WorkspaceSpec.new(area_of(d, Settings.dock().autohide))
+            .with_gaps(gaps_on(cfg, wm.displays, d))
+            .with_accordion_padding(cfg.accordion.padding.to_f64())
+            .with_auto_orient_accordions(cfg.accordion.orientation == .Auto)
+            .with_default_layout(default_layout_mode(cfg))
+        match carapace.layout.Workspace.new(spec) {
+            .Ok(ws) => {
+                apply_workspace_widths(mut ws, cfg, ws_num, mut fx)
+                wm.coordinator.workspaces.insert(ws_num, move ws)
+            }
+            .Err(e) => coord_refused(mut fx, "a new tree", ws_num, "$e"),
+        }
+    }
+    if wm.coordinator.workspaces.contains(ws_num) { .Some(ws_num) } else { .None }
+}
+
+priv fn Wm.coord_key_of(mut wm: Wm, w: Window, mut fx: Vec<Effect>) -> Option<carapace.config.WorkspaceNumber> needs { Observe } {
+    if wm.is_excluded_native_space(w.space) || wm.close_watch.is_closing(w.id) { return .None }
+    wm.ensure_workspace_tree(wm.virtual_ws.workspace_of(w.id)?, mut fx)
+}
+
+priv fn Wm.coord_configure_workspaces(mut wm: Wm, mut fx: Vec<Effect>) {
+    let cfg = wm.config
+    let mode = default_layout_mode(cfg)
+    for ws_num in wm.coordinator.workspaces.keys() {
+        if wm.coordinator.workspaces.remove(ws_num) is .Some(w) {
+            if w.set_accordion_padding(cfg.accordion.padding.to_f64()) is .Err(e) { coord_refused(mut fx, "accordion padding", ws_num, "$e") }
+            w.set_auto_orient_accordions(cfg.accordion.orientation == .Auto)
+            apply_workspace_widths(mut w, cfg, ws_num, mut fx)
+            if w.default_layout() != mode { w.set_default_layout(mode) }
+            wm.coordinator.workspaces.insert(ws_num, move w)
+        }
+    }
+}
+
+pub fn Wm.coord_fit_workspace(mut wm: Wm, ws_num: carapace.config.WorkspaceNumber, d: DisplayInfo, autohide: bool, mut fx: Vec<Effect>) needs { Observe } {
+    let bounds = area_of(d, autohide)
+    let gaps = gaps_on(wm.config, wm.displays, d)
+    if wm.coordinator.workspaces.get_view(ws_num) is .Some(w) && (w.bounds() != bounds || w.gaps() != gaps) {
+        for err in wm.coordinator.fit_workspace_bounds_and_gaps(ws_num, bounds, gaps) { coord_refused(mut fx, "fit", ws_num, err) }
+    }
+}
+
+pub fn Wm.coord_fit_to_displays(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let autohide = Settings.dock().autohide
+    for ws_num in wm.coordinator.workspaces.keys() {
+        if wm.workspace_display(ws_num) is .Some(d) { wm.coord_fit_workspace(ws_num, d, autohide, mut fx) }
+    }
+}
+
+priv fn Wm.coord_update_overview(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let screens = Displays.screen_sizes()
+    let showing = false
+    wm.coordinator.table.windows.for_each { _id, w =>
+        if !showing && (w.is_window_manager() || w.is_dock()) && (w.level == SHOW_DESKTOP_LEVEL || w.level == OVERVIEW_LEVEL) && w.ordered_in {
+            for s in screens {
+                let dw = s.width - w.frame.width()
+                let dh = s.height - w.frame.height()
+                if (if dw < 0.0 { -dw } else { dw }) < 2.0 && (if dh < 0.0 { -dh } else { dh }) < 2.0 { showing = true; break }
+            }
+        }
+    }
+    match (wm.coordinator.overview, showing) {
+        (.Closed, true) => {
+            wm.coordinator.overview = .Open
+            wm.close_watch_reset(mut fx)
+            wm.coordinator.mark_all_flush(.Animate)
+            wm.frames_sync_gate(true, mut fx)
+            wm.cancel_all_park_restore_retries(mut fx)
+            wm.drag_cancel(mut fx)
+            wm.follow_clear_pending(mut fx)
+            wm.borders_overview(mut fx)
+        }
+        (.Settling(tok), true) => { cancel_timer(mut fx, .OverviewSettle, tok); wm.coordinator.overview = .Open }
+        (.Open, false) => { wm.coordinator.overview = .Settling(arm_timer(mut wm.tokens, mut fx, .OverviewSettle, OVERVIEW_EXIT_SETTLE)) }
+        _ => {}
+    }
+}
+
+priv fn Wm.coord_overview_settled(mut wm: Wm, tok: Token, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.coordinator.overview != .Settling(tok) { return }
+    wm.coordinator.overview = .Closed
+    for k in wm.coordinator.pending_flush.keys() { wm.coordinator.pending_flush.insert(k, .Snap) }
+    wm.frames_sync_gate(false, mut fx)
+    wm.park_hidden_workspaces_reassert(mut fx)
+    wm.show_parked_visible_workspaces(mut fx)
+    wm.borders_overview(mut fx)
+    wm.sync_focus(mut fx)
+}
+
+priv fn Wm.coord_take_in(mut wm: Wm, move step: TableStep, mut fx: Vec<Effect>) needs { Observe } {
+    for e in move step.effects { fx.push(move e) }
+    for event in move step.published { wm.coord_handle(move event, mut fx) }
+}
+
+priv fn Wm.recover_frame(mut wm: Wm, id: carapace.types.WindowId) needs { Observe } {
+    if !wm.enablement.is_enabled() || wm.layout_paused() || wm.park_table.state(id).is_some() { return }
+    let Some(p) = wm.coordinator.placement(id) else { return }
+    if p.floating { return }
+    let Some(ws) = p.workspace else { return }
+    if !wm.virtual_ws.is_workspace_visible(ws) { return }
+    let Some(tile) = wm.coordinator.workspace_layout_frame(ws, id) else { return }
+    let frame: Option<carapace.types.Rect> = match wm.coordinator.table.get(id) {
+        .Some(x) => .Some(x.frame),
+        .None => try { WindowServer.window_frame(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None },
+    }
+    if wm.frames.recover_frame(ws, id, tile, frame, Pointer.left_button_down() || wm.drag.dragging().is_some()) {
+        wm.coordinator.mark_flush(ws, .Snap)
+    }
+}
+
+priv fn Wm.coord_handle(mut wm: Wm, move event: WindowEvent, mut fx: Vec<Effect>) needs { Observe } {
+    if match event.window() { .Some(w) => w.is_window_manager() || w.is_dock(), .None => true } { wm.coord_update_overview(mut fx) }
+    let before: Option<Placement> = match event.window() { .Some(w) => wm.coordinator.placement(w.id), .None => .None }
+    let before_ws: Option<carapace.config.WorkspaceNumber> = match event.window() { .Some(w) => wm.virtual_ws.workspace_of(w.id), .None => .None }
+    let defer_park = false
+    match event.change {
+        .Removed(w) => {
+            wm.close_watch_window_removed(w.id, mut fx)
+            if wm.drag.dragging() == .Some(w.id) { wm.drag_cancel(mut fx) }
+            wm.frames_forget_window(w.id, mut fx)
+            wm.virtual_ws.remove_window(w.id)
+            park_cancel_emitted_timers(wm.park_table.step(wm.now, .WindowClosed(w.id)).view_of(), mut fx)
+            wm.modal_rescue.window_closed(wm.now, w.id)
+            let _ = wm.pre_park_frames.remove(w.id)
+            if wm.coordinator.tracked.remove(w.id) is .Some(prev) {
+                cancel_tracked_timers(w.id, prev, mut fx)
+                if prev is .Tiling(.Tiled { workspace, .. }) && !wm.coord_take_over_tile(w.id, workspace, mut fx) {
+                    let _ = wm.coordinator.remove_from_workspace(workspace, w.id)
+                }
+                wm.coord_settle_tabs(w.id, mut fx)
+            }
+        }
+        .Added(w) | .Updated(w) => {
+            let fast = event.change is .Updated(_) && event.cause is .WindowMove | .WindowResize | .WindowReorder && wm.is_fast_moved_placed(w)
+            if !fast { defer_park = wm.coord_track_window_with(w, false, .Eligible, mut fx) }
+        }
+        .None => {}
+    }
+    wm.borders_window(event, mut fx)
+    wm.focus_on_window(event, before, before_ws, mut fx)
+    if event.cause is .WindowMove | .WindowResize && event.window() is .Some(w) {
+        let is_live = event.change is .Added(_) || event.change is .Updated(_)
+        if is_live && wm.needs_unpark(w.id) { wm.park_observed_frame(w.id, w.frame, mut fx) }
+        if !wm.park_table.is_parked_or_settling(w.id) && wm.virtual_ws.is_window_visible(w.id) {
+            wm.drag_frame_changed(w.id, mut fx)
+            if is_live { wm.recover_frame(w.id) }
+        }
+    }
+    wm.focus_handled(event.cause, mut fx)
+    match event.change {
+        .Added(w) | .Updated(w) => wm.recovery_window_changed(w.id, mut fx),
+        .Removed(_) => wm.recovery_record(mut fx),
+        .None => {}
+    }
+    wm.follow_window(event, mut fx)
+    if defer_park {
+        match event.change { .Added(w) | .Updated(w) => wm.park_if_on_hidden_workspace(w, mut fx), _ => {} }
+    }
+}
+
+priv fn Wm.is_fast_moved_placed(wm: Wm, w: Window) -> bool {
+    if !wm.tiling().is_on() || !wm.is_manageable(w) || w.minimized || w.sticky || wm.close_watch.is_closing(w.id) { return false }
+    let Some(ws) = wm.virtual_ws.workspace_of(w.id) else { return false }
+    let park_ok = if wm.virtual_ws.is_workspace_visible(ws) { wm.park_table.state(w.id).is_none() } else { wm.park_table.is_parked_or_settling(w.id) }
+    if !park_ok { return false }
+    match wm.coordinator.tracked.get_view(w.id) {
+        .Some(.Tiling(.Tiled { workspace, departing: .None, .. })) =>
+            workspace == ws && wm.config.default_tiling && wm.workspace_display(ws) is .Some(d) && !wm.display_suspended(d.uuid),
+        .Some(.Floating { .. }) => true,
+        _ => false,
+    }
+}
+
+pub fn Wm.coord_track_window(mut wm: Wm, w: Window, mut fx: Vec<Effect>) needs { Observe } {
+    let _ = wm.coord_track_window_with(w, true, .Eligible, mut fx)
+}
+
+priv fn Wm.coord_track_window_with(mut wm: Wm, w: Window, park_hidden: bool, default_tabs: TabEligibility, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    if wm.coordinator.tracked.get_view(w.id) is .Some(.Floating { .. } | .Tiling(_)) {
+        return wm.coord_track_placed_with(w, park_hidden, mut fx)
+    }
+    if !wm.tiling().is_on() || !wm.is_manageable(w) { return false }
+    let (deadline, floating, adopt, tabs): (Option<Instant>, Option<bool>, Option<DisplayUuid>, TabEligibility) =
+        match wm.coordinator.tracked.remove(w.id) {
+            .None => (.None, .None, wm.coord_first_showing(w), default_tabs),
+            .Some(.Classifying { deadline, floating, adopt, tabs, .. }) => (deadline, floating, move adopt, tabs),
+            .Some(.Settling { deadline, floating, retry, adopt, tabs }) => {
+                if retry is .Some(t) { cancel_timer(mut fx, .ClassifyRetry(w.id), t) }
+                (.Some(deadline), floating, move adopt, tabs)
+            }
+            .Some(other) => { wm.coordinator.tracked.insert(w.id, move other); return false }
+        }
+    let request = RequestId.new(wm.tokens.issue())
+    wm.coordinator.tracked.insert(w.id, .Classifying { request: request, deadline: deadline, floating: floating, adopt: move adopt, tabs: tabs })
+    wm.req(.Coordinator, .Ax(AxRequest { id: request, pid: w.pid, window: w.id, op: .Classify }), mut fx)
+    false
+}
+
+priv fn Wm.coord_classified(mut wm: Wm, req: RequestId, result: Result<AxReply, AxError>, mut fx: Vec<Effect>) needs { Observe } {
+    let found_id: Option<carapace.types.WindowId> = .None
+    wm.coordinator.tracked.for_each { wid, t => if found_id.is_none() && t is .Classifying { request, .. } && request == req { found_id = .Some(wid) } }
+    let Some(id) = found_id else { return }
+    let Some(.Classifying { deadline, floating: cmd, adopt, tabs, .. }) = wm.coordinator.tracked.remove(id) else { return }
+    let w_opt: Option<Window> = match wm.coordinator.table.get(id) {
+        .Some(w) if wm.tiling().is_on() && wm.is_manageable(w) => .Some(move w),
+        _ => .None,
+    }
+    let Some(w) = w_opt else {
+        let dl_opt: Option<Instant> = match deadline {
+            .Some(d) => .Some(d),
+            .None => if cmd.is_some() { .Some(wm.now.saturating_add(COORDINATOR_SETTLE_LIMIT)) } else { .None },
+        }
+        if dl_opt is .Some(dl) { wm.coord_settle_wait(id, dl, cmd, move adopt, tabs, mut fx) }
+        return
+    }
+    let snap: Option<AxSnapshot> = match result { .Ok(.Snapshot(s)) => .Some(s.clone()), _ => .None }
+    let unsettled = match snap {
+        .None => true,
+        .Some(s) => match window_kind(s.subrole) { .None => true, .Some(k) => k == .Normal && !s.resizable },
+    }
+    if unsettled {
+        let dl = deadline ?? wm.now.saturating_add(COORDINATOR_SETTLE_LIMIT)
+        if wm.now < dl { wm.coord_settle_wait(id, dl, cmd, move adopt, tabs, mut fx); return }
+    }
+    let sticky = wm.is_sticky_or_pip(w)
+    let normal_resizable = snap is .Some(s) && window_kind(s.subrole) == .Some(.Normal) && s.resizable
+    let tab_candidate = !sticky && cmd.is_none() && normal_resizable && wm.is_tab_handoff_candidate(w, tabs)
+    let (floating, runs_rules): (bool, bool) = if sticky { (true, false) }
+        else if tab_candidate { (false, false) }
+        else {
+            let (cfloat, runs) = match snap { .Some(s) => wm.classifier.classify(wm.config, mut wm.tokens, w, s, mut fx), .None => (true, false) }
+            (cmd ?? cfloat, runs)
+        }
+    let adopted = false
+    if !sticky && !tab_candidate && !runs_rules && adopt is .Some(target_uuid)
+        && wm.displays.display(target_uuid) is .Some(target_disp)
+        && wm.active_workspace_on(target_uuid) is .Some(target_ws)
+    {
+        let cur_disp_opt: Option<DisplayInfo> = match wm.displays.display_containing(w.frame) {
+            .Some(d) => .Some(move d),
+            .None => wm.displays.display_containing_space(w.space),
+        }
+        if cur_disp_opt is .Some(cur_disp) && cur_disp.uuid != target_disp.uuid {
+            wm.virtual_ws.assign_window(id, target_ws)
+            if floating {
+                let dx = w.frame.min_x() - cur_disp.frame.min_x()
+                let dy = w.frame.min_y() - cur_disp.frame.min_y()
+                let origin = carapace.types.Point.new(target_disp.frame.min_x() + (if dx > 0.0 { dx } else { 0.0 }), target_disp.frame.min_y() + (if dy > 0.0 { dy } else { 0.0 }))
+                let req_id = RequestId.new(wm.tokens.issue())
+                wm.req(.Coordinator, .Ax(AxRequest { id: req_id, pid: w.pid, window: id, op: .SetPosition(origin) }), mut fx)
+            }
+            fx.push(.Log(LogLine.stamped(.Info, "adopt: moved new window ${id.get()} of ${w.app_name ?? "?"} from display ${cur_disp.id} to the focused display ${target_disp.id}")))
+            adopted = true
+        }
+    }
+    if wm.virtual_ws.workspace_of(id).is_none() && wm.default_workspace_for_window(w) is .Some(ws) { wm.virtual_ws.assign_window(id, ws) }
+    wm.coordinator.tracked.insert(id, if floating { .Floating { tabs: tabs } } else { .Tiling(.Untiled { tabs: tabs }) })
+    wm.coord_track_placed(w, mut fx)
+    if !adopted { wm.rescue_stranded_windows([id], mut fx) }
+    wm.borders_mark_window(id)
+    if adopted { wm.focus_id(id, mut fx) }
+}
+
+priv fn Wm.default_workspace_for_window(wm: Wm, w: Window) -> Option<carapace.config.WorkspaceNumber> needs { Observe } {
+    let disp: Option<DisplayInfo> = if wm.displays.display_containing(w.frame) is .Some(d) { .Some(move d) }
+        else if wm.displays.display_containing_space(w.space) is .Some(d) { .Some(move d) }
+        else if wm.displays.focused_display(wm.virtual_ws, .Window(wm.focus.last_focused())) is .Some(d) { .Some(move d) }
+        else { wm.displays.main_or_first() }
+    let d = disp?
+    match wm.virtual_ws.display_state(d.uuid) {
+        .Some(s) => match s.active() { .Some(ws) => .Some(ws), .None => wm.virtual_ws.focused_workspace() },
+        .None => wm.virtual_ws.focused_workspace(),
+    }
+}
+
+priv fn Wm.coord_settle_wait(mut wm: Wm, id: carapace.types.WindowId, deadline: Instant, floating: Option<bool>, move adopt: Option<DisplayUuid>, tabs: TabEligibility, mut fx: Vec<Effect>) {
+    let retry: Option<Token> = if wm.now < deadline { .Some(arm_timer(mut wm.tokens, mut fx, .ClassifyRetry(id), COORDINATOR_CLASSIFY_RETRY)) } else { .None }
+    wm.coordinator.tracked.insert(id, .Settling { deadline: deadline, floating: floating, retry: retry, adopt: move adopt, tabs: tabs })
+}
+
+priv fn Wm.coord_classify_retry(mut wm: Wm, id: carapace.types.WindowId, tok: Token, mut fx: Vec<Effect>) needs { Observe } {
+    let Some(.Settling { deadline, floating, retry: .Some(armed), adopt, tabs }) = wm.coordinator.tracked.get_cloned(id) else { return }
+    if armed != tok { return }
+    wm.coordinator.tracked.insert(id, .Settling { deadline: deadline, floating: floating, retry: .None, adopt: adopt.clone(), tabs: tabs })
+    if wm.coordinator.table.get(id) is .Some(w) { wm.coord_track_window(w, mut fx) }
+    if wm.coordinator.tracked.get_view(id) is .Some(.Settling { .. }) { wm.coord_settle_wait(id, deadline, floating, move adopt, tabs, mut fx) }
+}
+
+pub fn Wm.coord_track_placed(mut wm: Wm, w: Window, mut fx: Vec<Effect>) needs { Observe } {
+    let _ = wm.coord_track_placed_with(w, true, mut fx)
+}
+
+priv fn Wm.coord_track_placed_with(mut wm: Wm, w: Window, park_hidden: bool, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    let id = w.id
+    if wm.virtual_ws.workspace_of(id).is_none() && wm.is_manageable(w) && wm.default_workspace_for_window(w) is .Some(ws) {
+        wm.virtual_ws.assign_window(id, ws)
+    }
+    if wm.is_sticky_or_pip(w) {
+        if wm.coordinator.tracked.get_cloned(id) is .Some(prev) && prev is .Tiling(tile) {
+            if tile is .Tiled { workspace, .. } { let _ = wm.coordinator.remove_from_workspace(workspace, id) }
+            cancel_tracked_timers(id, prev, mut fx)
+            wm.coordinator.tracked.insert(id, .Floating { tabs: prev.tab_eligibility() })
+            if wm.drag.dragging() == .Some(id) { wm.drag_cancel(mut fx) }
+            wm.coord_settle_tabs(id, mut fx)
+        }
+        if wm.pending_unpark_resume(id, .ParkedOrPausedRestore).is_some() {
+            if wm.tiling().is_on() && !wm.layout_paused() {
+                let disp = wm.window_display_fallback(id)
+                if wm.resume_unpark_target(id, w.frame, disp, .ParkedOrPausedRestore, mut fx) is .Some(target) {
+                    wm.submit_park_jobs([(id, target)], mut fx)
+                }
+            }
+        } else if !wm.layout_paused() { let _ = wm.pre_park_frames.remove(id) }
+        return false
+    }
+    let Some(.Tiling(tile)) = wm.coordinator.tracked.get_cloned(id) else {
+        if wm.tiling().is_on() && !wm.layout_paused() && wm.is_manageable(w) && wm.virtual_ws.is_window_visible(id)
+            && wm.virtual_ws.workspace_of(id) is .Some(ws) && wm.workspace_display(ws) is .Some(disp)
+            && !wm.display_suspended(disp.uuid)
+            && wm.resume_unpark_target(id, w.frame, .Some(disp), .PausedRestoreOnly, mut fx) is .Some(target)
+        {
+            wm.submit_park_jobs([(id, target)], mut fx)
+            return false
+        }
+        if park_hidden { wm.park_if_on_hidden_workspace(w, mut fx); return false }
+        return true
+    }
+    let tabs = tile.tab_eligibility()
+    let old: Option<carapace.config.WorkspaceNumber> = match tile { .Tiled { workspace, .. } => .Some(workspace), _ => .None }
+    if old is .Some(old_ws) && (w.minimized || !w.ordered_in) {
+        if wm.coord_take_over_tile(id, old_ws, mut fx) {
+            if wm.drag.dragging() == .Some(id) { wm.drag_cancel(mut fx) }
+            return false
+        }
+        let frame = match wm.coordinator.table.get(id) { .Some(x) => x.frame, .None => w.frame }
+        let newcomer = false
+        wm.coordinator.tracked.for_each { o, t =>
+            if !newcomer && o != id && (t is .Classifying { .. } || t is .Settling { .. })
+                && wm.coordinator.table.get(o) is .Some(x) && x.pid == w.pid && x.frame.is_close(frame, 2.0)
+            { newcomer = true }
+        }
+        if (w.space.is_none() && w.minimized && !w.ordered_in) || newcomer {
+            if wm.coordinator.tracked.get_cloned(id) is .Some(.Tiling(.Tiled { workspace, departing: .None, tabs: t })) {
+                let release = arm_timer(mut wm.tokens, mut fx, .TabRelease(id), TAB_HANDOFF_SETTLE)
+                let cycles = settle_cycles_for(w.bundle_id)
+                let deadline = wm.now.saturating_add(std.time.Duration { ns: TAB_HANDOFF_SETTLE.ns * cycles.to_i64() })
+                wm.coordinator.tracked.insert(id, .Tiling(.Tiled { workspace: workspace, departing: .Some(Departing { release: release, deadline: deadline, settle_cycles: cycles }), tabs: t }))
+            }
+            return false
+        }
+    }
+    wm.coord_stop_departing(id, mut fx)
+    let new_ws: Option<carapace.config.WorkspaceNumber> = if w.is_normal() { wm.coord_key_of(w, mut fx) } else { .None }
+    if tile is .Held { host, release, .. } {
+        let still = new_ws is .Some(n) && wm.coordinator.tracked.get_view(host) is .Some(.Tiling(.Tiled { workspace, .. })) && workspace == n
+        if !still { cancel_timer(mut fx, .TabRelease(id), release); wm.release_held_as_standalone(id, mut fx) }
+        return false
+    } else if old == new_ws {
+        if park_hidden { wm.park_if_on_hidden_workspace(w, mut fx); return false }
+        return true
+    }
+    if old is .Some(old_ws) {
+        if new_ws.is_none() && wm.drag.dragging() == .Some(id) { wm.drag_cancel(mut fx) }
+        let _ = wm.coordinator.remove_from_workspace(old_ws, id)
+    }
+    if new_ws is .Some(nws) {
+        if old.is_none() && wm.coord_hold_as_tab(w, nws, tabs, mut fx) { return false }
+        let _ = wm.coordinator.insert_in_workspace(nws, id)
+    }
+    wm.coordinator.tracked.insert(id, .Tiling(match new_ws { .Some(workspace) => .Tiled { workspace: workspace, departing: .None, tabs: tabs }, .None => .Untiled { tabs: tabs } }))
+    if old.is_some() { wm.coord_settle_tabs(id, mut fx) }
+    if park_hidden { wm.park_if_on_hidden_workspace(w, mut fx); return false }
+    true
+}
+
+priv fn Wm.park_if_on_hidden_workspace(mut wm: Wm, w: Window, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() || !wm.is_manageable(w) || wm.park_table.is_parked_or_settling(w.id) { return }
+    let Some(ws) = wm.virtual_ws.workspace_of(w.id) else { return }
+    if wm.virtual_ws.is_workspace_visible(ws) { return }
+    if wm.workspace_display(ws) is .Some(disp) && !wm.display_suspended(disp.uuid) { wm.park_workspace_windows([w.id], disp, mut fx) }
+}
+
+pub fn Wm.coord_set_floating(mut wm: Wm, id: carapace.types.WindowId, floating: bool, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    match wm.coordinator.tracked.get_cloned(id) {
+        .None => return false,
+        .Some(.Classifying { request, deadline, adopt, tabs, .. }) => {
+            wm.coordinator.tracked.insert(id, .Classifying { request: request, deadline: deadline, floating: .Some(floating), adopt: move adopt, tabs: tabs })
+            return true
+        }
+        .Some(.Settling { deadline, retry, adopt, tabs, .. }) => {
+            wm.coordinator.tracked.insert(id, .Settling { deadline: deadline, floating: .Some(floating), retry: retry, adopt: move adopt, tabs: tabs })
+            return true
+        }
+        .Some(_) => {}
+    }
+    let Some(w) = wm.coordinator.table.get(id) else { return false }
+    let Some(before) = wm.coordinator.tracked.remove(id) else { return false }
+    let tabs = before.tab_eligibility()
+    let is_tiled = before is .Tiling(.Tiled { .. })
+    if before is .Tiling(.Tiled { workspace, .. }) { let _ = wm.coordinator.remove_from_workspace(workspace, id) }
+    cancel_tracked_timers(id, before, mut fx)
+    wm.coordinator.tracked.insert(id, if floating { .Floating { tabs: tabs } } else { .Tiling(.Untiled { tabs: tabs }) })
+    if is_tiled {
+        if floating {
+            wm.frames_stop_window_anim(id, mut fx)
+            if wm.drag.dragging() == .Some(id) { wm.drag_cancel(mut fx) }
+        }
+        wm.coord_settle_tabs(id, mut fx)
+        wm.check_release_fallback(mut fx)
+    }
+    wm.coord_track_window(w, mut fx)
+    true
+}
+
+priv fn Wm.coord_first_showing(wm: Wm, w: Window) -> Option<DisplayUuid> needs { Observe } {
+    let seeded = wm.coordinator.table.seeded_at()?
+    let .On { since } = wm.tiling() else { return .None }
+    if w.first_seen <= (if seeded > since { seeded } else { since }) { return .None }
+    let last = wm.focus.last_focused()
+    if last == .Some(w.id) { wm.focus.display_before_focus() }
+    else { match wm.displays.focused_display(wm.virtual_ws, .Window(last)) { .Some(d) => .Some(d.uuid.clone()), .None => .None } }
+}
+
+priv fn Wm.coord_stop_departing(mut wm: Wm, id: carapace.types.WindowId, mut fx: Vec<Effect>) {
+    if wm.coordinator.tracked.get_cloned(id) is .Some(.Tiling(.Tiled { workspace, departing: .Some(d), tabs })) {
+        cancel_timer(mut fx, .TabRelease(id), d.release)
+        wm.coordinator.tracked.insert(id, .Tiling(.Tiled { workspace: workspace, departing: .None, tabs: tabs }))
+        wm.check_release_fallback(mut fx)
+    }
+}
+
+priv fn Wm.matching_tab_host(wm: Wm, w: Window, key: carapace.config.WorkspaceNumber) -> Option<carapace.types.WindowId> {
+    let ws = wm.coordinator.workspaces.get_view(key)?
+    for id in ws.windows() {
+        if id != w.id && wm.coordinator.table.get(id) is .Some(o) && o.pid == w.pid && o.frame.is_close(w.frame, 2.0) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn Wm.is_tab_handoff_candidate(wm: Wm, w: Window, tabs: TabEligibility) -> bool needs { Observe } {
+    if tabs == .Standalone || !listed_as_live_normal_candidate(w.id, w.pid) { return false }
+    let key: Option<carapace.config.WorkspaceNumber> = match wm.virtual_ws.workspace_of(w.id) { .Some(k) => .Some(k), .None => wm.default_workspace_for_window(w) }
+    key is .Some(k) && wm.matching_tab_host(w, k).is_some()
+}
+
+priv fn Wm.coord_hold_as_tab(mut wm: Wm, w: Window, key: carapace.config.WorkspaceNumber, tabs: TabEligibility, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    if tabs == .Standalone || !listed_as_live_normal_candidate(w.id, w.pid) { return false }
+    let Some(tab) = wm.matching_tab_host(w, key) else { return false }
+    if wm.coordinator.tracked.get_view(tab) is .Some(.Tiling(.Tiled { departing: .Some(_), .. })) {
+        wm.coord_replace_tab(tab, w.id, key, mut fx)
+        return true
+    }
+    let release = arm_timer(mut wm.tokens, mut fx, .TabRelease(w.id), TAB_HANDOFF_SETTLE)
+    wm.coordinator.tracked.insert(w.id, .Tiling(.Held { host: tab, release: release, settle_cycles: settle_cycles_for(w.bundle_id) }))
+    true
+}
+
+priv fn Wm.release_held_as_standalone(mut wm: Wm, id: carapace.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    let _ = wm.coordinator.tracked.remove(id)
+    if wm.coordinator.table.get(id) is .Some(w) { let _ = wm.coord_track_window_with(w, true, .Standalone, mut fx) }
+}
+
+pub fn Wm.coord_settle_tabs(mut wm: Wm, host: carapace.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    let held: Vec<(carapace.types.WindowId, Token)> = []
+    wm.coordinator.tracked.for_each { id, t => if t is .Tiling(.Held { host: h, release, .. }) && h == host { held.push((id, release)) } }
+    for (id, rel) in held { cancel_timer(mut fx, .TabRelease(id), rel); wm.release_held_as_standalone(id, mut fx) }
+}
+
+pub fn Wm.coord_take_over_tile(mut wm: Wm, id: carapace.types.WindowId, key: carapace.config.WorkspaceNumber, mut fx: Vec<Effect>) -> bool needs { Observe } {
+    let found: Option<(carapace.types.WindowId, Token)> = .None
+    wm.coordinator.tracked.for_each { w, t => if found.is_none() && t is .Tiling(.Held { host, release, .. }) && host == id { found = .Some((w, release)) } }
+    let Some((newcomer, release)) = found else { return false }
+    cancel_timer(mut fx, .TabRelease(newcomer), release)
+    let ok = wm.coordinator.table.get(newcomer) is .Some(w) && w.is_normal() && listed_as_live_normal_candidate(newcomer, w.pid) && wm.virtual_ws.workspace_of(newcomer) == .Some(key)
+    if !ok { wm.release_held_as_standalone(newcomer, mut fx); return false }
+    wm.coord_replace_tab(id, newcomer, key, mut fx)
+    true
+}
+
+priv fn Wm.coord_replace_tab(mut wm: Wm, id: carapace.types.WindowId, newcomer: carapace.types.WindowId, key: carapace.config.WorkspaceNumber, mut fx: Vec<Effect>) needs { Observe } {
+    wm.coord_stop_departing(id, mut fx)
+    let _ = wm.coordinator.replace_in_workspace(key, id, newcomer)
+    if wm.coordinator.tracked.get_view(id) is .Some(.Tiling(.Tiled { .. })) { wm.coordinator.tracked.insert(id, .Tiling(.Untiled { tabs: .Eligible })) }
+    if wm.coordinator.tracked.get_view(newcomer) is .Some(.Tiling(_)) { wm.coordinator.tracked.insert(newcomer, .Tiling(.Tiled { workspace: key, departing: .None, tabs: .Eligible })) }
+    wm.coord_settle_tabs(id, mut fx)
+}
+
+priv fn Wm.coord_tab_release(mut wm: Wm, id: carapace.types.WindowId, tok: Token, mut fx: Vec<Effect>) needs { Observe } {
+    match wm.coordinator.tracked.get_cloned(id) {
+        .Some(.Tiling(.Tiled { workspace, departing: .Some(d), tabs })) if d.release == tok => {
+            if d.settle_cycles > 1 {
+                if wm.coord_take_over_tile(id, workspace, mut fx) { return }
+                let release = arm_timer(mut wm.tokens, mut fx, .TabRelease(id), TAB_HANDOFF_SETTLE)
+                wm.coordinator.tracked.insert(id, .Tiling(.Tiled { workspace: workspace, departing: .Some(Departing { release: release, deadline: d.deadline, settle_cycles: d.settle_cycles - 1 }), tabs: tabs }))
+                return
+            }
+            if wm.drag.dragging() == .Some(id) { wm.drag_cancel(mut fx) }
+            let _ = wm.coordinator.remove_from_workspace(workspace, id)
+            wm.coordinator.tracked.insert(id, .Tiling(.Untiled { tabs: tabs }))
+            wm.coord_settle_tabs(id, mut fx)
+            wm.focus_tab_released(id, mut fx)
+        }
+        .Some(.Tiling(.Held { host, release, settle_cycles })) if release == tok => {
+            if settle_cycles > 1 {
+                if wm.coordinator.tracked.get_view(host) is .Some(.Tiling(.Tiled { workspace: ws, .. })) {
+                    let host_gone = match wm.coordinator.table.get(host) { .Some(h) => h.minimized || !h.ordered_in, .None => true }
+                    if host_gone && wm.coord_take_over_tile(host, ws, mut fx) { return }
+                }
+                if !(wm.coordinator.tracked.get_view(id) is .Some(.Tiling(.Held { release: r, .. })) && r == tok) { return }
+                let next_release = arm_timer(mut wm.tokens, mut fx, .TabRelease(id), TAB_HANDOFF_SETTLE)
+                wm.coordinator.tracked.insert(id, .Tiling(.Held { host: host, release: next_release, settle_cycles: settle_cycles - 1 }))
+                return
+            }
+            wm.release_held_as_standalone(id, mut fx)
+        }
+        _ => {}
+    }
+}
+
+priv fn Wm.drag_arm_poll(mut wm: Wm, mut fx: Vec<Effect>) {
+    let t = arm_timer(mut wm.tokens, mut fx, .DragPoll, DRAG_POLL_INTERVAL)
+    if std.mem.replace(mut wm.drag.state, .Idle) is .Active { window, start, placeholders, polls } {
+        let _ = polls.insert(t)
+        wm.drag.state = .Active { window: window, start: start, placeholders: placeholders, polls: move polls }
+    }
+}
+
+pub fn Wm.drag_frame_changed(mut wm: Wm, id: carapace.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.layout_paused() || wm.park_table.is_parked_or_settling(id) || !wm.virtual_ws.is_window_visible(id) { return }
+    match wm.drag.state {
+        .Active { window, .. } if window == id => wm.drag_follow(mut fx),
+        .Idle => {
+            if wm.enablement.is_enabled() && !wm.frames.is_animating(id) && Pointer.left_button_down() {
+                let Some(ws_num) = wm.coordinator.workspace_of(id) else { return }
+                let Some(tile) = wm.coordinator.workspace_layout_frame(ws_num, id) else { return }
+                wm.drag.state = .Active { window: id, start: tile, placeholders: .Hidden, polls: Set.new() }
+                wm.drag_follow(mut fx)
+                wm.drag_arm_poll(mut fx)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn Wm.drag_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
+    if id.kind != .DragPoll { return }
+    let matched = false
+    if std.mem.replace(mut wm.drag.state, .Idle) is .Active { window, start, placeholders, polls } {
+        matched = polls.remove(id.token)
+        wm.drag.state = .Active { window: window, start: start, placeholders: placeholders, polls: move polls }
+    }
+    if !matched { return }
+    if Pointer.left_button_down() { wm.drag_follow(mut fx); wm.drag_arm_poll(mut fx); return }
+    let Some((w, start)) = wm.drag_stop(mut fx) else { return }
+    let Some(key) = wm.coordinator.workspace_of(w) else { return }
+    let Some(layout) = wm.coordinator.workspace_layout_clone(key) else { return }
+    let Some(win) = wm.coordinator.table.get(w) else { return }
+    let Some(expected) = layout.frames.get_cloned(w) else { return }
+    if win.frame.is_close(start, 2.0) {
+        if win.frame.is_close(expected, 2.0) { return }
+    } else if moved_edges(start, win.frame) is .Some(edges) {
+        let _ = wm.coordinator.resize_in_workspace(key, w, win.frame.size, edges)
+    } else if drop_target(w, layout, Pointer.cursor()) is .Some(target) {
+        let _ = wm.coordinator.swap_in_workspace(key, w, target)
+    }
+    wm.coordinator.mark_flush(key, .Animate)
+}
+
+pub fn Wm.drag_cancel(mut wm: Wm, mut fx: Vec<Effect>) { let _ = wm.drag_stop(mut fx) }
+
+priv fn Wm.drag_stop(mut wm: Wm, mut fx: Vec<Effect>) -> Option<(carapace.types.WindowId, carapace.types.Rect)> {
+    let .Active { window, start, placeholders, polls } = std.mem.replace(mut wm.drag.state, .Idle) else { return .None }
+    if placeholders != .Hidden { fx.push(.Placeholders(.Hidden)) }
+    for tok in polls.items_view() { cancel_timer(mut fx, .DragPoll, tok) }
+    .Some((window, start))
+}
+
+priv fn Wm.drag_follow(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let .Active { window: id, start, .. } = wm.drag.state else { return }
+    let view: PlaceholderView = match wm.coordinator.workspace_of(id) {
+        .Some(ws_num) => match (wm.coordinator.workspace_layout_clone(ws_num), wm.coordinator.table.get(id)) {
+            (.Some(layout), .Some(win)) => match layout.frames.get_cloned(id) {
+                .Some(home) if !(win.frame.is_close(start, 2.0) || moved_edges(start, win.frame).is_some() || !wm.config.drag.placeholders) => {
+                    let target: Option<carapace.types.Rect> = match drop_target(id, layout, Pointer.cursor()) { .Some(t) => layout.frames.get_cloned(t), .None => .None }
+                    .Shown { home: home, target: target, below: id, radius: win.corner_radius }
+                }
+                _ => .Hidden,
+            },
+            _ => .Hidden,
+        },
+        .None => .Hidden,
+    }
+    if std.mem.replace(mut wm.drag.state, .Idle) is .Active { window, start: st, placeholders, polls } {
+        let changed = placeholders != view
+        wm.drag.state = .Active { window: window, start: st, placeholders: if changed { view } else { placeholders }, polls: move polls }
+        if changed { fx.push(.Placeholders(view)) }
+    }
+}

@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Cuts a notarized GitHub release of Gary WM and updates the Homebrew tap cask.
+# Cuts a notarized GitHub release of Carapace and updates the Homebrew tap cask.
 # Usage: scripts/release.sh <X.Y.Z>
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-repo="${GARY_WM_REPO:-sndrgrdn/gary-wm}"
-tap_repo="${GARY_WM_TAP_REPO:-https://github.com/sndrgrdn/homebrew-tap.git}"
+repo="${CARAPACE_REPO:-sndrgrdn/carapace}"
+tap_repo="${CARAPACE_TAP_REPO:-https://github.com/sndrgrdn/homebrew-tap.git}"
 fail() { echo "release: $*" >&2; exit 1; }
 
 update_tap() (
     checkout="$(mktemp -d)"
     trap 'brew untap -q sndrgrdn/release-check >/dev/null 2>&1 || true; rm -rf "$checkout"' EXIT
     git clone --quiet --depth 1 "$tap_repo" "$checkout"
-    cp dist/gary-wm.rb "$checkout/Casks/gary-wm.rb"
-    git -C "$checkout" add Casks/gary-wm.rb
+    cp dist/carapace.rb "$checkout/Casks/carapace.rb"
+    git -C "$checkout" add Casks/carapace.rb
     if ! git -C "$checkout" diff --cached --quiet; then
-        git -C "$checkout" commit -q -m "Update gary-wm to $version"
+        git -C "$checkout" commit -q -m "Update carapace to $version"
         export HOMEBREW_NO_AUTO_UPDATE=1
         brew tap -q sndrgrdn/release-check "$checkout"
         brew trust sndrgrdn/release-check >/dev/null
-        brew style --cask sndrgrdn/release-check/gary-wm
-        brew audit --cask --strict --online sndrgrdn/release-check/gary-wm
+        brew style --cask sndrgrdn/release-check/carapace
+        brew audit --cask --strict --online sndrgrdn/release-check/carapace
         git -C "$checkout" push -q
     fi
-    echo "==> tap: gary-wm $version"
+    echo "==> tap: carapace $version"
 )
 
 changelog_section() {
@@ -66,7 +66,7 @@ changelog_section "$version" >dist/release-notes.md
 [[ -s dist/release-notes.md ]] || fail "CHANGELOG.md has no notes under ## $version"
 
 if [[ "$(gh release view "$tag" -R "$repo" --json isDraft --jq .isDraft 2>/dev/null || true)" == false ]]; then
-    gh release download "$tag" -R "$repo" -p gary-wm.rb -D dist --clobber
+    gh release download "$tag" -R "$repo" -p carapace.rb -D dist --clobber
     update_tap
     exit 0
 fi
@@ -74,14 +74,14 @@ fi
 scripts/package-release.sh "$version"
 [[ "$head" == "$(git rev-parse HEAD)" && -z "$(git status --porcelain)" ]] || fail "the source changed during packaging; run again"
 
-git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -a "$tag" -m "Gary WM $version"
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -a "$tag" -m "Carapace $version"
 git push -q origin "$tag"
 if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
     gh release edit "$tag" -R "$repo" --notes-file dist/release-notes.md
 else
-    gh release create "$tag" -R "$repo" --verify-tag --draft --title "Gary WM $version" --notes-file dist/release-notes.md
+    gh release create "$tag" -R "$repo" --verify-tag --draft --title "Carapace $version" --notes-file dist/release-notes.md
 fi
-gh release upload "$tag" -R "$repo" "dist/GaryWM-$version.zip" "dist/GaryWM-$version.zip.sha256" dist/gary-wm.rb --clobber
+gh release upload "$tag" -R "$repo" "dist/Carapace-$version.zip" "dist/Carapace-$version.zip.sha256" dist/carapace.rb --clobber
 gh release edit "$tag" -R "$repo" --draft=false --latest
 echo "==> https://github.com/$repo/releases/tag/$tag"
 update_tap

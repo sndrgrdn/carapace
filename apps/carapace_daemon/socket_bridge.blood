@@ -1,0 +1,217 @@
+namespace carapace_daemon
+
+priv const NOT_STREAMING: str = "subscribe needs a connection that can stream"
+priv const MAX_SUBSCRIBERS: u64 = 64u64
+
+@derive(std.Eq)
+pub struct Subscribers {
+    map: std.OrderedMap<carapace.socket.SubscriberId, carapace.commands.Subscribed> = std.OrderedMap.new(),
+}
+
+pub fn Subscribers.new() -> Subscribers { Subscribers {} }
+
+pub fn Subscribers.join(mut s: Subscribers, id: carapace.socket.SubscriberId, events: carapace.commands.Subscribed) -> bool {
+    if s.map.len() >= MAX_SUBSCRIBERS && !s.map.contains(id) { return false }
+    s.map.insert(id, events.clone())
+    true
+}
+
+pub fn Subscribers.leave(mut s: Subscribers, id: carapace.socket.SubscriberId) { let _ = s.map.remove(id) }
+
+pub fn Subscribers.covering(s: Subscribers, ev: carapace.commands.EventName) -> Vec<carapace.socket.SubscriberId> {
+    let out: Vec<carapace.socket.SubscriberId> = []
+    s.map.for_each { id, sub => if sub.covers(ev) { out.push(id) } }
+    out
+}
+
+priv linear struct SocketClient {
+    reply_sink: std.sync.Sink<carapace.socket.Answer>,
+    sub: Option<carapace.socket.SubscriberId>,
+}
+
+priv fn reply_and_close_client(move client: SocketClient, move answer: carapace.socket.Answer) -> bool {
+    let SocketClient { reply_sink, .. } = move client
+    let ok = reply_sink.send(move answer).is_ok()
+    std.sync.Sink.release(move reply_sink)
+    ok
+}
+
+priv fn reply_no_reply(move client: SocketClient) {
+    let _ = reply_and_close_client(move client, .Reply { reply: carapace.socket.Reply.error(carapace.socket.NO_REPLY) })
+}
+
+priv linear struct SocketReq { line: str, client: SocketClient }
+
+priv linear struct SocketHop {
+    req_sink: std.sync.Sink<SocketReq>,
+    left_sink: std.sync.Sink<carapace.socket.SubscriberId>,
+}
+
+priv fn SocketHop.hop(h: SocketHop, line: str, sub: Option<carapace.socket.SubscriberId>) -> carapace.socket.Answer {
+    let reply_ch: std.sync.Channel<carapace.socket.Answer> = std.sync.Channel.new(1u64)
+    let req = SocketReq { line: line.clone(), client: SocketClient { reply_sink: reply_ch.sink(), sub: sub } }
+    let sent = match h.req_sink.send(move req) {
+        .Ok(()) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => { let SocketReq { client, .. } = move item; reply_no_reply(move client); false }
+    }
+    let ans = if sent {
+        match move (try reply_ch.recv()) {
+            .Ok(a) => move a,
+            .Err(_) => carapace.socket.Answer.Reply { reply: carapace.socket.Reply.error(carapace.socket.NO_REPLY) },
+        }
+    } else {
+        carapace.socket.Answer.Reply { reply: carapace.socket.Reply.error(carapace.socket.NO_REPLY) }
+    }
+    std.sync.Channel.release(move reply_ch)
+    move ans
+}
+
+impl carapace.socket.Handler for SocketHop {
+    fn handle(mut h: SocketHop, request: str) -> carapace.socket.Reply fails { carapace.socket.Error } {
+        match h.hop(request, .None) { .Reply { reply } => move reply, .Subscribe { .. } => carapace.socket.Reply.error(NOT_STREAMING) }
+    }
+    fn answer(mut h: SocketHop, request: str, subscriber: carapace.socket.SubscriberId) -> carapace.socket.Answer fails { carapace.socket.Error } {
+        h.hop(request, .Some(subscriber))
+    }
+    fn left(mut h: SocketHop, subscriber: carapace.socket.SubscriberId) fails { carapace.socket.Error } {
+        let _ = h.left_sink.send(subscriber).is_ok()
+    }
+}
+
+priv linear struct SocketReady { stopper: carapace.socket.Stopper, publisher: carapace.socket.Publisher }
+priv linear struct WaitingClient { id: carapace.core.CommandId, client: SocketClient }
+
+pub linear struct SocketBridge {
+    waiting: Vec<WaitingClient>,
+    publisher: carapace.socket.Publisher,
+    stopper: carapace.socket.Stopper,
+    subscribers: Subscribers,
+    notes: Vec<carapace.core.LogLine>,
+    open: bool,
+}
+
+priv fn run_socket_server_task(
+    move config: carapace.socket.ServerConfig,
+    move ready_sink: std.sync.Sink<SocketReady>,
+    move req_sink: std.sync.Sink<SocketReq>,
+    move left_sink: std.sync.Sink<carapace.socket.SubscriberId>,
+) needs { std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    match move (try carapace.socket.Server.bind(move config, false)) {
+        .Ok(s) => {
+            let ready = SocketReady { stopper: s.stopper(), publisher: s.publisher() }
+            match ready_sink.send(move ready) {
+                .Ok(()) => {
+                    let hop = SocketHop { req_sink: move req_sink, left_sink: move left_sink }
+                    s.run(mut hop)
+                    let SocketHop { req_sink: rs, left_sink: ls } = move hop
+                    std.sync.Sink.release(move rs)
+                    std.sync.Sink.release(move ls)
+                }
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let SocketReady { stopper: s0, publisher: p0 } = move item
+                    carapace.socket.Stopper.close(move s0)
+                    carapace.socket.Publisher.close(move p0)
+                    std.sync.Sink.release(move req_sink)
+                    std.sync.Sink.release(move left_sink)
+                }
+            }
+            carapace.socket.Server.close(move s)
+        }
+        .Err(_) => {
+            std.sync.Sink.release(move req_sink)
+            std.sync.Sink.release(move left_sink)
+        }
+    }
+    std.sync.Sink.release(move ready_sink)
+}
+
+pub fn SocketBridge.from_ready(move ready: SocketReady) -> SocketBridge {
+    let SocketReady { stopper, publisher } = move ready
+    SocketBridge { waiting: Vec.new_linear<WaitingClient>(), publisher: move publisher, stopper: move stopper, subscribers: Subscribers.new(), notes: [], open: false }
+}
+
+pub fn SocketBridge.open(mut b: SocketBridge) { b.open = true }
+
+pub fn SocketBridge.poll_commands(
+    mut b: SocketBridge,
+    req_ch: std.sync.Channel<SocketReq>,
+    left_ch: std.sync.Channel<carapace.socket.SubscriberId>,
+    mut tokens: carapace.core.Tokens,
+    mut out_events: Vec<carapace.core.Event>,
+) {
+    while left_ch.try_recv() is .Ok(sub) { b.subscribers.leave(sub) }
+    while req_ch.try_recv() is .Ok(req) {
+        let SocketReq { line, client } = move req
+        if !b.open { reply_no_reply(move client); continue }
+        let id = carapace.core.CommandId { token: tokens.issue() }
+        b.waiting.push_linear(WaitingClient { id: id, client: move client })
+        out_events.push(.Command { id: id, origin: .Socket, line: move line })
+    }
+}
+
+priv fn close_waiting_clients(move items: Vec<WaitingClient>) {
+    for item in move items { let WaitingClient { client, .. } = move item; reply_no_reply(move client) }
+}
+
+pub fn SocketBridge.reply(mut b: SocketBridge, id: carapace.core.CommandId, move reply: carapace.core.Reply) {
+    let initial_lines: Vec<carapace.socket.Line> = match reply {
+        .Stream(st) => {
+            let out: Vec<carapace.socket.Line> = []
+            for n in st.initial { if b.encode_notice_line(n) is .Some(line) { out.push(line) } }
+            out
+        }
+        .Ok(_) | .Error(_) | .Closed => [],
+    }
+    let kept: Vec<WaitingClient> = Vec.new_linear<WaitingClient>()
+    let found: Option<SocketClient> = .None
+    for item in move std.mem.replace(mut b.waiting, Vec.new_linear<WaitingClient>()) {
+        let WaitingClient { id: cur_id, client } = move item
+        if cur_id == id && found.is_none() {
+            if move std.mem.replace(mut found, .Some(move client)) is .Some(c) { reply_no_reply(move c) }
+        } else {
+            kept.push_linear(WaitingClient { id: cur_id, client: move client })
+        }
+    }
+    close_waiting_clients(std.mem.replace(mut b.waiting, move kept))
+
+    let .Some(client) = move found else { return }
+    let sub = client.sub
+    match move reply {
+        .Ok(t) => { let _ = reply_and_close_client(move client, .Reply { reply: .Ok(move t) }) }
+        .Error(t) => { let _ = reply_and_close_client(move client, .Reply { reply: .Error(move t) }) }
+        .Closed => reply_no_reply(move client),
+        .Stream(st) => match sub {
+            .None => { let _ = reply_and_close_client(move client, .Reply { reply: carapace.socket.Reply.error(NOT_STREAMING) }) }
+            .Some(sid) => if b.subscribers.join(sid, st.events) {
+                if !reply_and_close_client(move client, .Subscribe { initial: move initial_lines }) { b.subscribers.leave(sid) }
+            } else {
+                let _ = reply_and_close_client(move client, .Reply { reply: carapace.socket.Reply.error("too many subscribers ($MAX_SUBSCRIBERS)") })
+            },
+        },
+    }
+}
+
+pub fn SocketBridge.encode_notice_line(mut b: SocketBridge, notice: carapace.core.Notice) -> Option<carapace.socket.Line> {
+    match try carapace.socket.Line.new(notice.line()) {
+        .Ok(line) => .Some(line),
+        .Err(e) => {
+            b.notes.push(carapace.core.LogLine.plain(.Warning, "socket: a ${notice.event.as_str()} notice reached no subscriber: ${std.text.show(e)}"))
+            .None
+        }
+    }
+}
+
+pub fn SocketBridge.publish(mut b: SocketBridge, notice: carapace.core.Notice) {
+    let to = b.subscribers.covering(notice.event)
+    if !to.is_empty() && b.encode_notice_line(notice) is .Some(line) { b.publisher.publish(to, line) }
+}
+
+pub fn SocketBridge.warnings(mut b: SocketBridge) -> Vec<carapace.core.LogLine> { std.mem.take(mut b.notes) }
+
+pub fn SocketBridge.close(move b: SocketBridge) {
+    let SocketBridge { waiting, publisher, stopper, .. } = move b
+    close_waiting_clients(move waiting)
+    stopper.stop()
+    carapace.socket.Stopper.close(move stopper)
+    carapace.socket.Publisher.close(move publisher)
+}

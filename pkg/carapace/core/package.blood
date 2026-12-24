@@ -1,0 +1,12 @@
+Package {
+    name: "carapace.core"
+    caps: []
+    deps: [
+        Dep { name: "carapace.types" },
+        Dep { name: "carapace.layout" },
+        Dep { name: "carapace.frames" },
+        Dep { name: "carapace.config" },
+        Dep { name: "carapace.commands" },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

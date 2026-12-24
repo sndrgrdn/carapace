@@ -1,0 +1,543 @@
+namespace carapace.layout
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Setting {
+    Bounds,
+    Gaps,
+    AccordionPadding,
+    FullscreenWidth,
+    LoneWindowWidth,
+    MinimumSize(carapace.types.WindowId),
+}
+
+pub fn Setting.describe(s: Setting) -> str {
+    match s {
+        .Bounds => "bounds",
+        .Gaps => "gaps",
+        .AccordionPadding => "accordion padding",
+        .FullscreenWidth => "fullscreen width",
+        .LoneWindowWidth => "lone window width",
+        .MinimumSize(id) => "minimum size of window $id",
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SettingError {
+    NotFinite(Setting),
+    TooLarge { setting: Setting, value: f64 },
+    OutOfRange { setting: Setting, value: f64 },
+}
+
+pub fn SettingError.describe(e: SettingError) -> str {
+    match e {
+        .NotFinite(s) => "${s.describe()} must be finite",
+        .TooLarge { setting, value } => "${setting.describe()} $value is larger than $MAX_POINTS points",
+        .OutOfRange { setting, value } => "${setting.describe()} $value is out of range",
+    }
+}
+
+priv struct Settings {
+    priv bounds: carapace.types.Rect,
+    priv gaps: Gaps,
+    priv accordion_padding: f64,
+    priv auto_orient_accordions: bool,
+    priv fullscreen_width: f64,
+    priv lone_window_width: Option<f64>,
+    priv minimum_sizes: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+}
+
+priv fn validate_bound(vals: [f64], setting: Setting) -> Result<(), SettingError> {
+    for v in vals {
+        if !v.is_finite() { return .Err(.NotFinite(setting)) }
+        if v.abs() > MAX_POINTS { return .Err(.TooLarge { setting, value: v }) }
+    }
+    .Ok(())
+}
+
+priv fn validate_share(value: f64, setting: Setting) -> Result<(), SettingError> {
+    if value >= MIN_SHARE && value <= 1.0 { .Ok(()) } else { .Err(.OutOfRange { setting, value }) }
+}
+
+priv fn check_minimums(sizes: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>) -> Result<(), SettingError> {
+    for (id, s) in sizes.entries() {
+        if validate_bound([s.width, s.height], .MinimumSize(id)) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn same_minimums(
+    a: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    b: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+) -> bool {
+    if a.len() != b.len() { return false }
+    for (ka, sa) in a.entries() {
+        match b.get_view(ka) {
+            .Some(sb) if same_f64(sa.width, sb.width) && same_f64(sa.height, sb.height) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn Settings.check(s: Settings) -> Result<(), SettingError> {
+    if validate_bound(rect_fields(s.bounds), .Bounds) is .Err(e) { return .Err(e) }
+    if validate_bound(s.gaps.values(), .Gaps) is .Err(e) { return .Err(e) }
+    if validate_bound([s.accordion_padding], .AccordionPadding) is .Err(e) { return .Err(e) }
+    if validate_share(s.fullscreen_width, .FullscreenWidth) is .Err(e) { return .Err(e) }
+    if s.lone_window_width is .Some(w) {
+        if validate_share(w, .LoneWindowWidth) is .Err(e) { return .Err(e) }
+    }
+    check_minimums(s.minimum_sizes)
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum Focus {
+    Nothing,
+    Window(carapace.types.WindowId),
+    Fullscreen(carapace.types.WindowId),
+}
+
+@inline(always)
+pub fn Focus.window(f: Focus) -> Option<carapace.types.WindowId> {
+    match f {
+        .Nothing => .None,
+        .Window(id) | .Fullscreen(id) => .Some(id),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv struct Lost {}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceSpec {
+    pub bounds: carapace.types.Rect,
+    pub gaps: Gaps = Gaps.ZERO,
+    pub accordion_padding: f64 = 30.0,
+    pub auto_orient_accordions: bool = false,
+    pub default_layout: carapace.types.LayoutMode = .Tiles,
+}
+
+pub fn WorkspaceSpec.new(bounds: carapace.types.Rect) -> WorkspaceSpec {
+    WorkspaceSpec { bounds, gaps: Gaps.ZERO, accordion_padding: 30.0, auto_orient_accordions: false, default_layout: .Tiles }
+}
+
+pub fn WorkspaceSpec.with_gaps(move spec: WorkspaceSpec, gaps: Gaps) -> WorkspaceSpec { spec.gaps = gaps; move spec }
+pub fn WorkspaceSpec.with_accordion_padding(move spec: WorkspaceSpec, accordion_padding: f64) -> WorkspaceSpec { spec.accordion_padding = accordion_padding; move spec }
+pub fn WorkspaceSpec.with_auto_orient_accordions(move spec: WorkspaceSpec, auto_orient_accordions: bool) -> WorkspaceSpec { spec.auto_orient_accordions = auto_orient_accordions; move spec }
+pub fn WorkspaceSpec.with_default_layout(move spec: WorkspaceSpec, default_layout: carapace.types.LayoutMode) -> WorkspaceSpec { spec.default_layout = default_layout; move spec }
+
+priv struct CachedLayouts {
+    priv effective: Layout,
+    priv tiled_roomy_ok: bool,
+    priv scratch: LayoutScratch,
+}
+
+pub struct Workspace {
+    priv settings: Settings,
+    priv default_layout: carapace.types.LayoutMode,
+    priv root: Container,
+    priv focus: Focus,
+    priv cached: CachedLayouts,
+}
+
+impl std.Eq for Workspace {
+    fn eq(a: Workspace, b: Workspace) -> bool {
+        a.default_layout == b.default_layout
+            && a.root == b.root
+            && a.focus == b.focus
+            && a.settings.bounds == b.settings.bounds
+            && a.settings.gaps == b.settings.gaps
+            && a.settings.accordion_padding == b.settings.accordion_padding
+            && a.settings.auto_orient_accordions == b.settings.auto_orient_accordions
+            && a.settings.fullscreen_width == b.settings.fullscreen_width
+            && a.settings.lone_window_width == b.settings.lone_window_width
+            && same_minimums(a.settings.minimum_sizes, b.settings.minimum_sizes)
+    }
+}
+
+priv fn narrowed(f: carapace.types.Rect, share: f64) -> carapace.types.Rect {
+    if !(share < 1.0) {
+        return f
+    }
+    let w: f64 = (f.width() * share).round()
+    carapace.types.Rect.new(
+        f.min_x() + ((f.width() - w) / 2.0).round(),
+        f.min_y(),
+        w,
+        f.height(),
+    )
+}
+
+@inline(always)
+priv fn root_orientation(mode: carapace.types.LayoutMode, auto: bool) -> carapace.types.ContainerOrientation {
+    if mode == .Accordion && auto {
+        .Auto
+    } else {
+        .Horizontal
+    }
+}
+
+priv fn parent_path(path: [u64]) -> [u64] {
+    if path.len() == 0u64 {
+        path[0u64..0u64]
+    } else {
+        path[0u64..(path.len() - 1u64)]
+    }
+}
+
+priv fn child_path(path: [u64], index: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(path.len() + 1u64)
+    for i in 0u64..path.len() {
+        out.push(path[i])
+    }
+    out.push(index)
+    out
+}
+
+priv fn copy_path(path: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(path.len())
+    for i in 0u64..path.len() {
+        out.push(path[i])
+    }
+    out
+}
+
+priv fn recompute_cached_layouts(
+    root: Container,
+    settings: Settings,
+    focus: Focus,
+    mut out: CachedLayouts,
+) {
+    out.effective.frames.clear()
+    out.effective.order.clear()
+    out.effective.container_rects.clear()
+    let whole: carapace.types.Rect = settings.gaps.inset(settings.bounds)
+    out.tiled_roomy_ok = container_lay_out_root_with_scratch(
+        root,
+        whole,
+        settings.gaps,
+        settings.accordion_padding,
+        settings.minimum_sizes,
+        false,
+        false,
+        mut out.effective,
+        mut out.scratch,
+    )
+    match focus {
+        .Fullscreen(fs) => {
+            out.effective.frames.insert(fs, narrowed(whole, settings.fullscreen_width))
+            let next_order: Vec<carapace.types.WindowId> = Vec.with_capacity(out.effective.order.len())
+            next_order.push(fs)
+            for i in 0u64..out.effective.order.len() {
+                let id: carapace.types.WindowId = out.effective.order[i]
+                if id != fs {
+                    next_order.push(id)
+                }
+            }
+            out.effective.order = move next_order
+        },
+        .Window(_) | .Nothing => {
+            if out.effective.frames.len() == 1u64 {
+                let first: Option<(carapace.types.WindowId, carapace.types.Rect)> = try {
+                    .Some(out.effective.frames.at_index(0u64)?)
+                } catch {
+                    std.NotFound => .None,
+                }
+                if first is .Some((id, frame)) {
+                    if frame.is_close(whole, 1.0) {
+                        let share: f64 = settings.lone_window_width ?? settings.fullscreen_width
+                        out.effective.frames.insert(id, narrowed(frame, share))
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn compute_cached_layouts(
+    root: Container,
+    settings: Settings,
+    focus: Focus,
+) -> CachedLayouts {
+    let out: CachedLayouts = CachedLayouts {
+        effective: Layout.empty(),
+        tiled_roomy_ok: true,
+        scratch: layout_scratch_new(),
+    }
+    recompute_cached_layouts(root, settings, focus, mut out)
+    move out
+}
+
+pub fn Workspace.new(spec: WorkspaceSpec) -> Result<Workspace, SettingError> {
+    let settings: Settings = Settings {
+        bounds: spec.bounds,
+        gaps: spec.gaps,
+        accordion_padding: spec.accordion_padding,
+        auto_orient_accordions: spec.auto_orient_accordions,
+        fullscreen_width: 1.0,
+        lone_window_width: .None,
+        minimum_sizes: std.OrderedMap.new(),
+    }
+    match settings.check() {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let mode: carapace.types.LayoutMode = spec.default_layout
+    let root: Container = container_with_children(
+        root_orientation(mode, spec.auto_orient_accordions),
+        mode,
+        [],
+    )
+    let cached: CachedLayouts = compute_cached_layouts(root, settings, .Nothing)
+    .Ok(Workspace {
+        settings: move settings,
+        default_layout: mode,
+        root: move root,
+        focus: .Nothing,
+        cached: move cached,
+    })
+}
+
+priv fn Workspace.refresh_cache(mut ws: Workspace) {
+    recompute_cached_layouts(ws.root, ws.settings, ws.focus, mut ws.cached)
+}
+
+priv fn ws_transact<T>(
+    mut ws: Workspace,
+    change: |mut Workspace| -> Option<T>,
+) -> Result<T, Lost> {
+    let saved_settings: Settings = ws.settings.clone()
+    let saved_default: carapace.types.LayoutMode = ws.default_layout
+    let saved_root: Container = ws.root.clone()
+    let saved_focus: Focus = ws.focus
+    match change(mut ws) {
+        .Some(v) => {
+            ws.refresh_cache()
+            .Ok(move v)
+        },
+        .None => {
+            ws.settings = move saved_settings
+            ws.default_layout = saved_default
+            ws.root = move saved_root
+            ws.focus = saved_focus
+            .Err(Lost {})
+        },
+    }
+}
+
+@inline(always)
+pub fn Workspace.default_layout(ws: Workspace) -> carapace.types.LayoutMode {
+    ws.default_layout
+}
+
+pub fn Workspace.root(ws: Workspace) -> view Container from { ws } {
+    ws.root
+}
+
+@inline(always)
+pub fn Workspace.focused(ws: Workspace) -> Option<carapace.types.WindowId> {
+    ws.focus.window()
+}
+
+@inline(always)
+pub fn Workspace.fullscreen(ws: Workspace) -> Option<carapace.types.WindowId> {
+    match ws.focus {
+        .Fullscreen(id) => .Some(id),
+        .Window(_) | .Nothing => .None,
+    }
+}
+
+pub fn Workspace.windows(ws: Workspace) -> Vec<carapace.types.WindowId> {
+    ws.root.windows()
+}
+
+pub fn Workspace.is_empty(ws: Workspace) -> bool {
+    !container_has_any_window(ws.root)
+}
+
+@inline(always)
+pub fn Workspace.bounds(ws: Workspace) -> carapace.types.Rect {
+    ws.settings.bounds
+}
+
+@inline(always)
+pub fn Workspace.gaps(ws: Workspace) -> Gaps {
+    ws.settings.gaps
+}
+
+@inline(always)
+pub fn Workspace.accordion_padding(ws: Workspace) -> f64 {
+    ws.settings.accordion_padding
+}
+
+pub fn Workspace.for_each_window(ws: Workspace, f: |carapace.types.WindowId| -> ()) {
+    ws.root.for_each_window(f)
+}
+
+pub fn Workspace.try_for_each_window<E>(
+    ws: Workspace,
+    f: |carapace.types.WindowId| -> Result<(), E>,
+) -> Result<(), E> {
+    ws.root.try_for_each_window(f)
+}
+
+pub fn Workspace.set_bounds(mut ws: Workspace, b: carapace.types.Rect) -> Result<(), SettingError> {
+    if validate_bound(rect_fields(b), .Bounds) is .Err(e) { return .Err(e) }
+    if !same_rect(ws.settings.bounds, b) { ws.settings.bounds = b; ws.refresh_cache() }
+    .Ok(())
+}
+
+pub fn Workspace.set_gaps(mut ws: Workspace, g: Gaps) -> Result<(), SettingError> {
+    if validate_bound(g.values(), .Gaps) is .Err(e) { return .Err(e) }
+    if !same_gaps(ws.settings.gaps, g) { ws.settings.gaps = g; ws.refresh_cache() }
+    .Ok(())
+}
+
+pub fn Workspace.set_accordion_padding(mut ws: Workspace, p: f64) -> Result<(), SettingError> {
+    if validate_bound([p], .AccordionPadding) is .Err(e) { return .Err(e) }
+    if !same_f64(ws.settings.accordion_padding, p) { ws.settings.accordion_padding = p; ws.refresh_cache() }
+    .Ok(())
+}
+
+pub fn Workspace.set_fullscreen_width(mut ws: Workspace, w: f64) -> Result<(), SettingError> {
+    if validate_share(w, .FullscreenWidth) is .Err(e) { return .Err(e) }
+    if !same_f64(ws.settings.fullscreen_width, w) { ws.settings.fullscreen_width = w; ws.refresh_cache() }
+    .Ok(())
+}
+
+pub fn Workspace.set_lone_window_width(mut ws: Workspace, w: Option<f64>) -> Result<(), SettingError> {
+    if w is .Some(v) {
+        if validate_share(v, .LoneWindowWidth) is .Err(e) { return .Err(e) }
+    }
+    if !same_opt_f64(ws.settings.lone_window_width, w) { ws.settings.lone_window_width = w; ws.refresh_cache() }
+    .Ok(())
+}
+
+pub fn Workspace.set_minimum_sizes(
+    mut ws: Workspace,
+    move m: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+) -> Result<(), SettingError> {
+    if check_minimums(m) is .Err(e) { return .Err(e) }
+    if !same_minimums(ws.settings.minimum_sizes, m) { ws.settings.minimum_sizes = move m; ws.refresh_cache() }
+    .Ok(())
+}
+
+pub fn Workspace.set_auto_orient_accordions(mut ws: Workspace, a: bool) {
+    if ws.settings.auto_orient_accordions != a { ws.settings.auto_orient_accordions = a; ws.refresh_cache() }
+}
+
+pub fn Workspace.contains(ws: Workspace, id: carapace.types.WindowId) -> bool {
+    ws.root.path_of(id).is_some()
+}
+
+pub fn Workspace.container_of(ws: Workspace, id: carapace.types.WindowId) -> Option<Container> {
+    let .Some(path) = ws.root.path_of(id) else {
+        return .None
+    }
+    ws.root.container_at(parent_path(path.view_of()))
+}
+
+pub fn Workspace.container_axis_of(ws: Workspace, id: carapace.types.WindowId) -> Option<carapace.types.Orientation> {
+    let .Some(path) = ws.root.path_of(id) else {
+        return .None
+    }
+    ws_axis_of_container(ws, parent_path(path.view_of()))
+}
+
+pub fn Workspace.layout_container_of(
+    ws: Workspace,
+    id: carapace.types.WindowId,
+) -> Option<(Container, carapace.types.Orientation)> {
+    let .Some(path) = ws.root.path_of(id) else {
+        return .None
+    }
+    let cp: [u64] = parent_path(path.view_of())
+    let .Some(c) = ws.root.container_at(cp) else {
+        return .None
+    }
+    let .Some(ax) = ws_axis_of_container(ws, cp) else {
+        return .None
+    }
+    .Some((move c, ax))
+}
+
+priv fn ws_axis_of_container(ws: Workspace, path: [u64]) -> Option<carapace.types.Orientation> {
+    ws_axis_of_container_in(ws, path, ws.tiled_layout())
+}
+
+priv fn ws_axis_of_container_in(
+    ws: Workspace,
+    path: [u64],
+    layout: Layout,
+) -> Option<carapace.types.Orientation> {
+    let .Some(c) = ws.root.container_at(path) else {
+        return .None
+    }
+    .Some(c.axis(ws.rect_at(path, layout)))
+}
+
+pub fn Workspace.rect_at(ws: Workspace, path: [u64], layout: Layout) -> carapace.types.Rect {
+    layout.container_rect(path) ?? ws_inset_bounds(ws)
+}
+
+@inline(always)
+priv fn ws_inset_bounds(ws: Workspace) -> carapace.types.Rect {
+    ws.settings.gaps.inset(ws.settings.bounds)
+}
+
+priv fn ws_settings_check(ws: Workspace) -> Result<(), SettingError> {
+    ws.settings.check()
+}
+
+priv fn ws_end_fullscreen(mut ws: Workspace) {
+    if ws.focus is .Fullscreen(id) {
+        ws.focus = .Window(id)
+    }
+}
+
+priv fn ws_resolving_auto(
+    ws: Workspace,
+    container: Container,
+    path: [u64],
+    layout: Layout,
+) -> Container {
+    let resolved: Container = container.clone()
+    resolved.orientation = carapace.types.ContainerOrientation.from_orientation(
+        container.axis(ws.rect_at(path, layout)),
+    )
+    for i in 0u64..container.len() {
+        if container.entries[i].node is .Container(inner) {
+            let next: Vec<u64> = child_path(path, i)
+            let _: Option<()> = container_replace_node(
+                mut resolved,
+                i,
+                .Container(ws_resolving_auto(ws, inner, next.view_of(), layout)),
+            )
+        }
+    }
+    resolved
+}
+
+pub fn Workspace.tiled_layout(ws: Workspace) -> Layout {
+    let layout: Layout = Layout.empty()
+    ws.root.lay_out(
+        ws_inset_bounds(ws),
+        ws.settings.gaps,
+        ws.settings.accordion_padding,
+        ws.settings.minimum_sizes,
+        mut layout,
+    )
+    layout
+}
+
+pub fn Workspace.layout_view(ws: Workspace) -> view Layout from { ws } {
+    ws.cached.effective
+}
+
+pub fn Workspace.layout(ws: Workspace) -> Layout {
+    ws.cached.effective.clone()
+}
+
+pub fn Workspace.layout_excluding(ws: Workspace, exclude: Option<carapace.types.WindowId>) -> Layout {
+    ws.cached.effective.excluding(exclude)
+}

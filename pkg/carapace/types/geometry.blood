@@ -1,0 +1,196 @@
+namespace carapace.types
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub const Point.ZERO: Point = Point { x: 0.0, y: 0.0 }
+
+@inline(always)
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x: x, y: y }
+}
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+pub const Size.ZERO: Size = Size { width: 0.0, height: 0.0 }
+
+@inline(always)
+pub fn Size.new(width: f64, height: f64) -> Size {
+    Size { width: width, height: height }
+}
+
+@inline(always)
+pub fn Size.grown_to(s: Size, other: Size) -> Size {
+    Size.new(std.f64.max(s.width, other.width), std.f64.max(s.height, other.height))
+}
+
+@derive(std.Copy, std.Show, std.Json)
+pub struct Rect {
+    pub origin: Point,
+    pub size: Size,
+}
+
+pub const Rect.ZERO: Rect = Rect {
+    origin: Point { x: 0.0, y: 0.0 },
+    size: Size { width: 0.0, height: 0.0 },
+}
+
+pub const Rect.NULL: Rect = Rect {
+    origin: Point { x: std.f64.INFINITY, y: std.f64.INFINITY },
+    size: Size { width: 0.0, height: 0.0 },
+}
+
+@inline(always)
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect {
+        origin: Point.new(x, y),
+        size: Size.new(width, height),
+    }
+}
+
+@inline(always)
+pub fn Rect.is_null(r: Rect) -> bool {
+    r.origin.x == std.f64.INFINITY || r.origin.y == std.f64.INFINITY
+}
+
+@inline(always)
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.is_null() || r.size.width == 0.0 || r.size.height == 0.0
+}
+
+@inline(always)
+pub fn Rect.width(r: Rect) -> f64 {
+    r.size.width.abs()
+}
+
+@inline(always)
+pub fn Rect.height(r: Rect) -> f64 {
+    r.size.height.abs()
+}
+
+@inline(always)
+pub fn Rect.min_x(r: Rect) -> f64 {
+    r.origin.x + std.f64.minimum(r.size.width, 0.0)
+}
+
+@inline(always)
+pub fn Rect.min_y(r: Rect) -> f64 {
+    r.origin.y + std.f64.minimum(r.size.height, 0.0)
+}
+
+@inline(always)
+pub fn Rect.max_x(r: Rect) -> f64 {
+    r.min_x() + r.width()
+}
+
+@inline(always)
+pub fn Rect.max_y(r: Rect) -> f64 {
+    r.min_y() + r.height()
+}
+
+@inline(always)
+pub fn Rect.mid_x(r: Rect) -> f64 {
+    r.min_x() + r.width() * 0.5
+}
+
+@inline(always)
+pub fn Rect.mid_y(r: Rect) -> f64 {
+    r.min_y() + r.height() * 0.5
+}
+
+@inline(always)
+pub fn Rect.standardized(r: Rect) -> Rect {
+    if r.is_null() {
+        return Rect.NULL
+    }
+    Rect.new(r.min_x(), r.min_y(), r.width(), r.height())
+}
+
+pub fn Rect.intersection(a: Rect, b: Rect) -> Rect {
+    if a.is_null() || b.is_null() {
+        return Rect.NULL
+    }
+    let x: f64 = std.f64.max(a.min_x(), b.min_x())
+    let y: f64 = std.f64.max(a.min_y(), b.min_y())
+    let rx: f64 = std.f64.min(a.max_x(), b.max_x())
+    let ry: f64 = std.f64.min(a.max_y(), b.max_y())
+    let w: f64 = rx - x
+    let h: f64 = ry - y
+    if w >= 0.0 && h >= 0.0 {
+        Rect.new(x, y, w, h)
+    } else {
+        Rect.NULL
+    }
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.is_null() {
+        return b
+    }
+    if b.is_null() {
+        return a
+    }
+    let x: f64 = std.f64.min(a.min_x(), b.min_x())
+    let y: f64 = std.f64.min(a.min_y(), b.min_y())
+    let rx: f64 = std.f64.max(a.max_x(), b.max_x())
+    let ry: f64 = std.f64.max(a.max_y(), b.max_y())
+    Rect.new(x, y, rx - x, ry - y)
+}
+
+pub fn Rect.inset_by(r: Rect, dx: f64, dy: f64) -> Rect {
+    if r.is_null() {
+        return r
+    }
+    let s: Rect = r.standardized()
+    let w: f64 = std.f64.fma(-2.0, dx, s.size.width)
+    let h: f64 = std.f64.fma(-2.0, dy, s.size.height)
+    if w < 0.0 || h < 0.0 {
+        return Rect.NULL
+    }
+    Rect.new(s.origin.x + dx, s.origin.y + dy, w, h)
+}
+
+pub fn Rect.integral(r: Rect) -> Rect {
+    if r.is_null() {
+        return r
+    }
+    let x: f64 = r.min_x().floor()
+    let y: f64 = r.min_y().floor()
+    let rx: f64 = r.max_x().ceil()
+    let ry: f64 = r.max_y().ceil()
+    Rect.new(x, y, rx - x, ry - y)
+}
+
+@inline(always)
+pub fn Rect.contains_point(r: Rect, p: Point) -> bool {
+    let in_x: bool = p.x >= r.min_x() && p.x < r.max_x()
+    !r.is_empty() && in_x && p.y >= r.min_y() && p.y < r.max_y()
+}
+
+@inline(always)
+pub fn Rect.contains_rect(r: Rect, other: Rect) -> bool {
+    let x: bool = r.min_x() <= other.min_x() && other.max_x() <= r.max_x()
+    let y: bool = r.min_y() <= other.min_y() && other.max_y() <= r.max_y()
+    other.is_null() || (!r.is_null() && x && y)
+}
+
+@inline(always)
+pub fn Rect.is_close(a: Rect, b: Rect, tol: f64) -> bool {
+    let x: bool = (a.min_x() - b.min_x()).abs() <= tol && (a.max_x() - b.max_x()).abs() <= tol
+    x && (a.min_y() - b.min_y()).abs() <= tol && (a.max_y() - b.max_y()).abs() <= tol
+}
+
+impl std.Eq for Rect {
+    fn eq(a: Rect, b: Rect) -> bool {
+        let sa: Rect = a.standardized()
+        let sb: Rect = b.standardized()
+        sa.origin == sb.origin && sa.size == sb.size
+    }
+}

@@ -1,0 +1,120 @@
+namespace carapace.core
+
+@budget(max_heap_allocs: 0)
+priv fn budget_wm_idle_display_frame(mut wm: Wm, world: view SimWorld, ts: Instant) -> u64 {
+    let fx = provide {
+        SimClock(world),
+        SimWindowServer(world),
+        SimDisplays(world),
+        SimPointer(world),
+        SimApps(world),
+        SimSettings(world),
+        SimAxQuery(world),
+    } {
+        wm.step(Input {
+            now: ts,
+            wall: world.wall,
+            event: .DisplayFrame { timestamp: ts, duration: SIM_DISPLAY_FRAME },
+        })
+    }
+    fx.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_close_watch_tick(
+    mut cw: CloseWatch,
+    now: Instant,
+    tok: Token,
+    mut toks: Tokens,
+    mut fx: Vec<Effect>,
+    mut actions: Vec<CloseWatchAction>,
+) -> u64 {
+    let w1 = carapace.types.WindowId.new(10) ?? carapace.types.WindowId.MIN
+    fx.clear()
+    actions.clear()
+    cw.step_tick_into(tok, now, mut toks, { id => if id == w1 { .Some(1.0) } else { .None } }, mut fx, mut actions)
+    actions.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_swipe_steady_frame(mut rec: SwipeRecognizer, now_ms: u64, dx: f64) -> bool {
+    let dev = SwipeDeviceId { raw: 1 }
+    let t0 = SwipeTouch { id: SwipeTouchId { raw: 1 }, x: 0.50 + dx, y: 0.50, phase: .Active, resting: false }
+    let t1 = SwipeTouch { id: SwipeTouchId { raw: 2 }, x: 0.50 + dx, y: 0.52, phase: .Active, resting: false }
+    let t2 = SwipeTouch { id: SwipeTouchId { raw: 3 }, x: 0.50 + dx, y: 0.54, phase: .Active, resting: false }
+    rec.step_frame(now_ms, dev, [t0, t1, t2]).is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_vws_for_each_window(vws: VirtualWorkspaces) -> u64 {
+    let count: u64 = 0
+    vws.for_each_window { _wid => count += 1 }
+    count
+}
+
+test "budget zero heap allocs on Wm idle DisplayFrame short-circuit" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n"))
+    d.world.apply(.GrantAccessibility)
+    let _ = d.launch()
+    assert d.settle_ms(400) is .Ok(())
+    let ts = d.world.now.saturating_add(SIM_DISPLAY_FRAME)
+    let n = budget_wm_idle_display_frame(mut d.wm, d.world, ts)
+    assert n == 0
+}
+
+test "budget zero heap allocs on CloseWatch.step_tick_into" {
+    let cw = CloseWatch.new()
+    let toks = Tokens.new()
+    let t0 = Instant.from_nanos(1_000_000_000)
+    let w1 = carapace.types.WindowId.new(10) ?? carapace.types.WindowId.MIN
+    let out = cw.step(.Arm { window: w1, baseline: 1.0, now: t0 }, mut toks)
+    let tok = toks.issue()
+    for i in 0..out.effects.len() {
+        if out.effects[i] is .Timer(.Arm { id, .. }) { tok = id.token }
+    }
+    let fx: Vec<Effect> = Vec.with_capacity(8)
+    let actions: Vec<CloseWatchAction> = Vec.with_capacity(8)
+    let n = budget_close_watch_tick(mut cw, t0.saturating_add(std.time.Duration { ns: 16_000_000 }), tok, mut toks, mut fx, mut actions)
+    assert n == 0
+}
+
+test "budget zero heap allocs on SwipeRecognizer steady-state frame" {
+    let cfg = SwipeConfig.default()
+    cfg.interactive = true
+    let rec = SwipeRecognizer.new(cfg)
+    let dev = SwipeDeviceId { raw: 1 }
+    for step in 0..4 {
+        let dx = step.to_f64() * 0.005
+        let t0 = SwipeTouch { id: SwipeTouchId { raw: 1 }, x: 0.50 + dx, y: 0.50, phase: .Active, resting: false }
+        let t1 = SwipeTouch { id: SwipeTouchId { raw: 2 }, x: 0.50 + dx, y: 0.52, phase: .Active, resting: false }
+        let t2 = SwipeTouch { id: SwipeTouchId { raw: 3 }, x: 0.50 + dx, y: 0.54, phase: .Active, resting: false }
+        let _ = rec.step_frame(1000 + step * 16, dev, [t0, t1, t2])
+    }
+    let _ = budget_swipe_steady_frame(mut rec, 1080, 0.025)
+    assert true
+}
+
+test "budget zero heap allocs on VirtualWorkspaces.for_each_window" {
+    let cfg = carapace.config.Config.default()
+    let sp = carapace.types.SpaceId.new(1) ?? carapace.types.SpaceId.MIN
+    let disp = DisplayInfo {
+        uuid: DisplayUuid.new("d1"),
+        id: 1,
+        frame: carapace.types.Rect.new(0.0, 0.0, 1512.0, 982.0),
+        visible_area: carapace.types.Rect.new(0.0, 33.0, 1512.0, 879.0),
+        main: true,
+        spaces: [SpaceInfo { id: sp, kind: .User }],
+        current: .Some(sp),
+        name: "Display 1",
+        backing_scale: 2.0,
+    }
+    let vws = VirtualWorkspaces.new()
+    let _ = vws.reconcile_displays([disp], cfg)
+    let w1 = carapace.types.WindowId.new(1) ?? carapace.types.WindowId.MIN
+    let w2 = carapace.types.WindowId.new(2) ?? carapace.types.WindowId.MIN
+    vws.assign_window(w1, carapace.config.WorkspaceNumber.ONE)
+    vws.assign_window(w2, carapace.config.WorkspaceNumber.ONE)
+    let n = budget_vws_for_each_window(vws)
+    assert n == 2
+}

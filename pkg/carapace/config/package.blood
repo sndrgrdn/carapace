@@ -1,0 +1,9 @@
+Package {
+    name: "carapace.config"
+    caps: []
+    deps: [
+        Dep { name: "carapace.types" },
+        Dep { name: "toml", source: .Blood },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

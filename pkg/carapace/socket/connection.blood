@@ -1,0 +1,426 @@
+namespace carapace.socket
+
+pub const DEPARTURE_CHECK_NS: u64 = 1_000_000_000u64
+pub const MAX_PENDING_CONNECTIONS: u64 = 64u64
+pub const ACCEPT_BACKOFF_NS: u64 = 10_000_000u64
+pub const DEFAULT_RECEIVE_TIMEOUT_NS: u64 = 2_000_000_000u64
+pub const DEFAULT_SEND_TIMEOUT_NS: u64 = 2_000_000_000u64
+pub const DEFAULT_STREAM_LINES: u64 = 256u64
+pub const DEFAULT_STREAM_BYTES: u64 = 1_048_576u64
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Tick { pub nanos: u64 }
+
+@inline(always)
+pub fn Tick.from_nanos(nanos: u64) -> Tick { Tick { nanos } }
+
+@inline(always)
+pub fn Tick.from_millis(millis: u64) -> Tick {
+    Tick { nanos: if millis > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { millis * 1_000_000u64 } }
+}
+
+@inline(always)
+pub fn Tick.saturating_add(tick: Tick, delta_ns: u64) -> Tick {
+    Tick { nanos: sat_add(tick.nanos, delta_ns) }
+}
+
+@inline(always)
+pub fn Tick.after(tick: Tick, timeout_ns: u64) -> Option<Tick> {
+    if timeout_ns == 0u64 { .None } else { .Some(tick.saturating_add(timeout_ns)) }
+}
+
+@inline(always)
+pub fn Tick.remaining_ns(tick: Tick, deadline: Tick) -> u64 { sat_sub(deadline.nanos, tick.nanos) }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ConnPolicy {
+    pub limit: Limit,
+    pub receive_timeout_ns: u64,
+    pub send_timeout_ns: u64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum PollInterest { Read, Write }
+
+@derive(std.Eq, std.Hash, std.Show)
+pub enum ConnState {
+    Reading { buf: Vec<u8>, deadline: Option<Tick> },
+    Dispatching,
+    Writing { buf: Vec<u8>, sent: u64, deadline: Option<Tick> },
+    Closed,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ConnEvent {
+    ReadBytes { chunk: Vec<u8>, now: Tick },
+    ReadEof { now: Tick },
+    ReadError { message: str, now: Tick },
+    HandlerReply { reply: Reply, now: Tick },
+    HandlerSubscribed,
+    WroteBytes { count: u64 },
+    WriteFailed,
+    TimeoutCheck { now: Tick },
+}
+
+@derive(std.Eq, std.Show)
+pub enum ConnEffect { Wait, Dispatch { request: str }, FlushWrite, Close }
+
+@derive(std.Eq, std.Hash, std.Show)
+pub struct Connection { priv state: ConnState }
+
+pub fn Connection.new(now: Tick, policy: ConnPolicy) -> Connection {
+    Connection { state: .Reading { buf: [], deadline: now.after(policy.receive_timeout_ns) } }
+}
+
+pub fn Connection.poll_interest(conn: Connection) -> Option<PollInterest> {
+    match conn.state {
+        .Reading { .. } => .Some(.Read),
+        .Writing { .. } => .Some(.Write),
+        .Dispatching | .Closed => .None,
+    }
+}
+
+pub fn Connection.deadline(conn: Connection) -> Option<Tick> {
+    match conn.state {
+        .Reading { deadline, .. } | .Writing { deadline, .. } => deadline,
+        .Dispatching | .Closed => .None,
+    }
+}
+
+pub fn Connection.read_budget(conn: Connection, limit: Limit) -> Option<u64> {
+    match conn.state {
+        .Reading { buf, .. } => .Some(sat_add(sat_sub(limit.bytes(), buf.len()), 1u64)),
+        .Dispatching | .Writing { .. } | .Closed => .None,
+    }
+}
+
+pub fn Connection.remaining_write(conn: Connection) -> Option<[u8]> from { conn } {
+    match conn.state {
+        .Writing { buf, sent, .. } if sent <= buf.len() => .Some(buf.view_of()[sent..buf.len()]),
+        _ => .None,
+    }
+}
+
+pub fn Connection.is_closed(conn: Connection) -> bool { conn.state is .Closed }
+pub fn Connection.is_dispatching(conn: Connection) -> bool { conn.state is .Dispatching }
+
+priv fn start_writing(mut conn: Connection, reply: Reply, now: Tick, policy: ConnPolicy) -> ConnEffect {
+    conn.state = .Writing { buf: encode_reply(reply), sent: 0u64, deadline: now.after(policy.send_timeout_ns) }
+    .FlushWrite
+}
+
+pub fn Connection.step_read_bytes(mut conn: Connection, chunk: [u8], now: Tick, policy: ConnPolicy) -> ConnEffect {
+    let state: ConnState = std.mem.replace(mut conn.state, .Closed)
+    match state {
+        .Reading { buf, deadline } => {
+            let cap: u64 = policy.limit.bytes()
+            if chunk.len() > cap || buf.len() > cap - chunk.len() {
+                start_writing(mut conn, Reply.error(too_large_error(policy.limit).message), now, policy)
+            } else {
+                buf.push_bytes(chunk)
+                conn.state = .Reading { buf: move buf, deadline }
+                .Wait
+            }
+        },
+        .Closed => .Close,
+        other => { conn.state = move other; .Wait },
+    }
+}
+
+pub fn Connection.step(mut conn: Connection, event: ConnEvent, policy: ConnPolicy) -> ConnEffect {
+    if conn.state is .Closed { return .Close }
+    match event {
+        .ReadBytes { chunk, now } => conn.step_read_bytes(chunk.view_of(), now, policy),
+        .ReadEof { now } => match conn.state {
+            .Reading { buf, .. } => match decode_utf8(buf.view_of()) {
+                .None => start_writing(mut conn, Reply.error(bad_utf8_error().message), now, policy),
+                .Some(text) => {
+                    let trimmed: view str = trim_request(text)
+                    if trimmed.is_empty() { conn.state = .Closed; .Close }
+                    else { conn.state = .Dispatching; .Dispatch { request: trimmed.to_owned() } }
+                },
+            },
+            _ => .Wait,
+        },
+        .ReadError { message, now } => match conn.state {
+            .Reading { .. } => start_writing(mut conn, Reply.error(message), now, policy),
+            _ => .Wait,
+        },
+        .HandlerReply { reply, now } => match conn.state {
+            .Dispatching => start_writing(mut conn, reply, now, policy),
+            _ => .Wait,
+        },
+        .HandlerSubscribed => match conn.state {
+            .Dispatching => { conn.state = .Closed; .Close },
+            _ => .Wait,
+        },
+        .WroteBytes { count } => {
+            let state: ConnState = std.mem.replace(mut conn.state, .Closed)
+            match state {
+                .Writing { buf, sent, deadline } => {
+                    let next_sent: u64 = sat_add(sent, count)
+                    if count == 0u64 || next_sent >= buf.len() {
+                        .Close
+                    } else {
+                        conn.state = .Writing { buf: move buf, sent: next_sent, deadline }
+                        .Wait
+                    }
+                },
+                other => { conn.state = move other; .Wait },
+            }
+        },
+        .WriteFailed => match conn.state {
+            .Writing { .. } => { conn.state = .Closed; .Close },
+            _ => .Wait,
+        },
+        .TimeoutCheck { now } => match conn.state {
+            .Reading { deadline: .Some(d), .. } if now >= d =>
+                start_writing(mut conn, Reply.error("socket receive timed out"), now, policy),
+            .Writing { deadline: .Some(d), .. } if now >= d => { conn.state = .Closed; .Close },
+            _ => .Wait,
+        },
+    }
+}
+
+pub fn Connection.check_invariants(conn: Connection, limit: Limit) -> Result<(), carapace.types.InvariantViolation> {
+    match conn.state {
+        .Reading { buf, .. } => if buf.len() > limit.bytes() {
+            .Err(carapace.types.InvariantViolation.new("Connection", "reading buffer exceeds request limit"))
+        } else { .Ok(()) },
+        .Dispatching | .Closed => .Ok(()),
+        .Writing { buf, sent, .. } => if buf.is_empty() {
+            .Err(carapace.types.InvariantViolation.new("Connection", "writing buffer is empty"))
+        } else if sent >= buf.len() {
+            .Err(carapace.types.InvariantViolation.new("Connection", "writing cursor reached or passed end of buffer"))
+        } else { .Ok(()) },
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum AcceptGate { Ready, BackoffUntil { until: Tick } }
+
+pub fn AcceptGate.backoff(now: Tick, duration_ns: u64) -> AcceptGate {
+    .BackoffUntil { until: now.saturating_add(duration_ns) }
+}
+
+pub fn AcceptGate.refresh(mut gate: AcceptGate, now: Tick) {
+    if gate is .BackoffUntil { until } && now >= until { gate = .Ready }
+}
+
+pub fn AcceptGate.deadline(gate: AcceptGate) -> Option<Tick> {
+    match gate { .Ready => .None, .BackoffUntil { until } => .Some(until) }
+}
+
+pub fn AcceptGate.is_ready(gate: AcceptGate) -> bool { gate is .Ready }
+
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+pub fn next_poll_timeout_ns(now: Tick, has_idle: bool, accept_gate: AcceptGate, nearest_conn: Option<Tick>) -> Option<u64> {
+    let idle_t: Option<u64> = if has_idle { .Some(DEPARTURE_CHECK_NS) } else { .None }
+    let gate_t: Option<u64> = match accept_gate.deadline() { .Some(d) => .Some(now.remaining_ns(d)), .None => .None }
+    let conn_t: Option<u64> = match nearest_conn { .Some(d) => .Some(now.remaining_ns(d)), .None => .None }
+    min_opt_u64(min_opt_u64(idle_t, gate_t), conn_t)
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum SubFlushAction { Continue, Idle, Close }
+
+pub enum SubPhase {
+    PendingEarly { queued: std.VecDeque<Line>, bytes: u64, dropped: u64 },
+    Streaming { buf: Vec<u8>, sent: u64, in_flight: bool, queued: std.VecDeque<Line>, bytes: u64, dropped: u64 },
+    Overflowing { buf: Vec<u8>, sent: u64, dropped: u64 },
+    Closed,
+}
+
+pub struct SubscribeState { priv phase: SubPhase }
+
+pub fn SubscribeState.new_early() -> SubscribeState {
+    SubscribeState { phase: .PendingEarly { queued: std.VecDeque.new(), bytes: 0u64, dropped: 0u64 } }
+}
+
+@inline(always)
+priv fn sat_add(a: u64, b: u64) -> u64 { if b > std.u64.MAX - a { std.u64.MAX } else { a + b } }
+
+@inline(always)
+priv fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+pub fn SubscribeState.push(mut sub: SubscribeState, move line: Line, max_lines: u64, max_bytes: u64) {
+    let line_len: u64 = line.encoded_len()
+    let phase: SubPhase = std.mem.replace(mut sub.phase, .Closed)
+    match phase {
+        .PendingEarly { queued, bytes, dropped } => {
+            if dropped != 0u64 || queued.len() >= max_lines || line_len > max_bytes || bytes > max_bytes - line_len {
+                sub.phase = .PendingEarly { queued: move queued, bytes, dropped }
+                sub.drop_n(1u64)
+            } else {
+                queued.push_back(move line)
+                sub.phase = .PendingEarly { queued: move queued, bytes: bytes + line_len, dropped: 0u64 }
+            }
+        },
+        .Streaming { buf, sent, in_flight, queued, bytes, dropped } => {
+            let active_count: u64 = queued.len() + if in_flight { 1u64 } else { 0u64 }
+            if dropped != 0u64 || active_count >= max_lines || line_len > max_bytes || bytes > max_bytes - line_len {
+                sub.phase = .Streaming { buf: move buf, sent, in_flight, queued: move queued, bytes, dropped }
+                sub.drop_n(1u64)
+            } else if buf.is_empty() {
+                sub.phase = .Streaming {
+                    buf: line.encoded().to_vec(), sent: 0u64, in_flight: true,
+                    queued: move queued, bytes: bytes + line_len, dropped: 0u64,
+                }
+            } else {
+                queued.push_back(move line)
+                sub.phase = .Streaming { buf: move buf, sent, in_flight, queued: move queued, bytes: bytes + line_len, dropped: 0u64 }
+            }
+        },
+        .Overflowing { buf, sent, dropped } => { sub.phase = .Overflowing { buf: move buf, sent, dropped } },
+        .Closed => {},
+    }
+}
+
+pub fn SubscribeState.drop_n(mut sub: SubscribeState, count: u64) {
+    if count == 0u64 { return }
+    let phase: SubPhase = std.mem.replace(mut sub.phase, .Closed)
+    match phase {
+        .PendingEarly { queued, dropped, .. } => {
+            let next_dropped = if dropped == 0u64 { sat_add(count, queued.len()) } else { sat_add(dropped, count) }
+            sub.phase = .PendingEarly { queued: std.VecDeque.new(), bytes: 0u64, dropped: next_dropped }
+        },
+        .Streaming { buf, sent, in_flight, queued, dropped, .. } => {
+            if buf.is_empty() {
+                let total = sat_add(dropped, count)
+                sub.phase = .Overflowing { buf: overflow_line_bytes(total), sent: 0u64, dropped: total }
+            } else {
+                let next_dropped = if dropped == 0u64 { sat_add(count, queued.len()) } else { sat_add(dropped, count) }
+                let next_bytes = if in_flight { buf.len() } else { 0u64 }
+                sub.phase = .Streaming {
+                    buf: move buf, sent, in_flight, queued: std.VecDeque.new(), bytes: next_bytes, dropped: next_dropped,
+                }
+            }
+        },
+        .Overflowing { buf, sent, dropped } => { sub.phase = .Overflowing { buf: move buf, sent, dropped } },
+        .Closed => {},
+    }
+}
+
+pub fn SubscribeState.adopt(mut sub: SubscribeState, snapshot: Vec<Line>, max_lines: u64, max_bytes: u64) {
+    let old_phase: SubPhase = std.mem.replace(mut sub.phase, .Closed)
+    let (early_queued, early_dropped): (std.VecDeque<Line>, u64) = match old_phase {
+        .PendingEarly { queued, dropped, .. } => (move queued, dropped),
+        .Streaming { .. } | .Overflowing { .. } | .Closed => (std.VecDeque.new(), 0u64),
+    }
+    sub.phase = .Streaming {
+        buf: std.bytes.of_str("ok\n"), sent: 0u64, in_flight: false,
+        queued: std.VecDeque.new(), bytes: 0u64, dropped: 0u64,
+    }
+    for line in snapshot { sub.push(line.clone(), max_lines, max_bytes) }
+    while early_queued.pop_front() is .Some(line) { sub.push(move line, max_lines, max_bytes) }
+    if early_dropped > 0u64 { sub.drop_n(early_dropped) }
+}
+
+pub fn SubscribeState.current_write(sub: SubscribeState) -> [u8] from { sub } {
+    match sub.phase {
+        .Streaming { buf, sent, .. } | .Overflowing { buf, sent, .. } if sent < buf.len() => buf.view_of()[sent..buf.len()],
+        _ => [],
+    }
+}
+
+pub fn SubscribeState.advance_write(mut sub: SubscribeState, written: u64) -> SubFlushAction {
+    let phase: SubPhase = std.mem.replace(mut sub.phase, .Closed)
+    match phase {
+        .Overflowing { buf, sent, dropped } => {
+            let next_sent = sat_add(sent, written)
+            if next_sent >= buf.len() { .Close }
+            else { sub.phase = .Overflowing { buf: move buf, sent: next_sent, dropped }; .Continue }
+        },
+        .Streaming { buf, sent, in_flight, queued, bytes, dropped } => {
+            let next_sent = sat_add(sent, written)
+            if next_sent < buf.len() {
+                sub.phase = .Streaming { buf: move buf, sent: next_sent, in_flight, queued: move queued, bytes, dropped }
+                return .Continue
+            }
+            let next_bytes = if in_flight { sat_sub(bytes, buf.len()) } else { bytes }
+            if dropped > 0u64 {
+                sub.phase = .Overflowing { buf: overflow_line_bytes(dropped), sent: 0u64, dropped }
+                return .Continue
+            }
+            match queued.pop_front() {
+                .Some(line) => {
+                    sub.phase = .Streaming {
+                        buf: line.encoded().to_vec(), sent: 0u64, in_flight: true,
+                        queued: move queued, bytes: next_bytes, dropped: 0u64,
+                    }
+                    .Continue
+                },
+                .None => {
+                    sub.phase = .Streaming {
+                        buf: [], sent: 0u64, in_flight: false,
+                        queued: move queued, bytes: next_bytes, dropped: 0u64,
+                    }
+                    .Idle
+                },
+            }
+        },
+        .PendingEarly { queued, bytes, dropped } => {
+            sub.phase = .PendingEarly { queued: move queued, bytes, dropped }
+            .Idle
+        },
+        .Closed => .Close,
+    }
+}
+
+pub fn SubscribeState.check_invariants(
+    sub: SubscribeState,
+    max_lines: u64,
+    max_bytes: u64,
+) -> Result<(), carapace.types.InvariantViolation> {
+    match sub.phase {
+        .PendingEarly { queued, bytes, dropped } => {
+            if dropped > 0u64 && !queued.is_empty() {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "early drop left queued lines"))
+            }
+            if queued.len() > max_lines {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "early queue exceeds max_lines"))
+            }
+            if bytes > max_bytes {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "early bytes exceed max_bytes"))
+            }
+            .Ok(())
+        },
+        .Streaming { buf, sent, in_flight, queued, bytes, dropped } => {
+            if !buf.is_empty() && sent >= buf.len() {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "streaming cursor reached end of buffer"))
+            }
+            if buf.is_empty() && (sent > 0u64 || in_flight || !queued.is_empty() || dropped > 0u64) {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "empty streaming buffer has pending state"))
+            }
+            if dropped > 0u64 && !queued.is_empty() {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "overflow pending with non-empty queue"))
+            }
+            let active_lines: u64 = queued.len() + if in_flight { 1u64 } else { 0u64 }
+            if active_lines > max_lines {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "streaming lines exceed max_lines"))
+            }
+            if bytes > max_bytes {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "streaming bytes exceed max_bytes"))
+            }
+            .Ok(())
+        },
+        .Overflowing { buf, sent, dropped } => {
+            if dropped == 0u64 {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "overflowing state has zero dropped count"))
+            }
+            if buf.is_empty() || sent >= buf.len() {
+                return .Err(carapace.types.InvariantViolation.new("SubscribeState", "overflowing cursor out of bounds"))
+            }
+            .Ok(())
+        },
+        .Closed => .Ok(()),
+    }
+}

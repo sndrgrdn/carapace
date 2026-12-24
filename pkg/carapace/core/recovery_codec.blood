@@ -1,0 +1,328 @@
+namespace carapace.core
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct JournalDate {
+    pub raw: f64,
+}
+
+pub const JournalDate.DISTANT_PAST: JournalDate = JournalDate { raw: -62_135_769_600.0 }
+
+pub fn JournalDate.from_wall(wall: WallTime) -> JournalDate {
+    let m = wall.as_micros()
+    let secs = m / 1_000_000
+    let rem = m % 1_000_000
+    let adj_secs = if rem < 0 { secs - 1 } else { secs }
+    let adj_rem = if rem < 0 { rem + 1_000_000 } else { rem }
+    JournalDate { raw: adj_secs.to_f64() + 1.0e-6 * adj_rem.to_f64() }
+}
+
+pub fn JournalDate.from_since_1970(seconds: f64) -> JournalDate {
+    JournalDate { raw: seconds }
+}
+
+@inline(always)
+pub fn JournalDate.since_1970(d: JournalDate) -> f64 {
+    d.raw
+}
+
+@derive(std.Eq, std.Show)
+pub struct JournalEntry {
+    pub id: u32,
+    pub pid: i32,
+    pub bundle_id: Option<str>,
+    pub first_seen: JournalDate,
+    pub frame: carapace.types.Rect,
+    pub workspace: Option<carapace.config.WorkspaceNumber>,
+}
+
+pub fn JournalEntry.window(e: JournalEntry) -> Option<carapace.types.WindowId> {
+    carapace.types.WindowId.new(e.id)
+}
+
+pub fn JournalEntry.identity(e: JournalEntry) -> (u32, i32, JournalDate) {
+    (e.id, e.pid, e.first_seen)
+}
+
+@derive(std.Eq, std.Show)
+pub struct JournalFile {
+    pub pid: i32,
+    pub launched: JournalDate,
+    pub boot_session_uuid: Option<str>,
+    pub active_workspaces: std.OrderedMap<str, carapace.config.WorkspaceNumber>,
+    pub windows: Vec<JournalEntry>,
+}
+
+pub fn boot_session_matches(saved: Option<str>, current: Option<str>) -> bool {
+    match (saved, current) {
+        (.Some(s), .Some(c)) => s == c,
+        _ => true,
+    }
+}
+
+pub fn corrupt_journal_path(journal_path: str) -> str {
+    match std.path.parent_view_in(.Posix, journal_path) {
+        .Some(dir) if !dir.is_empty() => std.path.join_in(.Posix, dir.to_owned(), "journal.corrupt.json"),
+        _ => "journal.corrupt.json",
+    }
+}
+
+priv fn cur_as_f64(c: std.json.Cursor) -> Option<f64> {
+    let x = try { c.as_f64()? } catch { std.json.Bad { .. } => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+priv fn cur_as_i64(c: std.json.Cursor) -> Option<i64> {
+    let exact: Option<i64> = try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if exact is .Some(i) {
+        return .Some(i)
+    }
+    let f = cur_as_f64(c)?
+    let abs_f = if f < 0.0 { -f } else { f }
+    if f != f.floor() || abs_f >= 9_007_199_254_740_992.0 { return .None }
+    .Some(f.to_i64())
+}
+
+priv fn cur_as_i32(c: std.json.Cursor) -> Option<i32> {
+    let n = cur_as_i64(c)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { return .None }
+    .Some(n.to_i32())
+}
+
+priv fn cur_as_u64(c: std.json.Cursor) -> Option<u64> {
+    let exact: Option<u64> = try { .Some(c.as_u64()?) } catch { std.json.Bad { .. } => .None }
+    if exact is .Some(u) {
+        return .Some(u)
+    }
+    match cur_as_i64(c) { .Some(i) if i >= 0 => .Some(i.to_u64()), _ => .None }
+}
+
+priv fn cur_opt_str(c: std.json.Cursor) -> Option<Option<str>> {
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Null => .Some(.None),
+        .Str => {
+            let s = try { c.as_str()? } catch { std.json.Bad { .. } => return .None }
+            .Some(.Some(move s))
+        }
+        _ => .None,
+    }
+}
+
+priv fn decode_pair(mut c: std.json.Cursor) -> Option<(f64, f64)> {
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Array { return .None }
+    let .Some(c0) = (try { c.next_elem()? } catch { std.json.Bad { .. } => return .None }) else { return .None }
+    let a = cur_as_f64(c0)?
+    let .Some(c1) = (try { c.next_elem()? } catch { std.json.Bad { .. } => return .None }) else { return .None }
+    let b = cur_as_f64(c1)?
+    loop () {
+        let next = try { c.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        if next.is_none() { break }
+    }
+    .Some((a, b))
+}
+
+priv fn decode_frame_rect(mut c: std.json.Cursor) -> Option<carapace.types.Rect> {
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Array { return .None }
+    let .Some(o_cur) = (try { c.next_elem()? } catch { std.json.Bad { .. } => return .None }) else { return .None }
+    let origin = decode_pair(mut o_cur)?
+    let .Some(s_cur) = (try { c.next_elem()? } catch { std.json.Bad { .. } => return .None }) else { return .None }
+    let size = decode_pair(mut s_cur)?
+    loop () {
+        let next = try { c.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        if next.is_none() { break }
+    }
+    if size.0 < 0.0 || size.1 < 0.0 || !(origin.0 + size.0).is_finite() || !(origin.1 + size.1).is_finite() {
+        return .None
+    }
+    .Some(carapace.types.Rect.new(origin.0, origin.1, size.0, size.1))
+}
+
+priv fn decode_entry(mut c: std.json.Cursor) -> Option<JournalEntry> {
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object { return .None }
+    let id_opt: Option<u32> = .None
+    let pid_opt: Option<i32> = .None
+    let bundle_id: Option<str> = .None
+    let first_seen_opt: Option<f64> = .None
+    let frame_opt: Option<carapace.types.Rect> = .None
+    let workspace: Option<carapace.config.WorkspaceNumber> = .None
+    loop () {
+        let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("id") {
+            let id_u64 = cur_as_u64(f.value)?
+            if id_u64 == 0u64 || id_u64 > std.u32.MAX.to_u64() { return .None }
+            id_opt = .Some(id_u64.to_u32())
+        } else if f.key_eq("pid") {
+            let pid = cur_as_i32(f.value)?
+            if pid <= 0i32 { return .None }
+            pid_opt = .Some(pid)
+        } else if f.key_eq("bundleID") {
+            bundle_id = cur_opt_str(f.value)?
+        } else if f.key_eq("firstSeen") {
+            first_seen_opt = .Some(cur_as_f64(f.value)?)
+        } else if f.key_eq("frame") {
+            let fc = f.value
+            frame_opt = .Some(decode_frame_rect(mut fc)?)
+        } else if f.key_eq("workspace") {
+            let wk = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+            workspace = if wk == .Null {
+                .None
+            } else {
+                .Some(carapace.config.WorkspaceNumber.new(cur_as_u64(f.value)?)?)
+            }
+        }
+    }
+    let .Some(id) = id_opt else { return .None }
+    let .Some(pid) = pid_opt else { return .None }
+    let .Some(fs_f64) = first_seen_opt else { return .None }
+    let .Some(frame) = frame_opt else { return .None }
+    .Some(JournalEntry {
+        id: id,
+        pid: pid,
+        bundle_id: move bundle_id,
+        first_seen: JournalDate.from_since_1970(fs_f64),
+        frame: frame,
+        workspace: workspace,
+    })
+}
+
+priv fn decode_active_workspaces(mut c: std.json.Cursor) -> Option<std.OrderedMap<str, carapace.config.WorkspaceNumber>> {
+    let map: std.OrderedMap<str, carapace.config.WorkspaceNumber> = std.OrderedMap.new()
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Null => .Some(move map),
+        .Object => {
+            loop () {
+                let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+                let .Some(f) = f_opt else { break }
+                let key = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+                let ws = carapace.config.WorkspaceNumber.new(cur_as_u64(f.value)?)?
+                map.insert(move key, ws)
+            }
+            .Some(move map)
+        }
+        _ => .None,
+    }
+}
+
+priv fn push_json_num(mut buf: std.bytes.Bytes, v: f64) -> bool {
+    if !v.is_finite() { return false }
+    buf.push_str(carapace.config.config_number(if v == 0.0 { 0.0 } else { v }))
+    true
+}
+
+pub fn encode_journal(j: JournalFile) -> Option<Vec<u8>> {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    let need_comma = false
+    if !j.active_workspaces.is_empty() {
+        buf.push_str("\"activeWorkspaces\":{")
+        let keys = j.active_workspaces.keys()
+        keys.sort()
+        for i in 0..keys.len() {
+            if j.active_workspaces.get_cloned(keys[i]) is .Some(ws) {
+                if i > 0 { buf.push_byte(',') }
+                std.json.push_str(mut buf, keys[i])
+                buf.push_byte(':')
+                buf.push_u64(ws.get())
+            }
+        }
+        buf.push_byte('}')
+        need_comma = true
+    }
+    if j.boot_session_uuid is .Some(boot) {
+        if need_comma { buf.push_byte(',') }
+        buf.push_str("\"bootSessionUUID\":")
+        std.json.push_str(mut buf, boot)
+        need_comma = true
+    }
+    if need_comma { buf.push_byte(',') }
+    buf.push_str("\"launched\":")
+    if !push_json_num(mut buf, j.launched.since_1970()) { return .None }
+    buf.push_str(",\"pid\":")
+    buf.push_i64(j.pid.to_i64())
+    buf.push_str(",\"windows\":[")
+    for i in 0..j.windows.len() {
+        let e = j.windows[i]
+        if i > 0 { buf.push_byte(',') }
+        buf.push_byte('{')
+        if e.bundle_id is .Some(b) {
+            buf.push_str("\"bundleID\":")
+            std.json.push_str(mut buf, b)
+            buf.push_byte(',')
+        }
+        buf.push_str("\"firstSeen\":")
+        if !push_json_num(mut buf, e.first_seen.since_1970()) { return .None }
+        buf.push_str(",\"frame\":[[")
+        if !push_json_num(mut buf, e.frame.origin.x) { return .None }
+        buf.push_byte(',')
+        if !push_json_num(mut buf, e.frame.origin.y) { return .None }
+        buf.push_str("],[")
+        if !push_json_num(mut buf, e.frame.size.width) { return .None }
+        buf.push_byte(',')
+        if !push_json_num(mut buf, e.frame.size.height) { return .None }
+        buf.push_str("]],\"id\":")
+        buf.push_u64(e.id.to_u64())
+        buf.push_str(",\"pid\":")
+        buf.push_i64(e.pid.to_i64())
+        if e.workspace is .Some(ws) {
+            buf.push_str(",\"workspace\":")
+            buf.push_u64(ws.get())
+        }
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn decode_journal(bytes: [u8]) -> Option<JournalFile> {
+    let clean = carapace.types.strip_utf8_bom_bytes(bytes)
+    let c = std.json.Cursor.new(clean)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object { return .None }
+    let pid_opt: Option<i32> = .None
+    let launched_opt: Option<JournalDate> = .None
+    let boot_session_uuid: Option<str> = .None
+    let active_workspaces: std.OrderedMap<str, carapace.config.WorkspaceNumber> = std.OrderedMap.new()
+    let windows: Vec<JournalEntry> = []
+    let has_windows: bool = false
+    loop () {
+        let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("pid") {
+            pid_opt = .Some(cur_as_i32(f.value)?)
+        } else if f.key_eq("launched") {
+            launched_opt = .Some(JournalDate.from_since_1970(cur_as_f64(f.value)?))
+        } else if f.key_eq("bootSessionUUID") {
+            boot_session_uuid = cur_opt_str(f.value)?
+        } else if f.key_eq("activeWorkspaces") {
+            let aw_cur = f.value
+            active_workspaces = decode_active_workspaces(mut aw_cur)?
+        } else if f.key_eq("windows") {
+            let w_cur = f.value
+            let wk = try { w_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+            if wk != .Array { return .None }
+            windows = []
+            loop () {
+                let elem_opt = try { w_cur.next_elem()? } catch { std.json.Bad { .. } => return .None }
+                let .Some(elem) = elem_opt else { break }
+                windows.push(decode_entry(mut elem)?)
+            }
+            has_windows = true
+        }
+    }
+    if !c.at_end() { return .None }
+    let .Some(pid) = pid_opt else { return .None }
+    let .Some(launched) = launched_opt else { return .None }
+    if !has_windows { return .None }
+    .Some(JournalFile {
+        pid: pid,
+        launched: launched,
+        boot_session_uuid: move boot_session_uuid,
+        active_workspaces: move active_workspaces,
+        windows: move windows,
+    })
+}

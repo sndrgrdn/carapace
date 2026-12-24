@@ -1,0 +1,688 @@
+namespace carapace_daemon
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum M32PhaseTag { NotLaunched, Running, Quitting, Stopped }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv struct M32State {
+    tag: M32PhaseTag,
+    has_pending_sig: bool = false,
+    cause_is_sig: bool = false,
+    deadline: u8 = 0u8,
+    invariant_broken: bool = false,
+    resurrected: bool = false,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum M32Act { DidFinishLaunching, StartFailed, Signal, ShouldTerminate, DriverStopped, DeadlineCurrent, DeadlineStale, AbortRefused }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum M32Mutant { None, ZeroDeadline, ResurrectStopped, StallQuitting }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum M32Pred { IsQuitting, IsStopped }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum M32Law { QuittingStops }
+
+@derive(std.Copy, std.Eq)
+priv struct M32Model { mutant: M32Mutant }
+
+priv fn project_app_machine(m: AppMachine, prev_stopped: bool) -> M32State {
+    let inv_bad = app_machine_check_invariants(m).is_err()
+    match app_machine_phase(m) {
+        .NotLaunched { pending_signal } => M32State { tag: .NotLaunched, has_pending_sig: pending_signal.is_some(), invariant_broken: inv_bad, resurrected: prev_stopped },
+        .Running { pending_signal } => M32State { tag: .Running, has_pending_sig: pending_signal.is_some(), invariant_broken: inv_bad, resurrected: prev_stopped },
+        .Quitting { cause, deadline } => M32State {
+            tag: .Quitting,
+            cause_is_sig: cause is .Signal(_),
+            deadline: if deadline > 4u64 { 4u8 } else { deadline.to_u8() },
+            invariant_broken: inv_bad,
+            resurrected: prev_stopped,
+        },
+        .Stopped => M32State { tag: .Stopped, invariant_broken: inv_bad },
+    }
+}
+
+priv fn reconstruct_app_machine(s: M32State) -> AppMachine {
+    let m = AppMachine.new()
+    match s.tag {
+        .NotLaunched => if s.has_pending_sig { let _ = m.step(.Signal(15i32)) },
+        .Running => { let _ = m.step(.DidFinishLaunching); if s.has_pending_sig { let _ = m.step(.Signal(15i32)) } }
+        .Quitting => {
+            let _ = m.step(.DidFinishLaunching)
+            if s.cause_is_sig { let _ = m.step(.Signal(15i32)) }
+            let _ = m.step(.ShouldTerminate)
+            let i: u8 = 1u8
+            while i < s.deadline { let _ = m.step(.AbortRefused); i += 1u8 }
+        }
+        .Stopped => { let _ = m.step(.ShouldTerminate) }
+    }
+    m
+}
+
+impl verify.Named<M32Act> for M32Model {
+    fn action_name(_m: M32Model, a: M32Act) -> str {
+        match a {
+            .DidFinishLaunching => "did_finish_launching", .StartFailed => "start_failed",
+            .Signal => "signal", .ShouldTerminate => "should_terminate",
+            .DriverStopped => "driver_stopped", .DeadlineCurrent => "deadline_current",
+            .DeadlineStale => "deadline_stale", .AbortRefused => "abort_refused",
+        }
+    }
+}
+
+impl verify.Model<M32State, M32Act> for M32Model {
+    fn init(_m: M32Model, mut out: Vec<M32State>) { out.push(project_app_machine(AppMachine.new(), false)) }
+    fn actions(_m: M32Model, s: M32State, mut out: Vec<M32Act>) {
+        for a in [M32Act.DidFinishLaunching, .StartFailed, .Signal, .ShouldTerminate, .DriverStopped] { out.push(a) }
+        if s.tag == .Quitting {
+            out.push(.DeadlineCurrent); out.push(.DeadlineStale)
+            if s.deadline < 3u8 { out.push(.AbortRefused) }
+        }
+    }
+    fn step(model: M32Model, s: M32State, a: M32Act) -> Option<M32State> {
+        if model.mutant == .ZeroDeadline && s.tag == .Running && a == .ShouldTerminate {
+            return .Some(M32State { tag: .Quitting, cause_is_sig: s.has_pending_sig, invariant_broken: true })
+        }
+        if model.mutant == .ResurrectStopped && s.tag == .Stopped && a == .DidFinishLaunching {
+            return .Some(M32State { tag: .Running, resurrected: true })
+        }
+        if model.mutant == .StallQuitting && s.tag == .Quitting && a == .DriverStopped { return .Some(s) }
+        let m = reconstruct_app_machine(s)
+        let ev: AppEvent = match a {
+            .DidFinishLaunching => .DidFinishLaunching, .StartFailed => .StartFailed,
+            .Signal => .Signal(15i32), .ShouldTerminate => .ShouldTerminate,
+            .DriverStopped => .DriverStopped, .DeadlineCurrent => .Deadline(s.deadline.to_u64()),
+            .DeadlineStale => .Deadline(if s.deadline > 0u8 { (s.deadline - 1u8).to_u64() } else { 99u64 }),
+            .AbortRefused => .AbortRefused,
+        }
+        let _ = m.step(ev)
+        .Some(project_app_machine(m, s.tag == .Stopped))
+    }
+    fn check(_m: M32Model, s: M32State, mut broken: Vec<verify.FailureId>) {
+        if s.invariant_broken || (s.tag == .Quitting && s.deadline == 0u8) {
+            broken.push(verify.FailureId.invariant("m32_deadline_nonzero", .Custom("deadline_nonzero")))
+        }
+        if s.resurrected { broken.push(verify.FailureId.invariant("m32_stopped_terminal", .Custom("stopped_terminal"))) }
+    }
+}
+
+impl verify.Temporal<M32State, M32Act, M32Pred, M32Law> for M32Model {
+    fn holds(_m: M32Model, p: M32Pred, s: M32State) -> bool { match p { .IsQuitting => s.tag == .Quitting, .IsStopped => s.tag == .Stopped } }
+    fn law(_m: M32Model, a: M32Act) -> Option<M32Law> { match a { .DriverStopped => .Some(.QuittingStops), _ => .None } }
+    fn law_bit(_m: M32Model, _l: M32Law) -> u8 { 0u8 }
+}
+
+test "m32 app machine verify safety liveness reachability and mutation gates" {
+    let opts = verify.ExploreOptions { name: "m32_app", max_states: .Some(500u64), deadlock: true }
+    let props: Vec<verify.Property<M32Pred>> = [verify.Property.LeadsTo { trigger: .IsQuitting, response: .IsStopped }]
+    let fair: Vec<verify.Fairness<M32Law>> = [verify.Fairness.Weak { law: .QuittingStops }]
+    let sp = verify.spec<M32Model, M32State, M32Act>(M32Model { mutant: .None })
+    let space = sp.explore(opts.clone())
+    sp.liveness_of(space, props.clone(), fair.clone(), verify.LivenessOptions { name: "m32_liveness" })
+
+    let rt = verify.ReachTracker.new()
+    for tag in ["phase_not_launched", "phase_running", "phase_quitting", "phase_stopped", "abort_refused_retry"] { rt.expect(.Reachable, tag) }
+    let m = AppMachine.new()
+    rt.reachable("phase_not_launched")
+    assert app_machine_check_invariants(m).is_ok()
+    assert m.step(.DidFinishLaunching) == [.StartDriver]; rt.reachable("phase_running")
+    assert m.step(.Signal(15i32)) == [.Terminate]
+    assert m.step(.ShouldTerminate) == [.Deliver(.Signal(15i32)), .AnswerLater, .ArmDeadline(1u64, QUIT_PATIENCE)]; rt.reachable("phase_quitting")
+    assert m.step(.Deadline(99u64)).is_empty() && m.step(.Deadline(1u64)) == [.Abort]
+    assert m.step(.AbortRefused) == [.ArmDeadline(2u64, ABORT_RETRY)]; rt.reachable("abort_refused_retry")
+    assert m.step(.DriverStopped) == [.ReplyTerminate]; rt.reachable("phase_stopped")
+    assert m.step(.ShouldTerminate) == [.AnswerNow] && app_machine_check_invariants(m).is_ok()
+    assert rt.check_all().is_empty()
+
+    let zero_proof = verify.spec<M32Model, M32State, M32Act>(M32Model { mutant: .ZeroDeadline }).try_explore(opts.clone())
+    let res_proof = verify.spec<M32Model, M32State, M32Act>(M32Model { mutant: .ResurrectStopped }).try_explore(opts.clone())
+    let sp_stall = verify.spec<M32Model, M32State, M32Act>(M32Model { mutant: .StallQuitting })
+    let stall_space = sp_stall.explore(opts)
+    let stall_proof = sp_stall.try_liveness_of(stall_space, props, fair, verify.LivenessOptions { name: "m32_liveness" })
+
+    verify.assert_all_break([
+        verify.breaks("m32_zero_deadline", zero_proof.verdict, verify.BreakOptions { op: .Some("m32_deadline_nonzero"), kind: .Some(verify.FailureKind.Custom("deadline_nonzero")) }),
+        verify.breaks("m32_resurrect_stopped", res_proof.verdict, verify.BreakOptions { op: .Some("m32_stopped_terminal"), kind: .Some(verify.FailureKind.Custom("stopped_terminal")) }),
+        verify.breaks("m32_stall_quitting", stall_proof, verify.BreakOptions { op: .Some("~>"), kind: .Some(verify.FailureKind.Liveness) }),
+    ])
+}
+
+priv fn with_temp_dir(prefix: str, body: (str) -> ()) needs { std.sys.Fs, std.sys.Env, std.r#test.Asserts } {
+    let td = try { std.r#test.TempDir.with_prefix(prefix)? } catch { std.sys.IoError { .. } => { assert false; return } }
+    body(td.path())
+    assert (try td.close()).is_ok()
+}
+
+test "cli exit codes paths version and text helpers" {
+    assert ExitStatus.Success.code() == 0u8 && ExitStatus.Failure.code() == 1u8 && ExitStatus.Usage.code() == 64u8
+    let env = Environment { home: "/Users/test", temp_dir: "/var/tmp///", current_dir: "/Users/test", bundle: empty_bundle() }
+    let paths = Paths.new(env)
+    assert paths.socket == "/var/tmp/carapace.sock"
+        && paths.config == "/Users/test/.config/carapace/carapace.toml"
+        && paths.log == "/Users/test/Library/Logs/carapace.log"
+        && support_directory("/Users/test") == "/Users/test/Library/Application Support/carapace"
+        && journal_path("/Users/test") == "/Users/test/Library/Application Support/carapace/journal.json"
+    assert version_text(empty_bundle()) == "carapace dev (0)\n"
+    assert version_text(Bundle { identifier: .Some("com.sndrgrdn.carapace"), short_version: .Some("1.2.3"), build: .Some("42") }) == "carapace 1.2.3 (42)\n"
+    assert word_of("doctor", LOCAL_COMMANDS) == .Some("doctor") && word_of("unknown", LOCAL_COMMANDS).is_none()
+    assert sky_kind_name(.WindowMove) == "move" && sky_kind_name(.FrontApp) == "front-app"
+
+    let wid = carapace.types.WindowId.new(7u32) ?? return
+    let pid = carapace.types.Pid.new(123i32) ?? return
+    let sp = carapace.types.SpaceId.new(5u64) ?? return
+    let info = carapace.core.WindowInfo {
+        id: wid, pid: pid, level: 0i32, frame: carapace.types.Rect.new(10.0, 20.0, 800.0, 600.0),
+        space: .Some(sp), ordered_in: true, document: true, visible: true, minimized: false, sticky: false, parent: .None, corner_radius: 12.0,
+    }
+    let w = carapace.core.Window.new(info, carapace.core.Instant.ZERO, carapace.core.WallTime.EPOCH, .Some("Ghostty"), .Some("com.mitchellh.ghostty"))
+    assert describe_window(w) == "wid=7 pid=123 space=5 level=0 radius=12 10,20 800x600 [normal] Ghostty com.mitchellh.ghostty"
+}
+
+priv layer StubCliHost(stdin_bytes: Vec<u8>): CliHost {
+    fn stdout(_text: str) -> bool { true }
+    fn stderr(_text: str) {}
+    fn read_stdin_to_end() -> Vec<u8> { stdin_bytes.clone() }
+    fn ignore_recovery_signals() {}
+    fn stdout_is_discarded() -> bool { false }
+    fn redirect_output(_log_path: str) {}
+    fn launch(_paths: Paths) -> ExitStatus { .Success }
+}
+
+test "cli run_cli unbundled usage version help invalid command and clean recover-parked" {
+    provide { std.sys.Host, std.os.Libc, carapace.macos.MacBridges } {
+        let env = Environment { home: "/tmp/nonexistent-carapace-home", temp_dir: "/tmp/nonexistent-carapace-tmp", current_dir: "/tmp", bundle: empty_bundle() }
+        provide { StubCliHost([]) } {
+            let empty: Vec<str> = []
+            assert run_cli(empty, env) == .Usage
+            assert run_cli(["--version"], env) == .Success
+            assert run_cli(["--help"], env) == .Success
+            assert run_cli(["not-a-real-command-xyz"], env) == .Failure
+            assert run_cli(["debug", "bogus"], env) == .Usage
+        }
+        provide { StubCliHost(std.bytes.of_str("clean\n")) } {
+            assert run_cli(["--recover-parked", "/tmp/nonexistent-journal.json"], env) == .Success
+        }
+    }
+}
+
+priv fn base_doctor_snapshot() -> DoctorSystemSnapshot {
+    DoctorSystemSnapshot {
+        os_version: (27i64, 3i64, 0i64),
+        all_apps_trust_keys_present: true, trusted_standard: true, trusted_all_apps: true,
+        display_count: 2u64, screens_have_separate_spaces: .Some(true),
+        user_spaces_per_display: [("display 1 (Main)", 1u64), ("display 2 (Ext)", 1u64)],
+        stage_manager_enabled: .Some(false), expose_group_apps: .Some(true),
+        spi_probe: carapace.macos.SpiProbeReport {
+            set_front_process_with_options: true, post_event_record_to: true, get_key_focus_process: true,
+            get_process_for_pid: true, copy_managed_display_spaces: true, managed_displays_copy_role_windows: true,
+        },
+        secure_event_input: .Inactive,
+        swipe_enabled: true, swipe_animate: true, swipe_fingers: 3u8, native_horiz_swipe_conflict: .Some(false),
+    }
+}
+
+test "doctor evaluate_system_checks healthy and warning paths" {
+    assert doctor_protection_override_note((27i64, 2i64, 9i64)).is_none()
+    assert doctor_protection_override_note((27i64, 3i64, 0i64)).is_some()
+    let (warn_count, note_count): (u64, u64) = (0u64, 0u64)
+    for f in evaluate_system_checks(base_doctor_snapshot()) {
+        if f.level == .Warning { warn_count += 1u64 }
+        if f.level == .Note { note_count += 1u64 }
+    }
+    assert warn_count == 0u64 && note_count == 2u64
+
+    let bad = base_doctor_snapshot()
+    bad.trusted_all_apps = false; bad.screens_have_separate_spaces = .Some(false)
+    bad.user_spaces_per_display = [("display 1 (Main)", 3u64)]
+    bad.stage_manager_enabled = .Some(true); bad.expose_group_apps = .Some(false)
+    bad.spi_probe.post_event_record_to = false
+    bad.secure_event_input = .Active { pid: carapace.types.Pid.new(999i32) }
+    bad.native_horiz_swipe_conflict = .Some(true)
+    let bad_warns: u64 = 0u64
+    for f in evaluate_system_checks(bad) { if f.level == .Warning { bad_warns += 1u64 } }
+    assert bad_warns == 8u64
+
+    assert resolve_path("/etc/hosts", "/Users/a", "/Users/a") == "/etc/hosts"
+    assert resolve_path("~/cfg/carapace.toml", "/tmp", "/Users/a/") == "/Users/a/cfg/carapace.toml"
+    assert resolve_path("../x/./carapace.toml", "/Users/a/sub", "/Users/a") == "/Users/a/x/carapace.toml"
+    assert display_label(0u64, "") == "display 1" && display_label(1u64, "Studio Display") == "display 2 (Studio Display)"
+}
+
+test "doctor check_journal_dir_writable and perform_file on TempDir" {
+    provide { std.sys.Host, carapace.macos.MacSys } {
+        with_temp_dir("carapace-fs-", { root =>
+            assert check_journal_dir_writable(std.path.join(root, "sub/nested/dir")).is_ok()
+            let fpath = std.path.join(root, "not-a-dir")
+            try { std.sys.Fs.write(fpath, std.bytes.of_str("x"))? } catch { std.sys.IoError { .. } => assert false }
+            assert check_journal_dir_writable(fpath).is_err()
+
+            let spath = std.path.join(root, "sub/state.json")
+            assert perform_file(spath, .Read) == .Err(.NotFound)
+            assert perform_file(spath, .Write(std.bytes.of_str("hello"))) == .Ok(.Done)
+            assert perform_file(spath, .Read) == .Ok(.Contents(std.bytes.of_str("hello")))
+            assert perform_file(spath, .Remove) == .Ok(.Done) && perform_file(spath, .Remove) == .Ok(.Done)
+        })
+    }
+}
+
+priv layer FakeRecoverOps(write_ok: bool, read_frame: Option<carapace.types.Rect>): WindowRecoverOps {
+    fn write_size_pos_size(_pid: carapace.types.Pid, _wid: carapace.types.WindowId, _target: carapace.types.Rect) -> bool { write_ok }
+    fn read_window_frame(_wid: carapace.types.WindowId) -> Option<carapace.types.Rect> { read_frame }
+}
+
+test "recover geometry pid matching cascade and retry logic" {
+    assert valid_restore_frame(carapace.types.Rect.NULL).is_none()
+        && valid_restore_frame(carapace.types.Rect.new(0.0, 0.0, 0.0, 100.0)).is_none()
+        && valid_restore_frame(carapace.types.Rect.new(10.0, 20.0, 400.0, 300.0)).is_some()
+    assert pid_matches_entry(.Some("com.app"), 100.0, .Some((.Some("com.app"), .Some(99.0))))
+        && pid_matches_entry(.Some("com.app"), 100.0, .Some((.Some("com.app"), .Some(102.0))))
+        && !pid_matches_entry(.Some("com.app"), 100.0, .Some((.Some("com.app"), .Some(105.0))))
+        && !pid_matches_entry(.Some("com.app"), 100.0, .Some((.Some("com.other"), .Some(50.0))))
+        && pid_matches_entry(.None, 100.0, .None)
+
+    let displays: [DisplayArea; 1] = [DisplayArea { frame: carapace.types.Rect.new(0.0, 0.0, 1440.0, 900.0), visible_area: carapace.types.Rect.new(0.0, 25.0, 1440.0, 875.0), main: true }]
+    let on_screen = carapace.types.Rect.new(100.0, 100.0, 500.0, 400.0)
+    assert clamp_or_cascade_frame(on_screen, displays, 0u64) == on_screen
+    let off = carapace.types.Rect.new(5000.0, 5000.0, 500.0, 400.0)
+    let (c0, c1) = (clamp_or_cascade_frame(off, displays, 0u64), clamp_or_cascade_frame(off, displays, 1u64))
+    assert c0.origin.x == 0.0 && c0.origin.y == 25.0 && c1.origin.x == 28.0 && c1.origin.y == 53.0
+    assert frame_confirmed(on_screen, carapace.types.Rect.new(150.0, 150.0, 520.0, 410.0), RECOVERY_CONFIRM_TOLERANCE)
+        && !frame_confirmed(on_screen, carapace.types.Rect.new(300.0, 100.0, 500.0, 400.0), RECOVERY_CONFIRM_TOLERANCE)
+
+    let (pid, wid) = (carapace.types.Pid.new(10i32) ?? return, carapace.types.WindowId.new(20u32) ?? return)
+    let target = carapace.types.Rect.new(10.0, 20.0, 600.0, 400.0)
+    provide { FakeRecoverOps(true, .Some(target)) } { assert restore_window_with_retry(pid, wid, target, { => false }) == .Restored }
+    provide { FakeRecoverOps(false, .None) } { assert restore_window_with_retry(pid, wid, target, { => false }) == .NotFound }
+    provide { FakeRecoverOps(true, .Some(carapace.types.Rect.new(900.0, 900.0, 100.0, 100.0))) } { assert restore_window_with_retry(pid, wid, target, { => false }) == .Unconfirmed }
+    provide { FakeRecoverOps(true, .Some(target)) } { assert restore_window_with_retry(pid, wid, target, { => true }) == .TimedOut }
+
+    let s = RecoverySummary {}
+    assert !s.should_remove_journal()
+    s.record(.Restored); assert s.should_remove_journal()
+    s.record(.Unconfirmed); assert !s.should_remove_journal()
+}
+
+test "recover_journal_file_with removes journal when confirmed and keeps on mismatch" {
+    provide { std.sys.Host } {
+        with_temp_dir("carapace-rec-", { root =>
+            let jpath = std.path.join(root, "journal.json")
+            let target = carapace.types.Rect.new(50.0, 60.0, 800.0, 600.0)
+            let jf = carapace.core.JournalFile {
+                boot_session_uuid: .Some("BOOT-123"),
+                launched: carapace.core.JournalDate.from_since_1970(900.0),
+                pid: 1i32,
+                active_workspaces: std.OrderedMap.new(),
+                windows: [carapace.core.JournalEntry {
+                    id: 42u32, pid: 500i32, bundle_id: .Some("com.test.app"),
+                    first_seen: carapace.core.JournalDate.from_since_1970(1000.0),
+                    frame: target, workspace: carapace.config.WorkspaceNumber.new(1u64),
+                }],
+            }
+            try { std.sys.Fs.write(jpath, carapace.core.encode_journal(jf) ?? [])? } catch { std.sys.IoError { .. } => assert false }
+            let disp = DisplayArea { frame: carapace.types.Rect.new(0.0, 0.0, 1920.0, 1080.0), visible_area: carapace.types.Rect.new(0.0, 25.0, 1920.0, 1055.0), main: true }
+            provide { FakeRecoverOps(true, .Some(target)) } {
+                let mismatch = recover_journal_file_with(jpath, .Some("BOOT-OTHER"), { => [disp.clone()] }, { _ => true }, { _ => .Some((.Some("com.test.app"), .Some(950.0))) }, { => false })
+                assert mismatch.attempted == 0u64 && fs_exists_quiet(jpath)
+                let ok_sum = recover_journal_file_with(jpath, .Some("BOOT-123"), { => [disp.clone()] }, { _ => true }, { _ => .Some((.Some("com.test.app"), .Some(950.0))) }, { => false })
+                assert ok_sum.restored == 1u64 && !fs_exists_quiet(jpath)
+            }
+        })
+    }
+}
+
+test "socket_bridge subscriber cap" {
+    let subs = Subscribers.new()
+    assert subs.map.is_empty()
+    for i in 0u64..MAX_SUBSCRIBERS { assert subs.join(carapace.socket.SubscriberId.new(i + 1u64), .All) }
+    assert subs.map.len() == MAX_SUBSCRIBERS && !subs.join(carapace.socket.SubscriberId.new(999u64), .All)
+    assert subs.covering(.FocusChanged).len() == MAX_SUBSCRIBERS
+    subs.leave(carapace.socket.SubscriberId.new(1u64))
+    assert subs.map.len() == MAX_SUBSCRIBERS - 1u64
+    subs.map = std.OrderedMap.new()
+    assert subs.map.is_empty()
+}
+
+priv fn fake_watch_id(path: str) -> Option<(u64, carapace.config.NodeKind)> {
+    if path == "/" || path == "/cfg" { .Some((path.len() + 1u64, .Directory)) }
+    else if path == "/cfg/carapace.toml" { .Some((10u64, .Other)) }
+    else { .None }
+}
+
+priv layer FakeWatchBackend: WatchBackend {
+    fn watch(path: str) -> Option<(carapace.macos.WatchToken, carapace.config.FileIdentity)> {
+        let id = if path.ends_with("carapace.toml") { 10u64 } else { path.len() + 1u64 }
+        .Some((carapace.macos.WatchToken { raw: id }, carapace.config.FileIdentity { device: 1u64, inode: id }))
+    }
+    fn unwatch(_token: carapace.macos.WatchToken) {}
+}
+
+priv layer FakeWatchNamespace: carapace.config.Namespace {
+    fn lstat(path: str) -> Option<carapace.config.NodeInfo> {
+        let .Some((ino, kind)) = fake_watch_id(path) else { return .None }
+        .Some(carapace.config.NodeInfo { identity: carapace.config.FileIdentity { device: 1u64, inode: ino }, kind: kind })
+    }
+    fn stat(path: str) -> Option<carapace.config.FileIdentity> {
+        let .Some((ino, _)) = fake_watch_id(path) else { return .None }
+        .Some(carapace.config.FileIdentity { device: 1u64, inode: ino })
+    }
+    fn read_link(_path: str) -> Option<str> { .None }
+    fn observation(path: str) -> Option<carapace.config.FileIdentity> {
+        if path == "/cfg/carapace.toml" {
+            let .Some((ino, _)) = fake_watch_id(path) else { return .None }
+            .Some(carapace.config.FileIdentity { device: 1u64, inode: ino })
+        } else { .None }
+    }
+}
+
+test "config_watch carapace.toml debounce reload and invariants" {
+    provide { FakeWatchBackend, FakeWatchNamespace } {
+        let t0 = carapace.core.Instant.from_nanos(1_000_000_000u64)
+        let st = ConfigWatchState.start("/cfg/carapace.toml", t0)
+        assert config_watch_check_invariants(st).is_ok() && !config_watch_is_stopped(st)
+
+        let t1 = t0.saturating_add(std.time.Duration { ns: 10_000_000i64 })
+        assert !st.step(.Tokens { tokens: [carapace.macos.WatchToken { raw: 10u64 }], now: t1 })
+        assert config_watch_check_invariants(st).is_ok()
+        let t2 = t1.saturating_add(std.time.Duration { ns: 50_000_000i64 })
+        assert !st.step(.Tick { now: t2 })
+        let t3 = t1.saturating_add(std.time.Duration { ns: 150_000_000i64 })
+        assert st.step(.Tick { now: t3 }) && config_watch_check_invariants(st).is_ok()
+
+        assert !st.step(.Stop) && config_watch_is_stopped(st) && config_watch_check_invariants(st).is_ok()
+    }
+}
+
+priv layer FakeEnhancedUiBackend(now_ns: u64, outcome: EnhancedUiDisableOutcome): EnhancedUiBackend {
+    fn now_nanos() -> u64 { now_ns }
+    fn assistive_active() -> bool { false }
+    fn disable_if_enabled(_pid: carapace.types.Pid) -> EnhancedUiDisableOutcome { outcome }
+    fn restore(_pid: carapace.types.Pid) {}
+}
+
+test "enhanced_ui controller suppression timeout backoff and shutdown" {
+    let pid = carapace.types.Pid.new(42i32) ?? return
+    let resp = carapace.frames.Responsiveness.new()
+    let c1 = EnhancedUiController.new(.Manual)
+    provide { FakeEnhancedUiBackend(1_000_000_000u64, .Disabled) } {
+        c1.begin_burst(pid, mut resp)
+        assert enhanced_ui_status(c1, pid) is .Suppressed { .. }
+        c1.after_batch(pid); c1.shutdown()
+        assert enhanced_ui_mode(c1) == .Shutdown
+    }
+    let c2 = EnhancedUiController.new(.Manual)
+    provide { FakeEnhancedUiBackend(2_000_000_000u64, .TimedOut) } {
+        c2.begin_burst(pid, mut resp)
+        assert resp.should_skip(pid, carapace.frames.Time.from_duration(std.time.Duration { ns: 2_000_000_000i64 }))
+    }
+}
+
+priv layer FakeFocusOps(private_ok: bool, frontmost: Option<carapace.types.Pid>): FocusOps {
+    fn set_main_and_focused() -> Option<carapace.core.AxError> { .None }
+    fn private_focus(_same_app: bool) -> bool { private_ok }
+    fn raise_window() -> Option<carapace.core.AxError> { .None }
+    fn frontmost_pid() -> Option<carapace.types.Pid> { frontmost }
+    fn sleep(_duration: std.time.Duration) {}
+    fn set_app_frontmost() {}
+}
+
+test "focus pipeline confirmed fallback and superseded" {
+    let pid = carapace.types.Pid.new(77i32) ?? return
+    provide { FakeFocusOps(true, .Some(pid)) } {
+        assert run_focus_pipeline(pid, false, { => true }) == .Done(.None)
+        assert run_focus_pipeline(pid, false, { => false }) == .Done(.Some(.Superseded))
+    }
+    provide { FakeFocusOps(false, .None) } {
+        assert run_focus_pipeline(pid, false, { => true }) == .NeedsMainThreadActivate(.None)
+    }
+}
+
+test "ax_frames eviction step_write_ops borders covers menu and observe helpers" {
+    assert should_evict_handle(.InvalidUiElement, std.time.Duration { ns: 10_000_000i64 })
+        && !should_evict_handle(.InvalidUiElement, std.time.Duration { ns: 500_000_000i64 })
+    let prev = carapace.types.Rect.new(0.0, 0.0, 800.0, 600.0)
+    assert step_write_ops(.Some(prev), prev).is_empty()
+    assert step_write_ops(.Some(prev), carapace.types.Rect.new(100.0, 50.0, 800.0, 600.0)).len() == 1u64
+    let shrunk = carapace.types.Rect.new(100.0, 50.0, 400.0, 300.0)
+    let ops = step_write_ops(.Some(prev), shrunk)
+    assert ops.len() == 2u64 && ops.get(0u64) == .Some(.Size(shrunk.size)) && ops.get(1u64) == .Some(.Position(shrunk.origin))
+    assert cover_color(true).red < cover_color(false).red
+
+    let openings = menu_openings_new()
+    let tag1 = menu_openings_tag(menu_openings_open(mut openings), carapace.core.MenuItemId.new(5u32))
+    assert menu_openings_chosen(openings, tag1) == .Some(carapace.core.MenuItemId.new(5u32))
+    let _ = menu_openings_open(mut openings)
+    assert menu_openings_chosen(openings, tag1).is_none()
+
+    assert accessibility_onboarding_body(true).contains("Protection Override") && !accessibility_onboarding_body(false).contains("Protection Override")
+    assert is_rescuable_modal_subrole(.Some("AXDialog")) && !is_rescuable_modal_subrole(.Some("AXUnknown"))
+    assert canary_error_ok(.NoValue) && !canary_error_ok(.CannotComplete)
+
+    let tw = TimerWheel.new()
+    let tokens = carapace.core.Tokens.new()
+    let (id1, id2) = (carapace.core.TimerId { kind: .Later, token: tokens.issue() }, carapace.core.TimerId { kind: .TilerScan, token: tokens.issue() })
+    assert tw.execute(.Arm { id: id1, after: std.time.Duration { ns: 0i64 } }, 100u64) == .Some(id1)
+    assert tw.execute(.Arm { id: id2, after: std.time.Duration { ns: 500i64 } }, 100u64).is_none()
+    assert tw.drain_due(599u64).is_empty() && tw.drain_due(600u64) == [id2]
+}
+
+priv fn poll_one_socket_cmd(
+    mut bridge: SocketBridge,
+    req_ch: view std.sync.Channel<SocketReq>,
+    left_ch: view std.sync.Channel<carapace.socket.SubscriberId>,
+    mut tokens: carapace.core.Tokens,
+) -> Option<(carapace.core.CommandId, str)> {
+    let evs: Vec<carapace.core.Event> = []
+    if move req_ch.recv_timeout(5_000_000_000u64) is .Ok(req) {
+        let s = req_ch.sink()
+        if s.send(move req) is .Err(.Full { item } | .Closed { item }) {
+            let SocketReq { client, .. } = move item
+            reply_no_reply(move client)
+        }
+        std.sync.Sink.release(move s)
+        bridge.poll_commands(req_ch, left_ch, mut tokens, mut evs)
+    }
+    if evs.len() == 1u64 && evs[0u64] is .Command { id, line, .. } { .Some((id, line.clone())) } else { .None }
+}
+
+test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let td = try { std.r#test.TempDir.new_in("/tmp", "g")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let sock_path = std.path.join(td.path(), "s")
+        let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)
+        let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+        let left_ch: std.sync.Channel<carapace.socket.SubscriberId> = std.sync.Channel.unbounded()
+        let reply_out_ch: std.sync.Channel<Option<carapace.socket.Reply>> = std.sync.Channel.new(1u64)
+        let line1_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+        let sub_out_ch: std.sync.Channel<Vec<str>> = std.sync.Channel.new(1u64)
+
+        scope {
+            let srv_task = fork { run_socket_server_task(carapace.socket.ServerConfig.new(sock_path.clone()), ready_ch.sink(), req_ch.sink(), left_ch.sink()) }
+            if move ready_ch.recv_timeout(5_000_000_000u64) is .Ok(ready) {
+                let bridge = SocketBridge.from_ready(move ready)
+                bridge.open()
+                let tokens = carapace.core.Tokens.new()
+
+                let cmd_client = fork {
+                    let s = reply_out_ch.sink()
+                    let _ = s.send(carapace.socket.send_to_app("list-monitors", sock_path.clone()))
+                    std.sync.Sink.release(move s)
+                }
+                if poll_one_socket_cmd(mut bridge, req_ch, left_ch, mut tokens) is .Some((id, line)) {
+                    assert line == "list-monitors"
+                    bridge.reply(id, .Ok("1 | Built-in"))
+                } else { assert false }
+                assert reply_out_ch.recv_timeout(5_000_000_000u64) == .Ok(.Some(.Ok("1 | Built-in")))
+                cmd_client.join()
+
+                let sub_client = fork {
+                    let got: Vec<str> = []
+                    match move carapace.socket.subscribe("subscribe focus-changed", sock_path.clone()) {
+                        .Some(.Ok(l)) => {
+                            if l.next_line() is .Some(.Ok(line1)) {
+                                got.push(line1)
+                                let l1s = line1_ch.sink(); let _ = l1s.send(true); std.sync.Sink.release(move l1s)
+                            }
+                            if l.next_line() is .Some(.Ok(line2)) { got.push(line2) }
+                            l.close()
+                        }
+                        .Some(.Err(_)) | .None => {}
+                    }
+                    let s = sub_out_ch.sink(); let _ = s.send(move got); std.sync.Sink.release(move s)
+                }
+                if poll_one_socket_cmd(mut bridge, req_ch, left_ch, mut tokens) is .Some((id, _)) {
+                    bridge.reply(id, .Stream(carapace.core.Stream { events: .All, initial: [carapace.core.Notice.initial(carapace.core.Notice.from_pairs(.FocusChanged, []))] }))
+                } else { assert false }
+                assert line1_ch.recv_timeout(5_000_000_000u64) == .Ok(true)
+                bridge.publish(carapace.core.Notice.from_pairs(.FocusChanged, []))
+                assert sub_out_ch.recv_timeout(5_000_000_000u64) is .Ok(lines_vec)
+                    && lines_vec.len() == 2u64 && lines_vec[0u64].contains("focus-changed") && lines_vec[1u64].contains("focus-changed")
+                sub_client.join()
+                bridge.close()
+            } else { assert false }
+            srv_task.join()
+        }
+        std.sync.Channel.close_drain(move ready_ch, { move r =>
+            let SocketReady { stopper: s0, publisher: p0 } = move r
+            carapace.socket.Stopper.close(move s0); carapace.socket.Publisher.close(move p0)
+        })
+        std.sync.Channel.close_drain(move req_ch, { move req => let SocketReq { client, .. } = move req; reply_no_reply(move client) })
+        std.sync.Channel.release(move left_ch); std.sync.Channel.release(move reply_out_ch)
+        std.sync.Channel.release(move line1_ch); std.sync.Channel.release(move sub_out_ch)
+        assert (try td.close()).is_ok()
+    }
+}
+
+test "track4 spawn path timer wait focus_gen superseding and lazy manual ax lookup" {
+    assert build_spawn_path("/Users/sander/Applications/Carapace.app/Contents/MacOS/carapace-daemon", .Some("/usr/bin:/bin"))
+        == "/Users/sander/Applications/Carapace.app/Contents/MacOS:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin"
+    assert build_spawn_path("carapace-daemon", .None)
+        == "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    let tw = TimerWheel.new()
+    assert tw.next_deadline_ns() == .None && next_wait_timeout_secs(1_000_000_000u64, tw, .None, .None) == IDLE_WAIT_SECS
+    let tokens = carapace.core.Tokens.new()
+    let _ = tw.execute(.Arm { id: carapace.core.TimerId { kind: .Later, token: tokens.issue() }, after: std.time.Duration { ns: 500_000_000i64 } }, 1_000_000_000u64)
+    assert tw.next_deadline_ns() == .Some(1_500_000_000u64)
+        && next_wait_timeout_secs(1_000_000_000u64, tw, .None, .None) == 0.5
+        && next_wait_timeout_secs(2_000_000_000u64, tw, .None, .None) == 0.0
+        && next_wait_timeout_secs(1_000_000_000u64, tw, .Some(1_250_000_000u64), .None) == 0.25
+        && next_wait_timeout_secs(1_000_000_000u64, tw, .None, .Some(1_100_000_000u64)) == 0.1
+
+    let (pid42, pid99) = (carapace.types.Pid.new(42i32) ?? return, carapace.types.Pid.new(99i32) ?? return)
+    let focus_gen = std.sync.Atomic.new(1u64)
+    let sleeps = 0u64
+    let res = confirm_frontmost(pid42, { => .Some(pid99) }, { _ => sleeps += 1u64; let _ = focus_gen.fetch_add(1u64, .SeqCst) }, { => focus_gen.load(.SeqCst) == 1u64 })
+    assert res == .Superseded && sleeps == 1u64
+
+    let (list_calls, manual_enabled) = (0u64, false)
+    let found = resolve_window_lookup_with_manual_ax<u32>(
+        { => list_calls += 1u64; if list_calls == 1u64 { (.Ok(.Some([])), std.time.Duration { ns: 1_000_000i64 }) } else { (.Ok(.Some([7u32, 42u32])), std.time.Duration { ns: 2_000_000i64 }) } },
+        { => manual_enabled = true; true },
+        { _ => (.Ok(.None), std.time.Duration { ns: 0i64 }) },
+        { id => id == 42u32 },
+    )
+    assert manual_enabled && list_calls == 2u64 && found == .Ok(.Some(42u32))
+    assert resolve_window_lookup_with_manual_ax<u32>(
+        { => (.Err(.CannotComplete), std.time.Duration { ns: 250_000_000i64 }) },
+        { => true },
+        { _ => (.Ok(.Some(42u32)), std.time.Duration { ns: 0i64 }) },
+        { id => id == 42u32 },
+    ) == .Err((.CannotComplete, std.time.Duration { ns: 250_000_000i64 }))
+}
+
+test "track4 async multi-lane pass tracker merges real learned minimums" {
+    let (p1, p2) = (carapace.types.Pid.new(10i32) ?? return, carapace.types.Pid.new(11i32) ?? return)
+    assert lane_for_pid(p1) < FRAME_LANE_COUNT && lane_for_pid(p1) == lane_for_pid(p1) && lane_for_pid(p1) != lane_for_pid(p2)
+    let (w1, w2) = (carapace.types.WindowId.new(101u32) ?? return, carapace.types.WindowId.new(202u32) ?? return)
+    let tokens = carapace.core.Tokens.new()
+    let req_id = carapace.core.RequestId.new(tokens.issue())
+    let trackers: std.OrderedMap<u64, PassTracker> = std.OrderedMap.new()
+    trackers.insert(1u64, PassTracker { id: req_id, pending_lanes: 2u64, windows: [w1, w2] })
+
+    let r1 = carapace.frames.FrameResult { job: carapace.frames.FrameJob.new(p1, w1, carapace.types.Rect.new(0.0, 0.0, 200.0, 400.0)), target: carapace.types.Rect.new(0.0, 0.0, 200.0, 400.0), got: .Some(carapace.types.Rect.new(0.0, 0.0, 320.0, 400.0)), attempts: .Retried }
+    let m1: std.OrderedMap<carapace.types.WindowId, carapace.types.Size> = std.OrderedMap.new()
+    let learned_sz = carapace.types.Size.new(320.0, 400.0)
+    m1.insert(w1, learned_sz)
+    assert merge_lane_pass_completion(mut trackers, 1u64, [r1], m1).is_none()
+
+    let r2 = carapace.frames.FrameResult { job: carapace.frames.FrameJob.new(p2, w2, carapace.types.Rect.new(320.0, 0.0, 400.0, 400.0)), target: carapace.types.Rect.new(320.0, 0.0, 400.0, 400.0), got: .Some(carapace.types.Rect.new(320.0, 0.0, 400.0, 400.0)), attempts: .Written }
+    let second = merge_lane_pass_completion(mut trackers, 1u64, [r2], std.OrderedMap.new())
+    assert second is .Some(.FramePass { id, results, minimums }) && id == req_id && results.len() == 2u64 && minimums.len() == 2u64 && minimums[0u64] == (w1, .Some(learned_sz)) && minimums[1u64] == (w2, .None)
+
+    assert (try carapace.config.Config.parse("[bindings]\nalt-2 = 'workspace 2'\n")) is .Ok(cfg)
+        && filters_from_bindings(carapace.core.Bindings.from_config(cfg)) == [carapace.macos.HotkeyFilter { keycode: 0x13u32, mod_mask: HOTKEY_MOD_MASK, mod_value: carapace.core.EventFlags.ALTERNATE }]
+}
+
+test "SwipeCompositor caches, invalidates wallpapers, falls back on missing desktop image, and clears workspace snapshots" {
+    provide { std.sys.Host, carapace.macos.MacBridges } {
+        let tmp_dir: str = carapace.macos.temp_directory()
+        let stamp: u64 = carapace.macos.uptime_nanos()
+        let img_path: str = std.path.join(tmp_dir, "carapace-swipe-comp-${stamp}.png")
+        let png_bytes: [u8; 69] = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+            0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x90u8, 0x77u8, 0x53u8,
+            0xDEu8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x49u8, 0x44u8, 0x41u8,
+            0x54u8, 0x08u8, 0xD7u8, 0x63u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8,
+            0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8, 0x27u8, 0x34u8, 0x27u8,
+            0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8,
+            0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+        ]
+        std.sys.Fs.write(img_path, png_bytes.to_vec())?
+        defer { let _ = try std.sys.Fs.remove(img_path) }
+
+        let .Some(ws1) = carapace.config.WorkspaceNumber.new(1u64) else { assert false; return }
+        let comp = SwipeCompositor {
+            overlay: .None,
+            workspaces: Vec.new_linear<WorkspaceCaptureEntry>(),
+            wallpapers: Vec.new_linear<WallpaperCaptureEntry>(),
+            pending: std.OrderedMap.new(),
+            next_token: 1u64,
+            workspace_gen: 0u64,
+            wallpaper_gen: 0u64,
+        }
+        let disp = carapace.core.DisplayUuid.new("DISP-TEST")
+
+        match move carapace.macos.load_image_file(img_path) {
+            .Some(img) => store_wallpaper_capture(mut comp.wallpapers, disp, move img),
+            .None => assert false,
+        }
+        assert lookup_wallpaper_handle(comp, disp) != 0u64
+
+        // Fallback path when desktop wallpaper cannot be loaded (invalid display ID 0):
+        // evicts stale wallpaper and queues async ScreenCaptureKit fallback.
+        let frame = carapace.types.Rect.new(0.0, 0.0, 1440.0, 900.0)
+        comp.capture_wallpaper(disp, 0u32, frame, frame, 2.0)
+        assert lookup_wallpaper_handle(comp, disp) == 0u64
+        assert comp.pending.len() == 1u64
+        let poll_evs: Vec<carapace.core.Event> = []
+        comp.poll(mut poll_evs)
+        assert comp.pending.is_empty()
+
+        // clear_wallpapers bumps wallpaper_gen and evicts cached wallpapers.
+        match move carapace.macos.load_image_file(img_path) {
+            .Some(img) => store_wallpaper_capture(mut comp.wallpapers, disp, move img),
+            .None => assert false,
+        }
+        let before_wp_gen = comp.wallpaper_gen
+        comp.clear_wallpapers()
+        assert comp.wallpaper_gen == before_wp_gen + 1u64
+        assert lookup_wallpaper_handle(comp, disp) == 0u64
+
+        match move carapace.macos.load_image_file(img_path) {
+            .Some(img) => store_workspace_capture(mut comp.workspaces, disp, ws1, move img),
+            .None => assert false,
+        }
+        assert lookup_swipe_slot(comp, disp, .Some(ws1), true) is .ImageHandle(_)
+
+        let before_gen = comp.workspace_gen
+        comp.clear_workspace_snapshots()
+        assert comp.workspace_gen == before_gen + 1u64
+        assert lookup_swipe_slot(comp, disp, .Some(ws1), true) == .Backdrop
+
+        comp.close()
+    }
+}

@@ -1,0 +1,469 @@
+namespace carapace_daemon
+
+priv const FRAME_LANE_COUNT: u64 = 4u64
+priv const HOMEBREW_PATH_PREFIX: str = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:"
+priv const DEFAULT_SYSTEM_PATH: str = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+priv enum WorkerMsg {
+    Completed(carapace.core.Completion),
+    Warning(str),
+    ActivateApp(carapace.types.Pid),
+}
+
+priv enum FrameLaneMsg {
+    Apply {
+        token: u64,
+        id: carapace.core.RequestId,
+        jobs: Vec<carapace.frames.FrameJob>,
+        priority: carapace.frames.DispatchPriority,
+        progress: carapace.core.Progress,
+    },
+    Step { jobs: Vec<carapace.frames.FrameJob>, priority: carapace.frames.DispatchPriority },
+    ForgetPid(carapace.types.Pid),
+    ForgetWindow(carapace.types.WindowId),
+    ForgetMinimums,
+    Cancel,
+}
+
+priv linear struct FrameLanes {
+    s0: std.sync.Sink<FrameLaneMsg>,
+    s1: std.sync.Sink<FrameLaneMsg>,
+    s2: std.sync.Sink<FrameLaneMsg>,
+    s3: std.sync.Sink<FrameLaneMsg>,
+}
+
+priv fn lanes_send_lane(lanes: view FrameLanes, idx: u64, move msg: FrameLaneMsg) {
+    let _ = match idx {
+        0u64 => lanes.s0.send(move msg).is_ok(),
+        1u64 => lanes.s1.send(move msg).is_ok(),
+        2u64 => lanes.s2.send(move msg).is_ok(),
+        _ => lanes.s3.send(move msg).is_ok(),
+    }
+}
+
+priv fn lanes_send_pid(lanes: view FrameLanes, pid: carapace.types.Pid, move msg: FrameLaneMsg) {
+    lanes_send_lane(lanes, lane_for_pid(pid), move msg)
+}
+
+priv fn lanes_broadcast_forget_window(lanes: view FrameLanes, w: carapace.types.WindowId) {
+    let _ = lanes.s0.send(.ForgetWindow(w)).is_ok()
+    let _ = lanes.s1.send(.ForgetWindow(w)).is_ok()
+    let _ = lanes.s2.send(.ForgetWindow(w)).is_ok()
+    let _ = lanes.s3.send(.ForgetWindow(w)).is_ok()
+}
+
+priv fn lanes_broadcast_forget_minimums(lanes: view FrameLanes) {
+    let _ = lanes.s0.send(.ForgetMinimums).is_ok()
+    let _ = lanes.s1.send(.ForgetMinimums).is_ok()
+    let _ = lanes.s2.send(.ForgetMinimums).is_ok()
+    let _ = lanes.s3.send(.ForgetMinimums).is_ok()
+}
+
+priv fn lanes_broadcast_cancel(lanes: view FrameLanes) {
+    let _ = lanes.s0.send(.Cancel).is_ok()
+    let _ = lanes.s1.send(.Cancel).is_ok()
+    let _ = lanes.s2.send(.Cancel).is_ok()
+    let _ = lanes.s3.send(.Cancel).is_ok()
+}
+
+priv fn lanes_release(move lanes: FrameLanes) {
+    let FrameLanes { s0, s1, s2, s3 } = move lanes
+    std.sync.Sink.release(move s0)
+    std.sync.Sink.release(move s1)
+    std.sync.Sink.release(move s2)
+    std.sync.Sink.release(move s3)
+}
+
+priv enum AxWorkerMsg {
+    Request(carapace.core.AxRequest),
+    Raise(RaiseJob),
+    ForgetPid(carapace.types.Pid),
+    ForgetWindow(carapace.types.WindowId),
+}
+
+@derive(std.Copy)
+priv enum FocusWorkerMsg {
+    Job(FocusJob),
+    ForgetPid(carapace.types.Pid),
+    ForgetWindow(carapace.types.WindowId),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv struct FocusJob {
+    id: carapace.core.RequestId,
+    pid: carapace.types.Pid,
+    window: carapace.types.WindowId,
+    same_app: bool,
+    gen: u64,
+}
+
+priv struct RaiseJob {
+    permit: carapace.frames.Permit,
+    targets: Vec<(carapace.types.Pid, carapace.types.WindowId)>,
+}
+
+priv enum IoJob {
+    File(carapace.core.FileRequest),
+    LoadConfig { id: carapace.core.RequestId, path: str },
+    Scan(carapace.core.ScanRequest),
+}
+
+priv struct PassTracker {
+    id: carapace.core.RequestId,
+    pending_lanes: u64,
+    windows: Vec<carapace.types.WindowId>,
+    results: Vec<carapace.frames.FrameResult> = [],
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size> = std.OrderedMap.new(),
+}
+
+priv fn lane_for_pid(pid: carapace.types.Pid) -> u64 {
+    let raw = pid.get()
+    (if raw >= 0i32 { raw.to_u64() } else { (0i32 - raw).to_u64() }) % FRAME_LANE_COUNT
+}
+
+priv fn build_spawn_path(exe_path: str, current_path: Option<str>) -> str {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(exe_path)?) } catch { std.NotFound { .. } => .None }
+    let exe_dir: str = match parent_opt { .Some(p) if !p.is_empty() => "$p:", _ => "" }
+    let tail: str = match current_path { .Some(p) if !p.is_empty() => p, _ => DEFAULT_SYSTEM_PATH }
+    "$exe_dir$HOMEBREW_PATH_PREFIX$tail"
+}
+
+priv fn push_worker_msg(out_ch: view std.sync.Channel<WorkerMsg>, move msg: WorkerMsg) needs { carapace.macos.MacSys } {
+    let _ = out_ch.try_send(move msg).is_ok()
+    carapace.macos.wake_main_runloop()
+}
+
+priv fn run_socket_wake_relay(raw_rx: view std.sync.Channel<SocketReq>, out_ch: view std.sync.Channel<SocketReq>) needs { carapace.macos.MacSys } {
+    while true {
+        let .Ok(req) = move (try raw_rx.recv()) else { break }
+        match out_ch.try_send(move req) {
+            .Ok(()) => carapace.macos.wake_main_runloop(),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let SocketReq { client, .. } = move item
+                let _ = reply_and_close_client(move client, .Reply { reply: carapace.socket.Reply.error(carapace.socket.NO_REPLY) })
+            }
+        }
+    }
+}
+
+priv fn merge_lane_pass_completion(
+    mut trackers: std.OrderedMap<u64, PassTracker>,
+    token: u64,
+    lane_results: [carapace.frames.FrameResult],
+    lane_minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+) -> Option<carapace.core.Completion> {
+    let .Some(tr) = trackers.remove(token) else { return .None }
+    for r in lane_results { tr.results.push(r.clone()) }
+    lane_minimums.for_each { wid, sz => tr.minimums.insert(wid, sz) }
+    if tr.pending_lanes > 1u64 {
+        tr.pending_lanes -= 1u64
+        trackers.insert(token, move tr)
+        return .None
+    }
+    let out_mins: Vec<(carapace.types.WindowId, Option<carapace.types.Size>)> = Vec.with_capacity(tr.windows.len())
+    for w in tr.windows { out_mins.push((w, tr.minimums.get_cloned(w))) }
+    .Some(.FramePass { id: tr.id, results: tr.results, minimums: out_mins })
+}
+
+priv layer MacFrameClock: carapace.frames.FrameClock needs { carapace.macos.MacSys, std.tasks.Tasks } {
+    fn now() -> carapace.frames.Time { current_frame_time() }
+    fn wait_until(deadline: carapace.frames.Time) fails { carapace.frames.IoFault } {
+        let now_ns = carapace.macos.uptime_nanos()
+        let raw_ns = deadline.since_origin().ns
+        let dl_ns: u64 = if raw_ns > 0i64 { raw_ns.to_u64() } else { 0u64 }
+        if dl_ns > now_ns {
+            let _ = try { std.tasks.sleep(std.time.Duration { ns: (dl_ns - now_ns).to_i64() })?; true } catch { std.tasks.Cancelled { .. } => false }
+        }
+    }
+}
+
+priv linear struct FrameLaneState {
+    cache: ElementCache,
+    eui: EnhancedUiController,
+}
+
+priv layer MacFrameWindowIo(
+    lane_state: view std.sync.Mutex<FrameLaneState>,
+    shared_writes: view std.sync.Mutex<carapace.frames.FrameWrites>,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+    cancel_gen: std.sync.Atomic<u64>,
+    active_cancel_gen: u64,
+): carapace.frames.WindowIo needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys, EnhancedUiBackend } {
+    fn prepare(_pid: carapace.types.Pid) fails { carapace.frames.IoFault } {}
+
+    fn before_batch(pid: carapace.types.Pid) fails { carapace.frames.IoFault } {
+        let now = current_frame_time()
+        if !(shared_resp.with { r => r.should_skip(pid, now) }) {
+            let local_resp = carapace.frames.Responsiveness.new()
+            lane_state.with { mut st => st.eui.begin_burst(pid, mut local_resp) }
+            if local_resp.should_skip(pid, current_frame_time()) {
+                shared_resp.with { mut resp => record_enhanced_ui_timeout(mut resp, pid, current_frame_time(), carapace.frames.HANG_THRESHOLD) }
+            }
+        }
+    }
+
+    fn after_batch(pid: carapace.types.Pid) fails { carapace.frames.IoFault } {
+        lane_state.with { mut st => st.eui.after_batch(pid) }
+    }
+
+    fn alive(pid: carapace.types.Pid) -> bool fails { carapace.frames.IoFault } { carapace.macos.is_process_alive(pid) }
+    fn read(job: carapace.frames.FrameJob) -> Option<carapace.types.Rect> fails { carapace.frames.IoFault } {
+        carapace.macos.Connection.query().window_frame(job.id)
+    }
+
+    fn write(job: carapace.frames.FrameJob, current: Option<carapace.types.Rect>) -> carapace.frames.WriteOutcome fails { carapace.frames.IoFault } {
+        if cancel_gen.load(.SeqCst) != active_cancel_gen { return .Skipped }
+        let .Some(permit) = job.permit else { return .Skipped }
+        let plan = carapace.frames.plan_frame_write_with_options(current, job.frame, job.write_options)
+        lane_state.with { mut st => execute_write_plan(job, permit, plan.to_vec(), true, shared_writes, mut st.cache, shared_resp) }
+    }
+
+    fn step_write(job: carapace.frames.FrameJob) fails { carapace.frames.IoFault } {
+        if cancel_gen.load(.SeqCst) != active_cancel_gen { return }
+        let .Some(permit) = job.permit else { return }
+        if (shared_resp.with { r => r.is_slow(job.pid) }) { return }
+        let ops_vec = step_write_ops(carapace.macos.Connection.query().window_frame(job.id), job.frame).to_vec()
+        lane_state.with { mut st => let _ = execute_write_plan(job, permit, ops_vec, false, shared_writes, mut st.cache, shared_resp) }
+    }
+
+    fn move_window(job: carapace.frames.FrameJob) fails { carapace.frames.IoFault } {
+        if cancel_gen.load(.SeqCst) != active_cancel_gen { return }
+        let .Some(permit) = job.permit else { return }
+        let ops: [carapace.frames.WriteOp; 1] = [.Position(job.frame.origin)]
+        lane_state.with { mut st => let _ = execute_write_plan(job, permit, ops, true, shared_writes, mut st.cache, shared_resp) }
+    }
+}
+
+priv struct PendingLanePass {
+    batch_id: u64,
+    token: u64,
+    id: carapace.core.RequestId,
+    progress: carapace.core.Progress,
+    wins: Vec<carapace.types.WindowId>,
+}
+
+priv fn handle_frame_lane_batch(
+    move batch: Vec<FrameLaneMsg>,
+    mut sched: carapace.frames.FrameScheduler,
+    lane_state: view std.sync.Mutex<FrameLaneState>,
+    out_ch: view std.sync.Channel<WorkerMsg>,
+    shared_writes: view std.sync.Mutex<carapace.frames.FrameWrites>,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+    pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
+    cancel_gen: std.sync.Atomic<u64>,
+) needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys, EnhancedUiBackend, std.tasks.Tasks } {
+    let pending: Vec<PendingLanePass> = []
+    let needs_drain = false
+    for msg in move batch {
+        match move msg {
+            .Apply { token, id, jobs, priority, progress } => {
+                let lane_wins: Vec<carapace.types.WindowId> = Vec.with_capacity(jobs.len())
+                for j in jobs { lane_wins.push(j.id) }
+                let batch_id = sched.submit_with_priority(move jobs, priority)
+                pending.push(PendingLanePass { batch_id: batch_id, token: token, id: id, progress: progress, wins: move lane_wins })
+                needs_drain = true
+            }
+            .Step { jobs, priority } => { sched.step_with_priority(move jobs, priority); needs_drain = true }
+            .ForgetPid(pid) => {
+                sched.forget_pid(pid)
+                lane_state.with { mut st => st.cache.forget_pid(pid); st.eui.forget_pid(pid) }
+                shared_resp.with { mut r => r.forget_pid(pid) }
+            }
+            .ForgetWindow(w) => { sched.forget(w); lane_state.with { mut st => st.cache.forget_window(w) } }
+            .ForgetMinimums => sched.forget_minimums(),
+            .Cancel => sched.cancel(),
+        }
+    }
+    if needs_drain {
+        let cur_cancel = cancel_gen.load(.SeqCst)
+        provide { MacFrameWindowIo(lane_state, shared_writes, shared_resp, cancel_gen, cur_cancel), MacFrameClock } {
+            sched.drain_all()
+        }
+        let completed_by_batch: std.OrderedMap<u64, Vec<carapace.frames.FrameResult>> = std.OrderedMap.new()
+        for del in move sched.take_deliveries() {
+            match move del {
+                .Progress { batch_id: b, results } => {
+                    for p in pending {
+                        if p.batch_id == b && p.progress == .PerProcess {
+                            push_worker_msg(out_ch, .Completed(.FrameProgress { id: p.id, results: results.clone() }))
+                        }
+                    }
+                }
+                .Complete { batch_id: b, results } => completed_by_batch.insert(b, move results),
+            }
+        }
+        for p in move pending {
+            let done_results = completed_by_batch.remove(p.batch_id) ?? []
+            let lane_mins = sched.minimum_sizes_for(p.wins)
+            let final_comp = pass_trackers.with { mut map => merge_lane_pass_completion(mut map, p.token, done_results, lane_mins) }
+            if move final_comp is .Some(comp) { push_worker_msg(out_ch, .Completed(move comp)) }
+        }
+    }
+    lane_state.with { mut st => let _ = st.eui.restore_due_now() }
+}
+
+priv fn run_frame_lane_worker(
+    rx: view std.sync.Channel<FrameLaneMsg>,
+    out_ch: view std.sync.Channel<WorkerMsg>,
+    shared_writes: view std.sync.Mutex<carapace.frames.FrameWrites>,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+    pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
+    cancel_gen: std.sync.Atomic<u64>,
+) needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys, EnhancedUiBackend, std.tasks.Tasks } {
+    let _ = carapace.macos.set_thread_qos(.UserInteractive)
+    let sched = carapace.frames.FrameScheduler.new(carapace.frames.DEFAULT_SETTLE)
+    let lane_state = std.sync.Mutex.new(FrameLaneState { cache: ElementCache.new(), eui: EnhancedUiController.new(.Active) })
+
+    while true {
+        let restore_delay: Option<u64> = lane_state.with { mut st =>
+            let _ = st.eui.restore_due_now()
+            st.eui.next_restore_delay_ns()
+        }
+        let batch: Vec<FrameLaneMsg> = []
+        if restore_delay is .Some(delay_ns) {
+            let rt = rx.recv_timeout(delay_ns)
+            match move rt {
+                .Ok(m) => batch.push(move m),
+                .Err(err) => if err is .Timeout { continue } else { break },
+            }
+        } else {
+            let msg_res = try rx.recv()
+            match move msg_res { .Ok(m) => batch.push(move m), .Err(_) => break }
+        }
+        while rx.try_recv() is .Ok(more) { batch.push(move more) }
+        handle_frame_lane_batch(move batch, mut sched, lane_state, out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
+    }
+
+    let FrameLaneState { cache, eui } = move std.sync.Mutex.into_inner(move lane_state)
+    eui.shutdown()
+    cache.close()
+}
+
+priv struct LaneBuckets {
+    buckets: [Vec<carapace.frames.FrameJob>; 4],
+    wins: Vec<carapace.types.WindowId>,
+    active: u64,
+}
+
+priv fn partition_frame_jobs(jobs: [carapace.frames.FrameJob], default_permit: carapace.frames.Permit) -> LaneBuckets {
+    let wins: Vec<carapace.types.WindowId> = Vec.with_capacity(jobs.len())
+    let buckets: [Vec<carapace.frames.FrameJob>; 4] = [[], [], [], []]
+    for job in jobs {
+        wins.push(job.id)
+        let idx = lane_for_pid(job.pid)
+        buckets[idx].push(carapace.frames.FrameJob {
+            pid: job.pid,
+            id: job.id,
+            frame: job.frame,
+            permit: .Some(job.permit ?? default_permit),
+            learn_minimums: job.learn_minimums,
+            write_options: job.write_options,
+        })
+    }
+    let active: u64 = 0u64
+    for i in 0u64..4u64 { if !buckets[i].is_empty() { active += 1u64 } }
+    LaneBuckets { buckets: move buckets, wins: move wins, active: active }
+}
+
+priv fn dispatch_frame_apply(
+    pass: carapace.core.FramePass,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+    pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
+    mut next_pass_token: u64,
+    lanes: view FrameLanes,
+    mut events: Vec<carapace.core.Event>,
+) {
+    if pass.jobs.is_empty() {
+        events.push(.Completed(.FramePass { id: pass.id, results: [], minimums: [] }))
+        return
+    }
+    let priority = carapace.frames.DispatchPriority { focus_first: pass.focus_first, slow_pids: shared_resp.with { r => r.slow_pids() } }
+    let LaneBuckets { buckets, wins, active } = partition_frame_jobs(pass.jobs, pass.permit)
+    let token = next_pass_token
+    next_pass_token = sat_add_u64(next_pass_token, 1u64)
+    pass_trackers.with { mut map => map.insert(token, PassTracker { id: pass.id, pending_lanes: active, windows: move wins }) }
+    for i in 0u64..4u64 {
+        let jobs = std.mem.take(mut buckets[i])
+        if !jobs.is_empty() {
+            lanes_send_lane(lanes, i, .Apply { token: token, id: pass.id, jobs: move jobs, priority: priority.clone(), progress: pass.progress })
+        }
+    }
+}
+
+priv fn dispatch_frame_step(
+    permit: carapace.frames.Permit,
+    jobs: [carapace.frames.FrameJob],
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+    lanes: view FrameLanes,
+) {
+    if jobs.is_empty() { return }
+    let priority = carapace.frames.DispatchPriority { focus_first: .None, slow_pids: shared_resp.with { r => r.slow_pids() } }
+    let LaneBuckets { buckets, .. } = partition_frame_jobs(jobs, permit)
+    for i in 0u64..4u64 {
+        let lane_jobs = std.mem.take(mut buckets[i])
+        if !lane_jobs.is_empty() { lanes_send_lane(lanes, i, .Step { jobs: move lane_jobs, priority: priority.clone() }) }
+    }
+}
+
+priv fn run_ax_worker(
+    rx: view std.sync.Channel<AxWorkerMsg>,
+    out_ch: view std.sync.Channel<WorkerMsg>,
+    shared_writes: view std.sync.Mutex<carapace.frames.FrameWrites>,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+) needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys } {
+    let _ = carapace.macos.set_thread_qos(.UserInteractive)
+    let cache = ElementCache.new()
+    while true {
+        let .Ok(msg) = move (try rx.recv()) else { break }
+        match move msg {
+            .Request(req) => push_worker_msg(out_ch, .Completed(execute_ax_request(req, mut cache, shared_resp))),
+            .Raise(job) => execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp),
+            .ForgetPid(pid) => cache.forget_pid(pid),
+            .ForgetWindow(wid) => cache.forget_window(wid),
+        }
+    }
+    cache.close()
+}
+
+priv fn run_focus_worker(
+    rx: view std.sync.Channel<FocusWorkerMsg>,
+    out_ch: view std.sync.Channel<WorkerMsg>,
+    focus_gen: std.sync.Atomic<u64>,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+    shared_breaker: view std.sync.Mutex<carapace.macos.FocusCircuitBreaker>,
+) needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys, std.sys.Clock } {
+    let _ = carapace.macos.set_thread_qos(.UserInteractive)
+    let cache = ElementCache.new()
+    while true {
+        let .Ok(msg) = move (try rx.recv()) else { break }
+        let job = match move msg {
+            .Job(j) => j,
+            .ForgetPid(pid) => { cache.forget_pid(pid); continue }
+            .ForgetWindow(wid) => { cache.forget_window(wid); continue }
+        }
+        let w_buf: Vec<str> = []
+        let outcome = execute_focus_window_async(job.pid, job.window, job.same_app, job.gen, focus_gen, mut cache, shared_resp, shared_breaker, mut w_buf)
+        for m in move w_buf { push_worker_msg(out_ch, .Warning(move m)) }
+        match outcome {
+            .Done(err) => push_worker_msg(out_ch, .Completed(.Focused { id: job.id, error: err })),
+            .NeedsMainThreadActivate(err) => {
+                push_worker_msg(out_ch, .ActivateApp(job.pid))
+                push_worker_msg(out_ch, .Completed(.Focused { id: job.id, error: err }))
+            }
+        }
+    }
+    cache.close()
+}
+
+priv fn run_io_worker(rx: view std.sync.Channel<IoJob>, out_ch: view std.sync.Channel<WorkerMsg>) needs { std.sys.Fs, carapace.macos.MacSys } {
+    let _ = carapace.macos.set_thread_qos(.Utility)
+    while true {
+        let .Ok(job) = move (try rx.recv()) else { break }
+        let comp: carapace.core.Completion = match move job {
+            .File(freq) => .File { id: freq.id, result: perform_file(freq.path, freq.op) },
+            .LoadConfig { id, path } => .ConfigLoaded { id: id, result: load_config(path) },
+            .Scan(sreq) => execute_scan_request(sreq),
+        }
+        push_worker_msg(out_ch, .Completed(move comp))
+    }
+}

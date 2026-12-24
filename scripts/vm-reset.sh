@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Puts $GARY_WM_VM (default macos-27-dev) back to its clean snapshot ($GARY_WM_VM-clean, made by scripts/vm-setup.sh):
+# Puts $CARAPACE_VM (default macos-27-dev) back to its clean snapshot ($CARAPACE_VM-clean, made by scripts/vm-setup.sh):
 # stops it, deletes it and clones the snapshot again (copy-on-write, a few seconds). Leaves it stopped; the
 # other vm-* scripts boot it when they need it.
 set -euo pipefail

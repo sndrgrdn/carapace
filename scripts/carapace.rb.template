@@ -1,0 +1,34 @@
+cask "carapace" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/sndrgrdn/carapace/releases/download/v#{version}/Carapace-#{version}.zip"
+  name "Carapace"
+  desc "Tiling window manager with virtual workspaces"
+  homepage "https://github.com/sndrgrdn/carapace"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
+  depends_on macos: :golden_gate
+
+  app "Carapace.app"
+  binary "#{appdir}/Carapace.app/Contents/MacOS/carapace"
+
+  uninstall quit: "com.sndrgrdn.carapace"
+
+  zap trash: [
+    "~/.config/carapace/carapace.toml",
+    "~/Library/Application Support/carapace",
+    "~/Library/Logs/carapace.log",
+  ]
+
+  caveats <<~EOS
+    Open Carapace and grant Accessibility (and System & App Protection Override on macOS 27.3+):
+      open -a "Carapace"
+      carapace doctor
+  EOS
+end

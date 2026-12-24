@@ -24,7 +24,7 @@ if name == "blood":
     assert args[0] == "build", args
     out = pathlib.Path(args[args.index("-o") + 1])
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.name == "gary-wm":
+    if out.name == "carapace":
         out.write_text("arm64")
     else:
         out.write_text("arm64-daemon")
@@ -42,7 +42,7 @@ elif name == "plutil":
 elif name == "xcrun":
     assert args[0] == "actool", args
     out = pathlib.Path(args[args.index("--compile") + 1])
-    for filename in ["Assets.car", "GaryWM.icns"]:
+    for filename in ["Assets.car", "Carapace.icns"]:
         (out / filename).touch()
 elif name == "security":
     ident = os.environ.get("MOCK_DEV_ID", "")
@@ -55,13 +55,13 @@ elif name != "codesign":
 
 class BundleTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="gary-wm-bundle-")
+        self.temp = tempfile.TemporaryDirectory(prefix="carapace-bundle-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         shutil.copytree(ROOT / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-        (self.root / "Resources/GaryWM.icon").mkdir(parents=True)
+        (self.root / "Resources/Carapace.icon").mkdir(parents=True)
         (self.root / "Resources/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "com.sndrgrdn.gary-wm",
+            "CFBundleIdentifier": "com.sndrgrdn.carapace",
             "CFBundleShortVersionString": "0.1", "CFBundleVersion": "1",
             "LSMinimumSystemVersion": "27.0",
         }))
@@ -89,23 +89,23 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [cmd for cmd in self.commands() if cmd[0] == "blood"]
         self.assertEqual(builds, [
-            ["blood", "build", "gary_wm_cli.main", "--release", "--lto=thin", "--opt=s", "-o", "build/gary-wm"],
-            ["blood", "build", "gary_wm_daemon.main", "--release", "--lto=thin", "--opt=s", "-o", "build/gary-wm-daemon"],
+            ["blood", "build", "carapace_cli.main", "--release", "--lto=thin", "--opt=s", "-o", "build/carapace"],
+            ["blood", "build", "carapace_daemon.main", "--release", "--lto=thin", "--opt=s", "-o", "build/carapace-daemon"],
         ])
-        app = self.root / "build/GaryWM.app/Contents"
-        self.assertEqual((app / "MacOS/gary-wm").read_text(), "arm64")
-        self.assertEqual((app / "MacOS/gary-wm-daemon").read_text(), "arm64-daemon")
+        app = self.root / "build/Carapace.app/Contents"
+        self.assertEqual((app / "MacOS/carapace").read_text(), "arm64")
+        self.assertEqual((app / "MacOS/carapace-daemon").read_text(), "arm64-daemon")
         info = plistlib.loads((app / "Info.plist").read_bytes())
         self.assertEqual(info["CFBundleShortVersionString"], "0.24")
-        self.assertEqual(info["CFBundleIconName"], "GaryWM")
+        self.assertEqual(info["CFBundleIconName"], "Carapace")
 
     def test_debug_uses_dev_profile(self):
         result = self.run_script("--debug")
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [cmd for cmd in self.commands() if cmd[0] == "blood"]
         self.assertEqual(builds, [
-            ["blood", "build", "gary_wm_cli.main", "--dev", "-o", "build/gary-wm"],
-            ["blood", "build", "gary_wm_daemon.main", "--dev", "-o", "build/gary-wm-daemon"],
+            ["blood", "build", "carapace_cli.main", "--dev", "-o", "build/carapace"],
+            ["blood", "build", "carapace_daemon.main", "--dev", "-o", "build/carapace-daemon"],
         ])
 
     def test_the_minimum_macos_comes_from_the_plist(self):
@@ -114,7 +114,7 @@ class BundleTests(unittest.TestCase):
         actool = next(cmd for cmd in self.commands() if cmd[:2] == ["xcrun", "actool"])
         self.assertEqual(actool[actool.index("--minimum-deployment-target") + 1], "27.0")
 
-    def test_the_app_is_signed_with_gary_policy(self):
+    def test_the_app_is_signed_with_release_policy(self):
         result = self.run_script(env_extra={"MOCK_DEV_ID": "Developer ID Application: Example (TEAM)"})
         self.assertEqual(result.returncode, 0, result.stderr)
         signs = [cmd for cmd in self.commands() if cmd[0] == "codesign"]
@@ -122,16 +122,16 @@ class BundleTests(unittest.TestCase):
             [
                 "codesign", "--force", "--options", "runtime", "--timestamp=none",
                 "--sign", "Developer ID Application: Example (TEAM)",
-                "--identifier", "com.sndrgrdn.gary-wm.cli",
-                "build/GaryWM.app/Contents/MacOS/gary-wm",
+                "--identifier", "com.sndrgrdn.carapace.cli",
+                "build/Carapace.app/Contents/MacOS/carapace",
             ],
             [
                 "codesign", "--force", "--options", "runtime", "--timestamp=none",
                 "--sign", "Developer ID Application: Example (TEAM)",
-                "build/GaryWM.app",
+                "build/Carapace.app",
             ],
         ])
-        self.assertFalse((self.root / "build/GaryWM.app/Contents/Frameworks").exists())
+        self.assertFalse((self.root / "build/Carapace.app/Contents/Frameworks").exists())
 
     def test_unset_identity_falls_back_to_local_cert(self):
         result = self.run_script("--debug")
@@ -151,8 +151,8 @@ if name == "blood":
     assert args[0] == "build", args
     out = pathlib.Path(args[args.index("-o") + 1])
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.name == "gary-wm":
-        out.write_text("#!/bin/sh\nprintf 'gary-wm %s (%s)\\n' \"$MOCK_VER\" \"$MOCK_BUILD\"\n")
+    if out.name == "carapace":
+        out.write_text("#!/bin/sh\nprintf 'carapace %s (%s)\\n' \"$MOCK_VER\" \"$MOCK_BUILD\"\n")
         out.chmod(0o755)
     else:
         out.write_text("arm64-daemon")
@@ -172,7 +172,7 @@ elif name == "plutil":
 elif name == "xcrun":
     if args[0] == "actool":
         out = pathlib.Path(args[args.index("--compile") + 1])
-        for filename in ["Assets.car", "GaryWM.icns"]:
+        for filename in ["Assets.car", "Carapace.icns"]:
             (out / filename).touch()
     elif args[:2] == ["notarytool", "submit"]:
         status = os.environ.get("MOCK_NOTARY_STATUS", "Accepted")
@@ -193,7 +193,7 @@ elif name == "ditto":
         src, dst = pathlib.Path(args[-2]), pathlib.Path(args[-1])
         dst.mkdir(parents=True, exist_ok=True)
         shutil.unpack_archive(str(src), str(dst), "zip")
-        cli = dst / "GaryWM.app/Contents/MacOS/gary-wm"
+        cli = dst / "Carapace.app/Contents/MacOS/carapace"
         if cli.exists():
             cli.chmod(0o755)
 elif name == "spctl":
@@ -205,13 +205,13 @@ elif name != "codesign":
 
 class PackageReleaseTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="gary-wm-release-")
+        self.temp = tempfile.TemporaryDirectory(prefix="carapace-release-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         shutil.copytree(ROOT / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-        (self.root / "Resources/GaryWM.icon").mkdir(parents=True)
+        (self.root / "Resources/Carapace.icon").mkdir(parents=True)
         (self.root / "Resources/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "com.sndrgrdn.gary-wm",
+            "CFBundleIdentifier": "com.sndrgrdn.carapace",
             "CFBundleShortVersionString": "0.1", "CFBundleVersion": "1",
             "LSMinimumSystemVersion": "27.0",
         }))
@@ -244,25 +244,25 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         cmds = self.commands()
         self.assertTrue(any(c[0] == "codesign" and "--timestamp" in c for c in cmds))
-        self.assertTrue(any(c[:3] == ["xcrun", "notarytool", "submit"] and "GaryNotary" in c for c in cmds))
+        self.assertTrue(any(c[:3] == ["xcrun", "notarytool", "submit"] and "CarapaceNotary" in c for c in cmds))
         self.assertTrue(any(c[:3] == ["xcrun", "stapler", "staple"] for c in cmds))
         verify_dr = [c for c in cmds if c[0] == "codesign" and any(a.startswith("-R=") for a in c)]
         self.assertEqual(len(verify_dr), 1)
         self.assertIn('subject.OU] = "TEAM123456"', verify_dr[0][4])
-        self.assertIn('identifier "com.sndrgrdn.gary-wm"', verify_dr[0][4])
-        cask = (self.root / "dist/gary-wm.rb").read_text()
+        self.assertIn('identifier "com.sndrgrdn.carapace"', verify_dr[0][4])
+        cask = (self.root / "dist/carapace.rb").read_text()
         self.assertIn('version "0.5.0"', cask)
         self.assertNotIn("@VERSION@", cask)
         self.assertNotIn("@SHA256@", cask)
-        self.assertTrue((self.root / "dist/GaryWM-0.5.0.zip").exists())
-        self.assertTrue((self.root / "dist/GaryWM-0.5.0.zip.sha256").exists())
+        self.assertTrue((self.root / "dist/Carapace-0.5.0.zip").exists())
+        self.assertTrue((self.root / "dist/Carapace-0.5.0.zip.sha256").exists())
 
     def test_rejected_notarization_prints_log_and_fails(self):
         result = self.run_pkg("0.5.0", env_extra={"MOCK_NOTARY_STATUS": "Invalid"})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Apple did not accept submission sub-123", result.stderr)
         self.assertTrue(any(c[:3] == ["xcrun", "notarytool", "log"] for c in self.commands()))
-        self.assertFalse((self.root / "dist/GaryWM-0.5.0.zip").exists())
+        self.assertFalse((self.root / "dist/Carapace-0.5.0.zip").exists())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds build/GaryWM.app from Blood binaries and signs it with the same
-# certificate policy as Rust Gary WM so macOS TCC permission grants carry over.
+# Builds build/Carapace.app from Blood binaries and signs it with Developer ID
+# (or a local signing certificate) so macOS TCC permission grants carry over.
 # Usage: scripts/bundle.sh [--debug]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,31 +24,31 @@ export MACOSX_DEPLOYMENT_TARGET
 
 mkdir -p build
 if [[ "$CONFIG" == release ]]; then
-  blood build gary_wm_cli.main --release --lto=thin --opt=s -o build/gary-wm
-  blood build gary_wm_daemon.main --release --lto=thin --opt=s -o build/gary-wm-daemon
+  blood build carapace_cli.main --release --lto=thin --opt=s -o build/carapace
+  blood build carapace_daemon.main --release --lto=thin --opt=s -o build/carapace-daemon
 else
-  blood build gary_wm_cli.main --dev -o build/gary-wm
-  blood build gary_wm_daemon.main --dev -o build/gary-wm-daemon
+  blood build carapace_cli.main --dev -o build/carapace
+  blood build carapace_daemon.main --dev -o build/carapace-daemon
 fi
 
-APP=build/GaryWM.app
+APP=build/Carapace.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp build/gary-wm "$APP/Contents/MacOS/gary-wm"
-cp build/gary-wm-daemon "$APP/Contents/MacOS/gary-wm-daemon"
+cp build/carapace "$APP/Contents/MacOS/carapace"
+cp build/carapace-daemon "$APP/Contents/MacOS/carapace-daemon"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
 
 ICON_OUT="$(mktemp -d)"
 trap 'rm -rf "$ICON_OUT"' EXIT
-xcrun actool "$PWD/Resources/GaryWM.icon" --compile "$ICON_OUT" --platform macosx --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" \
-  --app-icon GaryWM --include-all-app-icons --output-partial-info-plist "$ICON_OUT/partial.plist" >/dev/null
-cp "$ICON_OUT/Assets.car" "$ICON_OUT/GaryWM.icns" "$APP/Contents/Resources/"
-plutil -replace CFBundleIconFile -string GaryWM "$APP/Contents/Info.plist"
-plutil -replace CFBundleIconName -string GaryWM "$APP/Contents/Info.plist"
+xcrun actool "$PWD/Resources/Carapace.icon" --compile "$ICON_OUT" --platform macosx --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" \
+  --app-icon Carapace --include-all-app-icons --output-partial-info-plist "$ICON_OUT/partial.plist" >/dev/null
+cp "$ICON_OUT/Assets.car" "$ICON_OUT/Carapace.icns" "$APP/Contents/Resources/"
+plutil -replace CFBundleIconFile -string Carapace "$APP/Contents/Info.plist"
+plutil -replace CFBundleIconName -string Carapace "$APP/Contents/Info.plist"
 
 sign() { codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "${@:2}" "$1"; }
-sign "$APP/Contents/MacOS/gary-wm" --identifier "$BUNDLE_ID.cli"
+sign "$APP/Contents/MacOS/carapace" --identifier "$BUNDLE_ID.cli"
 sign "$APP"
 echo "built $APP ($CONFIG, $VERSION build $BUILD)"

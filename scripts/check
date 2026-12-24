@@ -16,7 +16,7 @@ if [ $# -gt 0 ]; then
 fi
 
 step check; blood check
-step lint; blood lint pkg/gary_wm apps/
+step lint; blood lint pkg/carapace apps/
 step test; blood test
 step "bundle tests"; python3 -m unittest discover -s scripts/tests -v
 step diff; git diff --check

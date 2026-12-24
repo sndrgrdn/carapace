@@ -1,0 +1,472 @@
+namespace carapace.core
+
+pub const INACTIVITY_TIMEOUT_MS: u64 = 250
+pub const ENGAGE_THRESHOLD: f64 = 0.015
+pub const PER_FINGER_MIN_SHARE: f64 = 0.25
+pub const VERTICAL_DEADZONE: f64 = 0.025
+pub const VERTICAL_SUPPRESS_RATIO: f64 = 0.75
+pub const BOTTOM_EDGE_PALM_Y: f64 = 0.18
+pub const STATIONARY_PALM_TRAVEL: f64 = 0.015
+pub const MAX_FRAME_JUMP: f64 = 0.25
+pub const MAX_TRACKED_TOUCHES: u64 = 6
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct SwipeConfig {
+    pub fingers: u64 = 3,
+    pub threshold: f64 = 0.08,
+    pub natural: bool = true,
+    pub interactive: bool = false,
+}
+
+pub fn SwipeConfig.default() -> SwipeConfig { SwipeConfig {} }
+
+pub fn SwipeConfig.from_config(s: carapace.config.Swipe) -> SwipeConfig {
+    let f = s.fingers.to_u64()
+    SwipeConfig { fingers: if f < 2 { 2 } else { f }, threshold: s.threshold, natural: s.natural, interactive: false }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct TouchTrack { pub id: SwipeTouchId, pub start_x: f64, pub start_y: f64, pub last_x: f64, pub last_y: f64 }
+
+priv const EMPTY_TRACK: TouchTrack = TouchTrack { id: SwipeTouchId { raw: 0 }, start_x: 0.0, start_y: 0.0, last_x: 0.0, last_y: 0.0 }
+priv const EMPTY_TOUCH: SwipeTouch = SwipeTouch { id: SwipeTouchId { raw: 0 }, x: 0.0, y: 0.0, phase: .Active, resting: false }
+
+@inline(always) priv fn swipe_hypot(dx: f64, dy: f64) -> f64 { std.f64.sqrt(dx * dx + dy * dy) }
+@inline(always) priv fn swipe_abs(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+@inline(always) priv fn swipe_signum(v: f64) -> f64 { if v < 0.0 { -1.0 } else { 1.0 } }
+@inline(always) priv fn swipe_clamp(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@inline(always)
+priv fn is_stationary_edge_palm(t: TouchTrack) -> bool {
+    t.start_y <= BOTTOM_EDGE_PALM_Y && t.last_y <= BOTTOM_EDGE_PALM_Y
+        && swipe_hypot(t.last_x - t.start_x, t.last_y - t.start_y) < STATIONARY_PALM_TRAVEL
+}
+
+@derive(std.Eq, std.Show)
+pub struct TrackSet { pub slots: [TouchTrack; 6], pub len: u64 }
+
+priv fn TrackSet.empty() -> TrackSet {
+    TrackSet { slots: [EMPTY_TRACK, EMPTY_TRACK, EMPTY_TRACK, EMPTY_TRACK, EMPTY_TRACK, EMPTY_TRACK], len: 0 }
+}
+
+priv fn TrackSet.find(ts: TrackSet, id: SwipeTouchId) -> Option<u64> {
+    for i in 0..ts.len { if ts.slots[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn fresh_tracks_fixed(active: [SwipeTouch; 6], active_len: u64) -> TrackSet {
+    let ts = TrackSet.empty()
+    for i in 0..active_len {
+        let t = active[i]
+        let tr = TouchTrack { id: t.id, start_x: t.x, start_y: t.y, last_x: t.x, last_y: t.y }
+        match ts.find(t.id) {
+            .Some(idx) => { ts.slots[idx] = tr }
+            .None => if ts.len < MAX_TRACKED_TOUCHES { ts.slots[ts.len] = tr; ts.len += 1 },
+        }
+    }
+    ts
+}
+
+priv fn update_tracks_fixed(mut ts: TrackSet, active: [SwipeTouch; 6], active_len: u64) {
+    let write_idx: u64 = 0
+    for i in 0..ts.len {
+        let tid = ts.slots[i].id
+        let still = for j in 0..active_len { if active[j].id == tid { break true } } else { false }
+        if still { ts.slots[write_idx] = ts.slots[i]; write_idx += 1 }
+    }
+    ts.len = write_idx
+    for i in 0..active_len {
+        let t = active[i]
+        match ts.find(t.id) {
+            .Some(idx) => {
+                let p = ts.slots[idx]
+                ts.slots[idx] = TouchTrack { id: p.id, start_x: p.start_x, start_y: p.start_y, last_x: t.x, last_y: t.y }
+            }
+            .None => if ts.len < MAX_TRACKED_TOUCHES {
+                ts.slots[ts.len] = TouchTrack { id: t.id, start_x: t.x, start_y: t.y, last_x: t.x, last_y: t.y }
+                ts.len += 1
+            },
+        }
+    }
+}
+
+priv fn has_frame_jump(touches: TrackSet, active: [SwipeTouch; 6], active_len: u64) -> bool {
+    for i in 0..active_len {
+        let t = active[i]
+        if touches.find(t.id) is .Some(idx) {
+            let p = touches.slots[idx]
+            if swipe_hypot(t.x - p.last_x, t.y - p.last_y) > MAX_FRAME_JUMP { return true }
+        }
+    }
+    false
+}
+
+@derive(std.Eq, std.Show)
+pub enum SwipeState {
+    Tracking { touches: TrackSet, started_at_ms: u64, last_frame_ms: u64 },
+    Engaged { touches: TrackSet, started_at_ms: u64, last_frame_ms: u64, last_dx: f64, velocity_x: f64 },
+    Triggered { direction: SwipeDir, last_frame_ms: u64 },
+    Suppressed { last_frame_ms: u64 },
+}
+
+@derive(std.Eq, std.Show)
+priv struct DeviceEntry { device: SwipeDeviceId, state: SwipeState }
+
+@derive(std.Eq, std.Show)
+pub enum SwipeEvent {
+    Frame { now_ms: u64, device: SwipeDeviceId, touches: Vec<SwipeTouch> },
+    Tick { now_ms: u64 },
+    ContextBlocked(bool),
+    DeviceRemoved(SwipeDeviceId),
+    PowerReset,
+    TapReset,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SwipeTimer { Disarmed, Armed { token: Token, deadline_ms: u64 } }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SwipeTimerEffect { Arm { token: Token, after: std.time.Duration }, Cancel(Token) }
+
+@derive(std.Eq, std.Show)
+pub struct SwipeRecognizer {
+    priv config: SwipeConfig,
+    priv blocked: bool = false,
+    priv devices: Vec<DeviceEntry> = [],
+    priv timer_state: SwipeTimer = .Disarmed,
+}
+
+pub fn SwipeRecognizer.new(config: SwipeConfig) -> SwipeRecognizer { SwipeRecognizer { config: config } }
+pub fn SwipeRecognizer.default() -> SwipeRecognizer { SwipeRecognizer.new(SwipeConfig {}) }
+
+pub fn SwipeRecognizer.set_config(mut rec: SwipeRecognizer, config: SwipeConfig) {
+    if rec.config != config { rec.config = config; rec.devices.clear() }
+}
+
+pub fn SwipeRecognizer.set_interactive(mut rec: SwipeRecognizer, interactive: bool) {
+    if rec.config.interactive != interactive { rec.config.interactive = interactive; rec.devices.clear() }
+}
+
+@inline(always) pub fn SwipeRecognizer.is_interactive(rec: SwipeRecognizer) -> bool { rec.config.interactive }
+@inline(always) pub fn SwipeRecognizer.is_idle(rec: SwipeRecognizer) -> bool { rec.devices.is_empty() }
+
+priv fn last_frame_of(st: SwipeState) -> u64 {
+    match st {
+        .Tracking { last_frame_ms, .. } | .Engaged { last_frame_ms, .. }
+        | .Triggered { last_frame_ms, .. } | .Suppressed { last_frame_ms } => last_frame_ms,
+    }
+}
+
+priv fn find_device(devices: [DeviceEntry], device: SwipeDeviceId) -> Option<u64> {
+    for i in 0..devices.len() { if devices[i].device == device { return .Some(i) } }
+    .None
+}
+
+priv fn set_device_state(mut devices: Vec<DeviceEntry>, device: SwipeDeviceId, move state: SwipeState) {
+    match find_device(devices, device) {
+        .Some(idx) => { devices[idx] = DeviceEntry { device: device, state: move state } }
+        .None => devices.push(DeviceEntry { device: device, state: move state }),
+    }
+}
+
+priv fn remove_device_at(mut devices: Vec<DeviceEntry>, idx: u64) {
+    let last = devices.len() - 1
+    for i in idx..last { devices[i] = devices[i + 1].clone() }
+    devices.truncate(last)
+}
+
+pub fn SwipeRecognizer.sync_timer(mut rec: SwipeRecognizer, now_ms: u64, mut tokens: Tokens) -> Option<SwipeTimerEffect> {
+    if rec.devices.is_empty() {
+        return match rec.timer_state {
+            .Armed { token, .. } => { rec.timer_state = .Disarmed; .Some(.Cancel(token)) }
+            .Disarmed => .None,
+        }
+    }
+    if rec.timer_state is .Armed { .. } { return .None }
+    let min_last = last_frame_of(rec.devices[0].state)
+    for i in 1..rec.devices.len() {
+        let t = last_frame_of(rec.devices[i].state)
+        if t < min_last { min_last = t }
+    }
+    let raw_rem = min_last.saturating_add(INACTIVITY_TIMEOUT_MS).saturating_sub(now_ms)
+    let rem = if raw_rem < 1 { 1 } else if raw_rem > INACTIVITY_TIMEOUT_MS { INACTIVITY_TIMEOUT_MS } else { raw_rem }
+    let token = tokens.issue()
+    rec.timer_state = .Armed { token: token, deadline_ms: now_ms.saturating_add(rem) }
+    .Some(.Arm { token: token, after: std.time.millis(rem.to_i64()) })
+}
+
+pub fn SwipeRecognizer.on_timer(mut rec: SwipeRecognizer, now_ms: u64, token: Token, mut tokens: Tokens) -> (Option<SwipeAction>, Option<SwipeTimerEffect>) {
+    match rec.timer_state {
+        .Armed { token: armed, .. } if armed == token => {
+            rec.timer_state = .Disarmed
+            (rec.step_action(.Tick { now_ms: now_ms }), rec.sync_timer(now_ms, mut tokens))
+        }
+        _ => (.None, .None),
+    }
+}
+
+pub fn SwipeRecognizer.check_timer_invariants(rec: SwipeRecognizer, tokens: Tokens) -> Result<(), carapace.types.InvariantViolation> {
+    if rec.timer_state is .Armed { token, .. } {
+        check_inv(!rec.devices.is_empty(), "SwipeRecognizer", "swipe timer armed while idle")?
+        check_inv(tokens.issued(token), "SwipeRecognizer", "swipe timer token was not issued")?
+    }
+    .Ok(())
+}
+
+priv fn check_tracks(dev: SwipeDeviceId, touches: TrackSet, started_at_ms: u64, last_frame_ms: u64) -> Result<(), carapace.types.InvariantViolation> {
+    if !(touches.len > 0 && touches.len <= MAX_TRACKED_TOUCHES) {
+        return .Err(carapace.types.InvariantViolation.new("SwipeRecognizer", "device $dev touch count out of bounds"))
+    }
+    if last_frame_ms < started_at_ms {
+        return .Err(carapace.types.InvariantViolation.new("SwipeRecognizer", "device $dev last_frame_ms < started_at_ms"))
+    }
+    for i in 0..touches.len {
+        let t = touches.slots[i]
+        if !(t.start_x >= 0.0 && t.start_x <= 1.0 && t.start_y >= 0.0 && t.start_y <= 1.0
+            && t.last_x >= 0.0 && t.last_x <= 1.0 && t.last_y >= 0.0 && t.last_y <= 1.0)
+        {
+            return .Err(carapace.types.InvariantViolation.new("SwipeRecognizer", "device $dev touch ${t.id} out of [0,1] bounds"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn SwipeRecognizer.check_invariants(rec: SwipeRecognizer) -> Result<(), carapace.types.InvariantViolation> {
+    check_inv(rec.config.fingers >= 2 && rec.config.threshold.is_finite() && rec.config.threshold > 0.0, "SwipeRecognizer", "invalid swipe config")?
+    check_inv(!rec.devices.is_empty() || rec.timer_state == .Disarmed, "SwipeRecognizer", "swipe timer armed while idle")?
+    for entry in rec.devices {
+        match entry.state {
+            .Tracking { touches, started_at_ms, last_frame_ms } => check_tracks(entry.device, touches, started_at_ms, last_frame_ms)?,
+            .Engaged { touches, started_at_ms, last_frame_ms, last_dx, velocity_x } => {
+                check_inv(rec.config.interactive, "SwipeRecognizer", "Engaged while interactive is false")?
+                check_tracks(entry.device, touches, started_at_ms, last_frame_ms)?
+                check_inv(last_dx.is_finite() && velocity_x.is_finite(), "SwipeRecognizer", "Engaged non-finite kinematics")?
+            }
+            .Triggered { .. } => check_inv(!rec.config.interactive, "SwipeRecognizer", "Triggered while interactive is true")?,
+            .Suppressed { .. } => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn SwipeRecognizer.step(mut rec: SwipeRecognizer, move event: SwipeEvent) -> Option<SwipeDir> {
+    match rec.step_action(move event) { .Some(.Instant(dir)) => .Some(dir), _ => .None }
+}
+
+priv fn first_engaged_device(devices: [DeviceEntry]) -> Option<SwipeDeviceId> {
+    for d in devices { if d.state is .Engaged { .. } { return .Some(d.device) } }
+    .None
+}
+
+pub fn SwipeRecognizer.step_action(mut rec: SwipeRecognizer, move event: SwipeEvent) -> Option<SwipeAction> {
+    match move event {
+        .PowerReset | .TapReset => {
+            let engaged = first_engaged_device(rec.devices)
+            rec.devices.clear()
+            match engaged { .Some(device) => .Some(.Cancel { device: device }), .None => .None }
+        }
+        .ContextBlocked(blocked) => {
+            rec.blocked = blocked
+            if blocked {
+                let engaged = first_engaged_device(rec.devices)
+                for entry in mut rec.devices { entry.state = .Suppressed { last_frame_ms: last_frame_of(entry.state) } }
+                return match engaged { .Some(device) => .Some(.Cancel { device: device }), .None => .None }
+            }
+            .None
+        }
+        .DeviceRemoved(removed) => match find_device(rec.devices, removed) {
+            .Some(idx) => {
+                let prev = rec.devices[idx].state
+                remove_device_at(mut rec.devices, idx)
+                match prev { .Engaged { last_dx, .. } => .Some(.Release { device: removed, dx: last_dx, velocity_x: 0.0 }), _ => .None }
+            }
+            .None => .None,
+        },
+        .Tick { now_ms } => {
+            let expired: Option<(SwipeDeviceId, f64)> = .None
+            let write_idx: u64 = 0
+            for i in 0..rec.devices.len() {
+                let entry = rec.devices[i]
+                if now_ms.saturating_sub(last_frame_of(entry.state)) < INACTIVITY_TIMEOUT_MS {
+                    rec.devices[write_idx] = entry
+                    write_idx += 1
+                } else if expired is .None && entry.state is .Engaged { last_dx, .. } {
+                    expired = .Some((entry.device, last_dx))
+                }
+            }
+            rec.devices.truncate(write_idx)
+            match expired { .Some((device, dx)) => .Some(.Release { device: device, dx: dx, velocity_x: 0.0 }), .None => .None }
+        }
+        .Frame { now_ms, device, touches } => rec.step_frame(now_ms, device, touches),
+    }
+}
+
+pub fn SwipeRecognizer.step_frame(mut rec: SwipeRecognizer, now_ms: u64, device: SwipeDeviceId, raw: [SwipeTouch]) -> Option<SwipeAction> {
+    let cancelled = false
+    let active: [SwipeTouch; 6] = [EMPTY_TOUCH, EMPTY_TOUCH, EMPTY_TOUCH, EMPTY_TOUCH, EMPTY_TOUCH, EMPTY_TOUCH]
+    let active_len: u64 = 0
+    let too_many = false
+    for t in raw {
+        if t.phase == .Cancelled { cancelled = true }
+        if t.phase == .Active && !t.resting && t.x.is_finite() && t.y.is_finite() && t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0 {
+            if active_len < MAX_TRACKED_TOUCHES { active[active_len] = t; active_len += 1 } else { too_many = true }
+        }
+    }
+
+    let existing_idx = find_device(rec.devices, device)
+    let prev_opt: Option<SwipeState> = match existing_idx { .Some(idx) => .Some(rec.devices[idx].state), .None => .None }
+
+    if prev_opt is .Some(st) && now_ms.saturating_sub(last_frame_of(st)) >= INACTIVITY_TIMEOUT_MS {
+        if existing_idx is .Some(idx) { remove_device_at(mut rec.devices, idx) }
+        if st is .Engaged { last_dx, .. } {
+            let _ = on_idle_frame(mut rec, now_ms, device, active, active_len, too_many)
+            return .Some(.Release { device: device, dx: last_dx, velocity_x: 0.0 })
+        }
+        if cancelled && active_len == 0 && !too_many { return .None }
+        return on_idle_frame(mut rec, now_ms, device, active, active_len, too_many)
+    }
+
+    if cancelled && active_len == 0 && !too_many {
+        if existing_idx is .Some(idx) { remove_device_at(mut rec.devices, idx) }
+        return match prev_opt { .Some(.Engaged { .. }) => .Some(.Cancel { device: device }), _ => .None }
+    }
+
+    match prev_opt {
+        .None => on_idle_frame(mut rec, now_ms, device, active, active_len, too_many),
+        .Some(.Triggered { direction, last_frame_ms }) => {
+            if active_len == 0 && !too_many { if existing_idx is .Some(idx) { remove_device_at(mut rec.devices, idx) } }
+            else { set_device_state(mut rec.devices, device, .Triggered { direction: direction, last_frame_ms: if now_ms > last_frame_ms { now_ms } else { last_frame_ms } }) }
+            .None
+        }
+        .Some(.Suppressed { last_frame_ms }) => {
+            if active_len == 0 && !too_many { if existing_idx is .Some(idx) { remove_device_at(mut rec.devices, idx) } }
+            else { set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: if now_ms > last_frame_ms { now_ms } else { last_frame_ms } }) }
+            .None
+        }
+        .Some(.Tracking { touches, started_at_ms, last_frame_ms }) => {
+            let ts = if now_ms > last_frame_ms { now_ms } else { last_frame_ms }
+            on_tracking_frame(mut rec, ts, device, existing_idx, move touches, started_at_ms, active, active_len, too_many)
+        }
+        .Some(.Engaged { touches, started_at_ms, last_frame_ms, last_dx, velocity_x }) => {
+            let ts = if now_ms > last_frame_ms { now_ms } else { last_frame_ms }
+            on_engaged_frame(mut rec, ts, last_frame_ms, device, existing_idx, move touches, started_at_ms, last_dx, velocity_x, active, active_len, too_many)
+        }
+    }
+}
+
+priv fn on_idle_frame(mut rec: SwipeRecognizer, now_ms: u64, device: SwipeDeviceId, active: [SwipeTouch; 6], active_len: u64, too_many: bool) -> Option<SwipeAction> {
+    if active_len == 0 && !too_many { return .None }
+    if rec.blocked || too_many { set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: now_ms }); return .None }
+    let ts = fresh_tracks_fixed(active, active_len)
+    let non_palm: u64 = 0
+    for i in 0..ts.len { if !is_stationary_edge_palm(ts.slots[i]) { non_palm += 1 } }
+    set_device_state(mut rec.devices, device, if non_palm > rec.config.fingers {
+        .Suppressed { last_frame_ms: now_ms }
+    } else {
+        .Tracking { touches: ts, started_at_ms: now_ms, last_frame_ms: now_ms }
+    })
+    .None
+}
+
+priv fn on_tracking_frame(
+    mut rec: SwipeRecognizer, frame_ts: u64, device: SwipeDeviceId, existing_idx: Option<u64>,
+    move touches: TrackSet, started_at_ms: u64, active: [SwipeTouch; 6], active_len: u64, too_many: bool,
+) -> Option<SwipeAction> {
+    if active_len == 0 && !too_many { if existing_idx is .Some(idx) { remove_device_at(mut rec.devices, idx) }; return .None }
+    if rec.blocked || too_many { set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: frame_ts }); return .None }
+    if has_frame_jump(touches, active, active_len) {
+        set_device_state(mut rec.devices, device, .Tracking { touches: fresh_tracks_fixed(active, active_len), started_at_ms: frame_ts, last_frame_ms: frame_ts })
+        return .None
+    }
+    let next_touches = touches
+    update_tracks_fixed(mut next_touches, active, active_len)
+
+    let cand_count: u64 = 0
+    let sum_dx: f64 = 0.0
+    let sum_dy: f64 = 0.0
+    for i in 0..next_touches.len {
+        let tr = next_touches.slots[i]
+        if !is_stationary_edge_palm(tr) { cand_count += 1; sum_dx += tr.last_x - tr.start_x; sum_dy += tr.last_y - tr.start_y }
+    }
+    if cand_count > rec.config.fingers { set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: frame_ts }); return .None }
+    if cand_count < rec.config.fingers {
+        set_device_state(mut rec.devices, device, .Tracking { touches: next_touches, started_at_ms: started_at_ms, last_frame_ms: frame_ts })
+        return .None
+    }
+    let (mean_dx, mean_dy) = (sum_dx / cand_count.to_f64(), sum_dy / cand_count.to_f64())
+    if swipe_abs(mean_dy) > VERTICAL_DEADZONE && swipe_abs(mean_dy) > swipe_abs(mean_dx) * VERTICAL_SUPPRESS_RATIO {
+        set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: frame_ts })
+        return .None
+    }
+    if rec.config.interactive {
+        let engage_thresh = if ENGAGE_THRESHOLD < rec.config.threshold { ENGAGE_THRESHOLD } else { rec.config.threshold }
+        if swipe_abs(mean_dx) >= engage_thresh && swipe_abs(mean_dx) > swipe_abs(mean_dy)
+            && tracks_are_coherent(next_touches, mean_dx, engage_thresh * PER_FINGER_MIN_SHARE)
+        {
+            let raw_dt = frame_ts.saturating_sub(started_at_ms).to_f64() / 1000.0
+            let velocity_x = swipe_clamp(mean_dx / (if raw_dt > 0.016 { raw_dt } else { 0.016 }), -10.0, 10.0)
+            set_device_state(mut rec.devices, device, .Engaged {
+                touches: next_touches, started_at_ms: started_at_ms, last_frame_ms: frame_ts, last_dx: mean_dx, velocity_x: velocity_x,
+            })
+            return .Some(.Engage { device: device, dx: mean_dx, velocity_x: velocity_x })
+        }
+        set_device_state(mut rec.devices, device, .Tracking { touches: next_touches, started_at_ms: started_at_ms, last_frame_ms: frame_ts })
+        return .None
+    }
+    if swipe_abs(mean_dx) >= rec.config.threshold && tracks_are_coherent(next_touches, mean_dx, rec.config.threshold * PER_FINGER_MIN_SHARE) {
+        let dir: SwipeDir = if (mean_dx > 0.0) == rec.config.natural { .Prev } else { .Next }
+        set_device_state(mut rec.devices, device, .Triggered { direction: dir, last_frame_ms: frame_ts })
+        .Some(.Instant(dir))
+    } else {
+        set_device_state(mut rec.devices, device, .Tracking { touches: next_touches, started_at_ms: started_at_ms, last_frame_ms: frame_ts })
+        .None
+    }
+}
+
+priv fn tracks_are_coherent(tracks: TrackSet, mean_dx: f64, min_each: f64) -> bool {
+    for i in 0..tracks.len {
+        let tr = tracks.slots[i]
+        if !is_stationary_edge_palm(tr) {
+            let dx = tr.last_x - tr.start_x
+            if swipe_signum(dx) != swipe_signum(mean_dx) || swipe_abs(dx) < min_each { return false }
+        }
+    }
+    true
+}
+
+priv fn on_engaged_frame(
+    mut rec: SwipeRecognizer, frame_ts: u64, prev_ts: u64, device: SwipeDeviceId, existing_idx: Option<u64>,
+    move touches: TrackSet, started_at_ms: u64, last_dx: f64, prev_velocity: f64,
+    active: [SwipeTouch; 6], active_len: u64, too_many: bool,
+) -> Option<SwipeAction> {
+    if active_len == 0 && !too_many {
+        if existing_idx is .Some(idx) { remove_device_at(mut rec.devices, idx) }
+        return .Some(.Release { device: device, dx: last_dx, velocity_x: prev_velocity })
+    }
+    if rec.blocked || too_many { set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: frame_ts }); return .Some(.Cancel { device: device }) }
+    if has_frame_jump(touches, active, active_len) {
+        set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: frame_ts })
+        return .Some(.Release { device: device, dx: last_dx, velocity_x: 0.0 })
+    }
+    let next_touches = touches
+    update_tracks_fixed(mut next_touches, active, active_len)
+    let cand_count: u64 = 0
+    let sum_dx: f64 = 0.0
+    for i in 0..next_touches.len {
+        let tr = next_touches.slots[i]
+        if !is_stationary_edge_palm(tr) { cand_count += 1; sum_dx += tr.last_x - tr.start_x }
+    }
+    if cand_count != rec.config.fingers {
+        set_device_state(mut rec.devices, device, .Suppressed { last_frame_ms: frame_ts })
+        return .Some(.Release { device: device, dx: last_dx, velocity_x: prev_velocity })
+    }
+    let mean_dx = sum_dx / cand_count.to_f64()
+    let dt_ms = frame_ts.saturating_sub(prev_ts)
+    let velocity_x = if dt_ms >= 2 && dt_ms <= 250 {
+        0.45 * prev_velocity + 0.55 * swipe_clamp((mean_dx - last_dx) / (dt_ms.to_f64() / 1000.0), -12.0, 12.0)
+    } else { prev_velocity }
+    set_device_state(mut rec.devices, device, .Engaged {
+        touches: next_touches, started_at_ms: started_at_ms, last_frame_ms: frame_ts, last_dx: mean_dx, velocity_x: velocity_x,
+    })
+    .Some(.Move { device: device, dx: mean_dx, velocity_x: velocity_x })
+}

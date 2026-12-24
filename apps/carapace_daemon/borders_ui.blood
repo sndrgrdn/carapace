@@ -1,0 +1,240 @@
+namespace carapace_daemon
+
+priv fn map_border_order(o: carapace.config.BorderOrder) -> carapace.macos.BorderOrder {
+    match o { .Below => .Below, .Above => .Above }
+}
+
+priv fn map_border_color(c: carapace.config.Color) -> carapace.macos.BorderColor {
+    carapace.macos.BorderColor { red: c.red, green: c.green, blue: c.blue, alpha: c.alpha }
+}
+
+priv fn corner_slot(corner: carapace.core.ParkingCorner) -> u8 {
+    match corner { .BottomRight => 0u8, .BottomLeft => 1u8, .TopRight => 2u8, .TopLeft => 3u8, .BottomEdge => 4u8 }
+}
+
+priv fn cover_color(dark: bool) -> carapace.macos.CoverColor {
+    if dark { carapace.macos.CoverColor { red: 30.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0 } }
+    else { carapace.macos.CoverColor { red: 230.0 / 255.0, green: 230.0 / 255.0, blue: 235.0 / 255.0, alpha: 1.0 } }
+}
+
+priv fn cover_specs(placements: [carapace.core.CoverPlacement]) -> Vec<carapace.macos.CoverSpec> {
+    let out: Vec<carapace.macos.CoverSpec> = Vec.with_capacity(placements.len())
+    for p in placements {
+        out.push(carapace.macos.CoverSpec {
+            key: carapace.macos.CoverKey.new(p.display.as_str().to_owned(), corner_slot(p.corner)),
+            frame: p.frame,
+            scale: p.scale,
+            color: cover_color(p.dark),
+        })
+    }
+    out
+}
+
+priv linear struct BorderEntry { handle: carapace.core.BorderHandle, panel: carapace.macos.BorderPanel }
+
+pub linear struct BorderWorker {
+    priv borders: Vec<BorderEntry>,
+    priv cover_set: carapace.macos.CoverPanelSet,
+    priv next: u64,
+}
+
+pub fn BorderWorker.new() -> BorderWorker {
+    BorderWorker { borders: Vec.new_linear<BorderEntry>(), cover_set: carapace.macos.CoverPanelSet.new(), next: 1u64 }
+}
+
+priv fn close_border_entries(move entries: Vec<BorderEntry>) needs { carapace.macos.MacOverlays } {
+    for entry in move entries { let BorderEntry { panel, .. } = move entry; panel.close() }
+}
+
+priv fn BorderWorker.with_panel(mut w: BorderWorker, target_h: carapace.core.BorderHandle, f: (mut carapace.macos.BorderPanel) -> ()) needs { carapace.macos.MacOverlays } {
+    let kept: Vec<BorderEntry> = Vec.new_linear<BorderEntry>()
+    for entry in move std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>()) {
+        let BorderEntry { handle, panel } = move entry
+        if handle == target_h { f(mut panel) }
+        kept.push_linear(BorderEntry { handle: handle, panel: move panel })
+    }
+    close_border_entries(std.mem.replace(mut w.borders, move kept))
+}
+
+pub fn BorderWorker.execute(mut w: BorderWorker, req: carapace.core.BorderRequest) -> Option<carapace.core.Completion> needs { carapace.macos.MacSpi, carapace.macos.MacOverlays } {
+    match req {
+        .Create { id, .. } => {
+            let created: Option<carapace.core.CreatedBorder> = match carapace.macos.BorderPanel.create() {
+                .Some(panel) => {
+                    let handle = carapace.core.BorderHandle { raw: w.next }
+                    w.next = if w.next < std.u64.MAX { w.next + 1u64 } else { 1u64 }
+                    let win = panel.window()
+                    w.borders.push_linear(BorderEntry { handle: handle, panel: move panel })
+                    .Some(carapace.core.CreatedBorder { handle: handle, window: win })
+                }
+                .None => .None,
+            }
+            .Some(.BorderCreated { id: id, border: created })
+        }
+        .Destroy(target_h) => {
+            let kept: Vec<BorderEntry> = Vec.new_linear<BorderEntry>()
+            for entry in move std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>()) {
+                let BorderEntry { handle, panel } = move entry
+                if handle == target_h { panel.close() } else { kept.push_linear(BorderEntry { handle: handle, panel: move panel }) }
+            }
+            close_border_entries(std.mem.replace(mut w.borders, move kept))
+            .None
+        }
+        .Draw { border, target, frame, corner_radius, color, width, order } => {
+            w.with_panel(border, { mut p => p.update(target, frame, corner_radius, map_border_color(color), width, map_border_order(order)) })
+            .None
+        }
+        .Restyle { border, frame, corner_radius, color, width } => {
+            w.with_panel(border, { mut p => p.restyle(frame, corner_radius, map_border_color(color), width) })
+            .None
+        }
+        .Place { border, target, frame, width, order } => {
+            w.with_panel(border, { mut p => p.place(target, frame, width, map_border_order(order)) })
+            .None
+        }
+        .Follow { border, frame, width } => { w.with_panel(border, { mut p => p.follow(frame, width) }); .None }
+        .Hide(border) => { w.with_panel(border, { mut p => p.hide() }); .None }
+    }
+}
+
+pub fn BorderWorker.set_covers(mut w: BorderWorker, placements: [carapace.core.CoverPlacement]) needs { carapace.macos.MacOverlays } {
+    w.cover_set.sync(cover_specs(placements))
+}
+
+pub fn BorderWorker.close(move w: BorderWorker) needs { carapace.macos.MacOverlays } {
+    let BorderWorker { borders, cover_set, .. } = move w
+    close_border_entries(move borders)
+    cover_set.close()
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv struct MenuOpenings { priv tracker: carapace.macos.MenuTagTracker }
+
+priv fn menu_openings_new() -> MenuOpenings { MenuOpenings { tracker: carapace.macos.MenuTagTracker.new() } }
+priv fn menu_openings_open(mut m: MenuOpenings) -> u32 { m.tracker.open() }
+priv fn menu_openings_tag(opening: u32, id: carapace.core.MenuItemId) -> i64 { carapace.macos.MenuTagTracker.tag(opening, id.raw) }
+priv fn menu_openings_chosen(m: MenuOpenings, tag: i64) -> Option<carapace.core.MenuItemId> {
+    match m.tracker.chosen(tag) { .Some(raw) => .Some(carapace.core.MenuItemId.new(raw)), .None => .None }
+}
+
+priv fn accessibility_onboarding_body(needs_protection_override: bool) -> str {
+    if needs_protection_override {
+        "Carapace moves and tiles windows through the Accessibility API. Turn Carapace on under System Settings > Privacy & Security > Accessibility, and allow all-apps control under System Settings > Privacy & Security > System & App Protection Override. This window moves on by itself once it is allowed."
+    } else {
+        "Carapace moves and tiles windows through the Accessibility API. Turn Carapace on under Privacy & Security, Accessibility. This window moves on by itself once it is allowed."
+    }
+}
+
+priv fn convert_menu_entries(entries: [carapace.core.MenuEntry]) -> Vec<carapace.macos.MenuEntrySpec> {
+    let out: Vec<carapace.macos.MenuEntrySpec> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        match entry {
+            .Separator => out.push(.Separator),
+            .Label(t) => out.push(.Label(t.clone())),
+            .Item(it) => {
+                let sc: Option<carapace.macos.MenuShortcut> = match it.key {
+                    .Some(combo) => .Some(carapace.macos.MenuShortcut {
+                        key: combo.key.name(),
+                        modifiers: carapace.macos.KeyModifiers {
+                            shift: combo.modifiers.contains(carapace.config.Modifiers.SHIFT),
+                            ctrl: combo.modifiers.contains(carapace.config.Modifiers.CTRL),
+                            alt: combo.modifiers.contains(carapace.config.Modifiers.ALT),
+                            cmd: combo.modifiers.contains(carapace.config.Modifiers.CMD),
+                        },
+                    }),
+                    .None => .None,
+                }
+                out.push(.Item(carapace.macos.MenuItemSpec {
+                    id: it.id.raw, title: it.title.clone(), enabled: it.enabled,
+                    checked: it.checked, tool_tip: it.tool_tip.clone(), shortcut: sc,
+                }))
+            }
+            .Submenu { title, entries: sub } => out.push(.Submenu { title: title.clone(), entries: convert_menu_entries(sub) }),
+        }
+    }
+    out
+}
+
+pub linear struct AppUi {
+    priv status: Option<carapace.macos.StatusBarItem>,
+    priv onboarding: Option<carapace.macos.OnboardingWindow>,
+    priv placeholders: carapace.macos.PlaceholderPanels,
+}
+
+pub fn AppUi.new() -> AppUi needs { carapace.macos.MacAppKit } {
+    AppUi { status: .None, onboarding: carapace.macos.OnboardingWindow.new(), placeholders: carapace.macos.PlaceholderPanels.new() }
+}
+
+priv fn with_status(mut slot: Option<carapace.macos.StatusBarItem>, create: bool, f: (mut carapace.macos.StatusBarItem) -> ()) needs { carapace.macos.MacAppKit } {
+    let item_opt: Option<carapace.macos.StatusBarItem> = match move std.mem.replace(mut slot, .None) {
+        .Some(existing) => .Some(move existing),
+        .None => if create { carapace.macos.StatusBarItem.new() } else { .None },
+    }
+    if move item_opt is .Some(s) {
+        f(mut s)
+        if move std.mem.replace(mut slot, .Some(move s)) is .Some(old) { old.close() }
+    }
+}
+
+pub fn AppUi.placeholders(mut ui: AppUi, view: carapace.core.PlaceholderView) needs { carapace.macos.MacOverlays } {
+    let spec: carapace.macos.PlaceholderSpec = match view {
+        .Hidden => .Hidden,
+        .Shown { home, target, below, radius } => .Shown { home: home, target: target, below: below, radius: radius },
+    }
+    ui.placeholders.apply(spec)
+}
+
+pub fn AppUi.status(mut ui: AppUi, view: carapace.core.StatusView) needs { carapace.macos.MacAppKit } {
+    match view {
+        .Hidden => if move std.mem.replace(mut ui.status, .None) is .Some(item) { item.close() },
+        .Shown { title, appears_disabled } => with_status(mut ui.status, true, { mut s => s.set_appearance(title, appears_disabled) }),
+    }
+}
+
+pub fn AppUi.populate_menu(mut ui: AppUi, model: carapace.core.MenuModel) needs { carapace.macos.MacAppKit } {
+    with_status(mut ui.status, false, { mut s => s.populate_menu(convert_menu_entries(model.entries)) })
+}
+
+pub fn AppUi.onboarding(mut ui: AppUi, view: carapace.core.OnboardingView) needs { carapace.macos.MacAppKit, carapace.macos.MacAx } {
+    if ui.onboarding is .Some(win) {
+        match view {
+            .Closed => win.hide(),
+            .Accessibility => win.show("Carapace needs Accessibility", accessibility_onboarding_body(carapace.macos.needs_protection_override()), "Open Accessibility Settings", 3i32, "", 0i32),
+        }
+    }
+}
+
+pub fn AppUi.poll_events(mut ui: AppUi, mut out_events: Vec<carapace.core.Event>, mut out_warnings: Vec<str>) needs { carapace.macos.MacAppKit } {
+    if ui.status is .Some(item) {
+        while item.pop_event() is .Some(ev) {
+            match ev {
+                .NeedsUpdate => out_events.push(.MenuOpened),
+                .ItemChosen(id) => out_events.push(.MenuChosen(carapace.core.MenuItemId.new(id))),
+                .StaleChosen => out_warnings.push("ui: stale menu item"),
+            }
+        }
+    }
+    if ui.onboarding is .Some(win) {
+        while win.pop_event() is .Some(ev) {
+            match ev {
+                .ButtonPressed(3i32) => out_events.push(.Onboarding(.OpenAccessibilitySettings)),
+                .ButtonPressed(_) => {}
+                .WindowClosed => out_events.push(.Onboarding(.WindowClosed)),
+            }
+        }
+    }
+}
+
+pub fn AppUi.login_item(_ui: AppUi, wanted: bool, mut out_warnings: Vec<str>) needs { carapace.macos.MacAppKit } {
+    if carapace.macos.set_login_item(wanted) is .Err(msg) { out_warnings.push("login item: $msg") }
+}
+
+pub fn AppUi.open(_ui: AppUi, target: str) needs { carapace.macos.MacAppKit } { carapace.macos.open_url_or_path(target) }
+pub fn AppUi.beep(_ui: AppUi) needs { carapace.macos.MacAppKit } { carapace.macos.beep() }
+
+pub fn AppUi.close(move ui: AppUi) needs { carapace.macos.MacAppKit, carapace.macos.MacOverlays } {
+    let AppUi { status, onboarding, placeholders } = move ui
+    if move status is .Some(s) { s.close() }
+    if move onboarding is .Some(w) { w.close() }
+    placeholders.close()
+}

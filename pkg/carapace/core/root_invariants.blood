@@ -1,0 +1,161 @@
+namespace carapace.core
+
+priv fn wm_check(cond: bool, msg: str) -> Result<(), carapace.types.InvariantViolation> {
+    check_inv(cond, "Wm", msg)
+}
+
+priv fn rect_bits_eq(a: carapace.types.Rect, b: carapace.types.Rect) -> bool {
+    a.origin.x.to_bits() == b.origin.x.to_bits()
+        && a.origin.y.to_bits() == b.origin.y.to_bits()
+        && a.size.width.to_bits() == b.size.width.to_bits()
+        && a.size.height.to_bits() == b.size.height.to_bits()
+}
+
+pub fn Wm.check_invariants(wm: Wm) -> Result<(), carapace.types.InvariantViolation> {
+    wm.tokens.check_invariants()?
+    wm.hotkeys.check_invariants()?
+    wm.swipe.check_invariants()?
+    wm.swipe.check_timer_invariants(wm.tokens)?
+    wm.swipe_transition.check_invariants(wm.tokens)?
+    wm.theme.check_invariants()?
+    wm.virtual_ws.check_invariants()?
+    wm.park_table.check_invariants(wm.tokens)?
+    wm.modal_rescue.check_invariants()?
+    wm.close_watch.check_invariants(wm.tokens)?
+    wm.sleep_wake.check_invariants(wm.tokens)?
+    wm.logout_guard.check_invariants()?
+    wm.focus.check_invariants(wm.tokens, wm.coordinator.table)?
+    if wm.frames.gate.check_invariants() is .Err(e) { return .Err(e.to_types()) }
+    if wm.frames.latest.check_invariants() is .Err(e) { return .Err(e.to_types()) }
+
+    if wm.phase is .Busy { queued, .. } {
+        for i in 1..queued.len() {
+            if queued.get(i - 1) is .Some(a) && queued.get(i) is .Some(b) {
+                wm_check(a.now <= b.now, "queue timestamps out of order")?
+            }
+        }
+    }
+
+    wm_check(wm.frames.gate.state() == wm.desired_write_state(), "frames gate state mismatch")?
+    wm_check(wm.frames.timeout >= 1.0, "frames timeout < 1.0")?
+    if wm.frames.min_load is .Loading(id) {
+        wm_check(wm.tokens.issued(id.token) && wm.requests.get_cloned(id) == .Some(.Frames), "frames min_load invalid")?
+    }
+    let frames_ok = true
+    wm.frames.in_flight.for_each { _req, p =>
+        if frames_ok {
+            for j in p.jobs {
+                let frame_ok = match p.layout.frames.get_cloned(j.id) { .Some(f) => rect_bits_eq(f, j.frame), .None => false }
+                if p.pids.get_cloned(j.id) != .Some(j.pid) || !frame_ok { frames_ok = false; break }
+            }
+            for g in p.gone.items_view() {
+                let has_job = for j in p.jobs { if j.id == g { break true } } else { false }
+                if !has_job { frames_ok = false; break }
+            }
+        }
+    }
+    wm_check(frames_ok, "frames in_flight invariant violated")?
+    if wm.frames.running is .Some(r) {
+        wm_check(wm.tokens.issued(r.watchdog) && (!r.entries.is_empty() || !r.finishes.is_empty()), "frames running invariant violated")?
+        let entries_ok = true
+        r.entries.for_each { _id, e => if !r.finishes.contains(e.key) { entries_ok = false } }
+        r.finishes.for_each { ws, f => if f.workspace != ws { entries_ok = false } }
+        wm_check(entries_ok, "frames running entries/finishes mismatch")?
+    }
+
+    let rec_ok = true
+    wm.recovery.entries.for_each { id, e => if id.get() != e.id { rec_ok = false } }
+    for id in wm.recovery.carried.items_view() { if !wm.recovery.entries.contains(id) { rec_ok = false } }
+    if wm.recovery.save is .Some(t) && !wm.tokens.issued(t) { rec_ok = false }
+    match wm.recovery.phase {
+        .Loading { read, .. } | .LoadingForRestore { read, .. } => {
+            if !wm.tokens.issued(read.token) || wm.requests.get_cloned(read) != .Some(.Recovery) { rec_ok = false }
+        }
+        .Unstarted(_) | .Started(_) => {}
+    }
+    for id in wm.recovery.pending_writes.items_view() {
+        if !wm.tokens.issued(id.token) || wm.requests.get_cloned(id) != .Some(.Recovery) { rec_ok = false }
+    }
+    if !(wm.recovery.phase is .Started(_)) && (!wm.recovery.entries.is_empty() || !wm.recovery.carried.is_empty() || wm.recovery.save.is_some()) {
+        rec_ok = false
+    }
+    if (wm.recovery.phase is .LoadingForRestore { .. }) != (wm.recovery.restore is .AwaitingJournal) { rec_ok = false }
+    if wm.recovery.restore is .Writing { run, pass, deadline } {
+        if run.problems.len() > run.total || !wm.tokens.issued(pass.token) || !wm.tokens.issued(deadline) { rec_ok = false }
+    }
+    wm_check(rec_ok, "recovery invariant violated")?
+
+    let ws_err: Option<str> = .None
+    wm.coordinator.workspaces.for_each { ws_num, ws =>
+        if ws_err is .None {
+            if ws.check_invariants() is .Err(e) {
+                ws_err = .Some("workspace tree invariant: $e")
+            } else {
+                ws.for_each_window { wid =>
+                    if ws_err is .None {
+                        if wm.virtual_ws.workspace_of(wid) != .Some(ws_num) {
+                            ws_err = .Some("tree window workspace mismatch")
+                        } else if !(wm.coordinator.tracked.get_view(wid) is .Some(.Tiling(.Tiled { workspace, .. })) && workspace == ws_num) {
+                            ws_err = .Some("tree window tracked state mismatch")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ws_err is .Some(m) { return wm_check(false, m) }
+
+    let watched_ok = wm.coordinator.table.windows.len() == wm.coordinator.table.watched.len()
+    if watched_ok { wm.coordinator.table.windows.for_each { wid, _w => if !wm.coordinator.table.watched.contains(wid) { watched_ok = false } } }
+    wm_check(watched_ok, "window table watched mismatch")?
+
+    let coord_ok = !(wm.layout_paused() && wm.park_table.has_any_restore_timers())
+    wm.coordinator.table.settling.for_each { id, tok => if !wm.coordinator.table.contains(id) || !wm.tokens.issued(tok) { coord_ok = false } }
+    wm.coordinator.tracked.for_each { wid, _t => if !wm.coordinator.table.contains(wid) { coord_ok = false } }
+    wm.pre_park_frames.for_each { wid, _r => if !wm.coordinator.table.contains(wid) { coord_ok = false } }
+    wm.park_table.states.for_each { wid, _st => if !wm.coordinator.table.contains(wid) { coord_ok = false } }
+    if wm.coordinator.overview is .Settling(tok) && !wm.tokens.issued(tok) { coord_ok = false }
+    wm.virtual_ws.for_each_window { wid => if !wm.coordinator.table.contains(wid) { coord_ok = false } }
+    wm_check(coord_ok, "coordinator invariant violated")?
+
+    wm.follower.check_invariants(wm.now, wm.tokens)?
+    wm.direct.check_invariants(wm.now)?
+
+    wm_check((wm.phase is .Busy { blocker: .Restore { .. }, .. }) == wm.recovery.is_restoring(), "root: restore_phase")?
+    wm_check(wm.outbox.is_empty(), "root: outbox_empty")?
+    wm_check(!wm.in_command, "root: not_in_command")?
+    wm_check(!wm.draining, "root: not_draining")?
+    let frames_link_started = match wm.frames.running { .Some(r) => r.link == .Started, .None => false }
+    wm_check(wm.display_link_active == (frames_link_started || wm.swipe_transition.needs_display_link()), "root: display_link_active")?
+    wm_check(wm.lines.is_empty() || wm.phase.is_busy() || !wm.lifecycle.takes_commands(), "root: lines")?
+    if wm.close_watch.current_state is .Active { windows, .. } {
+        for cw in windows { wm_check(wm.coordinator.table.contains(cw.window), "root: close_watch_known")? }
+    }
+    wm_check(wm.close_watch.is_idle() || (wm.lifecycle == .Running && wm.enablement.is_enabled() && !wm.layout_paused()), "root: close_watch_running")?
+    wm_check(wm.enablement.is_enabled() || wm.frames.running.is_none(), "root: running_when_disabled")?
+    let is_quitting = wm.lifecycle is .Quitting(_) | .Gone
+    wm_check((!is_quitting && wm.tiling().is_on() && !wm.coordinator.overview_active() && !wm.sleep_wake.is_layout_suspended()) || wm.covers.is_empty(), "root: covers_paused")?
+    let lc_ok = match wm.lifecycle {
+        .Launching => wm.onboarding == .Closed && wm.enablement == .Enabled(.Launch) && !wm.phase.is_busy(),
+        .Gone => !wm.phase.is_busy() && !wm.enablement.is_enabled() && wm.onboarding == .Closed && !wm.recovery.is_restoring(),
+        .Quitting(_) => !wm.enablement.is_enabled(),
+        .AwaitingTrust { poll } => wm.tokens.issued(poll) && (wm.enablement == .Enabled(.Launch) || wm.enablement == .Disabled),
+        .Starting => false,
+        .Running => true,
+    }
+    wm_check(lc_ok, "root: lifecycle")?
+
+    if wm.phase is .Busy { blocker, queued, replies } {
+        if blocker is .CommandRun { titles, .. } { wm_check(titles.check_invariants(), "root: command_run title_query invariant violated")? }
+        let cmd_ids: Vec<CommandId> = []
+        if blocker.reply_to() is .Some(.Command(cid)) { cmd_ids.push(cid) }
+        for i in 0..queued.len() {
+            if queued.get(i) is .Some(inp) && inp.event is .Command { id: cid, .. } { cmd_ids.push(cid) }
+        }
+        for rep in replies { if rep.to is .Command(cid) { cmd_ids.push(cid) } }
+        cmd_ids.sort()
+        for i in 1..cmd_ids.len() { wm_check(cmd_ids[i - 1] != cmd_ids[i], "root: duplicate command reply id")? }
+        wm_check(cmd_ids.is_empty() || (wm.lifecycle != .Launching && wm.lifecycle != .Gone), "root: command replies in Launching/Gone")?
+    }
+    .Ok(())
+}

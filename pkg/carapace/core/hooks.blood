@@ -1,0 +1,106 @@
+namespace carapace.core
+
+pub const HOOK_DEBOUNCE: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+pub const TRIGGER_CHAIN_LIMIT: u32 = 8
+pub const TRIGGER_STEP_LIMIT: u32 = 64
+
+@derive(std.Eq, std.Show)
+pub struct HookRun {
+    pub event: carapace.commands.EventName,
+    pub commands: Vec<str>,
+    pub env: std.OrderedMap<str, str>,
+}
+
+pub fn Notice.of(run: HookRun) -> Notice { Notice.from_variables(run.event, run.env) }
+
+@derive(std.Eq, std.Show)
+pub struct HooksStarted {
+    pub workspaces: std.OrderedMap<DisplayUuid, str>,
+    pub connected: Set<DisplayUuid>,
+    pub focused: Option<DisplayUuid>,
+    pub workspaces_snapshot: WorkspacesSnapshot,
+    pub focus: Option<Token>,
+    pub display_focus: Option<Token>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Hooks {
+    pub state: Option<HooksStarted>,
+}
+
+pub fn Hooks.new() -> Hooks { Hooks { state: .None } }
+@inline(always)
+pub fn Hooks.started(h: Hooks) -> bool { h.state.is_some() }
+
+pub fn theme_look_pairs(now: ReportedTheme) -> [(str, str, str); 7] {
+    let theme_str: str = match now.theme { .Some(n) => n.as_str().to_owned(), .None => "" }
+    [
+        ("CARAPACE_THEME", "theme", move theme_str),
+        ("CARAPACE_APPEARANCE", "appearance", now.appearance.clone()),
+        ("CARAPACE_ACCENT", "accent", now.accent.clone()),
+        ("CARAPACE_THEME_ACTIVE_COLOR", "theme-active-color", now.active_color.clone()),
+        ("CARAPACE_THEME_INACTIVE_COLOR", "theme-inactive-color", now.inactive_color.clone()),
+        ("CARAPACE_THEME_WIDTH", "theme-width", now.width.clone()),
+        ("CARAPACE_THEME_ACTIVE_WIDTH", "theme-active-width", now.active_width.clone()),
+    ]
+}
+
+pub fn trigger_run(
+    triggers: carapace.config.Triggers,
+    name: carapace.config.TriggerName,
+    pairs: [(carapace.config.TriggerKey, str)],
+) -> HookRun {
+    let env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    env.insert("CARAPACE_TRIGGER", name.as_str().to_owned())
+    for pair in pairs { env.insert(pair.0.variable(), pair.1.clone()) }
+    let cmds: Vec<str> = match triggers.get_view(name) { .Some(v) => v.to_owned(), .None => [] }
+    HookRun { event: .Trigger, commands: move cmds, env: move env }
+}
+
+pub fn Hooks.snapshot(
+    h: Hooks,
+    events: carapace.commands.Subscribed,
+    displays: [DisplayInfo],
+    theme: Option<ReportedTheme>,
+) -> Vec<Notice> {
+    let .Some(s) = h.state else { return [] }
+    let order: Vec<carapace.commands.EventName> = []
+    match events {
+        .All => { for e in carapace.commands.EventName.ALL { order.push(e) } }
+        .Named(names) => { for e in names.as_slice() { if !order.contains(e) { order.push(e) } } }
+    }
+    let out: Vec<Notice> = []
+    for event in order {
+        match event {
+            .WorkspaceChanged => {
+                for i in 0..displays.len() {
+                    if s.workspaces.get_cloned(displays[i].uuid) is .Some(ws) {
+                        out.push(Notice.from_pairs(event, [("workspace", move ws), ("display", "${i + 1}")]).initial())
+                    }
+                }
+            }
+            .FocusChanged => { out.push(Notice.from_pairs(event, []).initial()) }
+            .FocusedDisplayChanged => {
+                if s.focused is .Some(u) {
+                    for i in 0..displays.len() {
+                        if displays[i].uuid == u {
+                            out.push(Notice.from_pairs(event, [("display", "${i + 1}")]).initial())
+                            break
+                        }
+                    }
+                }
+            }
+            .DisplayChanged => { out.push(Notice.from_pairs(event, [("displays", "${s.connected.len()}")]).initial()) }
+            .ThemeChanged => {
+                if theme is .Some(now) {
+                    let kv: Vec<(str, str)> = Vec.with_capacity(7)
+                    for pair in theme_look_pairs(now) { kv.push((pair.1.clone(), pair.2.clone())) }
+                    out.push(Notice.from_pairs(event, kv).initial())
+                }
+            }
+            .Workspaces => { out.push(Notice.workspaces(s.workspaces_snapshot).initial()) }
+            .Startup | .WorkspaceChanging | .Trigger => {}
+        }
+    }
+    out
+}

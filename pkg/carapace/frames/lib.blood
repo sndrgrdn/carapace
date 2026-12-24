@@ -1,0 +1,112 @@
+namespace carapace.frames
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum InvariantViolation {
+    PermitNotMinted,
+    NegativeAge,
+    PassFromTheFuture { window: carapace.types.WindowId },
+    NonFiniteEwma { pid: carapace.types.Pid },
+    EwmaOutOfRange { pid: carapace.types.Pid },
+    BackoffBelowMinimum { pid: carapace.types.Pid },
+}
+
+pub fn InvariantViolation.to_types(v: InvariantViolation) -> carapace.types.InvariantViolation {
+    carapace.types.InvariantViolation.new("carapace.frames", "$v")
+}
+
+@derive(std.Eq, std.Show)
+pub struct FrameJob {
+    pub pid: carapace.types.Pid,
+    pub id: carapace.types.WindowId,
+    pub frame: carapace.types.Rect,
+    pub permit: Option<Permit>,
+    pub learn_minimums: bool,
+    pub write_options: WritePlanOptions,
+}
+
+pub fn FrameJob.new(pid: carapace.types.Pid, id: carapace.types.WindowId, frame: carapace.types.Rect) -> FrameJob {
+    FrameJob {
+        pid: pid,
+        id: id,
+        frame: frame,
+        permit: .None,
+        learn_minimums: true,
+        write_options: WritePlanOptions.new(),
+    }
+}
+
+pub fn FrameJob.with_permit(move job: FrameJob, permit: Permit) -> FrameJob {
+    FrameJob {
+        pid: job.pid,
+        id: job.id,
+        frame: job.frame,
+        permit: .Some(permit),
+        learn_minimums: job.learn_minimums,
+        write_options: job.write_options,
+    }
+}
+
+pub fn FrameJob.with_learn_minimums(move job: FrameJob, learn: bool) -> FrameJob {
+    FrameJob {
+        pid: job.pid,
+        id: job.id,
+        frame: job.frame,
+        permit: job.permit,
+        learn_minimums: learn,
+        write_options: job.write_options,
+    }
+}
+
+pub fn FrameJob.with_write_options(move job: FrameJob, options: WritePlanOptions) -> FrameJob {
+    FrameJob {
+        pid: job.pid,
+        id: job.id,
+        frame: job.frame,
+        permit: job.permit,
+        learn_minimums: job.learn_minimums,
+        write_options: options,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Attempts {
+    Skipped,
+    Written,
+    Retried,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FrameResult {
+    pub job: FrameJob,
+    pub target: carapace.types.Rect,
+    pub got: Option<carapace.types.Rect>,
+    pub attempts: Attempts,
+}
+
+@inline(always)
+pub fn FrameResult.written(r: FrameResult) -> bool {
+    r.attempts != .Skipped
+}
+
+@inline(always)
+pub fn FrameResult.retried(r: FrameResult) -> bool {
+    r.attempts == .Retried
+}
+
+@inline(always)
+pub fn FrameResult.matched(r: FrameResult) -> bool {
+    match r.got {
+        .Some(got) => got.is_close(r.target, 2.0),
+        .None => false,
+    }
+}
+
+pub fn unreadable(results: [FrameResult]) -> Set<carapace.types.WindowId> {
+    let out: Set<carapace.types.WindowId> = Set.new()
+    for i in 0u64..results.len() {
+        if results[i].got.is_none() {
+            out.insert(results[i].job.id)
+        }
+    }
+    out
+}

@@ -1,0 +1,291 @@
+namespace carapace.core
+
+pub const MINIMUMS_FILE: str = "learned-minimum-sizes.json"
+pub const ANIMATOR_WATCHDOG_PERIOD: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+pub const ANIMATOR_STALL: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum PassKind {
+    Workspace(carapace.config.WorkspaceNumber),
+    Parking,
+    Restore,
+}
+
+@derive(std.Eq)
+pub struct PendingWrite {
+    pub workspace: carapace.config.WorkspaceNumber,
+    pub layout: carapace.layout.Layout,
+    pub pids: std.OrderedMap<carapace.types.WindowId, carapace.types.Pid>,
+    pub front: Option<carapace.types.WindowId>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnimEntry {
+    pub anim: carapace.frames.FrameAnimation,
+    pub pid: carapace.types.Pid,
+    pub key: carapace.config.WorkspaceNumber,
+    pub last: Option<carapace.types.Rect>,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DisplayLinkState {
+    Idle,
+    Started,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum MinimumsLoad {
+    Unstarted,
+    Loading(RequestId),
+    Loaded,
+}
+
+@derive(std.Eq)
+pub struct RunningAnim {
+    pub entries: std.OrderedMap<carapace.types.WindowId, AnimEntry>,
+    pub finishes: std.OrderedMap<carapace.config.WorkspaceNumber, PendingWrite>,
+    pub link: DisplayLinkState,
+    pub clock: carapace.frames.AnimationClock,
+    pub last_step_at: Instant,
+    pub watchdog: Token,
+}
+
+pub fn RunningAnim.run(mut r: RunningAnim, now: Instant) {
+    r.link = .Started
+    r.last_step_at = now
+}
+
+pub fn RunningAnim.stop(mut r: RunningAnim, mut fx: Vec<Effect>) {
+    r.link = .Idle
+    cancel_timer(mut fx, .AnimatorWatchdog, r.watchdog)
+}
+
+pub fn RunningAnim.has_pass_in_flight(r: RunningAnim) -> bool {
+    !r.entries.is_empty() || !r.finishes.is_empty()
+}
+
+@derive(std.Eq)
+pub struct InFlightPass {
+    pub kind: PassKind,
+    pub layout: carapace.layout.Layout,
+    pub pids: std.OrderedMap<carapace.types.WindowId, carapace.types.Pid>,
+    pub front: Option<carapace.types.WindowId>,
+    pub permit: carapace.frames.Permit,
+    pub pass: carapace.frames.PassId,
+    pub jobs: Vec<carapace.frames.FrameJob>,
+    pub gone: Set<carapace.types.WindowId>,
+}
+
+@derive(std.Eq)
+pub struct Frames {
+    pub gate: carapace.frames.FrameWrites,
+    pub in_flight: std.OrderedMap<RequestId, InFlightPass>,
+    pub latest: carapace.frames.LatestPasses,
+    pub recovery: std.OrderedMap<carapace.types.WindowId, carapace.frames.FrameRecovery>,
+    pub unreadable: Set<carapace.types.WindowId>,
+    pub skipped: Set<carapace.types.WindowId>,
+    pub spring: carapace.frames.Spring,
+    pub timeout: f64,
+    pub landed: std.OrderedMap<carapace.types.WindowId, (carapace.types.Rect, carapace.types.Rect)>,
+    pub running: Option<RunningAnim>,
+    pub dir: str,
+    pub min_load: MinimumsLoad,
+    pub learned: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    pub apps: std.OrderedMap<str, carapace.types.Size>,
+}
+
+pub fn Frames.new(move dir: str) -> Frames {
+    Frames {
+        gate: carapace.frames.FrameWrites.new(),
+        in_flight: std.OrderedMap.new(),
+        latest: carapace.frames.LatestPasses.new(),
+        recovery: std.OrderedMap.new(),
+        unreadable: Set.new(),
+        skipped: Set.new(),
+        spring: carapace.frames.Spring.new(0.15, 0.9),
+        timeout: 1.0,
+        landed: std.OrderedMap.new(),
+        running: .None,
+        dir: move dir,
+        min_load: .Unstarted,
+        learned: std.OrderedMap.new(),
+        apps: std.OrderedMap.new(),
+    }
+}
+
+pub fn Frames.is_animating(f: Frames, id: carapace.types.WindowId) -> bool {
+    match f.running {
+        .Some(r) => r.entries.contains(id),
+        .None => false,
+    }
+}
+
+pub fn Frames.has_in_flight_workspace_job(f: Frames, id: carapace.types.WindowId) -> bool {
+    let found = false
+    f.in_flight.for_each { _req, pass =>
+        if !found {
+            if pass.kind is .Workspace(_) {
+                if !pass.gone.contains(id) {
+                    for i in 0..pass.jobs.len() {
+                        if pass.jobs[i].id == id {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn Frames.reachable_target(f: Frames, id: carapace.types.WindowId, target: carapace.types.Rect) -> carapace.types.Rect {
+    match f.learned.get_cloned(id) {
+        .Some(min_sz) => carapace.types.Rect { origin: target.origin, size: target.size.grown_to(min_sz) },
+        .None => target,
+    }
+}
+
+pub fn Frames.is_resting(
+    f: Frames,
+    id: carapace.types.WindowId,
+    start: carapace.types.Rect,
+    target: carapace.types.Rect,
+) -> bool {
+    if start.is_close(target, 1.0) {
+        return true
+    }
+    match f.landed.get_cloned(id) {
+        .Some(pair) => pair.0 == target && start.is_close(pair.1, 1.0),
+        .None => false,
+    }
+}
+
+pub fn Frames.min_path(f: Frames, file: str) -> str {
+    let end = f.dir.len()
+    let bs: [u8] = f.dir
+    while end > 0 && bs[end - 1] == '/' {
+        end -= 1
+    }
+    let trimmed: view str = f.dir[0..end]
+    "$trimmed/$file"
+}
+
+pub fn Frames.grow_min(mut f: Frames, move app: str, min: carapace.types.Size) -> bool {
+    let g = match f.apps.get_cloned(app) {
+        .Some(k) => carapace.types.Size.new(
+            if min.width > k.width { min.width } else { k.width },
+            if min.height > k.height { min.height } else { k.height },
+        ),
+        .None => min,
+    }
+    let changed = f.apps.get_cloned(app) != .Some(g)
+    if changed {
+        f.apps.insert(move app, g)
+    }
+    changed
+}
+
+pub fn Frames.recover_frame(
+    mut f: Frames,
+    workspace: carapace.config.WorkspaceNumber,
+    id: carapace.types.WindowId,
+    tile: carapace.types.Rect,
+    frame: Option<carapace.types.Rect>,
+    busy: bool,
+) -> bool {
+    let has_ws_pass = false
+    f.in_flight.for_each { _req, p =>
+        if p.kind == .Workspace(workspace) {
+            has_ws_pass = true
+        }
+    }
+    let eligible = !busy && !f.is_animating(id) && !has_ws_pass
+    let resting = match frame {
+        .Some(fr) => f.is_resting(id, fr, tile),
+        .None => false,
+    }
+    let rec = f.recovery.get_cloned(id) ?? carapace.frames.FrameRecovery.new()
+    let should = rec.should_reapply(tile, carapace.frames.RecoveryContext { resting: resting, eligible: eligible })
+    f.recovery.insert(id, move rec)
+    should
+}
+
+pub fn take_arrived_finishes(
+    entries: std.OrderedMap<carapace.types.WindowId, AnimEntry>,
+    mut finishes: std.OrderedMap<carapace.config.WorkspaceNumber, PendingWrite>,
+) -> Vec<PendingWrite> {
+    let moving: Set<carapace.config.WorkspaceNumber> = Set.new()
+    entries.for_each { _wid, e =>
+        let _ = moving.insert(e.key)
+    }
+    let keys = finishes.keys()
+    keys.sort()
+    let out: Vec<PendingWrite> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !moving.contains(k) {
+            if finishes.remove(k) is .Some(pw) {
+                out.push(move pw)
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_minimums(apps: std.OrderedMap<str, carapace.types.Size>) -> Option<Vec<u8>> {
+    let keys = apps.keys()
+    keys.sort()
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte('{')
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if apps.get_cloned(k) is .Some(sz) {
+            if !(sz.width.is_finite() && sz.height.is_finite()) {
+                return .None
+            }
+            if i > 0 { buf.push_byte(',') }
+            std.json.push_str(mut buf, k)
+            buf.push_str(":[")
+            buf.push_str(carapace.config.config_number(sz.width))
+            buf.push_byte(',')
+            buf.push_str(carapace.config.config_number(sz.height))
+            buf.push_byte(']')
+        }
+    }
+    buf.push_byte('}')
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn decode_minimums(bytes: [u8]) -> std.OrderedMap<str, carapace.types.Size> {
+    let out: std.OrderedMap<str, carapace.types.Size> = std.OrderedMap.new()
+    let c = std.json.Cursor.new(carapace.types.strip_utf8_bom_bytes(bytes))
+    let is_obj = try { c.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return out
+    }
+    loop () {
+        let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let app = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let elem = f.value
+        let is_arr = try { elem.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr {
+            continue
+        }
+        let w_cur = try { elem.next_elem()? } catch { std.json.Bad { .. } => continue }
+        let .Some(wc) = w_cur else { continue }
+        let w = try { wc.as_f64()? } catch { std.json.Bad { .. } => continue }
+        let h_cur = try { elem.next_elem()? } catch { std.json.Bad { .. } => continue }
+        let .Some(hc) = h_cur else { continue }
+        let h = try { hc.as_f64()? } catch { std.json.Bad { .. } => continue }
+        let extra = try { elem.next_elem()? } catch { std.json.Bad { .. } => continue }
+        if extra.is_some() {
+            continue
+        }
+        if w.is_finite() && h.is_finite() && w >= 0.0 && w <= carapace.layout.MAX_POINTS && h >= 0.0 && h <= carapace.layout.MAX_POINTS {
+            out.insert(move app, carapace.types.Size.new(w, h))
+        }
+    }
+    out
+}

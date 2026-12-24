@@ -81,16 +81,16 @@ jobs:
       - name: Release build and otool-check
         run: |
           mkdir -p build
-          blood build gary_wm_cli.main --release --lto=thin --opt=s -o build/gary-wm
-          blood build gary_wm_daemon.main --release --lto=thin --opt=s -o build/gary-wm-daemon
-          for bin in build/gary-wm build/gary-wm-daemon; do
+          blood build carapace_cli.main --release --lto=thin --opt=s -o build/carapace
+          blood build carapace_daemon.main --release --lto=thin --opt=s -o build/carapace-daemon
+          for bin in build/carapace build/carapace-daemon; do
             bad=$(otool -L "$bin" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)
             if [ -n "$bad" ]; then echo "disallowed dylib in $bin: $bad"; exit 1; fi
           done
           echo "ok: otool-check (system libraries only)"
 
       - name: macOS ASan
-        run: blood test --asan pkg/gary_wm/macos
+        run: blood test --asan pkg/carapace/macos
 
       - name: macOS UBSan
-        run: blood test --ubsan pkg/gary_wm/macos
+        run: blood test --ubsan pkg/carapace/macos

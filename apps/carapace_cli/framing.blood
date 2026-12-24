@@ -1,0 +1,320 @@
+namespace carapace_cli
+
+priv const MAX_LINE_BYTES: u64 = carapace.socket.MAX_LINE_BYTES
+priv const MAX_LINE_WIRE_BYTES: u64 = MAX_LINE_BYTES + 1u64
+priv const SMALL_REPLY_BYTES: u64 = 8192u64
+priv const SUBSCRIBE_OK_LEN: u64 = 3u64
+
+priv const ERR_LINE_TOO_LONG: str = "carapace: stream line exceeded 64 KiB\n"
+priv const ERR_REPLY_TOO_LARGE: str = "carapace: reply exceeded 1 MiB\n"
+priv const ERR_UNTERMINATED_STREAM: str = "carapace: socket stream ended before newline\n"
+priv const ERR_READ_FAILED: str = "carapace: read failed\n"
+priv const ERR_POLL_FAILED: str = "carapace: kqueue failed\n"
+priv const ERR_WRITE_FAILED: str = "carapace: write failed\n"
+priv const ERR_OUT_OF_MEMORY: str = "carapace: out of memory\n"
+
+@inline(always)
+priv fn max_reply_bytes() -> u64 { carapace.socket.Limit.DEFAULT.bytes() }
+
+priv fn err_no_reply() -> str { "${carapace.socket.NO_REPLY}\n" }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum StreamRead { Bytes { count: u64 }, Eof, StdoutClosed, ReadError, PollError }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum ReplyRead { Bytes { count: u64 }, Eof, ReadError }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum WriteStatus { Ok, BrokenPipe, Error }
+
+priv service CliIo {
+    fn write_stdout(data: [u8]) -> WriteStatus;
+    fn write_stderr(data: [u8]);
+    fn read_reply(mut buf: [u8]) -> ReplyRead;
+    fn read_stream(mut buf: [u8]) -> StreamRead;
+    fn allow_reply_spill() -> bool { true }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SubscribeState {
+    AwaitingHeader { matched: u64 },
+    Streaming { cursor: u64, used: u64 },
+    ReadingReply { used: u64 },
+    Done,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SubscribeEvent {
+    ReadBytes { count: u64 },
+    LineWritten,
+    Eof,
+    StdoutClosed,
+    ReadFailed,
+    PollFailed,
+    WriteFailed,
+    OutOfMemory,
+}
+
+@derive(std.Eq, std.Show)
+priv enum SubscribeEffect {
+    ReadStream { offset: u64 },
+    CompactAndRead { keep_from: u64, used: u64 },
+    EmitLine { start: u64, end: u64 },
+    ReadReply { offset: u64 },
+    DeliverReply { len: u64 },
+    Fail { message: str },
+    ExitOk,
+}
+
+priv const OK_HEADER: [u8; 3] = ['o', 'k', '\n']
+
+priv fn starts_with_ok_header(window: [u8]) -> bool {
+    window.len() >= SUBSCRIBE_OK_LEN && window[0u64] == 'o' && window[1u64] == 'k' && window[2u64] == '\n'
+}
+
+priv fn is_ok_header_prefix(window: [u8]) -> bool {
+    if window.len() >= SUBSCRIBE_OK_LEN { return false }
+    for i in 0u64..window.len() { if window[i] != OK_HEADER[i] { return false } }
+    true
+}
+
+priv fn find_newline(data: [u8], start: u64, end: u64) -> Option<u64> {
+    for i in start..end { if data[i] == '\n' { return .Some(i) } }
+    .None
+}
+
+priv fn check_subscribe_invariants(state: SubscribeState) -> Result<(), carapace.types.InvariantViolation> {
+    match state {
+        .AwaitingHeader { matched } => if matched >= SUBSCRIBE_OK_LEN {
+            .Err(carapace.types.InvariantViolation.new("SubscribeState", "awaiting-header matched count reached header length"))
+        } else { .Ok(()) },
+        .Streaming { cursor, used } => if cursor > used {
+            .Err(carapace.types.InvariantViolation.new("SubscribeState", "streaming cursor passed buffered end"))
+        } else if used > MAX_LINE_WIRE_BYTES {
+            .Err(carapace.types.InvariantViolation.new("SubscribeState", "streaming buffer exceeded max line wire size"))
+        } else if cursor == 0u64 && used > MAX_LINE_BYTES {
+            .Err(carapace.types.InvariantViolation.new("SubscribeState", "streaming line exceeded max line bytes without newline"))
+        } else { .Ok(()) },
+        .ReadingReply { used } => if used > max_reply_bytes() {
+            .Err(carapace.types.InvariantViolation.new("SubscribeState", "reply buffer exceeded max reply size"))
+        } else { .Ok(()) },
+        .Done => .Ok(()),
+    }
+}
+
+priv fn SubscribeState.drain_streaming(mut state: SubscribeState, line_buf: [u8]) -> SubscribeEffect {
+    let .Streaming { cursor, used } = state else { return .ExitOk }
+    if cursor > used || used > line_buf.len() { state = .Done; return .Fail { message: ERR_LINE_TOO_LONG } }
+    if find_newline(line_buf, cursor, used) is .Some(end) {
+        state = .Streaming { cursor: end + 1u64, used }
+        return .EmitLine { start: cursor, end }
+    }
+    if cursor > 0u64 {
+        state = .Streaming { cursor: 0u64, used: used - cursor }
+        return .CompactAndRead { keep_from: cursor, used }
+    }
+    if used >= MAX_LINE_WIRE_BYTES { state = .Done; return .Fail { message: ERR_LINE_TOO_LONG } }
+    .ReadStream { offset: used }
+}
+
+priv fn step_subscribe(mut state: SubscribeState, event: SubscribeEvent, line_buf: [u8]) -> SubscribeEffect {
+    if state is .Done { return .ExitOk }
+    match event {
+        .StdoutClosed => { state = .Done; .ExitOk },
+        .ReadFailed => { state = .Done; .Fail { message: ERR_READ_FAILED } },
+        .PollFailed => { state = .Done; .Fail { message: ERR_POLL_FAILED } },
+        .WriteFailed => { state = .Done; .Fail { message: ERR_WRITE_FAILED } },
+        .OutOfMemory => { state = .Done; .Fail { message: ERR_OUT_OF_MEMORY } },
+        .ReadBytes { count } => match state {
+            .AwaitingHeader { matched } => {
+                if count == 0u64 { return .ReadStream { offset: matched } }
+                if count > line_buf.len() || matched > line_buf.len() - count {
+                    state = .Done; return .Fail { message: ERR_READ_FAILED }
+                }
+                let used = matched + count
+                let window = line_buf[0u64..used]
+                if is_ok_header_prefix(window) {
+                    state = .AwaitingHeader { matched: used }; .ReadStream { offset: used }
+                } else if starts_with_ok_header(window) {
+                    state = .Streaming { cursor: SUBSCRIBE_OK_LEN, used }
+                    state.drain_streaming(line_buf)
+                } else if used > max_reply_bytes() {
+                    state = .Done; .Fail { message: ERR_REPLY_TOO_LARGE }
+                } else {
+                    state = .ReadingReply { used }; .ReadReply { offset: used }
+                }
+            },
+            .Streaming { cursor, used } => {
+                if count > MAX_LINE_WIRE_BYTES || used > MAX_LINE_WIRE_BYTES - count || used + count > line_buf.len() {
+                    state = .Done; return .Fail { message: ERR_LINE_TOO_LONG }
+                }
+                state = .Streaming { cursor, used: used + count }
+                state.drain_streaming(line_buf)
+            },
+            .ReadingReply { used } => {
+                if count > max_reply_bytes() || used > max_reply_bytes() - count {
+                    state = .Done; return .Fail { message: ERR_REPLY_TOO_LARGE }
+                }
+                let next_used = used + count
+                state = .ReadingReply { used: next_used }
+                .ReadReply { offset: next_used }
+            },
+            .Done => .ExitOk,
+        },
+        .LineWritten => match state {
+            .AwaitingHeader { matched } => .ReadStream { offset: matched },
+            .Streaming { .. } => state.drain_streaming(line_buf),
+            .ReadingReply { used } => .ReadReply { offset: used },
+            .Done => .ExitOk,
+        },
+        .Eof => match state {
+            .AwaitingHeader { .. } => { state = .Done; .Fail { message: err_no_reply() } },
+            .Streaming { cursor, used } => {
+                state = .Done
+                if used > cursor { .Fail { message: ERR_UNTERMINATED_STREAM } } else { .ExitOk }
+            },
+            .ReadingReply { used } => { state = .Done; .DeliverReply { len: used } },
+            .Done => .ExitOk,
+        },
+    }
+}
+
+priv fn alloc_zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u8) }
+    out
+}
+
+priv fn compact_left(mut buf: Vec<u8>, keep_from: u64, used: u64) {
+    if keep_from >= used || used > buf.len() { return }
+    for i in 0u64..(used - keep_from) { buf[i] = buf[keep_from + i] }
+}
+
+priv fn write_stdout_line(body: [u8]) -> WriteStatus needs { CliIo } {
+    if !body.is_empty() {
+        match CliIo.write_stdout(body) { .Ok => {}, status => return status }
+    }
+    CliIo.write_stdout("\n")
+}
+
+priv fn deliver_raw_reply(raw_in: [u8]) -> u8 needs { CliIo } {
+    let raw: [u8] = carapace.types.strip_utf8_bom_bytes(raw_in)
+    let .Some(nl) = find_newline(raw, 0u64, raw.len()) else {
+        CliIo.write_stderr(err_no_reply())
+        return 1u8
+    }
+    let ok: bool = nl == 2u64 && raw[0u64] == 'o' && raw[1u64] == 'k'
+    let body: [u8] = if nl + 1u64 < raw.len() { raw[nl + 1u64..raw.len()] } else { raw[raw.len()..raw.len()] }
+    if !body.is_empty() {
+        if ok {
+            if write_stdout_line(body) is .Error { CliIo.write_stderr(ERR_WRITE_FAILED); return 1u8 }
+        } else {
+            CliIo.write_stderr(body)
+            CliIo.write_stderr("\n")
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn read_stream_event(mut line_buf: Vec<u8>, offset: u64) -> SubscribeEvent needs { CliIo } {
+    if offset > line_buf.len() { return .ReadFailed }
+    match CliIo.read_stream(mut line_buf.items.slice_mut(offset, line_buf.len())) {
+        .Bytes { count } => .ReadBytes { count },
+        .Eof => .Eof,
+        .StdoutClosed => .StdoutClosed,
+        .ReadError => .ReadFailed,
+        .PollError => .PollFailed,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum ReplyChunk { Bytes { count: u64 }, Eof, OutOfMemory, ReadFailed }
+
+priv fn read_reply_slice(mut buf: Vec<u8>, offset: u64) -> ReplyChunk needs { CliIo } {
+    if offset > buf.len() { return .ReadFailed }
+    match CliIo.read_reply(mut buf.items.slice_mut(offset, buf.len())) {
+        .Bytes { count } => .Bytes { count },
+        .Eof => .Eof,
+        .ReadError => .ReadFailed,
+    }
+}
+
+priv fn read_reply_chunk(mut primary: Vec<u8>, mut spill: Option<Vec<u8>>, offset: u64) -> ReplyChunk needs { CliIo } {
+    if spill is .None && offset >= primary.len() {
+        if !CliIo.allow_reply_spill() { return .OutOfMemory }
+        let next = alloc_zero_vec(max_reply_bytes() + 1u64)
+        for i in 0u64..offset { next[i] = primary[i] }
+        spill = .Some(move next)
+    }
+    match std.mem.take(mut spill) {
+        .Some(big) => {
+            let chunk = read_reply_slice(mut big, offset)
+            spill = .Some(move big)
+            chunk
+        },
+        .None => read_reply_slice(mut primary, offset),
+    }
+}
+
+priv fn deliver_buffered_reply(primary: [u8], spill: Option<Vec<u8>>, len: u64) -> u8 needs { CliIo } {
+    match spill {
+        .Some(big) => deliver_raw_reply(big.view_of()[0u64..std.num.min(len, big.len())]),
+        .None => deliver_raw_reply(primary[0u64..std.num.min(len, primary.len())]),
+    }
+}
+
+priv fn run_subscribe() -> u8 needs { CliIo } {
+    let line_buf = alloc_zero_vec(MAX_LINE_WIRE_BYTES)
+    let spill: Option<Vec<u8>> = .None
+    let state: SubscribeState = .AwaitingHeader { matched: 0u64 }
+    let effect: SubscribeEffect = .ReadStream { offset: 0u64 }
+
+    loop {
+        let event: SubscribeEvent = match effect {
+            .ReadStream { offset } => read_stream_event(mut line_buf, offset),
+            .CompactAndRead { keep_from, used } => {
+                compact_left(mut line_buf, keep_from, used)
+                read_stream_event(mut line_buf, if used >= keep_from { used - keep_from } else { 0u64 })
+            },
+            .EmitLine { start, end } => {
+                let line: [u8] = if start <= end && end <= line_buf.len() { line_buf.view_of()[start..end] } else { [] }
+                match write_stdout_line(carapace.types.strip_utf8_bom_bytes(line)) {
+                    .Ok => .LineWritten,
+                    .BrokenPipe => .StdoutClosed,
+                    .Error => .WriteFailed,
+                }
+            },
+            .ReadReply { offset } => match read_reply_chunk(mut line_buf, mut spill, offset) {
+                .Bytes { count } => .ReadBytes { count },
+                .Eof => .Eof,
+                .OutOfMemory => .OutOfMemory,
+                .ReadFailed => .ReadFailed,
+            },
+            .DeliverReply { len } => return deliver_buffered_reply(line_buf.view_of(), spill, len),
+            .Fail { message } => { CliIo.write_stderr(message); return 1u8 },
+            .ExitOk => return 0u8,
+        }
+        effect = step_subscribe(mut state, event, line_buf.view_of())
+    }
+}
+
+priv fn run_reply() -> u8 needs { CliIo } {
+    let small = alloc_zero_vec(SMALL_REPLY_BYTES)
+    let spill: Option<Vec<u8>> = .None
+    let used: u64 = 0u64
+
+    loop {
+        match read_reply_chunk(mut small, mut spill, used) {
+            .Bytes { count } => {
+                if count > max_reply_bytes() || used > max_reply_bytes() - count {
+                    CliIo.write_stderr(ERR_REPLY_TOO_LARGE)
+                    return 1u8
+                }
+                used += count
+            },
+            .Eof => return deliver_buffered_reply(small.view_of(), spill, used),
+            .OutOfMemory => { CliIo.write_stderr(ERR_OUT_OF_MEMORY); return 1u8 },
+            .ReadFailed => { CliIo.write_stderr(ERR_READ_FAILED); return 1u8 },
+        }
+    }
+}

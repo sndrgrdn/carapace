@@ -1,0 +1,19 @@
+Package {
+    name: "carapace_daemon"
+    entry: "carapace_daemon.main"
+    deps: [
+        Dep { name: "carapace.types" },
+        Dep { name: "carapace.frames" },
+        Dep { name: "carapace.config" },
+        Dep { name: "carapace.commands" },
+        Dep { name: "carapace.socket" },
+        Dep { name: "carapace.core" },
+        Dep { name: "carapace.macos", caps: [.Env], allow_ffi: true },
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: []
+    }
+}

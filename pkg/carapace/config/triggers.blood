@@ -1,0 +1,93 @@
+namespace carapace.config
+
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct TriggerName {
+    priv value: str,
+}
+
+pub const TriggerName.RULE: str = "a trigger name is ASCII letters, digits, '-' and '_'"
+
+pub fn TriggerName.new(move value: str) -> Option<TriggerName> {
+    let b: [u8] = value
+    if b.is_empty() { return .None }
+    for i in 0u64..b.len() {
+        let c: u8 = b[i]
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return .None }
+    }
+    .Some(TriggerName { value: move value })
+}
+
+pub fn TriggerName.as_str(n: TriggerName) -> view str { n.value }
+
+impl std.Show for TriggerName {
+    fn show(x: TriggerName, mut s: str) { s.push(x.value) }
+}
+
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct TriggerKey {
+    priv value: str,
+}
+
+pub const TriggerKey.RULE: str = "a trigger key is an ASCII letter or '_', then ASCII letters, digits and '_'"
+
+pub fn TriggerKey.new(move value: str) -> Option<TriggerKey> {
+    let b: [u8] = value
+    if b.is_empty() || (!std.text.is_ascii_alpha(b[0]) && b[0] != '_') { return .None }
+    for i in 1u64..b.len() {
+        if !std.text.is_ascii_alnum(b[i]) && b[i] != '_' { return .None }
+    }
+    .Some(TriggerKey { value: move value })
+}
+
+pub fn TriggerKey.as_str(k: TriggerKey) -> view str { k.value }
+
+pub fn TriggerKey.variable(k: TriggerKey) -> str {
+    "CARAPACE_TRIGGER_${std.text.ascii_upper_str(k.value)}"
+}
+
+pub fn TriggerKey.same_variable(a: TriggerKey, b: TriggerKey) -> bool {
+    std.text.eq_ignore_ascii_case(a.value, b.value)
+}
+
+impl std.Show for TriggerKey {
+    fn show(x: TriggerKey, mut s: str) { s.push(x.value) }
+}
+
+@derive(std.Eq)
+pub struct Triggers {
+    priv map: std.OrderedMap<TriggerName, Vec<str>>,
+}
+
+pub fn Triggers.default() -> Triggers {
+    Triggers { map: std.OrderedMap.new() }
+}
+
+pub fn Triggers.from_pairs(move pairs: Vec<(TriggerName, Vec<str>)>) -> Triggers {
+    pairs.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let m: std.OrderedMap<TriggerName, Vec<str>> = std.OrderedMap.with_capacity(pairs.len())
+    for pair in move pairs { m.insert(move pair.0, move pair.1) }
+    Triggers { map: move m }
+}
+
+pub fn Triggers.get_view(tr: Triggers, name: TriggerName) -> Option<view Vec<str>> {
+    tr.map.get_view(name)
+}
+
+pub fn Triggers.entries(tr: Triggers) -> Vec<(TriggerName, Vec<str>)> {
+    tr.map.entries()
+}
+
+priv fn read_triggers(mut t: TableReader, spans: SpanIndex) -> Triggers fails { Error } {
+    let pairs: Vec<(TriggerName, Vec<str>)> = []
+    let keys: Vec<str> = table_keys(t, spans)
+    for i in 0u64..keys.len() {
+        let key: str = keys[i]
+        let .Some(name) = TriggerName.new(key.clone()) else {
+            fail table_err(t, spans, key, TriggerName.RULE.clone())
+        }
+        let cmds: Vec<str> = table_commands(mut t, spans, key, true)? ?? []
+        pairs.push((move name, move cmds))
+    }
+    table_done(t, spans)?
+    Triggers.from_pairs(move pairs)
+}

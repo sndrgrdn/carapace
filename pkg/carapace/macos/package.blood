@@ -1,0 +1,33 @@
+Package {
+    name: "carapace.macos"
+    caps: [.Env]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "carapace.types" },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["carapace_mac_*"]
+        macos: Link {
+            c_sources: [
+                "native/carapace_sys.m",
+                "native/carapace_ax.m",
+                "native/carapace_spi.m",
+                "native/carapace_taps.m",
+                "native/carapace_overlays.m",
+                "native/carapace_appkit.m",
+            ]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-fobjc-arc", "-Werror"]
+            frameworks: [
+                "Foundation",
+                "AppKit",
+                "CoreGraphics",
+                "ImageIO",
+                "QuartzCore",
+                "ApplicationServices",
+                "ScreenCaptureKit",
+                "ServiceManagement",
+            ]
+        }
+    }
+}

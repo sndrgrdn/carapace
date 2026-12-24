@@ -1,14 +1,14 @@
 Workspace {
     members: [
-        "pkg/gary_wm/types",
-        "pkg/gary_wm/layout",
-        "pkg/gary_wm/frames",
-        "pkg/gary_wm/config",
-        "pkg/gary_wm/commands",
-        "pkg/gary_wm/socket",
-        "pkg/gary_wm/core",
-        "pkg/gary_wm/macos",
-        "apps/gary_wm_daemon",
-        "apps/gary_wm_cli",
+        "pkg/carapace/types",
+        "pkg/carapace/layout",
+        "pkg/carapace/frames",
+        "pkg/carapace/config",
+        "pkg/carapace/commands",
+        "pkg/carapace/socket",
+        "pkg/carapace/core",
+        "pkg/carapace/macos",
+        "apps/carapace_daemon",
+        "apps/carapace_cli",
     ]
 }

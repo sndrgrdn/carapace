@@ -1,0 +1,326 @@
+namespace carapace.core
+
+pub const PARK_SETTLE_GRACE: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+pub const UNHIDE_GRACE: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+pub const REPARK_ATTEMPT_LIMIT: u32 = 3
+pub const EXEMPT_WINDOW: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+pub const RESTORE_CONFIRM_TOLERANCE: f64 = 64.0
+pub const RESTORE_RETRY_INTERVAL: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+pub const RESTORE_MAX_RETRIES: u8 = 3
+
+@derive(std.Eq, std.Show)
+pub enum ParkState {
+    Settling { planned: ParkedPlacement, display: DisplayUuid, parked_at: Instant, attempts: u32 },
+    Parked { planned: ParkedPlacement, display: DisplayUuid, attempts: u32 },
+    Restoring { target: carapace.types.Rect, started_at: Instant, retries: u8, retry_timer: Option<Token> },
+    RestoreStalled { target: carapace.types.Rect },
+    Exempt,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ParkEvent {
+    ParkRequested { window: carapace.types.WindowId, planned: ParkedPlacement, display: DisplayUuid },
+    UnparkRequested { window: carapace.types.WindowId, target: carapace.types.Rect },
+    RestoreTick { window: carapace.types.WindowId, token: Token },
+    RetryStalled { window: carapace.types.WindowId, target: carapace.types.Rect },
+    ClearRestoring,
+    ObservedFrame { window: carapace.types.WindowId, frame: carapace.types.Rect, display: DisplayInfo },
+    AppUnhidden,
+    WindowClosed(carapace.types.WindowId),
+    TopologyChanged,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ParkAction {
+    WritePark { window: carapace.types.WindowId, planned: ParkedPlacement },
+    WriteRestore { window: carapace.types.WindowId, target: carapace.types.Rect },
+    RetryRestore { window: carapace.types.WindowId, target: carapace.types.Rect },
+    Abandoned { window: carapace.types.WindowId },
+    RehomeToVisible(carapace.types.WindowId),
+    CancelRestoreTimer { window: carapace.types.WindowId, token: Token },
+}
+
+@derive(std.Show)
+pub struct ParkTable {
+    priv states: std.OrderedMap<carapace.types.WindowId, ParkState> = std.OrderedMap.new(),
+    priv last_truce: std.OrderedMap<carapace.types.WindowId, Instant> = std.OrderedMap.new(),
+    priv unhide_grace: Option<Instant> = .None,
+    priv rev: u64 = 0,
+}
+
+impl std.Eq for ParkTable {
+    fn eq(a: ParkTable, b: ParkTable) -> bool {
+        a.states == b.states && a.last_truce == b.last_truce && a.unhide_grace == b.unhide_grace
+    }
+}
+
+pub fn ParkTable.new() -> ParkTable { ParkTable {} }
+@inline(always)
+pub fn ParkTable.revision(p: ParkTable) -> u64 { p.rev }
+@overflow(wrap)
+priv fn bump_revision(mut p: ParkTable) { p.rev = p.rev + 1 }
+
+pub fn ParkTable.state(p: ParkTable, window: carapace.types.WindowId) -> Option<view ParkState> from { p } { p.states.get_view(window) }
+
+pub fn ParkTable.park_display(p: ParkTable, window: carapace.types.WindowId) -> Option<DisplayUuid> {
+    match p.states.get_view(window) {
+        .Some(.Settling { display, .. } | .Parked { display, .. }) => .Some(display.clone()),
+        _ => .None,
+    }
+}
+
+pub fn ParkTable.restore_timer(p: ParkTable, window: carapace.types.WindowId) -> Option<Token> {
+    match p.states.get_view(window) { .Some(.Restoring { retry_timer, .. }) => retry_timer, _ => .None }
+}
+
+pub fn ParkTable.has_any_restore_timers(p: ParkTable) -> bool {
+    let found = false
+    p.states.for_each { _wid, st => if st is .Restoring { retry_timer: .Some(_), .. } { found = true } }
+    found
+}
+
+priv fn swap_restore_timer(mut p: ParkTable, window: carapace.types.WindowId, next: Option<Token>) -> Option<Token> {
+    match p.states.get_cloned(window) {
+        .Some(.Restoring { target, started_at, retries, retry_timer }) => {
+            p.states.insert(window, .Restoring { target: target, started_at: started_at, retries: retries, retry_timer: next })
+            retry_timer
+        }
+        _ => .None,
+    }
+}
+
+pub fn ParkTable.set_restore_timer(mut p: ParkTable, window: carapace.types.WindowId, token: Token) -> Option<Token> { swap_restore_timer(mut p, window, .Some(token)) }
+pub fn ParkTable.clear_restore_timer(mut p: ParkTable, window: carapace.types.WindowId) -> Option<Token> { swap_restore_timer(mut p, window, .None) }
+
+pub fn ParkTable.take_all_restore_timers(mut p: ParkTable) -> Vec<(carapace.types.WindowId, Token)> {
+    let taken: Vec<(carapace.types.WindowId, Token)> = []
+    p.states.for_each_mut { wid, mut st =>
+        if st is .Restoring { target, started_at, retries, retry_timer: .Some(tok) } {
+            taken.push((wid, tok))
+            st = .Restoring { target: target, started_at: started_at, retries: retries, retry_timer: .None }
+        }
+    }
+    taken
+}
+
+pub fn ParkTable.is_parked_or_settling(p: ParkTable, window: carapace.types.WindowId) -> bool {
+    p.states.get_view(window) is .Some(.Settling { .. } | .Parked { .. })
+}
+
+pub fn ParkTable.is_restore_stalled(p: ParkTable, window: carapace.types.WindowId) -> bool {
+    p.states.get_view(window) is .Some(.RestoreStalled { .. })
+}
+
+pub fn ParkTable.is_exempt(p: ParkTable, window: carapace.types.WindowId) -> bool {
+    p.states.get_view(window) is .Some(.Exempt)
+}
+
+pub fn ParkTable.stalled_restores(p: ParkTable) -> Vec<(carapace.types.WindowId, carapace.types.Rect)> {
+    let out: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    p.states.for_each { wid, st => if st is .RestoreStalled { target } { out.push((wid, target)) } }
+    out
+}
+
+pub fn ParkTable.restoring_windows(p: ParkTable) -> Vec<(carapace.types.WindowId, carapace.types.Rect)> {
+    let out: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    p.states.for_each { wid, st => if st is .Restoring { target, .. } { out.push((wid, target)) } }
+    out
+}
+
+pub fn ParkTable.in_unhide_grace(p: ParkTable, now: Instant) -> bool {
+    match p.unhide_grace { .Some(until) => now < until, .None => false }
+}
+
+pub fn ParkTable.tracked_windows(p: ParkTable) -> Vec<carapace.types.WindowId> {
+    let out = p.states.keys()
+    out.sort()
+    out
+}
+
+pub fn ParkTable.active_placements(p: ParkTable) -> Vec<(carapace.types.WindowId, ParkedPlacement)> {
+    let out: Vec<(carapace.types.WindowId, ParkedPlacement)> = []
+    p.states.for_each { wid, st =>
+        match st { .Settling { planned, .. } | .Parked { planned, .. } => out.push((wid, planned)), _ => {} }
+    }
+    out
+}
+
+pub fn ParkTable.is_empty(p: ParkTable) -> bool { p.states.is_empty() }
+
+pub fn ParkTable.step(mut p: ParkTable, now: Instant, move event: ParkEvent) -> Vec<ParkAction> {
+    match move event {
+        .ParkRequested { window, planned, display } => on_park_requested(mut p, now, window, planned, move display),
+        .UnparkRequested { window, target } => on_unpark_requested(mut p, now, window, target),
+        .RestoreTick { window, token } => on_restore_tick(mut p, now, window, token),
+        .RetryStalled { window, target } => match p.states.get_cloned(window) {
+            .Some(.RestoreStalled { target: prev }) => {
+                if prev != target { p.states.insert(window, .RestoreStalled { target: target }); bump_revision(mut p) }
+                [.RetryRestore { window: window, target: target }]
+            }
+            _ => [],
+        },
+        .ClearRestoring => {
+            let actions: Vec<ParkAction> = []
+            let before = p.states.len()
+            map_retain(mut p.states, { wid, st =>
+                match st {
+                    .Restoring { retry_timer, .. } => {
+                        if retry_timer is .Some(tok) { actions.push(.CancelRestoreTimer { window: wid, token: tok }) }
+                        false
+                    }
+                    .RestoreStalled { .. } => false,
+                    .Settling { .. } | .Parked { .. } | .Exempt => true,
+                }
+            })
+            if p.states.len() != before { bump_revision(mut p) }
+            actions
+        }
+        .ObservedFrame { window, frame, display } => on_observed_frame(mut p, now, window, frame, display),
+        .AppUnhidden => {
+            let deadline = now.saturating_add(UNHIDE_GRACE)
+            p.unhide_grace = .Some(match p.unhide_grace { .Some(e) if e > deadline => e, _ => deadline })
+            []
+        }
+        .WindowClosed(window) => {
+            let actions: Vec<ParkAction> = []
+            if p.states.remove(window) is .Some(prev) {
+                bump_revision(mut p)
+                if prev is .Restoring { retry_timer: .Some(token), .. } {
+                    actions.push(.CancelRestoreTimer { window: window, token: token })
+                }
+            }
+            let _ = p.last_truce.remove(window)
+            actions
+        }
+        .TopologyChanged => {
+            let changed = false
+            p.states.for_each_mut { _wid, mut st =>
+                match st {
+                    .Settling { planned, display, parked_at, attempts } if attempts != 0 => {
+                        st = .Settling { planned: planned, display: display.clone(), parked_at: parked_at, attempts: 0 }
+                        changed = true
+                    }
+                    .Parked { planned, display, attempts } if attempts != 0 => {
+                        st = .Parked { planned: planned, display: display.clone(), attempts: 0 }
+                        changed = true
+                    }
+                    _ => {}
+                }
+            }
+            if changed { bump_revision(mut p) }
+            []
+        }
+    }
+}
+
+priv fn on_park_requested(mut p: ParkTable, now: Instant, window: carapace.types.WindowId, planned: ParkedPlacement, move display: DisplayUuid) -> Vec<ParkAction> {
+    let actions: Vec<ParkAction> = []
+    let attempts: u32 = match p.states.get_view(window) {
+        .Some(.Exempt) => return actions,
+        .Some(.Settling { attempts, .. } | .Parked { attempts, .. }) => attempts,
+        .Some(.Restoring { retry_timer, .. }) => {
+            if retry_timer is .Some(token) { actions.push(.CancelRestoreTimer { window: window, token: token }) }
+            0
+        }
+        .Some(.RestoreStalled { .. }) | .None => 0,
+    }
+    p.states.insert(window, .Settling { planned: planned.clone(), display: move display, parked_at: now, attempts: attempts })
+    bump_revision(mut p)
+    actions.push(.WritePark { window: window, planned: planned.clone() })
+    actions
+}
+
+priv fn on_unpark_requested(mut p: ParkTable, now: Instant, window: carapace.types.WindowId, target: carapace.types.Rect) -> Vec<ParkAction> {
+    let actions: Vec<ParkAction> = []
+    match p.states.get_view(window) {
+        .Some(.Exempt) => return actions,
+        .Some(.Restoring { retry_timer: .Some(token), .. }) => actions.push(.CancelRestoreTimer { window: window, token: token }),
+        _ => {}
+    }
+    p.states.insert(window, .Restoring { target: target, started_at: now, retries: 0, retry_timer: .None })
+    bump_revision(mut p)
+    actions.push(.WriteRestore { window: window, target: target })
+    actions
+}
+
+priv fn on_restore_tick(mut p: ParkTable, now: Instant, window: carapace.types.WindowId, token: Token) -> Vec<ParkAction> {
+    let .Some(.Restoring { target, retries, retry_timer: .Some(armed), .. }) = p.states.get_cloned(window) else { return [] }
+    if armed != token { return [] }
+    bump_revision(mut p)
+    if retries < RESTORE_MAX_RETRIES {
+        p.states.insert(window, .Restoring { target: target, started_at: now, retries: retries + 1, retry_timer: .None })
+        [.RetryRestore { window: window, target: target }]
+    } else {
+        p.states.insert(window, .RestoreStalled { target: target })
+        [.Abandoned { window: window }]
+    }
+}
+
+priv fn on_observed_frame(mut p: ParkTable, now: Instant, window: carapace.types.WindowId, frame: carapace.types.Rect, display: DisplayInfo) -> Vec<ParkAction> {
+    let .Some(state) = p.states.get_cloned(window) else { return [] }
+    match move state {
+        .Exempt => [],
+        .Settling { planned, display: park_display, parked_at, attempts } => {
+            if is_parked_at(frame, planned, display) {
+                p.states.insert(window, .Parked { planned: planned, display: move park_display, attempts: attempts })
+                bump_revision(mut p)
+                return []
+            }
+            if now.saturating_since(parked_at) < PARK_SETTLE_GRACE || p.in_unhide_grace(now) { return [] }
+            record_resistance(mut p, now, window, planned, move park_display, attempts)
+        }
+        .Parked { planned, display: park_display, attempts } => {
+            if is_parked_at(frame, planned, display) || p.in_unhide_grace(now) { return [] }
+            record_resistance(mut p, now, window, planned, move park_display, attempts)
+        }
+        .Restoring { target, retry_timer, .. } => {
+            if !frame.is_null() && !target.is_null() && frame.is_close(target, RESTORE_CONFIRM_TOLERANCE) {
+                let _ = p.states.remove(window)
+                bump_revision(mut p)
+                return match retry_timer { .Some(token) => [.CancelRestoreTimer { window: window, token: token }], .None => [] }
+            }
+            []
+        }
+        .RestoreStalled { target } => {
+            if !frame.is_null() && !target.is_null() && frame.is_close(target, RESTORE_CONFIRM_TOLERANCE) {
+                let _ = p.states.remove(window)
+                bump_revision(mut p)
+            }
+            []
+        }
+    }
+}
+
+priv fn record_resistance(mut p: ParkTable, now: Instant, window: carapace.types.WindowId, planned: ParkedPlacement, move display: DisplayUuid, attempts: u32) -> Vec<ParkAction> {
+    bump_revision(mut p)
+    let next_attempts = attempts.saturating_add(1)
+    if next_attempts >= REPARK_ATTEMPT_LIMIT {
+        let repeat = match p.last_truce.get_cloned(window) { .Some(prev) => now >= prev && now.saturating_since(prev) <= EXEMPT_WINDOW, .None => false }
+        p.last_truce.insert(window, now)
+        if repeat { p.states.insert(window, .Exempt) } else { let _ = p.states.remove(window) }
+        [.RehomeToVisible(window)]
+    } else {
+        p.states.insert(window, .Settling { planned: planned.clone(), display: move display, parked_at: now, attempts: next_attempts })
+        [.WritePark { window: window, planned: planned.clone() }]
+    }
+}
+
+pub fn ParkTable.check_invariants(p: ParkTable, tokens: Tokens) -> Result<(), carapace.types.InvariantViolation> {
+    let err: Option<str> = .None
+    p.states.for_each { window, state =>
+        if err is .None {
+            match state {
+                .Settling { attempts, .. } | .Parked { attempts, .. } if attempts >= REPARK_ATTEMPT_LIMIT => {
+                    err = .Some("window $window has attempts=$attempts >= REPARK_ATTEMPT_LIMIT")
+                }
+                .Restoring { retries, retry_timer, .. } => {
+                    if retries > RESTORE_MAX_RETRIES { err = .Some("window $window has retries=$retries > RESTORE_MAX_RETRIES") }
+                    else if retry_timer is .Some(tok) && !tokens.issued(tok) { err = .Some("window $window has unissued restore retry timer $tok") }
+                }
+                .Exempt if !p.last_truce.contains(window) => { err = .Some("exempt window $window is missing a truce timestamp") }
+                _ => {}
+            }
+        }
+    }
+    match move err { .Some(msg) => .Err(carapace.types.InvariantViolation.new("ParkTable", move msg)), .None => .Ok(()) }
+}

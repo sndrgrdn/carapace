@@ -1,0 +1,1069 @@
+namespace carapace.layout
+
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct Gaps {
+    pub horizontal: f64 = 0.0,
+    pub vertical: f64 = 0.0,
+    pub top: f64 = 0.0,
+    pub bottom: f64 = 0.0,
+    pub left: f64 = 0.0,
+    pub right: f64 = 0.0,
+}
+
+pub const Gaps.ZERO: Gaps = Gaps {
+    horizontal: 0.0,
+    vertical: 0.0,
+    top: 0.0,
+    bottom: 0.0,
+    left: 0.0,
+    right: 0.0,
+}
+
+@inline(always)
+pub fn Gaps.all(g: f64) -> Gaps {
+    Gaps {
+        horizontal: g,
+        vertical: g,
+        top: g,
+        bottom: g,
+        left: g,
+        right: g,
+    }
+}
+
+@inline(always)
+pub fn Gaps.inner(gaps: Gaps, axis: carapace.types.Orientation) -> f64 {
+    match axis {
+        .Horizontal => gaps.horizontal,
+        .Vertical => gaps.vertical,
+    }
+}
+
+@inline(always)
+pub fn Gaps.inset(gaps: Gaps, r: carapace.types.Rect) -> carapace.types.Rect {
+    let x: f64 = r.min_x()
+    let y: f64 = r.min_y()
+    let w: f64 = r.width()
+    let h: f64 = r.height()
+    carapace.types.Rect.new(
+        x + gaps.left,
+        y + gaps.top,
+        w - gaps.left - gaps.right,
+        h - gaps.top - gaps.bottom,
+    )
+}
+
+@inline(always)
+pub fn Gaps.values(gaps: Gaps) -> [f64; 6] {
+    [
+        gaps.horizontal,
+        gaps.vertical,
+        gaps.top,
+        gaps.bottom,
+        gaps.left,
+        gaps.right,
+    ]
+}
+
+priv fn same_gaps(a: Gaps, b: Gaps) -> bool {
+    let av: [f64; 6] = a.values()
+    let bv: [f64; 6] = b.values()
+    for i in 0u64..6u64 {
+        if !same_f64(av[i], bv[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct ContainerRectEntry {
+    priv path: Vec<u64>,
+    priv rect: carapace.types.Rect,
+}
+
+pub struct Layout {
+    pub frames: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect>,
+    pub order: Vec<carapace.types.WindowId>,
+    priv container_rects: Vec<ContainerRectEntry>,
+}
+
+pub fn Layout.empty() -> Layout {
+    Layout {
+        frames: std.OrderedMap.new(),
+        order: [],
+        container_rects: [],
+    }
+}
+
+pub fn Layout.new(
+    move frames: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect>,
+    move order: Vec<carapace.types.WindowId>,
+) -> Layout {
+    Layout {
+        frames: move frames,
+        order: move order,
+        container_rects: [],
+    }
+}
+
+priv fn frames_eq(
+    a: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect>,
+    b: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect>,
+) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let .Some(id) = a.key_view_at(i) else { return false }
+        let .Some(rect) = a.value_view_at(i) else { return false }
+        let .Some(other) = b.get_view(id) else { return false }
+        if rect != other {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Eq for Layout {
+    fn eq(a: Layout, b: Layout) -> bool {
+        a.order == b.order && frames_eq(a.frames, b.frames)
+    }
+}
+
+pub fn Layout.excluding(layout: Layout, exclude: Option<carapace.types.WindowId>) -> Layout {
+    match exclude {
+        .None => Layout {
+            frames: layout.frames.clone(),
+            order: layout.order.clone(),
+            container_rects: [],
+        },
+        .Some(id) => {
+            let frames: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect> = layout.frames.clone()
+            let _: Option<carapace.types.Rect> = frames.remove(id)
+            let order: Vec<carapace.types.WindowId> = Vec.with_capacity(layout.order.len())
+            for i in 0u64..layout.order.len() {
+                let wid: carapace.types.WindowId = layout.order[i]
+                if wid != id {
+                    order.push(wid)
+                }
+            }
+            Layout { frames: move frames, order: move order, container_rects: [] }
+        },
+    }
+}
+
+priv fn path_eq_slice(a: Vec<u64>, b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Layout.set_container_rect(mut layout: Layout, path: [u64], rect: carapace.types.Rect) {
+    for i in 0u64..layout.container_rects.len() {
+        if path_eq_slice(layout.container_rects[i].path, path) {
+            layout.container_rects[i].rect = rect
+            return
+        }
+    }
+    let copied: Vec<u64> = Vec.with_capacity(path.len())
+    for i in 0u64..path.len() {
+        copied.push(path[i])
+    }
+    layout.container_rects.push(ContainerRectEntry { path: move copied, rect: rect })
+}
+
+pub fn Layout.container_rect(layout: Layout, path: [u64]) -> Option<carapace.types.Rect> {
+    for i in 0u64..layout.container_rects.len() {
+        if path_eq_slice(layout.container_rects[i].path, path) {
+            return .Some(layout.container_rects[i].rect)
+        }
+    }
+    .None
+}
+
+pub fn Layout.container_rect_count(layout: Layout) -> u64 {
+    layout.container_rects.len()
+}
+
+priv fn layout_all_container_rects_non_negative(layout: Layout) -> bool {
+    for i in 0u64..layout.container_rects.len() {
+        let r: carapace.types.Rect = layout.container_rects[i].rect
+        if !(r.size.width >= 0.0 && r.size.height >= 0.0) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Layout.overlaps(layout: Layout, a: carapace.types.WindowId, b: carapace.types.WindowId) -> bool {
+    let .Some(fa) = layout.frames.get_view(a) else {
+        return false
+    }
+    let .Some(fb) = layout.frames.get_view(b) else {
+        return false
+    }
+    !fa.intersection(fb).is_empty()
+}
+
+pub fn Layout.has_overlaps(layout: Layout) -> bool {
+    for i in 0u64..layout.order.len() {
+        let first: carapace.types.WindowId = layout.order[i]
+        let .Some(a) = layout.frames.get_view(first) else {
+            continue
+        }
+        for j in (i + 1u64)..layout.order.len() {
+            let second: carapace.types.WindowId = layout.order[j]
+            if layout.frames.get_view(second) is .Some(b) {
+                if !a.intersection(b).is_empty() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn Layout.requires_pass(layout: Layout, previous: Layout) -> bool {
+    if !frames_eq(layout.frames, previous.frames) {
+        return true
+    }
+    layout.order != previous.order && (layout.has_overlaps() || previous.has_overlaps())
+}
+
+priv fn subtracting(r: carapace.types.Rect, other: carapace.types.Rect) -> Vec<carapace.types.Rect> {
+    let c: carapace.types.Rect = r.intersection(other)
+    if c.is_empty() {
+        return [r]
+    }
+    let rx: f64 = r.min_x()
+    let ry: f64 = r.min_y()
+    let rw: f64 = r.width()
+    let rh: f64 = r.height()
+    let cx: f64 = c.min_x()
+    let cy: f64 = c.min_y()
+    let cw: f64 = c.width()
+    let ch: f64 = c.height()
+    let out: Vec<carapace.types.Rect> = []
+    if cy > ry {
+        out.push(carapace.types.Rect.new(rx, ry, rw, cy - ry))
+    }
+    if cy + ch < ry + rh {
+        out.push(carapace.types.Rect.new(rx, cy + ch, rw, ry + rh - (cy + ch)))
+    }
+    if cx > rx {
+        out.push(carapace.types.Rect.new(rx, cy, cx - rx, ch))
+    }
+    if cx + cw < rx + rw {
+        out.push(carapace.types.Rect.new(cx + cw, cy, rx + rw - (cx + cw), ch))
+    }
+    out
+}
+
+priv fn Layout.shows_order(layout: Layout, stack: [carapace.types.WindowId], i: u64, j: u64) -> bool {
+    if i >= stack.len() || j >= stack.len() {
+        return false
+    }
+    let .Some(a) = layout.frames.get_view(stack[i]) else {
+        return false
+    }
+    let .Some(b) = layout.frames.get_view(stack[j]) else {
+        return false
+    }
+    let shared: carapace.types.Rect = a.intersection(b)
+    if shared.is_empty() {
+        return false
+    }
+    let rest: Vec<carapace.types.Rect> = [shared]
+    for k in 0u64..i {
+        let .Some(cover) = layout.frames.get_view(stack[k]) else {
+            continue
+        }
+        let next: Vec<carapace.types.Rect> = []
+        for r_idx in 0u64..rest.len() {
+            let pieces: Vec<carapace.types.Rect> = subtracting(rest[r_idx], cover)
+            for p_idx in 0u64..pieces.len() {
+                next.push(pieces[p_idx])
+            }
+        }
+        rest = move next
+        if rest.is_empty() {
+            return false
+        }
+    }
+    !rest.is_empty()
+}
+
+pub fn Layout.raises(layout: Layout, current: [carapace.types.WindowId]) -> Vec<carapace.types.WindowId> {
+    let keys: Vec<(carapace.types.WindowId, carapace.types.Rect)> = layout.frames.entries()
+    let stack: Vec<carapace.types.WindowId> = []
+    for i in 0u64..layout.order.len() {
+        let id: carapace.types.WindowId = layout.order[i]
+        let has_overlap: bool = for k in 0u64..keys.len() {
+            let other: carapace.types.WindowId = keys[k].0
+            if other != id && layout.overlaps(other, id) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_overlap {
+            stack.push(id)
+        }
+    }
+
+    let settled: bool = for i in 0u64..stack.len() {
+        let w: carapace.types.WindowId = stack[i]
+        let covered_by_earlier: bool = for e in 0u64..i {
+            if layout.overlaps(stack[e], w) {
+                break true
+            }
+        } else {
+            false
+        }
+        if covered_by_earlier {
+            continue
+        }
+        let first_in_current: Option<carapace.types.WindowId> = for c_idx in 0u64..current.len() {
+            let cid: carapace.types.WindowId = current[c_idx]
+            if stack.contains(cid) && layout.overlaps(cid, w) {
+                break .Some(cid)
+            }
+        } else {
+            .None
+        }
+        if first_in_current != .Some(w) {
+            break false
+        }
+    } else {
+        true
+    }
+    if settled {
+        return []
+    }
+
+    let pos: std.OrderedMap<carapace.types.WindowId, u64> = std.OrderedMap.new()
+    for i in 0u64..current.len() {
+        let cid: carapace.types.WindowId = current[i]
+        if !pos.contains(cid) {
+            pos.insert(cid, i)
+        }
+    }
+
+    let n: u64 = stack.len()
+    for cand in 0u64..=stack.len() {
+        let ok: bool = true
+        for i in cand..stack.len() {
+            for j in (i + 1u64)..stack.len() {
+                if layout.shows_order(stack.view_of(), i, j) {
+                    let ordered: bool = match pos.get_view(stack[i]) {
+                        .Some(a) => match pos.get_view(stack[j]) {
+                            .Some(b) => a < b,
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    if !ordered {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if !ok {
+                break
+            }
+        }
+        if ok {
+            n = cand
+            break
+        }
+    }
+
+    let out: Vec<carapace.types.WindowId> = Vec.with_capacity(n)
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push(stack[idx])
+    }
+    out
+}
+
+@derive(std.Copy)
+priv struct NodeExtent {
+    priv h_min: f64,
+    priv h_pref: f64,
+    priv v_min: f64,
+    priv v_pref: f64,
+    priv subtree_len: u64,
+}
+
+priv const NODE_EXTENT_ZERO: NodeExtent = NodeExtent {
+    h_min: 0.0,
+    h_pref: 0.0,
+    v_min: 0.0,
+    v_pref: 0.0,
+    subtree_len: 0u64,
+}
+
+@inline(always)
+priv fn NodeExtent.min_for(e: NodeExtent, axis: carapace.types.Orientation) -> f64 {
+    match axis {
+        .Horizontal => e.h_min,
+        .Vertical => e.v_min,
+    }
+}
+
+@inline(always)
+priv fn NodeExtent.pref_for(e: NodeExtent, axis: carapace.types.Orientation) -> f64 {
+    match axis {
+        .Horizontal => e.h_pref,
+        .Vertical => e.v_pref,
+    }
+}
+
+@derive(std.Copy)
+priv struct ExtentAcc {
+    priv sum: f64,
+    priv max: Option<f64>,
+}
+
+priv fn ExtentAcc.new() -> ExtentAcc {
+    ExtentAcc { sum: 0.0, max: .None }
+}
+
+priv fn ExtentAcc.push(mut acc: ExtentAcc, x: f64) {
+    acc.sum += x
+    acc.max = opt_max(acc.max, x)
+}
+
+priv fn ExtentAcc.finish(
+    acc: ExtentAcc,
+    mode: carapace.types.LayoutMode,
+    along: bool,
+    gap: f64,
+    padding: f64,
+    len: u64,
+) -> f64 {
+    if !along {
+        return acc.max ?? 0.0
+    }
+    match mode {
+        .Tiles => {
+            if len == 0u64 {
+                0.0
+            } else {
+                acc.sum + gap * sat_sub_u64(len, 1u64).to_f64()
+            }
+        },
+        .Accordion => {
+            match acc.max {
+                .None => 0.0,
+                .Some(largest) => largest + padding * min_u64(sat_sub_u64(len, 1u64), 2u64).to_f64(),
+            }
+        },
+    }
+}
+
+@inline(always)
+priv fn window_extent(known: f64) -> (f64, f64) {
+    if known > 0.0 {
+        let c: f64 = known.ceil()
+        (c, c)
+    } else {
+        (0.0, USABLE_EXTENT)
+    }
+}
+
+priv fn fill_container_extents_with(
+    c: Container,
+    gaps: Gaps,
+    min_padding: f64,
+    padding: f64,
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    mut table: Vec<NodeExtent>,
+    mut window_count: u64,
+) -> NodeExtent {
+    let idx: u64 = table.len()
+    table.push(NODE_EXTENT_ZERO)
+    let len: u64 = c.len()
+    if len == 0u64 {
+        let entry: NodeExtent = NodeExtent { h_min: 0.0, h_pref: 0.0, v_min: 0.0, v_pref: 0.0, subtree_len: 1u64 }
+        table[idx] = entry
+        return entry
+    }
+    let h_min: ExtentAcc = ExtentAcc.new()
+    let h_pref: ExtentAcc = ExtentAcc.new()
+    let v_min: ExtentAcc = ExtentAcc.new()
+    let v_pref: ExtentAcc = ExtentAcc.new()
+    for i in 0u64..len {
+        let ch: NodeExtent = match c.entries[i].node {
+            .Window(id) => {
+                window_count += 1u64
+                let s: carapace.types.Size = if minimums.is_empty() { carapace.types.Size.ZERO } else { minimums.get_cloned(id) ?? carapace.types.Size.ZERO }
+                let (hm, hp): (f64, f64) = window_extent(s.width)
+                let (vm, vp): (f64, f64) = window_extent(s.height)
+                let entry: NodeExtent = NodeExtent { h_min: hm, h_pref: hp, v_min: vm, v_pref: vp, subtree_len: 1u64 }
+                table.push(entry)
+                entry
+            },
+            .Container(inner) => fill_container_extents_with(inner, gaps, min_padding, padding, minimums, mut table, mut window_count),
+        }
+        h_min.push(ch.h_min)
+        h_pref.push(ch.h_pref)
+        v_min.push(ch.v_min)
+        v_pref.push(ch.v_pref)
+    }
+    let mode: carapace.types.LayoutMode = c.mode()
+    let h_along: bool = c.orientation() == .Horizontal
+    let v_along: bool = c.orientation() == .Vertical
+    let entry: NodeExtent = NodeExtent {
+        h_min: h_min.finish(mode, h_along, gaps.horizontal, min_padding, len),
+        h_pref: h_pref.finish(mode, h_along, gaps.horizontal, padding, len),
+        v_min: v_min.finish(mode, v_along, gaps.vertical, min_padding, len),
+        v_pref: v_pref.finish(mode, v_along, gaps.vertical, padding, len),
+        subtree_len: sat_sub_u64(table.len(), idx),
+    }
+    table[idx] = entry
+    entry
+}
+
+priv fn fill_container_extents(
+    c: Container,
+    gaps: Gaps,
+    padding: f64,
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    mut table: Vec<NodeExtent>,
+    mut window_count: u64,
+) -> NodeExtent {
+    fill_container_extents_with(c, gaps, 0.0, padding, minimums, mut table, mut window_count)
+}
+
+priv fn node_min_extent(
+    node: Node,
+    axis: carapace.types.Orientation,
+    gap: f64,
+    padding: f64,
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+) -> f64 {
+    match node {
+        .Window(id) => {
+            let s: carapace.types.Size = minimums.get_cloned(id) ?? carapace.types.Size.ZERO
+            let known: f64 = match axis { .Horizontal => s.width, .Vertical => s.height }
+            if known > 0.0 { known.ceil() } else { 0.0 }
+        },
+        .Container(c) => {
+            let table: Vec<NodeExtent> = []
+            let count: u64 = 0u64
+            let gaps: Gaps = Gaps { horizontal: gap, vertical: gap }
+            fill_container_extents_with(c, gaps, padding, padding, minimums, mut table, mut count).min_for(axis)
+        },
+    }
+}
+
+@inline(always)
+priv fn accordion_peek(
+    r: carapace.types.Rect,
+    axis: carapace.types.Orientation,
+    last: u64,
+    padding: f64,
+    max_min: f64,
+) -> f64 {
+    let ext: f64 = match axis {
+        .Horizontal => r.width(),
+        .Vertical => r.height(),
+    }
+    let peeks: f64 = min_u64(last, 2u64).to_f64()
+    let content: f64 = num_max(ext / (peeks + 1.0), max_min)
+    if peeks > 0.0 {
+        num_min(padding, num_max(0.0, (ext - content) / peeks))
+    } else {
+        0.0
+    }
+}
+
+@inline(always)
+priv fn accordion_child_rect(
+    r: carapace.types.Rect,
+    axis: carapace.types.Orientation,
+    last: u64,
+    active: u64,
+    p: f64,
+    i: u64,
+) -> carapace.types.Rect {
+    let (l, t): (f64, f64) = if i == 0u64 && i == last {
+        (0.0, 0.0)
+    } else if i == 0u64 {
+        (0.0, p)
+    } else if i == last {
+        (p, 0.0)
+    } else if active > 0u64 && active - 1u64 == i {
+        (0.0, 2.0 * p)
+    } else if active + 1u64 == i {
+        (2.0 * p, 0.0)
+    } else {
+        (p, p)
+    }
+    match axis {
+        .Horizontal => carapace.types.Rect.new(r.min_x() + l, r.min_y(), r.width() - l - t, r.height()),
+        .Vertical => carapace.types.Rect.new(r.min_x(), r.min_y() + l, r.width(), r.height() - l - t),
+    }
+}
+
+priv fn visit_from_active(len: u64, active: u64, f: |u64| -> ()) {
+    f(active)
+    for d in 1u64..len {
+        if active >= d {
+            f(active - d)
+        }
+        let next: u64 = active + d
+        if next < len {
+            f(next)
+        }
+    }
+}
+
+priv fn needs_fit(sizes: [f64], minimums: [f64], total: f64, known_fits: bool) -> bool {
+    if minimums.len() != sizes.len() {
+        return false
+    }
+    let any_short: bool = for i in 0u64..sizes.len() {
+        if sizes[i] < minimums[i] {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_short {
+        return false
+    }
+    known_fits || num_sum(minimums) <= total
+}
+
+priv fn fit_in_place(
+    sizes: [f64],
+    minimums: [f64],
+    total: f64,
+    mut result: Vec<f64>,
+    mut pinned: Vec<bool>,
+) {
+    let pinned_count: u64 = 0u64
+    loop {
+        let short_opt: Option<u64> = .None
+        for i in 0u64..sizes.len() {
+            if !pinned[i] && result[i] < minimums[i] {
+                short_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(short) = short_opt else {
+            break
+        }
+        pinned[short] = true
+        pinned_count += 1u64
+        let free_count: u64 = sat_sub_u64(sizes.len(), pinned_count)
+        let pinned_sum: f64 = 0.0
+        let weight: f64 = 0.0
+        for i in 0u64..sizes.len() {
+            if pinned[i] {
+                pinned_sum += minimums[i]
+            } else {
+                weight += sizes[i]
+            }
+        }
+        let left: f64 = total - pinned_sum
+        for i in 0u64..sizes.len() {
+            result[i] = if pinned[i] {
+                minimums[i]
+            } else if weight > 0.0 {
+                left * sizes[i] / weight
+            } else {
+                left / free_count.to_f64()
+            }
+        }
+    }
+}
+
+priv fn fit_small_in_place(
+    sizes: [f64],
+    minimums: [f64],
+    total: f64,
+    mut result: Vec<f64>,
+) {
+    let n: u64 = sizes.len()
+    let pinned_mask: u64 = 0u64
+    let pinned_count: u64 = 0u64
+    let pinned_sum: f64 = 0.0
+    loop {
+        let short: u64 = n
+        for i in 0u64..n {
+            if ((pinned_mask >> i) & 1u64) == 0u64 && result[i] < minimums[i] {
+                short = i
+                break
+            }
+        }
+        if short == n {
+            break
+        }
+        pinned_mask |= 1u64 << short
+        pinned_count += 1u64
+        pinned_sum += minimums[short]
+        let weight: f64 = 0.0
+        for i in 0u64..n {
+            if ((pinned_mask >> i) & 1u64) == 0u64 {
+                weight += sizes[i]
+            }
+        }
+        let left: f64 = total - pinned_sum
+        let free_count: u64 = sat_sub_u64(n, pinned_count)
+        if weight > 0.0 {
+            let scale: f64 = left / weight
+            for i in 0u64..n {
+                if ((pinned_mask >> i) & 1u64) != 0u64 {
+                    result[i] = minimums[i]
+                } else {
+                    result[i] = scale * sizes[i]
+                }
+            }
+        } else {
+            let share: f64 = if free_count > 0u64 { left / free_count.to_f64() } else { 0.0 }
+            for i in 0u64..n {
+                if ((pinned_mask >> i) & 1u64) != 0u64 {
+                    result[i] = minimums[i]
+                } else {
+                    result[i] = share
+                }
+            }
+        }
+    }
+}
+
+pub fn fit(sizes: [f64], minimums: [f64], total: f64) -> Vec<f64> {
+    let n: u64 = sizes.len()
+    let result: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        result.push(sizes[i])
+    }
+    if !needs_fit(sizes, minimums, total, false) {
+        return result
+    }
+    if n <= 64u64 {
+        fit_small_in_place(sizes, minimums, total, mut result)
+        return result
+    }
+    let pinned: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        pinned.push(false)
+    }
+    fit_in_place(sizes, minimums, total, mut result, mut pinned)
+    result
+}
+
+priv struct LayoutScratch {
+    priv extents: Vec<NodeExtent>,
+    priv rects: Vec<carapace.types.Rect>,
+    priv child_indices: Vec<u64>,
+    priv sizes: Vec<f64>,
+    priv mins: Vec<f64>,
+    priv fitted: Vec<f64>,
+    priv pinned: Vec<bool>,
+}
+
+priv fn layout_scratch_new() -> LayoutScratch {
+    LayoutScratch {
+        extents: [],
+        rects: [],
+        child_indices: [],
+        sizes: [],
+        mins: [],
+        fitted: [],
+        pinned: [],
+    }
+}
+
+priv fn Container.push_tile_rects(
+    c: Container,
+    r: carapace.types.Rect,
+    axis: carapace.types.Orientation,
+    gap: f64,
+    child_base: u64,
+    mut scratch: LayoutScratch,
+) {
+    let len: u64 = c.len()
+    let h: bool = axis == .Horizontal
+    let (origin, ext): (f64, f64) = if h {
+        (r.min_x(), r.width())
+    } else {
+        (r.min_y(), r.height())
+    }
+    let avail: f64 = ext - gap * sat_sub_u64(len, 1u64).to_f64()
+
+    let pref_sum: f64 = 0.0
+    for i in 0u64..len {
+        let e_idx: u64 = scratch.child_indices[child_base + i]
+        pref_sum += scratch.extents[e_idx].pref_for(axis)
+    }
+    let pref_fits: bool = pref_sum <= avail
+
+    let any_short: bool = for i in 0u64..len {
+        let e_idx: u64 = scratch.child_indices[child_base + i]
+        let m: f64 = if pref_fits {
+            scratch.extents[e_idx].pref_for(axis)
+        } else {
+            scratch.extents[e_idx].min_for(axis)
+        }
+        if avail * c.entries[i].ratio < m {
+            break true
+        }
+    } else { false }
+
+    let use_fitted: bool = false
+    if any_short {
+        scratch.mins.clear()
+        scratch.sizes.clear()
+        for i in 0u64..len {
+            let e_idx: u64 = scratch.child_indices[child_base + i]
+            let m: f64 = if pref_fits {
+                scratch.extents[e_idx].pref_for(axis)
+            } else {
+                scratch.extents[e_idx].min_for(axis)
+            }
+            scratch.mins.push(m)
+            scratch.sizes.push(avail * c.entries[i].ratio)
+        }
+        if pref_fits || num_sum(scratch.mins.view_of()) <= avail {
+            scratch.fitted.clear()
+            scratch.pinned.clear()
+            for i in 0u64..len {
+                scratch.fitted.push(scratch.sizes[i])
+                scratch.pinned.push(false)
+            }
+            fit_in_place(
+                scratch.sizes.view_of(),
+                scratch.mins.view_of(),
+                avail,
+                mut scratch.fitted,
+                mut scratch.pinned,
+            )
+            use_fitted = true
+        }
+    }
+
+    let start: f64 = origin
+    let edge: f64 = origin.round()
+    let whole_gap: bool = gap.is_finite() && gap.fract() == 0.0
+    for i in 0u64..len {
+        let sz: f64 = if use_fitted { scratch.fitted[i] } else { avail * c.entries[i].ratio }
+        let end: f64 = start + sz
+        let a: f64 = if whole_gap { edge } else { start.round() }
+        let b: f64 = if sz >= 0.0 {
+            num_max(a, end.round())
+        } else {
+            end.round()
+        }
+        start = end + gap
+        edge = (b + gap).round()
+        let child_rect: carapace.types.Rect = if h {
+            carapace.types.Rect.new(a, r.min_y(), b - a, r.height())
+        } else {
+            carapace.types.Rect.new(r.min_x(), a, r.width(), b - a)
+        }
+        scratch.rects.push(child_rect)
+    }
+}
+
+priv fn lay_out_child(
+    node: Node,
+    child_idx: u64,
+    index: u64,
+    child_rect: carapace.types.Rect,
+    gaps: Gaps,
+    padding: f64,
+    as_tiles: bool,
+    record_paths: bool,
+    mut path: Vec<u64>,
+    mut into: Layout,
+    mut roomy_ok: bool,
+    mut scratch: LayoutScratch,
+) {
+    match node {
+        .Window(id) => {
+            roomy_ok = roomy_ok && child_rect.size.width >= 0.0 && child_rect.size.height >= 0.0
+            into.frames.insert(id, child_rect)
+            into.order.push(id)
+        },
+        .Container(inner) => {
+            if record_paths {
+                path.push(index)
+            }
+            inner.lay_out_impl(
+                child_idx,
+                child_rect,
+                gaps,
+                padding,
+                as_tiles,
+                record_paths,
+                mut path,
+                mut into,
+                mut roomy_ok,
+                mut scratch,
+            )
+            if record_paths {
+                pop_quiet(mut path)
+            }
+        },
+    }
+}
+
+priv fn Container.lay_out_impl(
+    c: Container,
+    node_idx: u64,
+    rect: carapace.types.Rect,
+    gaps: Gaps,
+    padding: f64,
+    as_tiles: bool,
+    record_paths: bool,
+    mut path: Vec<u64>,
+    mut into: Layout,
+    mut roomy_ok: bool,
+    mut scratch: LayoutScratch,
+) {
+    if record_paths {
+        into.set_container_rect(path.view_of(), rect)
+    }
+    roomy_ok = roomy_ok && rect.size.width >= 0.0 && rect.size.height >= 0.0
+    let len: u64 = c.len()
+    if len == 0u64 {
+        return
+    }
+    let child_base: u64 = scratch.child_indices.len()
+    let cursor: u64 = node_idx + 1u64
+    for _ in 0u64..len {
+        scratch.child_indices.push(cursor)
+        cursor += scratch.extents[cursor].subtree_len
+    }
+    let axis: carapace.types.Orientation = c.axis(rect)
+    let tiled: bool = c.mode() == .Tiles || as_tiles
+    let active: u64 = c.active_index()
+    if tiled {
+        let rect_base: u64 = scratch.rects.len()
+        c.push_tile_rects(rect, axis, gaps.inner(axis), child_base, mut scratch)
+        visit_from_active(len, active, { i =>
+            lay_out_child(
+                c.entries[i].node,
+                scratch.child_indices[child_base + i],
+                i,
+                scratch.rects[rect_base + i],
+                gaps,
+                padding,
+                as_tiles,
+                record_paths,
+                mut path,
+                mut into,
+                mut roomy_ok,
+                mut scratch,
+            )
+        })
+        scratch.rects.truncate(rect_base)
+    } else {
+        let max_min_opt: Option<f64> = .None
+        for i in 0u64..len {
+            let e_idx: u64 = scratch.child_indices[child_base + i]
+            max_min_opt = opt_max(max_min_opt, scratch.extents[e_idx].min_for(axis))
+        }
+        let last: u64 = sat_sub_u64(len, 1u64)
+        let p: f64 = accordion_peek(rect, axis, last, padding, max_min_opt ?? 0.0)
+        visit_from_active(len, active, { i =>
+            lay_out_child(
+                c.entries[i].node,
+                scratch.child_indices[child_base + i],
+                i,
+                accordion_child_rect(rect, axis, last, active, p, i),
+                gaps,
+                padding,
+                as_tiles,
+                record_paths,
+                mut path,
+                mut into,
+                mut roomy_ok,
+                mut scratch,
+            )
+        })
+    }
+    scratch.child_indices.truncate(child_base)
+}
+
+priv fn container_lay_out_root_with_scratch(
+    c: Container,
+    rect: carapace.types.Rect,
+    gaps: Gaps,
+    padding: f64,
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    as_tiles: bool,
+    record_paths: bool,
+    mut into: Layout,
+    mut scratch: LayoutScratch,
+) -> bool {
+    let roomy_ok: bool = true
+    if c.is_empty() {
+        if record_paths {
+            let empty_path: Vec<u64> = []
+            into.set_container_rect(empty_path.view_of(), rect)
+        }
+        return rect.size.width >= 0.0 && rect.size.height >= 0.0
+    }
+    scratch.extents.clear()
+    scratch.rects.clear()
+    scratch.child_indices.clear()
+    let window_count: u64 = 0u64
+    let _: NodeExtent = fill_container_extents(c, gaps, padding, minimums, mut scratch.extents, mut window_count)
+    into.order.reserve(window_count)
+    let path: Vec<u64> = []
+    c.lay_out_impl(
+        0u64,
+        rect,
+        gaps,
+        padding,
+        as_tiles,
+        record_paths,
+        mut path,
+        mut into,
+        mut roomy_ok,
+        mut scratch,
+    )
+    roomy_ok
+}
+
+priv fn Container.lay_out_root(
+    c: Container,
+    rect: carapace.types.Rect,
+    gaps: Gaps,
+    padding: f64,
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    as_tiles: bool,
+    record_paths: bool,
+    mut into: Layout,
+) -> bool {
+    let scratch: LayoutScratch = layout_scratch_new()
+    container_lay_out_root_with_scratch(c, rect, gaps, padding, minimums, as_tiles, record_paths, mut into, mut scratch)
+}
+
+pub fn Container.lay_out(
+    c: Container,
+    rect: carapace.types.Rect,
+    gaps: Gaps,
+    padding: f64,
+    minimums: std.OrderedMap<carapace.types.WindowId, carapace.types.Size>,
+    mut into: Layout,
+) {
+    let _: bool = c.lay_out_root(rect, gaps, padding, minimums, false, true, mut into)
+}
+
+priv fn container_lay_out_as_tiles(c: Container, rect: carapace.types.Rect, mut into: Layout) {
+    let mins: std.OrderedMap<carapace.types.WindowId, carapace.types.Size> = std.OrderedMap.new()
+    let _: bool = c.lay_out_root(rect, Gaps.ZERO, 0.0, mins, true, true, mut into)
+}

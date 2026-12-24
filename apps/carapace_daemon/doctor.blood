@@ -1,0 +1,276 @@
+namespace carapace_daemon
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum DoctorLevel { Ok, Warning, Note }
+
+@derive(std.Eq, std.Show)
+priv struct DoctorFinding { level: DoctorLevel, message: str }
+
+pub fn DoctorFinding.ok(move message: str) -> DoctorFinding { DoctorFinding { level: .Ok, message: move message } }
+pub fn DoctorFinding.warning(move message: str) -> DoctorFinding { DoctorFinding { level: .Warning, message: move message } }
+pub fn DoctorFinding.note(move message: str) -> DoctorFinding { DoctorFinding { level: .Note, message: move message } }
+
+@derive(std.Eq, std.Show)
+priv struct DoctorSystemSnapshot {
+    os_version: (i64, i64, i64),
+    all_apps_trust_keys_present: bool,
+    trusted_standard: bool,
+    trusted_all_apps: bool,
+    display_count: u64,
+    screens_have_separate_spaces: Option<bool>,
+    user_spaces_per_display: Vec<(str, u64)>,
+    stage_manager_enabled: Option<bool>,
+    expose_group_apps: Option<bool>,
+    spi_probe: carapace.macos.SpiProbeReport,
+    secure_event_input: carapace.macos.SecureInputStatus,
+    swipe_enabled: bool,
+    swipe_animate: bool,
+    swipe_fingers: u8,
+    native_horiz_swipe_conflict: Option<bool>,
+}
+
+priv fn doctor_protection_override_note(version: (i64, i64, i64)) -> Option<str> {
+    if carapace.macos.is_27_3_or_later(version) {
+        .Some("macOS 27.3+: grant all-apps Accessibility in System Settings > Privacy & Security > System & App Protection Override")
+    } else { .None }
+}
+
+priv fn evaluate_system_checks(s: DoctorSystemSnapshot) -> Vec<DoctorFinding> {
+    let f: Vec<DoctorFinding> = []
+    if s.trusted_all_apps {
+        f.push(DoctorFinding.ok("this terminal has Accessibility (the app needs its own grant)"))
+        if doctor_protection_override_note(s.os_version) is .Some(n) { f.push(DoctorFinding.note(n)) }
+    } else if s.all_apps_trust_keys_present && s.trusted_standard {
+        f.push(DoctorFinding.warning("standard Accessibility is granted, but System & App Protection Override is missing; grant it in System Settings > Privacy & Security > System & App Protection Override"))
+    } else {
+        f.push(DoctorFinding.ok("this terminal has no Accessibility grant; only the app needs one"))
+        if doctor_protection_override_note(s.os_version) is .Some(n) { f.push(DoctorFinding.note(n)) }
+    }
+
+    if s.display_count > 1u64 {
+        match s.screens_have_separate_spaces {
+            .Some(false) => f.push(DoctorFinding.warning("\"Displays have separate Spaces\" is off; enable it in System Settings > Desktop & Dock > Mission Control")),
+            .Some(true) => f.push(DoctorFinding.ok("\"Displays have separate Spaces\" is enabled")),
+            .None => {}
+        }
+    }
+
+    let multi: u64 = 0u64
+    for (label, count) in s.user_spaces_per_display {
+        if count > 1u64 {
+            multi += 1u64
+            f.push(DoctorFinding.warning("$label has $count native Desktop Spaces; Carapace manages virtual workspaces on a single Desktop Space per display"))
+        }
+    }
+    if multi == 0u64 && !s.user_spaces_per_display.is_empty() { f.push(DoctorFinding.ok("each display has a single native Desktop Space")) }
+
+    match s.stage_manager_enabled {
+        .Some(true) => f.push(DoctorFinding.warning("Stage Manager is enabled; disable it in System Settings > Desktop & Dock so it does not interfere with Carapace")),
+        .Some(false) | .None => f.push(DoctorFinding.ok("Stage Manager is off")),
+    }
+    match s.expose_group_apps {
+        .Some(false) => f.push(DoctorFinding.warning("Mission Control \"Group windows by application\" is off; enable it with: defaults write com.apple.dock expose-group-apps -bool true")),
+        .Some(true) => f.push(DoctorFinding.ok("Mission Control groups windows by application")),
+        .None => {}
+    }
+
+    let missing_spi = s.spi_probe.missing()
+    if missing_spi.is_empty() {
+        f.push(DoctorFinding.ok("all ${s.spi_probe.symbols().len()} SkyLight/HIServices SPI symbols resolved"))
+    } else {
+        f.push(DoctorFinding.warning("missing SkyLight/HIServices SPI symbols: ${std.text.join(missing_spi, ", ")}"))
+    }
+
+    match s.secure_event_input {
+        .Inactive => f.push(DoctorFinding.ok("Secure Event Input is inactive")),
+        .Active { pid: .Some(pid) } => f.push(DoctorFinding.warning("Secure Event Input is active (pid ${pid.get()}); global hotkeys cannot fire while it is held")),
+        .Active { pid: .None } => f.push(DoctorFinding.warning("Secure Event Input is active; global hotkeys cannot fire while it is held")),
+    }
+
+    if s.swipe_enabled {
+        let n = s.swipe_fingers
+        match s.native_horiz_swipe_conflict {
+            .Some(true) => f.push(DoctorFinding.warning("macOS native $n-finger horizontal trackpad swipe is enabled and will conflict with [swipe]; disable it or switch it to another finger count in System Settings > Trackpad > More Gestures")),
+            .Some(false) | .None => f.push(DoctorFinding.ok("trackpad $n-finger horizontal swipe has no detected macOS gesture conflict")),
+        }
+        if s.swipe_animate {
+            f.push(DoctorFinding.note("animated [swipe]: grant Screen Recording in System Settings > Privacy & Security > Screen & System Audio Recording for smooth 120fps sliding (falls back to instant switching without it)"))
+        }
+    }
+    f
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_file_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bytes_into_str(move b: std.bytes.Bytes) -> str {
+    match try b.into_str() { .Ok(s) => s, .Err(_) => "<invalid utf8>" }
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    match try b.to_str() { .Ok(s) => s, .Err(_) => "<invalid utf8>" }
+}
+
+priv fn check_journal_dir_writable(dir: str) -> Result<(), str> needs { std.sys.Fs, carapace.macos.MacSys } {
+    let probe_dir = dir.clone()
+    while !fs_exists_quiet(probe_dir) {
+        let parent = try { std.path.parent(probe_dir)? } catch { std.NotFound { .. } => return .Err("no existing parent directory") }
+        if parent == probe_dir { return .Err("no existing parent directory") }
+        probe_dir = parent
+    }
+    let is_dir = try { std.sys.Fs.lstat(probe_dir)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+    if !is_dir { return .Err("$probe_dir is not a directory") }
+    let pid_val = carapace.macos.own_pid().map { move p => p.get() } ?? 0i32
+    let probe = std.path.join(probe_dir, ".carapace-doctor-probe-$pid_val")
+    try {
+        let fd = std.sys.Fs.open(probe, .CreateNew)?
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { kind, path } => return .Err("${std.text.show(kind)}: $path") }
+    let _ = remove_file_best_effort(probe)
+    .Ok(())
+}
+
+priv fn resolve_path(arg: str, cwd: str, home: str) -> str {
+    let joined = if arg.starts_with("/") { arg.clone() }
+        else if arg.starts_with("~/") { let r: view str = arg[2u64..arg.len()]; "${trim_trailing_slashes(home)}/$r" }
+        else { "${trim_trailing_slashes(cwd)}/$arg" }
+    let out: Vec<str> = []
+    for seg in joined.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { if !out.is_empty() { let _ = (try out.pop()).is_ok() } }
+        else { out.push(seg.clone()) }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    let b: [u8] = s
+    while end > 0u64 && b[end - 1u64] == 47u8 { end -= 1u64 }
+    let v: view str = s[0u64..end]
+    v.clone()
+}
+
+priv fn display_label(index: u64, name: str) -> str {
+    let n = index + 1u64
+    if name.is_empty() { "display $n" } else { "display $n ($name)" }
+}
+
+priv struct DoctorReport {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    errors: u64 = 0u64,
+    warnings: u64 = 0u64,
+}
+
+priv fn DoctorReport.ok(mut r: DoctorReport, msg: str) { r.out.push_str("  ok: $msg\n") }
+priv fn DoctorReport.warn(mut r: DoctorReport, msg: str) { r.warnings += 1u64; r.out.push_str("  warning: $msg\n") }
+priv fn DoctorReport.err(mut r: DoctorReport, msg: str) { r.errors += 1u64; r.out.push_str("  error: $msg\n") }
+priv fn DoctorReport.note(mut r: DoctorReport, msg: str) { r.out.push_str("  $msg\n") }
+
+priv fn run_doctor(args: [str], paths: Paths, env: Environment) -> ExitStatus needs { CliHost, std.sys.Fs, std.os.Libc, carapace.macos.MacBridges } {
+    let rep = DoctorReport {}
+    let cfg = paths.config.clone()
+    for i in 0u64..args.len() {
+        if args[i] == "--config" && i + 1u64 < args.len() { cfg = resolve_path(args[i + 1u64], env.current_dir, env.home); break }
+    }
+
+    let screens = carapace.macos.screens()
+    let raw_displays = carapace.macos.Connection.query().displays()
+    let total = raw_displays.len()
+    let plans: Vec<carapace.config.PlanDisplay> = Vec.with_capacity(total)
+    let user_spaces_per_display: Vec<(str, u64)> = Vec.with_capacity(total)
+
+    for idx in 0u64..total {
+        let d = raw_displays[idx]
+        let name = match d.display_id {
+            .Some(did) => for s in screens { if s.display_number == .Some(did.get()) { break s.name.clone() } } else { "" },
+            .None => "",
+        }
+        let user_space_count: u64 = 0u64
+        for sp in d.spaces { if sp.space_type is .User { user_space_count += 1u64 } }
+        user_spaces_per_display.push((display_label(idx, name), user_space_count))
+        let is_main = match d.display_id { .Some(did) => carapace.macos.display_is_main(did), .None => false }
+        plans.push(carapace.config.PlanDisplay { uuid: d.uuid.clone(), monitor: carapace.config.Monitor.new(name, is_main, total) })
+    }
+
+    let (maj, min, pat) = carapace.macos.os_version()
+    let all_pids = try { carapace.macos.all_pids()? } catch { carapace.macos.OsError { .. } => [] }
+    let proc_names: Vec<str> = []
+    for p in all_pids { if carapace.macos.process_name(p) is .Some(n) { proc_names.push(n) } }
+    let tilers = other_tilers(proc_names)
+
+    rep.out.push_str("carapace doctor\n  macOS $maj.$min.$pat; Carapace is developed and tested on macOS 27\n")
+    if maj < 27i64 { rep.err("Carapace needs macOS 27 or later") }
+    rep.out.push_str("  config: $cfg\n  log: ${paths.log}\n")
+
+    let config = if !fs_exists_quiet(cfg) {
+        rep.warn("no config file yet; the app writes the default one on first run")
+        carapace.config.Config.shipped()
+    } else {
+        match provide { FsSource } { try carapace.config.Config.load(cfg) } {
+            .Ok(c) => { rep.ok("parses: ${c.workspaces} workspaces, ${c.bindings.len()} bindings, ${c.rules.len()} window rules"); c }
+            .Err(e) => { rep.err("${std.text.show(e)}"); carapace.config.Config.shipped() }
+        }
+    }
+
+    for f in carapace.commands.check_config(config) {
+        match f.level { .Error => rep.err(f.message), .Warning => rep.warn(f.message) }
+    }
+
+    let journal_dir = support_directory(env.home)
+    match check_journal_dir_writable(journal_dir) {
+        .Ok(_) => rep.ok("recovery journal directory is writable ($journal_dir)"),
+        .Err(why) => rep.err("recovery journal directory is not writable ($journal_dir): $why"),
+    }
+
+    let homes = carapace.config.WorkspacePlan.from_config(config).homes(plans)
+    for idx in 0u64..plans.len() {
+        let plan = plans[idx]
+        let here: Vec<str> = []
+        homes.for_each { w, u => if u == plan.uuid { here.push("${w.get()}") } }
+        let ws_desc = if here.is_empty() { "no workspaces" }
+            else if here.len() == 1u64 { "workspace ${here[0u64]}" }
+            else { "workspaces ${std.text.join(here, ", ")}" }
+        rep.note("${display_label(idx, plan.monitor.name)}: $ws_desc")
+    }
+
+    if tilers.is_empty() { rep.ok("no other tiling window manager is running") }
+    else { rep.warn(carapace.core.other_tilers_warning(tilers)) }
+
+    let snapshot = DoctorSystemSnapshot {
+        os_version: (maj, min, pat),
+        all_apps_trust_keys_present: carapace.macos.all_apps_trust_key_names().is_some(),
+        trusted_standard: carapace.macos.is_trusted_standard(),
+        trusted_all_apps: carapace.macos.is_trusted(),
+        display_count: total,
+        screens_have_separate_spaces: .Some(carapace.macos.screens_have_separate_spaces()),
+        user_spaces_per_display: user_spaces_per_display,
+        stage_manager_enabled: carapace.macos.stage_manager_enabled(),
+        expose_group_apps: carapace.macos.expose_group_apps(),
+        spi_probe: carapace.macos.probe_spi_symbols(),
+        secure_event_input: carapace.macos.secure_event_input(),
+        swipe_enabled: config.swipe.enabled,
+        swipe_animate: config.swipe.animate,
+        swipe_fingers: config.swipe.fingers,
+        native_horiz_swipe_conflict: if config.swipe.enabled { carapace.macos.native_horiz_swipe_enabled(config.swipe.fingers) } else { .None },
+    }
+    for finding in evaluate_system_checks(snapshot) {
+        match finding.level { .Ok => rep.ok(finding.message), .Warning => rep.warn(finding.message), .Note => rep.note(finding.message) }
+    }
+
+    let _ = CliHost.stdout(bytes_to_str(rep.out))
+    rep.out.clear()
+
+    match carapace.socket.send_to_app("list-monitors --focused --format '%{monitor-name}'", paths.socket) {
+        .Some(.Ok(name)) => rep.ok("app is running, focused display: $name"),
+        _ => rep.warn("app is not running (${paths.socket})"),
+    }
+    rep.out.push_str("${rep.errors} errors, ${rep.warnings} warnings\n")
+    let _ = CliHost.stdout(bytes_into_str(move rep.out))
+    if rep.errors == 0u64 { .Success } else { .Failure }
+}

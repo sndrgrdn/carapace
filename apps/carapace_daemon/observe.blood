@@ -1,0 +1,299 @@
+namespace carapace_daemon
+
+priv const NSSCREEN_LAG_RETRY_DELAY: std.time.Duration = std.time.Duration { ns: 20_000_000i64 }
+priv const DOCK_BUNDLE_ID: str = "com.apple.dock"
+
+priv const REFOCUS_EVENT_KINDS: [carapace.macos.EventKind; 8] = [
+    .KeyDown, .LeftMouseDown, .LeftMouseUp, .RightMouseDown,
+    .RightMouseUp, .OtherMouseDown, .OtherMouseUp, .LeftMouseDragged,
+]
+
+priv fn missing_screen_ids<S>(expected_ids: [u32], screens: [S], display_id_of: (S) -> Option<u32>) -> Vec<u32> {
+    let missing: Vec<u32> = []
+    for id in expected_ids {
+        let found = for i in 0u64..screens.len() {
+            if display_id_of(screens[i]) == .Some(id) { break true }
+        } else { false }
+        if !found { missing.push(id) }
+    }
+    missing
+}
+
+priv fn resolve_screens_with_retry<S>(
+    expected_ids: [u32],
+    fetch_screens: () -> Vec<S>,
+    display_id_of: (S) -> Option<u32>,
+    sleep_fn: (std.time.Duration) -> (),
+) -> (Vec<S>, Vec<u32>) {
+    let screens = fetch_screens()
+    if missing_screen_ids(expected_ids, screens.view_of(), display_id_of).is_empty() { return (move screens, []) }
+    sleep_fn(NSSCREEN_LAG_RETRY_DELAY)
+    let retried = fetch_screens()
+    let still_missing = missing_screen_ids(expected_ids, retried.view_of(), display_id_of)
+    (move retried, move still_missing)
+}
+
+priv fn is_rescuable_modal_subrole(subrole: Option<str>) -> bool {
+    subrole is .Some("AXStandardWindow" | "AXDialog" | "AXSystemDialog" | "AXSheet")
+}
+
+priv fn canary_error_ok(err: carapace.macos.AxError) -> bool {
+    err is .NoValue | .AttributeUnsupported | .NotImplemented
+}
+
+priv fn current_wall_time() -> carapace.core.WallTime needs { std.sys.Clock } {
+    carapace.core.WallTime.from_micros(std.time.wall_ns() / 1000i64)
+}
+
+pub struct MacObserveState {
+    own_pid: carapace.types.Pid,
+    boot_session_uuid: Option<str>,
+}
+
+pub fn MacObserveState.new() -> Option<MacObserveState> needs { carapace.macos.MacSys } {
+    let .Some(pid) = carapace.macos.own_pid() else { return .None }
+    .Some(MacObserveState { own_pid: pid, boot_session_uuid: carapace.macos.boot_session_uuid() })
+}
+
+priv fn to_core_window_info(conn: carapace.macos.Connection, sys: carapace.macos.SpiWindowInfo, pid: carapace.types.Pid) -> carapace.core.WindowInfo needs { carapace.macos.MacSpi } {
+    let r: i32 = if !sys.is_document { 0i32 }
+        else if sys.corner_radius >= 0i32 { sys.corner_radius }
+        else { try { conn.window_corner_radius(sys.id)? } catch { carapace.macos.Unavailable { .. } => 0i32 } }
+    let spaces = conn.window_spaces(sys.id)
+    carapace.core.WindowInfo {
+        id: sys.id,
+        pid: pid,
+        level: sys.level,
+        frame: sys.frame,
+        space: if spaces.is_empty() { .None } else { .Some(spaces[0u64]) },
+        ordered_in: sys.is_ordered_in,
+        document: sys.is_document,
+        visible: sys.is_visible,
+        minimized: sys.is_minimized,
+        sticky: carapace.macos.is_sticky_window(sys.tags, spaces.len()),
+        parent: sys.parent,
+        corner_radius: r.to_f64(),
+    }
+}
+
+priv layer MacClock: carapace.core.Clock needs { carapace.macos.MacSys, std.sys.Clock } {
+    fn now() -> carapace.core.Instant { carapace.core.Instant.from_nanos(carapace.macos.uptime_nanos()) }
+    fn wall() -> carapace.core.WallTime { current_wall_time() }
+}
+
+priv layer MacWindowServer(_state: view MacObserveState): carapace.core.WindowServer needs { carapace.macos.MacSpi, carapace.macos.MacSys } {
+    fn window_ids() -> Vec<carapace.types.WindowId> fails { carapace.core.ObserveError } {
+        carapace.macos.Connection.query().all_window_ids()
+    }
+    fn window(id: carapace.types.WindowId) -> Option<carapace.core.WindowInfo> fails { carapace.core.ObserveError } {
+        let conn = carapace.macos.Connection.query()
+        let .Some(sys) = conn.window_info(id) else { return .None }
+        let .Some(pid) = sys.pid else { return .None }
+        .Some(to_core_window_info(conn, sys, pid))
+    }
+    fn windows_batch(ids: [carapace.types.WindowId]) -> std.OrderedMap<carapace.types.WindowId, carapace.core.WindowInfo> fails { carapace.core.ObserveError } {
+        let conn = carapace.macos.Connection.query()
+        let out: std.OrderedMap<carapace.types.WindowId, carapace.core.WindowInfo> = std.OrderedMap.new()
+        for sys in conn.window_infos(ids) {
+            if sys.pid is .Some(pid) { out.insert(sys.id, to_core_window_info(conn, sys, pid)) }
+        }
+        out
+    }
+    fn window_frame(id: carapace.types.WindowId) -> Option<carapace.types.Rect> fails { carapace.core.ObserveError } {
+        carapace.macos.Connection.query().window_frame(id)
+    }
+    fn window_alpha(id: carapace.types.WindowId) -> Option<f64> {
+        carapace.macos.Connection.query().window_alpha(id)
+    }
+    fn window_list(scope: carapace.core.ListScope) -> Vec<carapace.core.ListedWindow> fails { carapace.core.ObserveError } {
+        let opts = match scope {
+            .OnScreen => carapace.macos.ListOptions.ON_SCREEN_ONLY.union(carapace.macos.ListOptions.EXCLUDE_DESKTOP_ELEMENTS),
+            .All => carapace.macos.ListOptions.ALL,
+        }
+        let out: Vec<carapace.core.ListedWindow> = []
+        for e in carapace.macos.windows_slim(opts, .None) {
+            let .Some(id) = e.id else { continue }
+            let .Some(pid) = e.pid else { continue }
+            let .Some(layer_v) = e.layer else { continue }
+            if layer_v < std.i32.MIN.to_i64() || layer_v > std.i32.MAX.to_i64() { continue }
+            out.push(carapace.core.ListedWindow { id: id, pid: pid, level: layer_v.to_i32(), frame: e.bounds ?? carapace.types.Rect.NULL, alpha: e.alpha ?? 0.0 })
+        }
+        out
+    }
+    fn space_window_ids(space: carapace.types.SpaceId, include_minimized: bool) -> Vec<carapace.types.WindowId> fails { carapace.core.ObserveError } {
+        carapace.macos.Connection.query().space_window_ids(space, include_minimized)
+    }
+    fn focused_window() -> Option<carapace.types.WindowId> { carapace.macos.Connection.query().focused_window() }
+    fn desktop_role_windows(display_uuid: view str) -> Vec<carapace.types.WindowId> {
+        carapace.macos.Connection.query().desktop_role_windows(display_uuid.to_owned())
+    }
+}
+
+priv layer MacDisplays: carapace.core.Displays needs { carapace.macos.MacSpi, carapace.macos.MacSys, carapace.macos.MacAppKit, std.sys.Clock } {
+    fn displays() -> Vec<carapace.core.DisplayInfo> fails { carapace.core.ObserveError } {
+        let listed = carapace.macos.Connection.query().displays()
+        if listed.is_empty() { fail .Unavailable }
+        let online_ids: Vec<u32> = []
+        let online_displays: Vec<(carapace.macos.DisplayId, carapace.macos.Display)> = []
+        for e in listed {
+            if e.display_id is .Some(id) && carapace.macos.display_is_online(id) {
+                online_ids.push(id.get())
+                online_displays.push((id, e.clone()))
+            }
+        }
+        let (all_screens, _) = resolve_screens_with_retry(online_ids, { => carapace.macos.screens() }, { s => s.display_number }, { d => std.sys.Clock.sleep(d) })
+        let fallback_scale = if all_screens.is_empty() { 2.0 } else { all_screens[0u64].backing_scale }
+        let pframe: Option<carapace.types.Rect> = if all_screens.is_empty() { .None } else { .Some(all_screens[0u64].frame) }
+        let by_num: std.OrderedMap<u32, (carapace.types.Rect, str, f64)> = std.OrderedMap.new()
+        for s in all_screens {
+            if s.display_number is .Some(num) { by_num.insert(num, (s.visible_frame, s.name.clone(), s.backing_scale)) }
+        }
+        let out: Vec<carapace.core.DisplayInfo> = Vec.with_capacity(online_displays.len())
+        for (id, e) in online_displays {
+            let bounds = carapace.macos.display_bounds(id)
+            let scr = by_num.get_cloned(id.get())
+            let visible_area = match (scr, pframe) {
+                (.Some(info), .Some(p)) => carapace.types.Rect.new(info.0.min_x(), p.max_y() - info.0.max_y(), info.0.width(), info.0.height()),
+                _ => bounds,
+            }
+            let spaces: Vec<carapace.core.SpaceInfo> = []
+            for s in e.spaces {
+                if s.id is .Some(sid) {
+                    let kind: carapace.core.SpaceKind = match s.space_type { .User => .User, .Fullscreen => .Fullscreen, .System | .Other(_) => .System }
+                    spaces.push(carapace.core.SpaceInfo { id: sid, kind: kind })
+                }
+            }
+            out.push(carapace.core.DisplayInfo {
+                uuid: carapace.core.DisplayUuid.new(e.uuid.clone()),
+                id: id.get(),
+                frame: bounds,
+                visible_area: visible_area,
+                main: carapace.macos.display_is_main(id),
+                spaces: spaces,
+                current: e.current_space,
+                name: match scr { .Some(info) => info.1.clone(), .None => "" },
+                backing_scale: match scr { .Some(info) => info.2, .None => fallback_scale },
+            })
+        }
+        out
+    }
+
+    fn point_hits_dock(at: carapace.types.Point) -> bool {
+        let docks = carapace.macos.running_apps_by_bundle_id(DOCK_BUNDLE_ID)
+        !docks.is_empty() && carapace.macos.Connection.query().point_hits_dock(at, docks[0u64])
+    }
+    fn screen_sizes() -> Vec<carapace.types.Size> {
+        let out: Vec<carapace.types.Size> = []
+        for s in carapace.macos.screens() { out.push(s.frame.size) }
+        out
+    }
+    fn screen_refresh_interval() -> Option<std.time.Duration> {
+        match carapace.macos.screen_refresh_interval_ns() { .Some(ns) => .Some(std.time.Duration { ns: ns.to_i64() }), .None => .None }
+    }
+    fn displays_asleep() -> bool { carapace.macos.displays_asleep() }
+}
+
+priv layer MacPointer: carapace.core.Pointer needs { carapace.macos.MacSys } {
+    fn cursor() -> carapace.types.Point { carapace.macos.cursor_location() ?? carapace.types.Point.ZERO }
+    fn left_button_down() -> bool { carapace.macos.input_button_down(.Left) }
+    fn input_counters() -> carapace.core.InputCounters {
+        let drag = carapace.macos.input_seconds_since_last(.LeftMouseDragged)
+        let click = carapace.macos.input_seconds_since_last(.LeftMouseDown)
+        let key = carapace.macos.input_seconds_since_last(.KeyDown)
+        let counts: [u32; 8] = [0u32; 8]
+        for i in 0u64..8u64 { counts[i] = carapace.macos.input_counter(REFOCUS_EVENT_KINDS[i]) }
+        carapace.core.InputCounters { counts: counts, dragged: drag < click.min(key) }
+    }
+}
+
+priv layer MacApps(state: view MacObserveState): carapace.core.Apps needs { carapace.macos.MacAppKit, carapace.macos.MacSpi, carapace.macos.MacSys } {
+    fn frontmost() -> Option<carapace.types.Pid> { carapace.macos.frontmost_pid() }
+    fn key_focus_pid() -> Option<carapace.types.Pid> { carapace.macos.key_focus_pid() }
+    fn app(pid: carapace.types.Pid) -> Option<carapace.core.AppInfo> {
+        let .Some(info) = carapace.macos.running_app(pid) else { return .None }
+        let launched: Option<carapace.core.WallTime> = match info.launch_epoch_micros { .Some(us) => .Some(carapace.core.WallTime.from_micros(us)), .None => .None }
+        .Some(carapace.core.AppInfo { pid: info.pid, bundle_id: info.bundle_id, name: info.name, hidden: info.hidden, terminated: info.terminated, launched: launched })
+    }
+    fn dock_pid() -> Option<carapace.types.Pid> {
+        let docks = carapace.macos.running_apps_by_bundle_id(DOCK_BUNDLE_ID)
+        if docks.is_empty() { .None } else { .Some(docks[0u64]) }
+    }
+    fn running_apps(bundle_id: view str) -> Vec<carapace.types.Pid> { carapace.macos.running_apps_by_bundle_id(bundle_id.to_owned()) }
+    fn own_pid() -> carapace.types.Pid { state.own_pid }
+    fn is_process_alive(pid: carapace.types.Pid) -> bool { carapace.macos.is_process_alive(pid) }
+}
+
+priv layer MacSettings(state: view MacObserveState): carapace.core.Settings needs { carapace.macos.MacSys, carapace.macos.MacAppKit, carapace.macos.MacOverlays } {
+    fn dock() -> carapace.core.DockSettings {
+        carapace.core.DockSettings {
+            autohide: carapace.macos.app_bool_preference("autohide", DOCK_BUNDLE_ID) ?? false,
+            auto_swoosh: carapace.macos.app_bool_preference("workspaces-auto-swoosh", DOCK_BUNDLE_ID) ?? true,
+            separate_spaces: carapace.macos.screens_have_separate_spaces(),
+        }
+    }
+    fn reduce_motion() -> bool { carapace.macos.reduce_motion() }
+    fn boot_session_uuid() -> Option<str> { state.boot_session_uuid.clone() }
+    fn is_screen_locked() -> bool { carapace.macos.is_screen_locked() }
+    fn screen_capture_authorized() -> bool { carapace.macos.screen_capture_authorized() }
+}
+
+priv layer MacAxQuery(
+    state: view MacObserveState,
+    shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
+): carapace.core.AxQuery needs { carapace.macos.MacAx, carapace.macos.MacAppKit, carapace.macos.MacSys } {
+    fn trusted() -> bool { carapace.macos.is_process_trusted() }
+    fn keyboard_window(pid: carapace.types.Pid) -> carapace.core.AxAnswer<Option<carapace.types.WindowId>> { window_answer_shared(pid, .FocusedWindow, shared_resp) }
+    fn main_window(pid: carapace.types.Pid) -> carapace.core.AxAnswer<Option<carapace.types.WindowId>> { window_answer_shared(pid, .MainWindow, shared_resp) }
+    fn is_desktop_focused(pid: carapace.types.Pid) -> bool { carapace.macos.is_desktop_focused(pid) }
+
+    fn ax_canary() -> bool {
+        if !carapace.macos.is_process_trusted() { return false }
+        let .Some(pid) = carapace.macos.frontmost_pid() else { return true }
+        if pid == state.own_pid { return true }
+        let app = carapace.macos.AxElement.application(pid)
+        let _ = (try app.set_messaging_timeout(carapace.macos.MessagingTimeout.from_secs(0.08f32) ?? carapace.macos.MessagingTimeout.QUICK)).is_ok()
+        let ok = match move (try app.element(.FocusedWindow)) {
+            .Ok(.Some(el)) => { el.close(); true }
+            .Ok(.None) => true
+            .Err(e) => canary_error_ok(e),
+        }
+        app.close()
+        ok
+    }
+
+    fn is_minimize_disabled(pid: carapace.types.Pid, w: carapace.types.WindowId) -> bool {
+        if pid == state.own_pid { return false }
+        let .Some(el) = find_window(pid, w, carapace.macos.MessagingTimeout.QUICK) else { return false }
+        let disabled = el.is_minimize_disabled()
+        el.close()
+        disabled
+    }
+
+    fn is_rescuable_modal(pid: carapace.types.Pid, w: carapace.types.WindowId) -> bool {
+        if pid == state.own_pid { return false }
+        let .Some(el) = find_window(pid, w, carapace.macos.MessagingTimeout.QUICK) else { return false }
+        let pos_settable = match try el.is_settable(.Position) { .Ok(b) => b, .Err(_) => false }
+        let subrole: Option<str> = if pos_settable { match try el.string(.Subrole) { .Ok(s) => s, .Err(_) => .None } } else { .None }
+        el.close()
+        pos_settable && is_rescuable_modal_subrole(subrole)
+    }
+}
+
+priv fn map_sky_event(ev: carapace.macos.SkyEvent) -> carapace.core.SkyEvent {
+    let kind: carapace.core.SkyKind = match ev.kind {
+        .WindowUpdate => .WindowUpdate, .WindowClose => .WindowClose, .WindowMove => .WindowMove,
+        .WindowResize => .WindowResize, .WindowReorder => .WindowReorder, .WindowLevel => .WindowLevel,
+        .WindowUnhide => .WindowUnhide, .WindowHide => .WindowHide, .WindowTitle => .WindowTitle,
+        .WindowCreate => .WindowCreate, .WindowDestroy => .WindowDestroy, .SpaceCreated => .SpaceCreated,
+        .SpaceDestroyed => .SpaceDestroyed, .SpaceChange => .SpaceChange, .FrontApp => .FrontApp,
+    }
+    carapace.core.SkyEvent { kind: kind, window: ev.window, pid: ev.pid, space: ev.space }
+}
+
+priv fn map_power_event(ev: carapace.macos.PowerEvent) -> carapace.core.PowerEvent {
+    match ev {
+        .WillSleep => .WillSleep, .DidWake => .DidWake, .ScreensDidSleep => .ScreensDidSleep,
+        .ScreensDidWake => .ScreensDidWake, .SessionResigned => .SessionResigned,
+        .SessionBecameActive => .SessionBecameActive, .ScreenLocked => .ScreenLocked, .ScreenUnlocked => .ScreenUnlocked,
+    }
+}

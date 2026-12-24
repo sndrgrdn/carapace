@@ -1,0 +1,674 @@
+namespace carapace.core
+
+priv const NOT_RUNNING_MSG: str = "tiling is not running"
+
+priv fn Wm.run_in_command(
+    mut wm: Wm,
+    move cmd: carapace.commands.Command,
+    implicit: Option<carapace.types.WindowId>,
+    move env: std.OrderedMap<str, str>,
+    mut fx: Vec<Effect>,
+) -> Result<Reply, TitleQuery> needs { Observe } {
+    let prev = wm.in_command
+    wm.in_command = true
+    let out: Result<Reply, TitleQuery> = if wm.phase.is_busy() { .Ok(.Error("a command is still running")) }
+        else { wm.dispatch_command(move cmd, implicit, move env, mut fx) }
+    wm.in_command = prev
+    out
+}
+
+pub fn Wm.run_line(mut wm: Wm, line: str, origin: CommandOrigin, move to: ReplyTo, move env: std.OrderedMap<str, str>, mut fx: Vec<Effect>) needs { Observe } {
+    if origin is .Socket | .Menu && line == "recover" {
+        if wm.recovery.recoverable() == 0 {
+            wm.outbox.push(Outgoing { to: move to, reply: .Error("no windows from a previous session to restore") })
+        } else {
+            wm.set_enabled_with_restore_reply(false, .Some(move to), mut fx)
+        }
+        return
+    }
+    let parsed: Result<carapace.commands.Command, carapace.commands.CommandError> =
+        try { .Ok(carapace.commands.Command.parse(line)?) } catch { e => .Err(move e) }
+    match move parsed {
+        .Ok(cmd) => wm.run_command(move cmd, origin, move to, .None, move env, mut fx),
+        .Err(err) => wm.outbox.push(Outgoing { to: move to, reply: .Error("$err") }),
+    }
+}
+
+priv fn Wm.run_command(
+    mut wm: Wm,
+    move cmd: carapace.commands.Command,
+    origin: CommandOrigin,
+    move to: ReplyTo,
+    implicit: Option<carapace.types.WindowId>,
+    move env: std.OrderedMap<str, str>,
+    mut fx: Vec<Effect>,
+) needs { Observe } {
+    match move cmd {
+        .Enable(t) => {
+            let on = match t { .On => true, .Off => false, .Toggle => !wm.enablement.is_enabled() }
+            wm.set_enabled(on, mut fx)
+            wm.outbox.push(Outgoing { to: move to, reply: .Ok(if on { "enabled" } else { "disabled" }) })
+        }
+        .ReloadConfig => wm.start_reload(move to, mut fx),
+        .Trigger(t) => wm.run_trigger(t.name, t.pairs.view_of(), move to, mut fx),
+        .Subscribe(sub) => wm.subscribe(sub, origin, move to),
+        .Theme(c) => wm.theme_command(move c, move to, mut fx),
+        .ListThemes { json } => wm.list_themes(json, move to),
+        other => match wm.run_in_command(move other, implicit, move env, mut fx) {
+            .Ok(r) => wm.outbox.push(Outgoing { to: move to, reply: move r }),
+            .Err(titles) => wm.enter_blocker(.CommandRun { reply_to: move to, titles: move titles }),
+        },
+    }
+}
+
+pub fn Wm.run_binding(mut wm: Wm, move cmds: Vec<str>, mut fx: Vec<Effect>, mut work: std.VecDeque<Event>) needs { Observe } {
+    for i in 0..cmds.len() {
+        let line = cmds[i].clone()
+        let to = ReplyTo.Binding(line.clone())
+        let parsed: Result<carapace.commands.Command, carapace.commands.CommandError> =
+            try { .Ok(carapace.commands.Command.parse(line)?) } catch { e => .Err(move e) }
+        match move parsed {
+            .Ok(cmd) => wm.run_command(move cmd, .Binding, move to, .None, std.OrderedMap.new(), mut fx),
+            .Err(e) => wm.outbox.push(Outgoing { to: move to, reply: .Error("$e") }),
+        }
+        if wm.phase.is_busy() {
+            let rest: Vec<str> = []
+            for j in (i + 1)..cmds.len() { rest.push(cmds[j].clone()) }
+            if !rest.is_empty() { work.push_front(.HotkeyMatched { commands: move rest }) }
+            return
+        }
+    }
+}
+
+pub fn Wm.run_lines(mut wm: Wm, move lines: Vec<CommandLine>, mut fx: Vec<Effect>) needs { Observe } {
+    let added = !lines.is_empty()
+    let all_nonzero = true
+    for l in move lines {
+        if l.depth == 0 { all_nonzero = false }
+        wm.lines.push_back(move l)
+    }
+    if !(wm.draining && added && all_nonzero) { wm.resume_lines(mut fx) }
+}
+
+pub fn Wm.resume_lines(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    while !wm.phase.is_busy() && wm.lifecycle.takes_commands() && !wm.in_command {
+        let Some(l) = wm.lines.pop_front() else { return }
+        let draining = wm.draining
+        wm.draining = true
+        let saved_depth = wm.depth
+        wm.depth = l.depth
+        let fx_start = fx.len()
+        wm.run_line(l.line, l.origin, move l.to, move l.env, mut fx)
+        if l.depth > 0 && fx.len() > fx_start { wm.chain.record(fx.view_of()[fx_start..fx.len()], l.depth) }
+        wm.depth = saved_depth
+        wm.draining = draining
+    }
+}
+
+pub fn Wm.run_rule(mut wm: Wm, token: Token, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.classifier.take_rule(token) is .Some(r) {
+        wm.run_command(move r.command, .Rule, .Rule, r.implicit, std.OrderedMap.new(), mut fx)
+    }
+}
+
+pub fn Wm.command_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>, mut work: std.VecDeque<Event>) {
+    match move c {
+        .Spawned { id, result } => if wm.commands.spawns.remove(id) && move result is .Err(e) {
+            fx.push(log_effect(.Warning, "exec /bin/sh: $e"))
+        },
+        .Ax { id, result } => {
+            if !(wm.phase is .Busy { blocker: .CommandRun { .. }, .. }) { return }
+            if std.mem.replace(mut wm.phase, .Idle) is .Busy { blocker: .CommandRun { reply_to, titles }, queued, replies } {
+                let Some(row) = titles.pending.remove(id) else {
+                    wm.phase = .Busy { blocker: .CommandRun { reply_to: move reply_to, titles: move titles }, queued: move queued, replies: move replies }
+                    return
+                }
+                if move result is .Ok(.Title(.Some(t))) && row < titles.rows.len() { titles.rows[row].insert(.WindowTitle, move t) }
+                if titles.pending.is_empty() {
+                    let text = titles.format.render(titles.rows.view_of())
+                    wm.release_busy_state(move replies, move queued, mut work)
+                    wm.outbox.push(Outgoing { to: move reply_to, reply: .Ok(move text) })
+                } else {
+                    wm.phase = .Busy { blocker: .CommandRun { reply_to: move reply_to, titles: move titles }, queued: move queued, replies: move replies }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Wm.dispatch_command(
+    mut wm: Wm,
+    move cmd: carapace.commands.Command,
+    window_in: Option<carapace.types.WindowId>,
+    move env: std.OrderedMap<str, str>,
+    mut fx: Vec<Effect>,
+) -> Result<Reply, TitleQuery> needs { Observe } {
+    let window = window_in
+    let resolved_move_ws: Option<carapace.commands.WorkspaceTarget> = .None
+    if cmd.window() is .Some(id) {
+        let info = try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+        let space: Option<carapace.types.SpaceId> = match info {
+            .Some(i) if i.space.is_some() => i.space,
+            _ => if wm.lifecycle.started() && wm.coordinator.table.get(id) is .Some(w) { w.space } else { .None },
+        }
+        let known_opt: Option<view WindowTable> = if wm.lifecycle.started() { .Some(wm.coordinator.table) } else { .None }
+        let in_list = for e in window_list(.Some([id]), known_opt) { if e.id == id { break true } } else { false }
+        let is_min = info is .Some(i) && i.minimized
+        if !(in_list && !is_min && !wm.is_excluded_native_space(space) && wm.lifecycle.started()
+            && wm.coordinator.is_floating(id).is_some() && wm.virtual_ws.workspace_of(id).is_some())
+        {
+            return .Ok(.Error("window ${id.get()} is not a managed window on a numbered workspace; see `carapace list-windows --all`"))
+        }
+        if cmd is .MoveWindowToWorkspace { target, .. } {
+            match wm.resolve_workspace(target, wm.virtual_ws.workspace_of(id), mut fx) {
+                .Ok(n) => { resolved_move_ws = .Some(.Number(carapace.commands.Ordinal.new(n.get().to_i64()) ?? carapace.commands.Ordinal.MAX)) }
+                .Err(t) => return .Ok(.Error(move t)),
+            }
+        }
+        window = .Some(id)
+    }
+
+    let reply: Reply = match move cmd {
+        .Workspace(t) => wm.switch_workspace(t, mut fx),
+        .WorkspaceBackAndForth => wm.back_and_forth_workspace(mut fx),
+        .MoveWindowToWorkspace { target, follow, .. } => {
+            let w: Option<carapace.types.WindowId> = match window { .Some(id) => .Some(id), .None => wm.focused_window_id() }
+            wm.move_window_to_workspace(resolved_move_ws ?? target, follow, w, mut fx)
+        }
+        .MoveWindowToDisplay { target, follow, .. } => {
+            let w: Option<carapace.types.WindowId> = match window { .Some(id) => .Some(id), .None => wm.focused_window_id() }
+            wm.move_window_to_display(target, follow, w, mut fx)
+        }
+        .Focus { direction, edge } => wm.cmd_focus(direction, edge, mut fx),
+        .FocusMonitor(t) => wm.cmd_focus_monitor(.Ok(t), mut fx),
+        .FocusMonitorNumber(n) => wm.cmd_focus_monitor(.Err(n.get()), mut fx),
+        .Layout { names, .. } => wm.cmd_layout(names, window, mut fx),
+        .Move(d) => wm.cmd_tree("move ${carapace.commands.direction_word(d)}", .Move(d), mut fx),
+        .JoinWith(d) => wm.cmd_tree("join-with ${carapace.commands.direction_word(d)}", .Join(d), mut fx),
+        .Resize { dimension, by } => {
+            let along: Option<carapace.types.Orientation> = match dimension { .Smart => .None, .Width => .Some(.Horizontal), .Height => .Some(.Vertical) }
+            wm.cmd_tree("resize ${dimension.as_str()} $by", .ResizeBy { delta: by.to_f64(), along: along }, mut fx)
+        }
+        .Fullscreen => wm.cmd_tree("fullscreen", .ToggleFullscreen, mut fx),
+        .Rotate(rot) => wm.cmd_tree(if rot == .Clockwise { "rotate" } else { "rotate ccw" }, .Rotate(rot), mut fx),
+        .FlattenWorkspaceTree => wm.cmd_tree("flatten-workspace-tree", .Flatten, mut fx),
+        .BalanceSizes => wm.cmd_tree("balance-sizes", .BalanceSizes, mut fx),
+        .Retile => if wm.lifecycle.started() { wm.coord_reconcile(mut fx); .Ok("retiled") } else { .Error(NOT_RUNNING_MSG) },
+        .ClearMinimumSizes => if wm.lifecycle.started() { wm.frames_forget_minimums(mut fx); wm.coordinator.mark_all_flush(.Animate); .Ok("cleared minimum sizes") } else { .Error(NOT_RUNNING_MSG) },
+        .DebugState => if wm.lifecycle.started() { wm.reconcile_displays(mut fx); .Ok(wm.debug_state()) } else { .Error(NOT_RUNNING_MSG) },
+        .ListWindows(q) => return wm.cmd_list_windows(move q, mut fx),
+        .ListWorkspaces(q) => .Ok(wm.cmd_list_workspaces(q, mut fx)),
+        .ListMonitors(q) => .Ok(wm.cmd_list_monitors(q, mut fx)),
+        .ExecAndForget(shell) => {
+            let id = RequestId.new(wm.tokens.issue())
+            let _ = wm.commands.spawns.insert(id)
+            wm.req(.Commands, .Spawn(SpawnRequest { id: id, command: shell.as_str().to_owned(), env: move env }), mut fx)
+            .Ok("")
+        }
+        other => .Error("'$other' is run by the root"),
+    }
+    .Ok(move reply)
+}
+
+priv fn Wm.apply_on(mut wm: Wm, win: carapace.types.WindowId, name: str, op: carapace.layout.Op, mut fx: Vec<Effect>) -> Option<carapace.layout.Outcome> {
+    if !wm.lifecycle.started() { return .None }
+    let ws = wm.coordinator.workspace_of(win)
+    let out = wm.coordinator.apply_in_workspace(win, op)?
+    if out == .Lost {
+        let s = match ws { .Some(n) => "${n.get()}", .None => "none" }
+        fx.push(log_effect(.Warning, "$name: the layout lost its way in the tree of workspace $s; nothing changed"))
+    }
+    .Some(out)
+}
+
+priv fn Wm.cmd_tree(mut wm: Wm, name: str, op: carapace.layout.Op, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if !wm.lifecycle.started() { return .Error(NOT_RUNNING_MSG) }
+    let Some(w) = wm.effective_focused() else { return .Error("$name: the focused window is not tiled") }
+    let Some(out) = wm.apply_on(w, name, op, mut fx) else { return .Error("$name: the focused window is not tiled") }
+    let changed = match out {
+        .Changed(c) => c,
+        .Done | .Setting(_) => true,
+        .Lost => !(op is .Move(_) | .Join(_) | .Rotate(_) | .ResizeBy { .. }),
+    }
+    .Ok(if changed { name.clone() } else { "$name: nothing to do" })
+}
+
+priv fn Wm.cmd_layout(mut wm: Wm, names: carapace.config.NonEmpty<carapace.commands.LayoutName>, window: Option<carapace.types.WindowId>, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if !wm.lifecycle.started() { return .Error(NOT_RUNNING_MSG) }
+    let id_opt: Option<carapace.types.WindowId> = match window { .Some(id) => .Some(id), .None => wm.effective_focused() }
+    let Some(id) = id_opt else { return .Error("layout: no window carapace manages is focused") }
+    let Some(floating) = wm.coordinator.is_floating(id) else { return .Error("layout: no window carapace manages is focused") }
+    let cur: Vec<carapace.commands.LayoutName> = [if floating { .Floating } else { .Tiling }]
+    if !floating && wm.coordinator.layout_container(id) is .Some(pair) {
+        for d in carapace.commands.LayoutName.describing(pair.0.mode(), pair.0.orientation(), pair.1) { cur.push(d) }
+    }
+    let name = carapace.commands.next_layout(names, cur.view_of())
+    match name {
+        .Floating | .Tiling => { let _ = wm.coord_set_floating(id, name == .Floating, mut fx) }
+        _ => {
+            if floating { let _ = wm.coord_set_floating(id, false, mut fx) }
+            let _ = wm.apply_on(id, "layout $name", .SetLayout { mode: name.mode(), orientation: name.orientation() }, mut fx)
+        }
+    }
+    .Ok("layout $name")
+}
+
+priv fn Wm.tree_focus_step(mut wm: Wm, dir: carapace.types.Direction, wrapping: bool, mut fx: Vec<Effect>) -> Option<Option<carapace.types.WindowId>> needs { Observe } {
+    let w = wm.effective_focused()?
+    let out = wm.apply_on(w, "focus ${carapace.commands.direction_word(dir)}", .FocusToward { direction: dir, wrapping: wrapping }, mut fx)?
+    if out != .Changed(true) { return .Some(.None) }
+    .Some(match wm.coordinator.workspace_of(w) { .Some(s) => wm.coordinator.workspace_focused(s), .None => .None })
+}
+
+priv fn Wm.cmd_focus(mut wm: Wm, dir: carapace.types.Direction, edge: carapace.commands.FocusEdge, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if wm.lifecycle.started() { wm.cancel_refocus(mut fx) }
+    let (outer, action): (bool, carapace.commands.BoundariesAction) = match edge {
+        .Workspace(a) => (false, a.to_boundaries_action()),
+        .AllMonitorsOuterFrame(a) => (true, a),
+    }
+    let Some(found) = wm.tree_focus_step(dir, false, mut fx) else { return wm.focus_on_screen(dir, mut fx) }
+    if found is .Some(id) { return wm.cmd_focus_window(id, mut fx) }
+    if outer && wm.effective_focused() is .Some(w) && wm.displays.display_of_window(wm.virtual_ws, w) is .Some(from) {
+        let line = displays_in_line(from, dir.orientation(), wm.displays.displays())
+        if step_display(line.view_of(), from, dir.is_forward(), action == .WrapAroundAllMonitors) is .Some(d) {
+            let edge_w: Option<carapace.types.WindowId> = if wm.lifecycle.started() && wm.active_workspace_on(d.uuid) is .Some(ws) {
+                wm.coordinator.workspace_edge_window(ws, dir.opposite())
+            } else { .None }
+            return wm.cmd_focus_display(d, edge_w, mut fx)
+        }
+    }
+    let word = carapace.commands.direction_word(dir)
+    match action {
+        .Stop | .WrapAroundAllMonitors => .Ok("no window $word"),
+        .Fail => .Error("no window $word"),
+        .WrapAroundTheWorkspace => match wm.tree_focus_step(dir, true, mut fx) {
+            .Some(.Some(id)) => wm.cmd_focus_window(id, mut fx),
+            _ => .Ok("no window to wrap around to"),
+        },
+    }
+}
+
+priv fn Wm.cmd_focus_monitor(mut wm: Wm, which: Result<carapace.commands.MonitorTarget, i64>, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    wm.reconcile_displays(mut fx)
+    let display: DisplayInfo = match which {
+        .Err(n) => {
+            let all = wm.displays.displays()
+            if n >= 1 && (n - 1).to_u64() < all.len() { all[(n - 1).to_u64()].clone() }
+            else { return .Error("no display $n, there are ${all.len()}") }
+        }
+        .Ok(target) => {
+            let Some(from) = wm.focused_display() else { return .Error("no display") }
+            let line: Vec<DisplayInfo> = match target.direction() {
+                .Some(dir) => displays_in_line(from, dir.orientation(), wm.displays.displays()),
+                .None => {
+                    let l = wm.displays.displays().to_vec()
+                    l.sort_by { a, b =>
+                        if a.frame.min_x() != b.frame.min_x() { if a.frame.min_x() < b.frame.min_x() { .Less } else { .Greater } }
+                        else if a.frame.min_y() < b.frame.min_y() { .Less }
+                        else if a.frame.min_y() > b.frame.min_y() { .Greater }
+                        else { .Equal }
+                    }
+                    move l
+                }
+            }
+            let fwd = match target.direction() { .Some(d) => d.is_forward(), .None => target == .Next }
+            match step_display(line.view_of(), from, fwd, false) {
+                .Some(d) => move d,
+                .None => return .Error(if target.direction().is_none() { "no $target display" } else { "no display $target of the focused one" }),
+            }
+        }
+    }
+    let w: Option<carapace.types.WindowId> = if wm.lifecycle.started() && wm.active_workspace_on(display.uuid) is .Some(ws) {
+        wm.coordinator.workspace_focused(ws)
+    } else { .None }
+    wm.cmd_focus_display(display, w, mut fx)
+}
+
+pub fn Wm.cmd_focus_display(mut wm: Wm, display: DisplayInfo, window: Option<carapace.types.WindowId>, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if wm.lifecycle.started() { wm.cancel_refocus(mut fx) }
+    if window is .Some(w) { return wm.cmd_focus_window(w, mut fx) }
+    if wm.active_workspace_on(display.uuid) is .Some(ws) { let _ = wm.try_switch_workspace(ws) }
+    wm.focus_desktop(display, mut fx)
+    if wm.displays.set_focus_override(.Display(display.uuid.clone())) { wm.hooks_override_changed(mut fx) }
+    let ord = match display_index_of(wm.displays.displays(), display.uuid) { .Some(i) => i + 1, .None => 1 }
+    .Ok("focused display $ord")
+}
+
+priv fn Wm.cmd_focus_window(mut wm: Wm, id: carapace.types.WindowId, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if !wm.lifecycle.started() { return .Error("window ${id.get()} is gone") }
+    let Some(w) = wm.coordinator.table.get(id) else { return .Error("window ${id.get()} is gone") }
+    wm.focus_id(id, mut fx)
+    .Ok("focused window ${id.get()} ${w.app_name ?? ""}")
+}
+
+priv fn Wm.focus_on_screen(mut wm: Wm, dir: carapace.types.Direction, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    wm.reconcile_displays(mut fx)
+    let Some(main) = wm.displays.main_or_first() else { return .Error("no display") }
+    let visible_ids: Option<Vec<carapace.types.WindowId>> = if wm.lifecycle.started() {
+        .Some(wm.virtual_ws.visible_window_ids())
+    } else if main.current is .Some(s) {
+        .Some(try { WindowServer.space_window_ids(s, false)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] })
+    } else { .None }
+    let known: Option<view WindowTable> = if wm.lifecycle.started() { .Some(wm.coordinator.table) } else { .None }
+    let windows = match visible_ids { .Some(ids) => window_list(.Some(ids.view_of()), known), .None => window_list(.None, known) }
+    let front_id = wm.focused_window_id()
+    let Some(front) = (for w in windows { if Option.Some(w.id) == front_id { break Option.Some(w.clone()) } } else { Option.None }) else {
+        return .Error("no focused window")
+    }
+    let (x0, y0) = (front.frame.mid_x(), front.frame.mid_y())
+    let best: Option<WindowEntry> = .None
+    let best_d: f64 = 1.0e308
+    for w in windows {
+        let (dx, dy) = (w.frame.mid_x() - x0, w.frame.mid_y() - y0)
+        let (adx, ady) = (if dx < 0.0 { -dx } else { dx }, if dy < 0.0 { -dy } else { dy })
+        let in_cone = match dir {
+            .Left => dx < 0.0 && adx >= ady,
+            .Right => dx > 0.0 && adx >= ady,
+            .Up => dy < 0.0 && ady >= adx,
+            .Down => dy > 0.0 && ady >= adx,
+        }
+        if in_cone {
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if best.is_none() || d < best_d { best = .Some(w.clone()); best_d = d }
+        }
+    }
+    let Some(next) = best else { return .Error("no window ${carapace.commands.direction_word(dir)}") }
+    wm.focus_window(next.pid, next.id, mut fx)
+    .Ok("focused window ${next.id.get()} ${next.app}")
+}
+
+pub fn Wm.focus_desktop(mut wm: Wm, display: DisplayInfo, mut fx: Vec<Effect>) needs { Observe } {
+    let finders = Apps.running_apps(FINDER_BUNDLE)
+    if finders.is_empty() { return }
+    let finder = finders[0]
+    let Some(front) = Apps.frontmost() else { return }
+    let active_ws = wm.active_workspace_on(display.uuid)
+    if active_ws.is_some() && front_window() is .Some(fw) && wm.virtual_ws.workspace_of(fw) == active_ws { return }
+    let on_screen = try { WindowServer.window_list(.OnScreen)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    let has_visible_finder_win = for w in on_screen {
+        if w.pid == finder && w.level == 0 && !wm.park_table.is_parked_or_settling(w.id)
+            && wm.lifecycle.started() && wm.coordinator.table.get(w.id) is .Some(known) && known.is_normal()
+            && match wm.virtual_ws.workspace_of(w.id) { .Some(ws) => wm.virtual_ws.is_workspace_visible(ws), .None => true }
+        { break true }
+    } else { false }
+    let desktop_wids = WindowServer.desktop_role_windows(display.uuid.raw)
+    let desktop_wid: Option<carapace.types.WindowId> = if desktop_wids.is_empty() { .None } else { .Some(desktop_wids[0]) }
+    if front == finder && (AxQuery.is_desktop_focused(finder) || has_visible_finder_win || desktop_wid.is_none()) { return }
+    let app = match Apps.app(front) { .Some(a) => a.name ?? "the front app", .None => "the front app" }
+    if desktop_wid is .Some(dwid) {
+        fx.push(log_effect(.Info, "focus: focused Finder desktop window ${dwid.get()} in place of $app"))
+        wm.follow_own_switch_on(.Some(display.uuid.clone()), mut fx)
+        let id = RequestId.new(wm.tokens.issue())
+        wm.req(.Focus, .Focus(.Window { id: id, pid: finder, window: dwid, same_app: front == finder }), mut fx)
+    } else if !has_visible_finder_win {
+        fx.push(log_effect(.Info, "focus: activated Finder in place of $app, which has no window here"))
+        wm.follow_own_switch_on(.Some(display.uuid.clone()), mut fx)
+        fx.push(.Request(.Focus(.Activate(finder))))
+    } else {
+        fx.push(log_effect(.Info, "focus: left the keyboard with $app, activating Finder would show its window"))
+    }
+}
+
+priv fn step_display(line: [DisplayInfo], from: DisplayInfo, fwd: bool, wrap: bool) -> Option<DisplayInfo> {
+    let i = display_index_of(line, from.uuid)?
+    if fwd {
+        if i + 1 < line.len() { .Some(line[i + 1].clone()) } else if wrap && !line.is_empty() { .Some(line[0].clone()) } else { .None }
+    } else if i > 0 { .Some(line[i - 1].clone()) }
+    else if wrap && !line.is_empty() { .Some(line[line.len() - 1].clone()) }
+    else { .None }
+}
+
+priv fn displays_in_line(from: DisplayInfo, axis: carapace.types.Orientation, all: [DisplayInfo]) -> Vec<DisplayInfo> {
+    let horiz = axis == .Horizontal
+    let f = from.frame
+    let line: Vec<DisplayInfo> = []
+    for d in all {
+        let g = d.frame
+        let overlap = if horiz {
+            (if g.max_y() < f.max_y() { g.max_y() } else { f.max_y() }) > (if g.min_y() > f.min_y() { g.min_y() } else { f.min_y() })
+        } else {
+            (if g.max_x() < f.max_x() { g.max_x() } else { f.max_x() }) > (if g.min_x() > f.min_x() { g.min_x() } else { f.min_x() })
+        }
+        if d.uuid == from.uuid || overlap { line.push(d.clone()) }
+    }
+    line.sort_by { a, b =>
+        let (x, y) = if horiz { (a.frame.min_x(), b.frame.min_x()) } else { (a.frame.min_y(), b.frame.min_y()) }
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    line
+}
+
+pub fn Wm.try_switch_workspace(mut wm: Wm, ws: carapace.config.WorkspaceNumber) -> bool {
+    try { let _ = wm.virtual_ws.switch(ws)?; true }
+    catch { SwitchError.UnknownWorkspace(_) | SwitchError.DisplayInFullscreen(_) | SwitchError.DisplayOnOtherSpace(_) | SwitchError.NoPreviousWorkspace => false }
+}
+
+pub fn Wm.try_move_window(mut wm: Wm, id: carapace.types.WindowId, to: carapace.config.WorkspaceNumber) -> bool {
+    try { let _ = wm.virtual_ws.move_window(id, to)?; true }
+    catch { SwitchError.UnknownWorkspace(_) | SwitchError.DisplayInFullscreen(_) | SwitchError.DisplayOnOtherSpace(_) | SwitchError.NoPreviousWorkspace => false }
+}
+
+pub fn Wm.focused_display(wm: Wm) -> Option<DisplayInfo> needs { Observe } {
+    wm.displays.focused_display(wm.virtual_ws, .Front { pending: wm.focus.pending_in(wm.now, wm.coordinator.table) })
+}
+
+priv fn Wm.effective_focused(wm: Wm) -> Option<carapace.types.WindowId> needs { Observe } {
+    if !wm.lifecycle.started() { return .None }
+    match wm.focus.pending_in(wm.now, wm.coordinator.table) { .Some(w) => .Some(w), .None => WindowServer.focused_window() }
+}
+
+pub fn Wm.focused_window_id(wm: Wm) -> Option<carapace.types.WindowId> needs { Observe } {
+    match wm.effective_focused() { .Some(w) => .Some(w), .None => front_window() }
+}
+
+priv fn Wm.resolve_workspace(mut wm: Wm, target: carapace.commands.WorkspaceTarget, relative: Option<carapace.config.WorkspaceNumber>, mut fx: Vec<Effect>) -> Result<carapace.config.WorkspaceNumber, str> needs { Observe } {
+    let forward = match target {
+        .Number(n) => {
+            wm.ensure_displays(mut fx)
+            let count = wm.config.workspaces.get()
+            if n.get() >= 1 && n.get().to_u64() <= count && carapace.config.WorkspaceNumber.new(n.get().to_u64()) is .Some(ws) { return .Ok(ws) }
+            return .Err("no workspace ${n.get()}, there are $count")
+        }
+        .Next => true,
+        .Prev => false,
+    }
+    if !wm.sleep_wake.is_layout_suspended() { wm.reconcile_displays(mut fx) }
+    let display: Option<DisplayInfo> = match relative {
+        .Some(ws) => match wm.workspace_display(ws) { .Some(d) => .Some(move d), .None => wm.focused_display() },
+        .None => wm.focused_display(),
+    }
+    let Some(d) = display else { return .Err("not on a numbered workspace") }
+    if wm.display_suspension_error(d.uuid) is .Some(err) { return .Err("$err") }
+    let word = if forward { "next" } else { "previous" }
+    if relative is .Some(rel) {
+        let assigned = wm.virtual_ws.workspaces_on(d.uuid)
+        let Some(p) = (for i in 0..assigned.len() { if assigned[i] == rel { break Option.Some(i) } } else { Option.None }) else {
+            return .Err("not on a numbered workspace")
+        }
+        if forward && p + 1 < assigned.len() { return .Ok(assigned[p + 1]) }
+        if !forward && p > 0 { return .Ok(assigned[p - 1]) }
+        return .Err("no $word workspace on this display")
+    }
+    match wm.virtual_ws.step_on_display(d.uuid, forward) { .Some(ws) => .Ok(ws), .None => .Err("no $word workspace on this display") }
+}
+
+priv fn Wm.switch_workspace(mut wm: Wm, target: carapace.commands.WorkspaceTarget, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    match wm.resolve_workspace(target, .None, mut fx) { .Ok(n) => wm.show_workspace(n, .None, mut fx), .Err(t) => .Error(move t) }
+}
+
+priv fn Wm.back_and_forth_workspace(mut wm: Wm, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    wm.ensure_displays(mut fx)
+    let Some(pair) = wm.virtual_ws.last_focused_workspace() else { return .Error("no previous workspace") }
+    wm.show_workspace(pair.1, .None, mut fx)
+}
+
+pub fn Wm.show_workspace(mut wm: Wm, n: carapace.config.WorkspaceNumber, focus_window: Option<carapace.types.WindowId>, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    wm.show_workspace_inner(n, focus_window, true, mut fx)
+}
+
+pub fn Wm.show_workspace_inner(mut wm: Wm, n: carapace.config.WorkspaceNumber, focus_window: Option<carapace.types.WindowId>, abort_swipe: bool, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if abort_swipe { wm.swipe_transition_abort(mut fx) }
+    if wm.sleep_wake.is_layout_suspended() { return .Error("layout is suspended") }
+    wm.ensure_displays(mut fx)
+    if wm.coordinator.overview_active() { return .Error("Mission Control is open") }
+    let Some(display) = wm.workspace_display(n) else { return .Error("no workspace ${n.get()}, there are ${wm.config.workspaces.get()}") }
+    let elsewhere = match wm.focused_display() { .Some(d) => d.uuid != display.uuid, .None => true }
+    if wm.active_workspace_on(display.uuid) == .Some(n) && !elsewhere && focus_window.is_none() {
+        let _ = wm.try_switch_workspace(n)
+        return .Ok("already on workspace ${n.get()}")
+    }
+    let sw_res: Result<SwitchOutcome, SwitchError> = try { .Ok(wm.virtual_ws.switch(n)?) } catch { e => .Err(move e) }
+    let outcome = match move sw_res { .Ok(o) => move o, .Err(err) => return .Error("$err") }
+    if outcome.from != .Some(outcome.to) {
+        if wm.drag.dragging() is .Some(w) && !wm.virtual_ws.is_window_visible(w) { wm.drag_cancel(mut fx) }
+        if outcome.from is .Some(from) { wm.frames_forget_workspace(from, mut fx) }
+        wm.hooks_workspace_changing(outcome.display, outcome.from, outcome.to, mut fx)
+        wm.follow_own_switch_on(.Some(outcome.display.clone()), mut fx)
+        wm.borders_workspaces_changed(mut fx)
+        wm.show_workspace_windows(outcome.to, outcome.show.view_of(), display, mut fx)
+        wm.park_workspace_windows(outcome.park.view_of(), display, mut fx)
+        wm.recovery_mark_dirty(mut fx)
+        wm.hooks_workspace_changed(outcome.display, outcome.from, outcome.to, mut fx)
+        wm.ui_refresh(mut fx)
+    }
+    if focus_window is .Some(w) {
+        if wm.lifecycle.started() { wm.focus_id(w, mut fx) }
+    } else {
+        let target_win: Option<carapace.types.WindowId> = if wm.lifecycle.started() { wm.workspace_focus_target(outcome.to) } else { .None }
+        let _ = wm.cmd_focus_display(display, target_win, mut fx)
+    }
+    .Ok("workspace ${n.get()}")
+}
+
+priv fn Wm.workspace_focus_target(wm: Wm, ws: carapace.config.WorkspaceNumber) -> Option<carapace.types.WindowId> {
+    if wm.coordinator.workspace_focused(ws) is .Some(id) && wm.coordinator.table.get(id) is .Some(w) && wm.is_manageable(w) {
+        return .Some(id)
+    }
+    for id in wm.virtual_ws.windows_on(ws) {
+        if wm.coordinator.table.get(id) is .Some(w) && wm.is_manageable(w) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn Wm.move_window_to_workspace(mut wm: Wm, target: carapace.commands.WorkspaceTarget, follow: carapace.commands.Follow, window: Option<carapace.types.WindowId>, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    let n = match wm.resolve_workspace(target, .None, mut fx) { .Ok(ws) => ws, .Err(t) => return .Error(move t) }
+    wm.relocate_window(window, n, "workspace ${n.get()}", .Ok(n), follow, mut fx)
+}
+
+priv fn Wm.move_window_to_display(mut wm: Wm, target: carapace.commands.DisplayTarget, follow: carapace.commands.Follow, window: Option<carapace.types.WindowId>, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    if !wm.sleep_wake.is_layout_suspended() { wm.reconcile_displays(mut fx) }
+    let Some(w) = window else { return .Error("no focused window") }
+    let Some(from) = wm.displays.display_of_window(wm.virtual_ws, w) else { return .Error("no focused window") }
+    let ds = wm.displays.displays()
+    if ds.len() <= 1 { return .Error("no other display") }
+    let Some(at) = display_index_of(ds, from.uuid) else { return .Error("no other display") }
+    let n = if target == .Next { (at + 1) % ds.len() } else { (at + ds.len() - 1) % ds.len() }
+    let to_disp = ds[n].clone()
+    if wm.display_suspension_error(to_disp.uuid) is .Some(err) { return .Error("$err") }
+    let to_ws: Option<carapace.config.WorkspaceNumber> = match wm.virtual_ws.display_state(to_disp.uuid) { .Some(s) => s.active(), .None => .None }
+    let Some(ws) = to_ws else { return .Error("display ${n + 1} has no workspace") }
+    wm.relocate_window(.Some(w), ws, "display ${n + 1}", .Err(n + 1), follow, mut fx)
+}
+
+priv fn Wm.relocate_window(
+    mut wm: Wm,
+    window_opt: Option<carapace.types.WindowId>,
+    to_ws: carapace.config.WorkspaceNumber,
+    destination: str,
+    dest_tag: Result<carapace.config.WorkspaceNumber, u64>,
+    follow: carapace.commands.Follow,
+    mut fx: Vec<Effect>,
+) -> Reply needs { Observe } {
+    if wm.sleep_wake.is_layout_suspended() { return .Error("layout is suspended") }
+    if wm.coordinator.overview_active() { return .Error("Mission Control is open") }
+    let Some(window) = window_opt else { return .Error("no focused window") }
+    if !wm.lifecycle.started() || !wm.coordinator.table.contains(window) { return .Error("window ${window.get()} is not managed") }
+    let Some(to_display) = wm.workspace_display(to_ws) else { return .Error("no workspace ${to_ws.get()}, there are ${wm.config.workspaces.get()}") }
+    if wm.display_suspension_error(to_display.uuid) is .Some(err) { return .Error("$err") }
+    let from_ws = wm.virtual_ws.workspace_of(window)
+    if from_ws == .Some(to_ws) {
+        return match follow {
+            .Follow => {
+                let shown = wm.show_workspace(to_ws, .Some(window), mut fx)
+                if !shown.is_ok() { shown } else { wm.after_move(window, dest_tag, follow, mut fx) }
+            }
+            .Stay => .Ok("window ${window.get()} is already on $destination"),
+        }
+    }
+    let refocus_from: Option<carapace.config.WorkspaceNumber> = if follow == .Stay && wm.effective_focused() == .Some(window) { from_ws } else { .None }
+    let from_display: Option<DisplayInfo> = match from_ws { .Some(w) => wm.workspace_display(w), .None => .None }
+    if wm.tiling().is_on() && wm.capture_pre_park_frame(window) is .Some(pre) { wm.pre_park_frames.insert(window, pre) }
+    let mv_res: Result<MoveOutcome, SwitchError> = try { .Ok(wm.virtual_ws.move_window(window, to_ws)?) } catch { e => .Err(move e) }
+    let outcome = match move mv_res { .Ok(o) => o, .Err(e) => return .Error("$e") }
+    wm.frames_stop_window_anim(window, mut fx)
+    if wm.coordinator.is_floating(window) == .Some(false) {
+        if wm.drag.dragging() == .Some(window) { wm.drag_cancel(mut fx) }
+        let tabs: TabEligibility = match wm.coordinator.tracked.get_cloned(window) {
+            .Some(prev) => {
+                cancel_tracked_timers(window, prev, mut fx)
+                if prev is .Tiling(.Tiled { workspace: old_ws, .. }) && !wm.coord_take_over_tile(window, old_ws, mut fx) {
+                    let _ = wm.coordinator.remove_from_workspace(old_ws, window)
+                }
+                prev.tab_eligibility()
+            }
+            .None => .Eligible,
+        }
+        let _ = wm.place_tiled_in_workspace(window, to_ws, .None, tabs, outcome.now_visible, mut fx)
+        wm.coord_settle_tabs(window, mut fx)
+        wm.check_release_fallback(mut fx)
+    }
+    let tiled_at_dest = wm.coordinator.workspace_of(window) == .Some(to_ws)
+    if !tiled_at_dest && wm.tiling().is_on() && from_display is .Some(from_disp) && from_disp.uuid != to_display.uuid {
+        let base = wm.pre_park_frames.get_cloned(window) ?? match wm.coordinator.table.get(window) { .Some(w) => w.frame, .None => carapace.types.Rect.ZERO }
+        if !base.is_null() {
+            wm.pre_park_frames.insert(window, carapace.types.Rect.new(
+                to_display.frame.min_x() + std.f64.max(0.0, base.min_x() - from_disp.frame.min_x()),
+                to_display.frame.min_y() + std.f64.max(0.0, base.min_y() - from_disp.frame.min_y()),
+                base.width(), base.height(),
+            ))
+        }
+    }
+    if follow == .Follow && !outcome.now_visible {
+        let _ = wm.show_workspace(to_ws, .Some(window), mut fx)
+    } else if outcome.now_visible {
+        if tiled_at_dest {
+            wm.flush_workspace(to_ws, mut fx)
+        } else if wm.pre_park_frames.remove(window) is .Some(raw_target) {
+            let target = clamp_into_display(raw_target, to_display)
+            if wm.needs_unpark(window) {
+                if wm.begin_unpark(window, target, mut fx) is .Some(t) { wm.submit_park_jobs([(window, t)], mut fx) }
+            } else if from_display is .Some(f) && f.uuid != to_display.uuid {
+                wm.submit_park_jobs([(window, target)], mut fx)
+            }
+        }
+    } else {
+        let park_display = match from_display {
+            .Some(d) => match wm.displays.display(d.uuid) { .Some(live) if !wm.display_suspended(live.uuid) => move live, _ => to_display.clone() },
+            .None => to_display.clone(),
+        }
+        wm.park_workspace_windows([window], park_display, mut fx)
+    }
+    wm.recovery_mark_dirty(mut fx)
+    wm.borders_mark_window(window)
+    if refocus_from is .Some(from) {
+        match wm.workspace_focus_target(from) {
+            .Some(s) if s != window => wm.focus_id(s, mut fx),
+            _ => if from_display is .Some(fd) { wm.focus_desktop(fd, mut fx) },
+        }
+    }
+    wm.after_move(window, dest_tag, follow, mut fx)
+}
+
+priv fn Wm.after_move(mut wm: Wm, win: carapace.types.WindowId, dest: Result<carapace.config.WorkspaceNumber, u64>, follow: carapace.commands.Follow, mut fx: Vec<Effect>) -> Reply needs { Observe } {
+    match dest {
+        .Ok(n) => {
+            if follow == .Follow && wm.virtual_ws.is_workspace_visible(n) && wm.lifecycle.started() { wm.focus_id(win, mut fx) }
+            .Ok("moved window ${win.get()} to workspace ${n.get()}")
+        }
+        .Err(ord) => {
+            if follow == .Follow && wm.lifecycle.started() { wm.focus_id(win, mut fx) }
+            .Ok("moved window ${win.get()} to display $ord")
+        }
+    }
+}

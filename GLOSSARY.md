@@ -1,19 +1,19 @@
-# Gary WM glossary
+# Carapace glossary
 
-Gary WM is a macOS tiling window manager built for the Gary ecosystem. Use these canonical terms across code, docs, and tests, and avoid the listed alternatives.
+Carapace is a standalone macOS tiling window manager. Use these canonical terms across code, docs, and tests, and avoid the listed alternatives.
 
 ## Architecture and runtime
 
 **Daemon**:
-The AppKit background process (`gary-wm-daemon`) that runs the `Wm` core against macOS (`pkg/gary_wm/macos`), serves the Unix domain socket, manages borders/overlays, and spawns the crash-recovery watchdog.
+The AppKit background process (`carapace-daemon`) that runs the `Wm` core against macOS (`pkg/carapace/macos`), serves the Unix domain socket, manages borders/overlays, and spawns the crash-recovery watchdog.
 _Avoid_: Server, agent, app process
 
 **CLI**:
-The zero-AppKit command-line frontend (`gary-wm`) that talks to the Daemon over the Unix domain socket, streams `subscribe` notices, and launches the Daemon when requested.
+The zero-AppKit command-line frontend (`carapace`) that talks to the Daemon over the Unix domain socket, streams `subscribe` notices, and launches the Daemon when requested.
 _Avoid_: Frontend, tool, wrapper
 
 **Core**:
-The pure (`caps: []`) window manager engine in `pkg/gary_wm/core` owning `Wm`, all explicit state machines (`M0`–`M35`), the `Observe` effect bundle, and the deterministic `sim` test harness.
+The pure (`caps: []`) window manager engine in `pkg/carapace/core` owning `Wm`, all explicit state machines (`M0`–`M35`), the `Observe` effect bundle, and the deterministic `sim` test harness.
 _Avoid_: Engine, backend, controller
 
 **Observe**:
@@ -59,7 +59,7 @@ A GPU `CALayer` overlay panel (`BorderWindow`, `M21`–`M22`) tracking the activ
 _Avoid_: Outline, highlight, frame
 
 **Swipe Curtain**:
-The 120fps `CALayer` overlay (`SwipeTransition`, `M18`) driven by `ScreenCaptureKit` workspace and wallpaper snapshots during multi-finger trackpad workspace swipes.
+The 120fps `CALayer` overlay (`SwipeTransition`, `M18`) driven by `ScreenCaptureKit` workspace and desktop wallpaper snapshots during multi-finger trackpad workspace swipes.
 _Avoid_: Transition window, screenshot overlay
 
 **Recovery Journal**:

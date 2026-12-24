@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates Gary WM's layered macOS icon assets and docs icon from Gary's snail artwork."""
+"""Generates Carapace's layered macOS icon assets and docs icon from Carapace's snail artwork."""
 
 import math
 import os
@@ -163,7 +163,7 @@ def panes_markup(p):
 """
 
 
-def gary_markup(p):
+def snail_markup(p):
     return f"""
   <g transform="translate(46, 56) scale(0.91)">
     <ellipse cx="520" cy="770" rx="340" ry="24" fill="url(#ground)"/>
@@ -236,12 +236,12 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     p = build_parts()
 
-    assets_dir = os.path.join(root, "Resources", "GaryWM.icon", "Assets")
+    assets_dir = os.path.join(root, "Resources", "Carapace.icon", "Assets")
     os.makedirs(assets_dir, exist_ok=True)
 
     # Layered full-bleed PNGs for macOS 27 Icon Composer / actool (squircle applied by macOS).
     render_png(wrap_svg(p, panes_markup(p), full_bleed=True), os.path.join(assets_dir, "tiled-backdrop.png"), 1024)
-    render_png(wrap_svg(p, gary_markup(p), full_bleed=True), os.path.join(assets_dir, "gary-snail.png"), 1024)
+    render_png(wrap_svg(p, snail_markup(p), full_bleed=True), os.path.join(assets_dir, "carapace-snail.png"), 1024)
 
     # Standalone 512x512 squircle PNG for README and docs.
     docs_svg = wrap_svg(
@@ -249,7 +249,7 @@ def main():
         f"""
 <rect x="100" y="100" width="824" height="824" rx="185" fill="#dfe2ec"/>
 <g clip-path="url(#squircleClip)">{panes_markup(p)}</g>
-{gary_markup(p)}
+{snail_markup(p)}
 """,
         full_bleed=False,
     )

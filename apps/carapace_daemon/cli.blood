@@ -1,0 +1,277 @@
+namespace carapace_daemon
+
+priv const LOG_LIMIT_BYTES: u64 = 5_000_000u64
+priv const LOCAL_COMMANDS: [str; 10] = ["app", "recover", "debug", "doctor", "help", "--help", "-h", "version", "--version", "-v"]
+priv const DEBUG_USAGE: str = "usage: carapace debug events|windows|ax-close <id>|ax-minimize <id>|ax-unminimize <id>|ax-frame <id> <x> <y> <w> <h>|hide-app <pid>|unhide-app <pid>\n"
+priv const NOT_REGISTERED: str = "debug: could not register for WindowServer notifications\n"
+priv const DEBUG_ACTIONS: [str; 6] = ["ax-close", "ax-minimize", "ax-unminimize", "ax-frame", "hide-app", "unhide-app"]
+
+priv fn word_of(arg: str, words: [str]) -> Option<str> {
+    for w in words { if arg == w { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn other_tilers(names: [str]) -> Vec<str> { carapace.core.tilers_named(names) }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ExitStatus { Success, Failure, Usage }
+
+pub fn ExitStatus.code(s: ExitStatus) -> u8 { match s { .Success => 0u8, .Failure => 1u8, .Usage => 64u8 } }
+
+@derive(std.Eq, std.Show)
+pub struct Bundle { identifier: Option<str> = .None, short_version: Option<str> = .None, build: Option<str> = .None }
+
+priv fn empty_bundle() -> Bundle { Bundle {} }
+
+@derive(std.Eq, std.Show)
+pub struct Environment { home: str, temp_dir: str, current_dir: str, bundle: Bundle }
+
+@derive(std.Eq, std.Show)
+pub struct Paths { socket: str, config: str, log: str }
+
+pub fn Paths.new(env: Environment) -> Paths {
+    let trimmed = trim_trailing_slashes(env.temp_dir)
+    let base = if trimmed.is_empty() && env.temp_dir.starts_with("/") { "/" } else { trimmed }
+    Paths {
+        socket: std.path.join(base, "carapace.sock"),
+        config: carapace.config.default_config_path(env.home),
+        log: std.path.join(env.home, "Library/Logs/carapace.log"),
+    }
+}
+
+priv fn version_text(b: Bundle) -> str { "carapace ${b.short_version ?? "dev"} (${b.build ?? "0"})\n" }
+
+priv service CliHost {
+    fn stdout(text: str) -> bool
+    fn stderr(text: str)
+    fn read_stdin_to_end() -> Vec<u8>
+    fn ignore_recovery_signals()
+    fn stdout_is_discarded() -> bool
+    fn redirect_output(log_path: str)
+    fn launch(paths: Paths) -> ExitStatus
+}
+
+priv fn fail_cli(text: str) -> ExitStatus needs { CliHost } { CliHost.stderr(text); .Failure }
+
+priv fn deliver_reply(reply: carapace.socket.Reply) -> ExitStatus needs { CliHost } {
+    match reply {
+        .Ok(t) => { if !t.is_empty() { let _ = CliHost.stdout("$t\n") }; .Success }
+        .Error(t) => { if !t.is_empty() { CliHost.stderr("$t\n") }; .Failure }
+    }
+}
+
+priv enum CliOutcome { Done(ExitStatus), LaunchDaemon(Paths) }
+
+priv fn prepare_launch_app(paths: Paths) -> CliOutcome needs { CliHost, std.os.Libc, std.sys.Fs } {
+    if carapace.socket.app_is_running(paths.socket) { return .Done(fail_cli("carapace: already running (${paths.socket})\n")) }
+    provide { FsSource } { carapace.config.write_default_if_missing(paths.config) }
+    .LaunchDaemon(paths.clone())
+}
+
+priv fn send_cli(line: str, paths: Paths) -> ExitStatus needs { CliHost, std.os.Libc } {
+    match carapace.socket.send_to_app(line, paths.socket) {
+        .Some(r) => deliver_reply(r),
+        .None => fail_cli("carapace: app is not running (${paths.socket})\n"),
+    }
+}
+
+priv fn subscribe_cli(line: str, paths: Paths) -> ExitStatus needs { CliHost, std.os.Libc } {
+    match move carapace.socket.subscribe(line, paths.socket) {
+        .None => fail_cli("carapace: app is not running (${paths.socket})\n"),
+        .Some(.Err(r)) => deliver_reply(r),
+        .Some(.Ok(l)) => {
+            loop {
+                match l.next_line() {
+                    .None => break,
+                    .Some(.Ok(text)) => if !CliHost.stdout("$text\n") { l.close(); return .Success },
+                    .Some(.Err(e)) => { l.close(); return fail_cli("carapace: ${std.text.show(e)}\n") }
+                }
+            }
+            l.close()
+            .Success
+        }
+    }
+}
+
+priv fn run_cli_outcome(args: [str], env: Environment) -> CliOutcome needs { CliHost, std.sys.Fs, std.sys.Clock, std.os.Libc, carapace.macos.MacBridges } {
+    if args.len() == 2u64 && args[0u64] == "--recover-parked" { return .Done(run_recover_parked(args[1u64])) }
+    let paths = Paths.new(env)
+    if args.is_empty() {
+        if env.bundle.identifier.is_none() { CliHost.stderr(carapace.commands.USAGE); return .Done(.Usage) }
+        if CliHost.stdout_is_discarded() {
+            let sz: u64 = try {
+                let meta = std.sys.Fs.lstat(paths.log)?
+                if meta.kind == .File || meta.kind == .Symlink { meta.len } else { 0u64 }
+            } catch { std.sys.IoError { .. } => 0u64 }
+            if sz > LOG_LIMIT_BYTES { let _ = remove_file_best_effort(paths.log) }
+            CliHost.redirect_output(paths.log)
+        }
+        return prepare_launch_app(paths)
+    }
+    let rest: [str] = args[1u64..args.len()]
+    match word_of(args[0u64], LOCAL_COMMANDS) ?? "" {
+        "app" => prepare_launch_app(paths),
+        "recover" => .Done(send_cli("recover", paths)),
+        "debug" => .Done(run_debug(rest)),
+        "doctor" => .Done(run_doctor(rest, paths, env)),
+        "help" | "--help" | "-h" => { let _ = CliHost.stdout(carapace.commands.help_text(paths.socket)); .Done(.Success) }
+        "version" | "--version" | "-v" => { let _ = CliHost.stdout(version_text(env.bundle)); .Done(.Success) }
+        _ => {
+            let line = carapace.commands.line(args)
+            match try carapace.commands.Command.parse(line) {
+                .Ok(.Subscribe(_)) => .Done(subscribe_cli(line, paths)),
+                .Ok(_) => .Done(send_cli(line, paths)),
+                .Err(e) => .Done(fail_cli("carapace: ${std.text.show(e)}\n")),
+            }
+        }
+    }
+}
+
+priv fn run_cli(args: [str], env: Environment) -> ExitStatus needs { CliHost, std.sys.Fs, std.sys.Clock, std.os.Libc, carapace.macos.MacBridges } {
+    match run_cli_outcome(args, env) { .Done(s) => s, .LaunchDaemon(p) => CliHost.launch(p) }
+}
+
+priv fn window_el(number: i32) -> Option<carapace.macos.AxElement> needs { carapace.macos.MacSpi, carapace.macos.MacAx, carapace.macos.MacSys } {
+    if number <= 0i32 { return .None }
+    let .Some(id) = carapace.types.WindowId.new(number.to_u32()) else { return .None }
+    let .Some(info) = carapace.macos.Connection.query().window_info(id) else { return .None }
+    let .Some(pid) = info.pid else { return .None }
+    let .Some(timeout) = carapace.macos.MessagingTimeout.from_secs(1.0f32) else { return .None }
+    find_window(pid, id, timeout)
+}
+
+priv fn perform_debug(name: str, n: i32, vals: [f64]) -> bool needs { carapace.macos.MacSpi, carapace.macos.MacAx, carapace.macos.MacSys } {
+    match name {
+        "ax-close" => {
+            let .Some(el) = window_el(n) else { return false }
+            let btn_res = try el.element(.CloseButton)
+            el.close()
+            let btn = match move btn_res { .Ok(.Some(b)) => move b, .Ok(.None) | .Err(_) => return false }
+            let ok = (try btn.perform(.Press)).is_ok()
+            btn.close()
+            ok
+        }
+        "ax-minimize" | "ax-unminimize" => {
+            let .Some(el) = window_el(n) else { return false }
+            let ok = (try el.set_bool(.Minimized, name == "ax-minimize")).is_ok()
+            el.close()
+            ok
+        }
+        "ax-frame" => {
+            if vals.len() != 4u64 { return false }
+            let .Some(el) = window_el(n) else { return false }
+            let f = carapace.types.Rect.new(vals[0u64], vals[1u64], vals[2u64], vals[3u64])
+            let ok = (try el.set_position(f.origin)).is_ok() && (try el.set_size(f.size)).is_ok()
+            el.close()
+            ok
+        }
+        "hide-app" | "unhide-app" => {
+            let .Some(p) = carapace.types.Pid.new(n) else { return false }
+            let app = carapace.macos.AxElement.application(p)
+            let ok = (try app.set_bool(.Hidden, name == "hide-app")).is_ok()
+            app.close()
+            ok
+        }
+        _ => false,
+    }
+}
+
+priv fn sky_kind_name(kind: carapace.core.SkyKind) -> str {
+    match kind {
+        .WindowUpdate => "update", .WindowClose => "close", .WindowMove => "move",
+        .WindowResize => "resize", .WindowReorder => "reorder", .WindowLevel => "level",
+        .WindowUnhide => "unhide", .WindowHide => "hide", .WindowTitle => "title",
+        .WindowCreate => "create", .WindowDestroy => "destroy", .SpaceCreated => "space-created",
+        .SpaceDestroyed => "space-destroyed", .SpaceChange => "space-change", .FrontApp => "front-app",
+    }
+}
+
+priv fn safe_f64_to_i64(v: f64) -> i64 { if v.is_nan() { 0i64 } else { v.to_i64() } }
+
+priv fn describe_window(w: carapace.core.Window) -> str {
+    let flags: Vec<str> = []
+    if w.is_normal() { flags.push("normal") }
+    if !w.ordered_in { flags.push("hidden") }
+    if w.minimized { flags.push("minimized") }
+    if !w.visible { flags.push("non-visible") }
+    if !w.document { flags.push("non-document") }
+    let f = w.frame
+    "wid=${w.id.get()} pid=${w.pid.get()} space=${carapace.types.SpaceId.raw(w.space)} level=${w.level} radius=${safe_f64_to_i64(w.corner_radius)} ${safe_f64_to_i64(f.min_x())},${safe_f64_to_i64(f.min_y())} ${safe_f64_to_i64(f.width())}x${safe_f64_to_i64(f.height())} [${std.text.join(flags, ",")}] ${w.app_name ?? "?"} ${w.bundle_id ?? ""}"
+}
+
+priv fn event_line(time: str, p: carapace.core.WindowEvent) -> str {
+    let ch = match p.change { .Added(_) => "added", .Removed(_) => "removed", .Updated(_) => "updated", .None => "none" }
+    let kind_s = sky_kind_name(p.cause)
+    let out = std.bytes.Bytes.new()
+    out.push_str(time); out.push_byte(32u8); out.push_str(kind_s)
+    if kind_s.len() < 14u64 { for _ in kind_s.len()..14u64 { out.push_byte(32u8) } }
+    out.push_byte(32u8); out.push_str(ch)
+    if p.pid is .Some(pid) { out.push_str(" pid=${pid.get()}") }
+    if p.space is .Some(sp) { out.push_str(" space=${sp.get()}") }
+    if p.window() is .Some(w) { out.push_str("  ${describe_window(w)}") }
+    bytes_into_str(move out)
+}
+
+priv fn debug_table_step(
+    obs_state: view MacObserveState,
+    mut table: carapace.core.WindowTable,
+    mut tokens: carapace.core.Tokens,
+    conn: carapace.macos.Connection,
+    move input: carapace.core.TableInput,
+) -> carapace.core.TableStep needs { std.sys.Clock, carapace.macos.MacBridges } {
+    let step = provide { MacWindowServer(obs_state), MacApps(obs_state) } {
+        table.step(carapace.core.Instant.from_nanos(carapace.macos.uptime_nanos()), current_wall_time(), mut tokens, move input)
+    }
+    for eff in step.effects { if eff is .WatchWindows(ids) { conn.watch_windows(ids) } }
+    step
+}
+
+priv fn run_debug(args: [str]) -> ExitStatus needs { CliHost, std.sys.Clock, carapace.macos.MacBridges } {
+    if args.len() >= 2u64 {
+        let parsed_n: Option<i32> = try {
+            let v = std.num.parse_i64(args[1u64])?
+            if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None }
+        } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if parsed_n is .Some(n) && word_of(args[0u64], DEBUG_ACTIONS) is .Some(action) {
+            let vals: Vec<f64> = []
+            for i in 2u64..args.len() {
+                let parsed_f: Option<f64> = try { .Some(std.num.parse_f64(args[i])?) } catch { std.Malformed { .. } => .None }
+                if parsed_f is .Some(v) { vals.push(v) }
+            }
+            return if perform_debug(action, n, vals) { .Success } else { fail_cli("debug: $action $n failed\n") }
+        }
+    }
+    let watch = if args.len() == 1u64 && args[0u64] == "events" { true }
+        else if args.len() == 1u64 && args[0u64] == "windows" { false }
+        else { CliHost.stderr(DEBUG_USAGE); return .Usage }
+    let _ = carapace.macos.set_activation_policy(.Prohibited)
+    let .Ok(sky) = move (try carapace.macos.SkyObserverSession.start()) else { return fail_cli(NOT_REGISTERED) }
+    let .Some(obs_state) = MacObserveState.new() else { sky.close(); return fail_cli(NOT_REGISTERED) }
+    let table = carapace.core.WindowTable.new()
+    let tokens = carapace.core.Tokens.new()
+    let conn = carapace.macos.Connection.main_connection()
+    let _ = debug_table_step(obs_state, mut table, mut tokens, conn, .Seed)
+    if !watch {
+        for w in table.values_sorted() { let _ = CliHost.stdout("${describe_window(w)}\n") }
+        sky.close()
+        return .Success
+    }
+    let _ = CliHost.stdout("watching ${table.values_sorted().len()} windows, ctrl-c to stop\n")
+    carapace.macos.finish_launching()
+    loop {
+        carapace.macos.pump_events_once(0.05)
+        while sky.pop() is .Some(item) {
+            if item is .Event(ev) {
+                let res = debug_table_step(obs_state, mut table, mut tokens, conn, .Sky(map_sky_event(ev)))
+                if !res.published.is_empty() {
+                    let t = carapace.macos.local_time_stamp()
+                    for p in res.published {
+                        if !CliHost.stdout("${event_line(t, p)}\n") { sky.close(); return .Success }
+                    }
+                }
+            }
+        }
+    }
+    sky.close()
+    .Success
+}

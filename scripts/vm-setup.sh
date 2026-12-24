@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds the live-test VM from scratch: clones the macOS 27 image into $GARY_WM_VM (default macos-27-dev), boots it
-# headless, installs the project's own SSH key (tmp/vm/id_ed25519), grants the permissions gary-wm needs, sets
-# up the Dock and the helper tools, then shuts it down and keeps a clean snapshot ($GARY_WM_VM-clean) that
+# Builds the live-test VM from scratch: clones the macOS 27 image into $CARAPACE_VM (default macos-27-dev), boots it
+# headless, installs the project's own SSH key (tmp/vm/id_ed25519), grants the permissions carapace needs, sets
+# up the Dock and the helper tools, then shuts it down and keeps a clean snapshot ($CARAPACE_VM-clean) that
 # scripts/vm-reset.sh restores. Replaces both VMs if these scripts made them; refuses any other VM.
 #
 #   scripts/vm-setup.sh            # or: just vm-setup
-#   GARY_WM_VM_DRY_RUN=1 scripts/vm-setup.sh   # print the commands only
+#   CARAPACE_VM_DRY_RUN=1 scripts/vm-setup.sh   # print the commands only
 #
 # Needs: tart, about 60 GB free for the image and the two clones (clones share blocks on APFS), network
 # for the first image pull. See docs/development.md.
@@ -39,7 +39,7 @@ fi
 IP="$(vm_ip 300)" || vm_die "$VM_NAME has no address after 5 minutes"
 vm_log "address $IP"
 
-pub="$(cat "$VM_KEY.pub" 2>/dev/null || echo 'ssh-ed25519 DRYRUN gary-wm-vm')"
+pub="$(cat "$VM_KEY.pub" 2>/dev/null || echo 'ssh-ed25519 DRYRUN carapace-vm')"
 install_key="mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF '$pub' ~/.ssh/authorized_keys || echo '$pub' >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys"
 agent=0
 if vm_dry; then
@@ -60,7 +60,7 @@ if [[ "$agent" == 0 ]]; then
   vm_log "no guest agent: installing the key over ssh with the image's password"
   askpass="$VM_STATE/askpass.sh"
   # shellcheck disable=SC2016  # expanded when ssh runs the helper
-  printf '#!/bin/sh\nprintf "%%s\\n" "${GARY_WM_VM_PASSWORD:-admin}"\n' >"$askpass"
+  printf '#!/bin/sh\nprintf "%%s\\n" "${CARAPACE_VM_PASSWORD:-admin}"\n' >"$askpass"
   chmod 700 "$askpass"
   for i in $(seq 1 60); do
     if SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=none \
@@ -76,9 +76,9 @@ fi
 vm_wait_ssh "$IP"
 
 # The guest's own preparation.
-vm_put "$IP" gary-wm-vm/tools "$VM_REPO"/scripts/vm/tools/*.swift
+vm_put "$IP" carapace-vm/tools "$VM_REPO"/scripts/vm/tools/*.swift
 bundle_id="$(plutil -extract CFBundleIdentifier raw -o - "$VM_REPO/Resources/Info.plist")"
-VM_REMOTE_ENV="GARY_WM_VM_PASSWORD=$(printf '%q' "${GARY_WM_VM_PASSWORD:-admin}")" \
+VM_REMOTE_ENV="CARAPACE_VM_PASSWORD=$(printf '%q' "${CARAPACE_VM_PASSWORD:-admin}")" \
   vm_ssh_script "$IP" "$VM_REPO/scripts/vm/guest/setup.sh" "$VM_MACOS_MAJOR" "$bundle_id" ||
   vm_die "the guest setup failed (see above); $VM_NAME is left running for a look"
 

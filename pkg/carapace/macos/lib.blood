@@ -1,0 +1,212 @@
+namespace carapace.macos
+
+pub bundle MacBridges = {
+    MacSys,
+    MacAx,
+    MacSpi,
+    MacTaps,
+    MacOverlays,
+    MacAppKit,
+}
+
+pub shareable extern service MacSys {
+    fn abi_version() -> i32 = "carapace_mac_abi_version"
+    fn wake_main_runloop() = "carapace_mac_wake_main_runloop"
+    fn frontmost_pid() -> i32 = "carapace_mac_frontmost_pid"
+    fn uptime_nanos() -> u64 = "carapace_mac_uptime_nanos"
+    fn local_time_stamp(mut out_buf: [u8], mut out_len: u64) -> u8 = "carapace_mac_local_time_stamp"
+    fn cursor_location(mut out_x: f64, mut out_y: f64) -> u8 = "carapace_mac_cursor_location"
+    fn online_displays(mut out_ids: [u32], mut out_count: u32) -> i32 = "carapace_mac_online_displays"
+    fn display_bounds(display_id: u32, mut out_rect: [f64]) = "carapace_mac_display_bounds"
+    fn display_is_online(display_id: u32) -> u8 = "carapace_mac_display_is_online"
+    fn display_is_main(display_id: u32) -> u8 = "carapace_mac_display_is_main"
+    fn display_is_active(display_id: u32) -> u8 = "carapace_mac_display_is_active"
+    fn display_is_asleep(display_id: u32) -> u8 = "carapace_mac_display_is_asleep"
+    fn input_button_down(button: u32) -> u8 = "carapace_mac_input_button_down"
+    fn input_seconds_since_last(event_kind: u32) -> f64 = "carapace_mac_input_seconds_since_last"
+    fn input_counter(event_kind: u32) -> u32 = "carapace_mac_input_counter"
+    fn window_list_snapshot(options: u32, relative_window: u32, include_owner: u8) -> u64 = "carapace_mac_window_list_snapshot"
+    fn window_list_len(handle: u64) -> u32 = "carapace_mac_window_list_len"
+    fn window_list_get(
+        handle: u64,
+        index: u32,
+        mut out_id: u32,
+        mut out_pid: i32,
+        mut out_layer: i64,
+        mut out_nums: [f64],
+        mut out_flags: u8,
+        mut owner_buf: [u8],
+        mut out_owner_len: u64,
+    ) -> u8 = "carapace_mac_window_list_get"
+    fn window_list_free(handle: u64) = "carapace_mac_window_list_free"
+    fn own_pid() -> i32 = "carapace_mac_own_pid"
+    fn process_is_alive(pid: i32) -> u8 = "carapace_mac_process_is_alive"
+    fn all_pids(mut out_pids: [i32], mut out_count: u32) -> i32 = "carapace_mac_all_pids"
+    fn process_name(pid: i32, mut out_buf: [u8], mut out_len: u64) -> u8 = "carapace_mac_process_name"
+    fn boot_session_uuid(mut out_buf: [u8], mut out_len: u64) -> u8 = "carapace_mac_boot_session_uuid"
+    fn is_fd_discarded(fd: i32) -> u8 = "carapace_mac_is_fd_discarded"
+    fn append_stream_to(stream_kind: u8, path: [u8]) -> i32 = "carapace_mac_append_stream_to"
+    fn app_bool_preference(key: [u8], app: [u8]) -> i32 = "carapace_mac_app_bool_preference"
+    fn set_qos_user_interactive() -> u8 = "carapace_mac_set_qos_user_interactive"
+    fn set_qos_utility() -> u8 = "carapace_mac_set_qos_utility"
+    fn ignore_recovery_signals() = "carapace_mac_ignore_recovery_signals"
+    fn write_atomic_0600(path: [u8], data: [u8]) -> i32 = "carapace_mac_write_atomic_0600"
+    fn watchdog_spawn(exe: [u8], journal: [u8], mut out_pid: i32, mut out_err: i32) -> u64 = "carapace_mac_watchdog_spawn"
+    fn watchdog_shutdown_wait(handle: u64, mut out_exit_code: i32) -> i32 = "carapace_mac_watchdog_shutdown_wait"
+    fn watchdog_drop(handle: u64) = "carapace_mac_watchdog_drop"
+    fn spawn_shell_command(cmd: [u8], mut out_pid: i32) -> u8 = "carapace_mac_spawn_shell_command"
+    fn signal_watcher_create(sigs: [i32], mut out_err: i32) -> u64 = "carapace_mac_signal_watcher_create"
+    fn signal_watcher_wake(handle: u64) -> i32 = "carapace_mac_signal_watcher_wake"
+    fn signal_watcher_wait(
+        handle: u64,
+        timeout_ms: i64,
+        mut out_sigs: [i32],
+        mut out_count: u32,
+        mut out_woken: u8,
+    ) -> i32 = "carapace_mac_signal_watcher_wait"
+    fn signal_watcher_destroy(handle: u64) = "carapace_mac_signal_watcher_destroy"
+    fn file_identity(path: [u8], mode: u8, mut out_dev: u64, mut out_ino: u64) -> u8 = "carapace_mac_file_identity"
+    fn fs_watcher_create(mut out_err: i32) -> u64 = "carapace_mac_fs_watcher_create"
+    fn fs_watcher_watch(
+        handle: u64,
+        path: [u8],
+        mut out_token: u64,
+        mut out_dev: u64,
+        mut out_ino: u64,
+    ) -> i32 = "carapace_mac_fs_watcher_watch"
+    fn fs_watcher_unwatch(handle: u64, token: u64) = "carapace_mac_fs_watcher_unwatch"
+    fn fs_watcher_wake(handle: u64) -> i32 = "carapace_mac_fs_watcher_wake"
+    fn fs_watcher_close(handle: u64) -> i32 = "carapace_mac_fs_watcher_close"
+    fn fs_watcher_wait(
+        handle: u64,
+        timeout_ms: i64,
+        mut out_tokens: [u64],
+        mut out_notes: [u32],
+        mut out_count: u32,
+        mut out_kind: u8,
+    ) -> i32 = "carapace_mac_fs_watcher_wait"
+    fn fs_watcher_destroy(handle: u64) = "carapace_mac_fs_watcher_destroy"
+}
+
+pub fn abi_version() -> i32 needs { MacSys } {
+    MacSys.abi_version()
+}
+
+pub fn uptime_nanos() -> u64 needs { MacSys } {
+    MacSys.uptime_nanos()
+}
+
+pub fn local_time_stamp() -> str needs { MacSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    if MacSys.local_time_stamp(mut buf, mut len) == 0u8 {
+        return "00:00:00.000"
+    }
+    decode_utf8_or_empty(buf, len)
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct DisplayId {
+    priv value: u32,
+}
+
+pub fn DisplayId.new(raw: u32) -> Option<DisplayId> {
+    if raw > 0u32 {
+        .Some(DisplayId { value: raw })
+    } else {
+        .None
+    }
+}
+
+pub fn DisplayId.get(d: DisplayId) -> u32 {
+    d.value
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct CgError {
+    pub code: i32,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum MouseButton {
+    Left,
+    Right,
+    Center,
+}
+
+pub fn cursor_location() -> Option<carapace.types.Point> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if MacSys.cursor_location(mut x, mut y) == 0u8 {
+        return .None
+    }
+    .Some(carapace.types.Point.new(x, y))
+}
+
+pub fn online_displays() -> Vec<DisplayId> needs { MacSys } fails { CgError } {
+    let ids: [u32; 64] = [0u32; 64]
+    let count: u32 = 0u32
+    let err: i32 = MacSys.online_displays(mut ids, mut count)
+    if err != 0i32 {
+        fail CgError { code: err }
+    }
+    let capped: u64 = if count > 64u32 { 64u64 } else { count.to_u64() }
+    let out: Vec<DisplayId> = []
+    for i in 0u64..capped {
+        if DisplayId.new(ids[i]) is .Some(d) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+pub fn display_bounds(d: DisplayId) -> carapace.types.Rect needs { MacSys } {
+    let r: [f64; 4] = [0.0; 4]
+    MacSys.display_bounds(d.get(), mut r)
+    carapace.types.Rect.new(r[0], r[1], r[2], r[3])
+}
+
+pub fn display_is_online(d: DisplayId) -> bool needs { MacSys } {
+    MacSys.display_is_online(d.get()) != 0u8
+}
+
+pub fn display_is_main(d: DisplayId) -> bool needs { MacSys } {
+    MacSys.display_is_main(d.get()) != 0u8
+}
+
+pub fn display_is_asleep(d: DisplayId) -> bool needs { MacSys } {
+    MacSys.display_is_asleep(d.get()) != 0u8
+}
+
+pub fn input_button_down(b: MouseButton) -> bool needs { MacSys } {
+    let raw: u32 = match b {
+        .Left => 0u32,
+        .Right => 1u32,
+        .Center => 2u32,
+    }
+    MacSys.input_button_down(raw) != 0u8
+}
+
+pub fn input_seconds_since_last(k: EventKind) -> f64 needs { MacSys } {
+    MacSys.input_seconds_since_last(k.code())
+}
+
+pub fn input_counter(k: EventKind) -> u32 needs { MacSys } {
+    MacSys.input_counter(k.code())
+}
+
+priv fn decode_utf8_or_empty(buf: [u8], len: u64) -> str {
+    decode_utf8_opt(buf, len) ?? ""
+}
+
+priv fn decode_utf8_opt(buf: [u8], len: u64) -> Option<str> {
+    let bounded: u64 = if len > buf.len() { buf.len() } else { len }
+    if bounded == 0u64 {
+        return .Some("")
+    }
+    try {
+        .Some(std.text.from_utf8_slice(buf[0u64..bounded])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}

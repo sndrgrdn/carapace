@@ -1,17 +1,17 @@
 # shellcheck shell=bash disable=SC2034
 # (SC2034: the variables here are used by the scripts that source this file.)
 # Shared by scripts/vm-*.sh: which VM, which tart, the project's own SSH key, and the ssh, scp and tart
-# wrappers that honour GARY_WM_VM_DRY_RUN. Source it; do not run it.
+# wrappers that honour CARAPACE_VM_DRY_RUN. Source it; do not run it.
 #
 # Environment:
-#   GARY_WM_VM           the working VM (default macos-27-dev)
-#   GARY_WM_VM_CLEAN     its clean snapshot, a tart clone (default <GARY_WM_VM>-clean)
-#   GARY_WM_VM_IMAGE     the image vm-setup clones (default local macos-27.3-ci if present, else Cirrus macOS 27)
-#   GARY_WM_VM_USER      the guest's user (default admin, as in the Cirrus Labs images)
-#   GARY_WM_VM_PASSWORD  its password, used once to install the key when tart's guest agent is missing
-#   GARY_WM_VM_CPU, GARY_WM_VM_MEMORY  set by vm-setup (default 4 cores, 8192 MB)
+#   CARAPACE_VM           the working VM (default macos-27-dev)
+#   CARAPACE_VM_CLEAN     its clean snapshot, a tart clone (default <CARAPACE_VM>-clean)
+#   CARAPACE_VM_IMAGE     the image vm-setup clones (default local macos-27.3-ci if present, else Cirrus macOS 27)
+#   CARAPACE_VM_USER      the guest's user (default admin, as in the Cirrus Labs images)
+#   CARAPACE_VM_PASSWORD  its password, used once to install the key when tart's guest agent is missing
+#   CARAPACE_VM_CPU, CARAPACE_VM_MEMORY  set by vm-setup (default 4 cores, 8192 MB)
 #   TART                 the tart binary; else `tart` on PATH; else a tart.app in the usual places
-#   GARY_WM_VM_DRY_RUN=1 print the tart, ssh and scp commands instead of running them
+#   CARAPACE_VM_DRY_RUN=1 print the tart, ssh and scp commands instead of running them
 #
 # Safety: every command that changes a VM (run, stop, delete, set) checks that the VM was made by these
 # scripts (a marker in tmp/vm/owned/), so other VMs on the machine are never touched, whatever their name.
@@ -19,18 +19,18 @@
 # with -F /dev/null so no user ssh config applies.
 
 VM_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VM_NAME="${GARY_WM_VM:-macos-27-dev}"
-VM_CLEAN="${GARY_WM_VM_CLEAN:-$VM_NAME-clean}"
+VM_NAME="${CARAPACE_VM:-macos-27-dev}"
+VM_CLEAN="${CARAPACE_VM_CLEAN:-$VM_NAME-clean}"
 # Prefer the shared local macos-27.3-ci base VM when present; else pull Cirrus Labs' macOS 27 base image.
-VM_IMAGE="${GARY_WM_VM_IMAGE:-}"
+VM_IMAGE="${CARAPACE_VM_IMAGE:-}"
 VM_MACOS_MAJOR=27
-VM_USER="${GARY_WM_VM_USER:-admin}"
-VM_CPU="${GARY_WM_VM_CPU:-4}"
-VM_MEMORY="${GARY_WM_VM_MEMORY:-8192}"
+VM_USER="${CARAPACE_VM_USER:-admin}"
+VM_CPU="${CARAPACE_VM_CPU:-4}"
+VM_MEMORY="${CARAPACE_VM_MEMORY:-8192}"
 VM_STATE="$VM_REPO/tmp/vm"
 VM_KEY="$VM_STATE/id_ed25519"
 VM_KNOWN="$VM_STATE/known_hosts-$VM_NAME"
-VM_DRY="${GARY_WM_VM_DRY_RUN:-0}"
+VM_DRY="${CARAPACE_VM_DRY_RUN:-0}"
 # The address dry runs pretend the VM has (TEST-NET-1, never routed).
 VM_DRY_IP=192.0.2.10
 
@@ -115,7 +115,7 @@ sys.exit(0 if any(v.get("Name") == sys.argv[1] and up(v) for v in vms) else 1)
 # Refuses a VM these scripts did not make.
 vm_require_owned() {
   if vm_exists "$1" && ! vm_owned "$1"; then
-    vm_die "a VM named $1 exists but was not made by these scripts; it is left alone. Set GARY_WM_VM to another name."
+    vm_die "a VM named $1 exists but was not made by these scripts; it is left alone. Set CARAPACE_VM to another name."
   fi
 }
 
@@ -141,9 +141,9 @@ vm_delete() {
 
 vm_key() {
   if [[ -f "$VM_KEY" ]]; then return; fi
-  if vm_dry; then vm_show ssh-keygen -q -t ed25519 -N '' -C gary-wm-vm -f "$VM_KEY"; return; fi
+  if vm_dry; then vm_show ssh-keygen -q -t ed25519 -N '' -C carapace-vm -f "$VM_KEY"; return; fi
   mkdir -p "$VM_STATE"
-  ssh-keygen -q -t ed25519 -N '' -C gary-wm-vm -f "$VM_KEY"
+  ssh-keygen -q -t ed25519 -N '' -C carapace-vm -f "$VM_KEY"
   vm_log "made the project's VM key $VM_KEY"
 }
 

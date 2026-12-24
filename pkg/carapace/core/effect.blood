@@ -1,0 +1,226 @@
+namespace carapace.core
+
+@derive(std.Eq, std.Show)
+pub struct CoverPlacement {
+    pub display: DisplayUuid,
+    pub corner: ParkingCorner,
+    pub frame: carapace.types.Rect,
+    pub scale: f64,
+    pub dark: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Show)
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Stamp {
+    Plain,
+    TimeOfDay,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LogLine {
+    pub level: Level,
+    pub message: str,
+    pub stamp: Stamp,
+}
+
+pub fn LogLine.plain(level: Level, move message: str) -> LogLine {
+    LogLine { level: level, message: move message, stamp: .Plain }
+}
+
+pub fn LogLine.stamped(level: Level, move message: str) -> LogLine {
+    LogLine { level: level, message: move message, stamp: .TimeOfDay }
+}
+
+@derive(std.Eq, std.Show)
+pub enum StatusView {
+    Hidden,
+    Shown { title: str, appears_disabled: bool },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum PlaceholderView {
+    Hidden,
+    Shown {
+        home: carapace.types.Rect,
+        target: Option<carapace.types.Rect>,
+        below: carapace.types.WindowId,
+        radius: f64,
+    },
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum LinkCommand {
+    Start,
+    Stop,
+    Drop,
+}
+
+@derive(std.Eq)
+pub struct Stream {
+    pub events: carapace.commands.Subscribed,
+    pub initial: Vec<Notice>,
+}
+
+@derive(std.Eq)
+pub enum Reply {
+    Ok(str),
+    Error(str),
+    Closed,
+    Stream(Stream),
+}
+
+pub fn Reply.is_ok(r: Reply) -> bool {
+    match r {
+        .Ok(_) | .Stream(_) => true,
+        .Error(_) | .Closed => false,
+    }
+}
+
+pub fn Reply.text(r: Reply) -> view str from { r } {
+    match r {
+        .Ok(text) => text,
+        .Error(text) => text,
+        .Closed | .Stream(_) => "",
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum OnboardingView {
+    Closed,
+    Accessibility,
+}
+
+@derive(std.Eq)
+pub struct MenuItem {
+    pub id: MenuItemId,
+    pub title: str,
+    pub enabled: bool,
+    pub checked: bool,
+    pub tool_tip: Option<str>,
+    pub key: Option<carapace.config.KeyCombo>,
+}
+
+@derive(std.Eq)
+pub enum MenuEntry {
+    Separator,
+    Label(str),
+    Item(MenuItem),
+    Submenu { title: str, entries: Vec<MenuEntry> },
+}
+
+@derive(std.Eq)
+pub struct MenuModel {
+    pub entries: Vec<MenuEntry>,
+}
+
+@derive(std.Eq)
+pub enum SwipeOverlayCommand {
+    Show {
+        display: DisplayUuid,
+        viewport: carapace.types.Rect,
+        scale: f64,
+        origin: carapace.config.WorkspaceNumber,
+        prev: Option<carapace.config.WorkspaceNumber>,
+        next: Option<carapace.config.WorkspaceNumber>,
+        offset: f64,
+        transparent_background: bool,
+    },
+    Update {
+        offset: f64,
+    },
+    Hide,
+}
+
+@derive(std.Eq)
+pub enum Effect {
+    Request(Request),
+    Timer(TimerCommand),
+    Log(LogLine),
+    StartHotkeyTap,
+    Hotkeys(KeymapCommand),
+    SwipeTap(bool),
+    SwipeOverlay(SwipeOverlayCommand),
+    CaptureWorkspace {
+        id: CaptureId,
+        display: DisplayUuid,
+        display_id: u32,
+        display_frame: carapace.types.Rect,
+        viewport: carapace.types.Rect,
+        scale: f64,
+        workspace: carapace.config.WorkspaceNumber,
+        exclude_desktop: bool,
+    },
+    CaptureWallpaper {
+        display: DisplayUuid,
+        display_id: u32,
+        display_frame: carapace.types.Rect,
+        viewport: carapace.types.Rect,
+        scale: f64,
+    },
+    ClearSwipeWallpapers,
+    ClearSwipeSnapshots,
+    RequestScreenCaptureAccess,
+    WatchWindows(Vec<carapace.types.WindowId>),
+    Status(StatusView),
+    Menu(MenuModel),
+    Placeholders(PlaceholderView),
+    Covers(Vec<CoverPlacement>),
+    DisplayLink(LinkCommand),
+    Reply {
+        id: CommandId,
+        reply: Reply,
+    },
+    FrameGate(carapace.frames.FrameWrites),
+    FramePasses(carapace.frames.LatestPasses),
+    Onboarding(OnboardingView),
+    Open(str),
+    LoginItem(bool),
+    Beep,
+    Exit,
+    Notice(Notice),
+}
+
+pub fn arm_timer(
+    mut tokens: Tokens,
+    mut fx: Vec<Effect>,
+    kind: TimerKind,
+    after: std.time.Duration,
+) -> Token {
+    let token = tokens.issue()
+    fx.push(.Timer(.Arm { id: TimerId { kind: kind, token: token }, after: after }))
+    token
+}
+
+pub fn cancel_timer(
+    mut fx: Vec<Effect>,
+    kind: TimerKind,
+    token: Token,
+) {
+    fx.push(.Timer(.Cancel(TimerId { kind: kind, token: token })))
+}
+
+pub fn raise_effect(
+    layout: carapace.layout.Layout,
+    pids: std.OrderedMap<carapace.types.WindowId, carapace.types.Pid>,
+    front: Option<carapace.types.WindowId>,
+    pass: carapace.frames.PassId,
+    permit: carapace.frames.Permit,
+) -> Option<Effect> {
+    if !layout.has_overlaps() {
+        return .None
+    }
+    .Some(.Request(.Focus(.Raise(RaisePlan {
+        pass: pass,
+        permit: permit,
+        frames: layout.frames.clone(),
+        order: layout.order.clone(),
+        pids: pids.clone(),
+        front: front,
+    }))))
+}

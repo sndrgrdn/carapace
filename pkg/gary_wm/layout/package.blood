@@ -1,8 +1,0 @@
-Package {
-    name: "gary_wm.layout"
-    caps: []
-    deps: [
-        Dep { name: "gary_wm.types" },
-    ]
-    test_deps: [Dep { name: "verify", source: .Blood }]
-}

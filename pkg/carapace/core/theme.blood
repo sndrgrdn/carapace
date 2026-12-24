@@ -1,0 +1,371 @@
+namespace carapace.core
+
+pub const NOTHING_TO_DO: str = "nothing to do"
+
+@derive(std.Eq)
+pub struct ThemeConfig {
+    pub borders: carapace.config.Borders = carapace.config.Borders.default(),
+    pub base: carapace.config.ThemeTable = carapace.config.ThemeTable.default(),
+    pub themes: carapace.config.Themes = carapace.config.Themes.default(),
+    pub selection: carapace.config.ThemeSelection = carapace.config.ThemeSelection.default(),
+}
+
+@derive(std.Eq)
+pub enum ThemeEvent {
+    Launched(AppearanceSample),
+    Config(ThemeConfig),
+    Appearance(AppearanceSample),
+    Command(carapace.commands.ThemeCommand),
+    Shutdown,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ThemeReason { Appearance, Accent, Contrast, Command, Config }
+
+pub fn ThemeReason.name(r: ThemeReason) -> str {
+    match r {
+        .Appearance => "appearance",
+        .Accent => "accent",
+        .Contrast => "contrast",
+        .Command => "command",
+        .Config => "config",
+    }
+}
+
+@derive(std.Eq)
+pub enum ThemeSource {
+    Override,
+    Pinned(carapace.config.ThemeName),
+    Appearance(carapace.config.ThemeName),
+    Borders,
+}
+
+impl std.Show for ThemeSource {
+    fn show(src: ThemeSource, mut s: str) {
+        match src {
+            .Override => s.push("override"),
+            .Pinned(n) | .Appearance(n) => s.push("theme:$n"),
+            .Borders => s.push("borders"),
+        }
+    }
+}
+
+@derive(std.Eq)
+pub struct ThemeSources {
+    pub active_color: ThemeSource = .Borders,
+    pub inactive_color: ThemeSource = .Borders,
+    pub width: ThemeSource = .Borders,
+    pub active_width: ThemeSource = .Borders,
+}
+
+pub fn ThemeSources.get(s: ThemeSources, key: carapace.config.ThemeKey) -> ThemeSource {
+    match key {
+        .ActiveColor => s.active_color.clone(),
+        .InactiveColor => s.inactive_color.clone(),
+        .Width => s.width.clone(),
+        .ActiveWidth => s.active_width.clone(),
+    }
+}
+
+priv fn set_theme_source(mut s: ThemeSources, key: carapace.config.ThemeKey, move src: ThemeSource) {
+    match key {
+        .ActiveColor => { s.active_color = move src }
+        .InactiveColor => { s.inactive_color = move src }
+        .Width => { s.width = move src }
+        .ActiveWidth => { s.active_width = move src }
+    }
+}
+
+@derive(std.Eq)
+pub struct ResolvedTheme {
+    pub active_color: carapace.config.Color,
+    pub inactive_color: carapace.config.Color,
+    pub width: carapace.config.BorderWidth,
+    pub active_width: Option<carapace.config.NonNegativeWidth>,
+    pub name: Option<carapace.config.ThemeName>,
+    pub sources: ThemeSources,
+}
+
+pub fn ResolvedTheme.plain(b: carapace.config.Borders) -> ResolvedTheme {
+    ResolvedTheme {
+        active_color: b.active_color,
+        inactive_color: b.inactive_color,
+        width: b.width,
+        active_width: b.active_width,
+        name: .None,
+        sources: ThemeSources {},
+    }
+}
+
+pub fn ResolvedTheme.onto(r: ResolvedTheme, b: carapace.config.Borders) -> carapace.config.Borders {
+    carapace.config.Borders {
+        width: r.width,
+        active_width: r.active_width,
+        active_color: r.active_color,
+        inactive_color: r.inactive_color,
+        ..b.clone()
+    }
+}
+
+pub fn ResolvedTheme.focused_width(r: ResolvedTheme) -> f64 {
+    match r.active_width { .Some(w) => w.get(), .None => r.width.get() }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReportedTheme {
+    pub theme: Option<carapace.config.ThemeName>,
+    pub appearance: str,
+    pub accent: str,
+    pub active_color: str,
+    pub inactive_color: str,
+    pub width: str,
+    pub active_width: str,
+}
+
+pub fn ReportedTheme.new(r: ResolvedTheme, a: AppearanceSample) -> ReportedTheme {
+    ReportedTheme {
+        theme: r.name.clone(),
+        appearance: if a.dark { "dark" } else { "light" },
+        accent: carapace.config.color_hex(a.accent),
+        active_color: carapace.config.color_hex(r.active_color),
+        inactive_color: carapace.config.color_hex(r.inactive_color),
+        width: carapace.config.config_number(r.width.get()),
+        active_width: carapace.config.config_number(r.focused_width()),
+    }
+}
+
+priv fn lookup_theme(
+    themes: carapace.config.Themes,
+    name: Option<carapace.config.ThemeName>,
+) -> Option<(carapace.config.ThemeName, carapace.config.ThemeTable)> {
+    let n = name?
+    let t = themes.get_view(n)?
+    .Some((n.clone(), t.to_owned()))
+}
+
+pub fn resolve_theme(
+    config: ThemeConfig,
+    a: AppearanceSample,
+    pinned: Option<carapace.config.ThemeName>,
+    overrides: carapace.config.ThemeTable,
+) -> ResolvedTheme {
+    let pinned_t = lookup_theme(config.themes, pinned)
+    let selected_t = lookup_theme(config.themes, config.selection.for_appearance(carapace.config.Appearance {
+        dark: a.dark,
+        increase_contrast: a.increase_contrast,
+    }))
+    let r = ResolvedTheme.plain(config.borders)
+    r.name = if pinned_t is .Some(p) { .Some(p.0.clone()) } else if selected_t is .Some(p) { .Some(p.0.clone()) } else { .None }
+    for key in carapace.config.ThemeKey.ALL {
+        let found: Option<(ThemeSource, carapace.config.ThemeSetting)> =
+            if overrides.get(key) is .Some(s) { .Some((.Override, move s)) }
+            else if pinned_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Pinned(p.0.clone()), move s)) }
+            else if selected_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Appearance(p.0.clone()), move s)) }
+            else if config.base.get(key) is .Some(s) { .Some((.Borders, move s)) }
+            else { .None }
+        if found is .Some((src, setting)) {
+            set_theme_source(mut r.sources, key, move src)
+            match move setting {
+                .ActiveColor(c) => { r.active_color = c.resolve(a.accent) }
+                .InactiveColor(c) => { r.inactive_color = c.resolve(a.accent) }
+                .Width(v) => { if carapace.config.BorderWidth.new(v.get()) is .Some(bw) { r.width = bw } }
+                .ActiveWidth(v) => { r.active_width = .Some(v) }
+            }
+        }
+    }
+    move r
+}
+
+@derive(std.Eq, std.Show)
+pub struct ThemeChange {
+    pub prev: ReportedTheme,
+    pub now: ReportedTheme,
+    pub reason: ThemeReason,
+}
+
+@derive(std.Eq)
+pub struct ThemeOutput {
+    pub change: Option<ThemeChange> = .None,
+    pub reply: Option<Reply> = .None,
+    pub warnings: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub struct Theming {
+    pub config: ThemeConfig,
+    pub appearance: AppearanceSample,
+    pub overrides: carapace.config.ThemeTable,
+    pub resolved: ResolvedTheme,
+    pub pinned: Option<carapace.config.ThemeName>,
+}
+
+@derive(std.Eq)
+pub enum Theme {
+    Unstarted { config: Option<ThemeConfig>, appearance: Option<AppearanceSample> },
+    Running(Theming),
+    ShutDown,
+}
+
+pub fn Theme.new() -> Theme { .Unstarted { config: .None, appearance: .None } }
+
+pub fn Theme.resolved(th: Theme) -> Option<ResolvedTheme> {
+    match th { .Running(t) => .Some(t.resolved.clone()), _ => .None }
+}
+
+pub fn Theme.reported(th: Theme) -> Option<ReportedTheme> {
+    match th { .Running(t) => .Some(ReportedTheme.new(t.resolved, t.appearance)), _ => .None }
+}
+
+pub fn Theme.is_dark(th: Theme) -> Option<bool> {
+    match th { .Running(t) => .Some(t.appearance.dark), _ => .None }
+}
+
+priv fn known_theme_name(themes: carapace.config.Themes, name: carapace.config.ThemeName) -> Option<carapace.config.ThemeName> {
+    for n in themes.names() {
+        if carapace.types.text_equal(n.as_str().to_owned(), name.as_str().to_owned()) {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+priv fn start_or_wait(move cfg: Option<ThemeConfig>, app: Option<AppearanceSample>, mut out: ThemeOutput) -> Theme {
+    match (move cfg, app) {
+        (.Some(config), .Some(appearance)) => {
+            let plain = ReportedTheme.new(ResolvedTheme.plain(config.borders), appearance)
+            let resolved = resolve_theme(config, appearance, .None, carapace.config.ThemeTable.default())
+            let now = ReportedTheme.new(resolved, appearance)
+            if plain != now { out.change = .Some(ThemeChange { prev: move plain, now: move now, reason: .Config }) }
+            .Running(Theming {
+                config: move config,
+                appearance: appearance,
+                overrides: carapace.config.ThemeTable.default(),
+                resolved: move resolved,
+                pinned: .None,
+            })
+        }
+        (c, a) => .Unstarted { config: move c, appearance: a },
+    }
+}
+
+pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
+    let out = ThemeOutput {}
+    match std.mem.replace(mut th, .ShutDown) {
+        .ShutDown => { if event is .Command(_) { out.reply = .Some(.Error("quitting")) } }
+        .Unstarted { config, appearance } => match move event {
+            .Shutdown => {}
+            .Command(_) => {
+                th = .Unstarted { config: move config, appearance: appearance }
+                out.reply = .Some(.Error("theme: starting; try again in a moment"))
+            }
+            .Config(c) => { th = start_or_wait(.Some(move c), appearance, mut out) }
+            .Launched(s) | .Appearance(s) => { th = start_or_wait(move config, .Some(s), mut out) }
+        },
+        .Running(cur) => {
+            let reported = ReportedTheme.new(cur.resolved, cur.appearance)
+            let reason: ThemeReason = match move event {
+                .Shutdown => return out,
+                .Launched(s) | .Appearance(s) => {
+                    let r: ThemeReason = if cur.appearance.dark != s.dark { .Appearance }
+                        else if cur.appearance.increase_contrast != s.increase_contrast { .Contrast }
+                        else { .Accent }
+                    cur.appearance = s
+                    r
+                }
+                .Config(c) => {
+                    if cur.pinned is .Some(name) {
+                        let kept = known_theme_name(c.themes, name)
+                        if kept is .None {
+                            out.warnings.push("theme: pinned theme '$name' no longer exists; following the appearance")
+                        }
+                        cur.pinned = move kept
+                    }
+                    cur.config = move c
+                    .Config
+                }
+                .Command(cmd) => {
+                    out.reply = .Some(match move cmd {
+                        .Pin(n) => match known_theme_name(cur.config.themes, n) {
+                            .Some(k) => { cur.pinned = .Some(move k); .Ok("") }
+                            .None => .Error("unknown theme '$n' (${cur.config.themes.listing()})"),
+                        },
+                        .Auto => {
+                            let had = cur.pinned.is_some()
+                            cur.pinned = .None
+                            .Ok(if had { "" } else { NOTHING_TO_DO })
+                        }
+                        .Set(s) => { cur.overrides.set(move s); .Ok("") }
+                        .Unset(k) => .Ok(if cur.overrides.unset(k) { "" } else { NOTHING_TO_DO }),
+                        .UnsetAll => if cur.overrides.is_empty() {
+                            .Ok(NOTHING_TO_DO)
+                        } else {
+                            cur.overrides = carapace.config.ThemeTable.default()
+                            .Ok("")
+                        },
+                        .Query => .Ok(theme_query_json(cur.pinned, cur.appearance, cur.overrides, cur.resolved)),
+                    })
+                    .Command
+                }
+            }
+            cur.resolved = resolve_theme(cur.config, cur.appearance, cur.pinned, cur.overrides)
+            let now = ReportedTheme.new(cur.resolved, cur.appearance)
+            if reported != now { out.change = .Some(ThemeChange { prev: move reported, now: move now, reason: reason }) }
+            th = .Running(move cur)
+        }
+    }
+    out
+}
+
+pub fn Theme.check_invariants(th: Theme) -> Result<(), carapace.types.InvariantViolation> {
+    let .Running(t) = th else { return .Ok(()) }
+    if t.resolved != resolve_theme(t.config, t.appearance, t.pinned, t.overrides) {
+        return .Err(carapace.types.InvariantViolation.new("Theme", "resolved mismatch"))
+    }
+    if t.pinned is .Some(n) && !t.config.themes.contains(n) {
+        return .Err(carapace.types.InvariantViolation.new("Theme", "pinned theme unknown"))
+    }
+    .Ok(())
+}
+
+priv fn theme_query_json(
+    pinned: Option<carapace.config.ThemeName>,
+    a: AppearanceSample,
+    overrides: carapace.config.ThemeTable,
+    r: ResolvedTheme,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut o =>
+        match r.name {
+            .Some(n) => o.field_str("theme", n.as_str().to_owned()),
+            .None => o.field_null("theme"),
+        }
+        o.field_str("selection", match pinned { .Some(n) => n.as_str().to_owned(), .None => carapace.config.ThemeName.AUTO })
+        o.field_str("appearance", if a.dark { "dark" } else { "light" })
+        o.field_bool("increase-contrast", a.increase_contrast)
+        o.field_str("accent", carapace.config.color_hex(a.accent))
+        o.field_object("resolved", { mut ro =>
+            ro.field_str("active-color", carapace.config.color_hex(r.active_color))
+            ro.field_str("inactive-color", carapace.config.color_hex(r.inactive_color))
+            ro.field_f64("width", r.width.get())
+            ro.field_f64("active-width", r.focused_width())
+        })
+        let ov = overrides.settings()
+        o.field_object("overrides", { mut oo =>
+            for i in 0..ov.len() {
+                let s = ov[i]
+                match s {
+                    .ActiveColor(_) | .InactiveColor(_) => oo.field_str(s.key().name(), "$s"),
+                    .Width(wd) | .ActiveWidth(wd) => oo.field_f64(s.key().name(), wd.get()),
+                }
+            }
+        })
+        o.field_object("sources", { mut so =>
+            for i in 0..carapace.config.ThemeKey.ALL.len() {
+                let k = carapace.config.ThemeKey.ALL[i]
+                let src = r.sources.get(k)
+                so.field_str(k.name(), "$src")
+            }
+        })
+    }
+    w.finish()
+}

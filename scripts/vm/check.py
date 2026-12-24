@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Live VM integration checklist for Gary WM.
+"""Live VM integration checklist for Carapace.
 
 Runs in the guest only (scripts/vm-check.sh copies it in and runs it over ssh); it refuses to run anywhere but in a
 virtual machine. Each step ends PASS, FAIL, or MANUAL (what no script can do, with what a person must look at), with
 its evidence: log lines, command output, window frames. Key presses, clicks and drags are posted inside the guest by
-the helper tools that scripts/vm/guest/setup.sh built in ~/gary-wm-vm/bin.
+the helper tools that scripts/vm/guest/setup.sh built in ~/carapace-vm/bin.
 
-    python3 check.py --app ~/Applications/GaryWM.app [--steps 1,3,6-7] [--json report.json]
+    python3 check.py --app ~/Applications/Carapace.app [--steps 1,3,6-7] [--json report.json]
                      [--panic-app PATH]
 
 Exit status: 0 when no step failed, 1 when one did, 97 outside a VM.
@@ -14,10 +14,10 @@ Exit status: 0 when no step failed, 1 when one did, 97 outside a VM.
 import argparse, json, os, plistlib, re, signal, subprocess, sys, threading, time
 
 HOME = os.path.expanduser("~")
-BIN = os.path.join(HOME, "gary-wm-vm", "bin")
-LOG = os.path.join(HOME, "Library", "Logs", "gary-wm.log")
-CONFIG = os.path.join(HOME, ".config", "gary", "wm.toml")
-DOCS = "/tmp/gary-wm-check"
+BIN = os.path.join(HOME, "carapace-vm", "bin")
+LOG = os.path.join(HOME, "Library", "Logs", "carapace.log")
+CONFIG = os.path.join(HOME, ".config", "carapace", "carapace.toml")
+DOCS = "/tmp/carapace-check"
 TEXTEDIT = "com.apple.TextEdit"
 
 # What the log says. Adjust here when the app's wording changes.
@@ -53,7 +53,7 @@ def osa(script, timeout=15):
 
 def ensure_tool(name):
     """Returns a helper tool's path, building it first when missing or older than its source."""
-    binary, source = os.path.join(BIN, name), os.path.join(HOME, "gary-wm-vm", "tools", name + ".swift")
+    binary, source = os.path.join(BIN, name), os.path.join(HOME, "carapace-vm", "tools", name + ".swift")
     if os.path.exists(source) and (not os.path.exists(binary) or os.path.getmtime(binary) < os.path.getmtime(source)):
         os.makedirs(BIN, exist_ok=True)
         sh("swiftc", "-O", source, "-o", binary, timeout=300)
@@ -61,7 +61,7 @@ def ensure_tool(name):
 
 
 def tool(name, *args, timeout=20):
-    """Runs a helper tool, building it first from ~/gary-wm-vm/tools when it is missing or older than its source."""
+    """Runs a helper tool, building it first from ~/carapace-vm/tools when it is missing or older than its source."""
     return sh(ensure_tool(name), *args, timeout=timeout)
 
 
@@ -96,9 +96,9 @@ def tail(text, n=8):
 class Checker:
     def __init__(self, app, panic_app=None):
         self.app = app.rstrip("/")
-        self.bin = os.path.join(self.app, "Contents", "MacOS", "gary-wm")
+        self.bin = os.path.join(self.app, "Contents", "MacOS", "carapace")
         with open(os.path.join(self.app, "Contents", "Info.plist"), "rb") as f:
-            self.bundle_id = plistlib.load(f).get("CFBundleIdentifier", "com.sndrgrdn.gary-wm")
+            self.bundle_id = plistlib.load(f).get("CFBundleIdentifier", "com.sndrgrdn.carapace")
         self.panic_app = panic_app
         self.log = Log()
 
@@ -171,7 +171,7 @@ class Checker:
         return None
 
     def debug(self, verb, *args):
-        """Run `gary-wm debug ax-<verb>` (falling back to `<verb>`)."""
+        """Run `carapace debug ax-<verb>` (falling back to `<verb>`)."""
         code, out = self.cli("debug", "ax-" + verb, *args)
         if code != 0 and re.search(r"(?i)usage|unknown", out):
             code, out = self.cli("debug", verb, *args)
@@ -290,7 +290,7 @@ def restored(c, before, label):
 # The steps. Each returns (verdict, evidence lines).
 
 def step1(c):
-    """Launch: no Dock icon, no status item by default, STATUS:READY in gary-wm.log."""
+    """Launch: no Dock icon, no status item by default, STATUS:READY in carapace.log."""
     c.quit_app()
     ready = c.launch()
     time.sleep(1)
@@ -311,7 +311,7 @@ def step2(c):
     ev, ok = [], True
     for args in (["list-workspaces"], ["enable", "off"], ["enable", "on"]):
         code, out = c.cli(*args, timeout=5)
-        ev.append(f"gary-wm {' '.join(args)}: exit {code}: {out[:200]!r}")
+        ev.append(f"carapace {' '.join(args)}: exit {code}: {out[:200]!r}")
         ok &= code == 0
     c.quit_app()
     sh("open", c.app)
@@ -408,9 +408,9 @@ def step7(c):
     # ctrl-C: SIGINT to the foreground process group of a terminal launch.
     before, _, _ = c.tiled_windows()
     c.quit_app()
-    out = open("/tmp/gary-wm-check-terminal.log", "w")
+    out = open("/tmp/carapace-check-terminal.log", "w")
     proc = subprocess.Popen([c.bin, "app"], stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-    term = Log("/tmp/gary-wm-check-terminal.log")
+    term = Log("/tmp/carapace-check-terminal.log")
     started = term.wait(READY.pattern, 20)
     time.sleep(3)
     os.killpg(proc.pid, signal.SIGINT)
@@ -445,14 +445,14 @@ def step7(c):
 def step8(c):
     """Logout: the session ends with it, so a person checks."""
     return "MANUAL", ["Log out of the guest (Apple menu > Log Out) with tiled windows; look for the restore, the",
-                      "app's exit and no logout hang; log back in and read ~/Library/Logs/gary-wm.log."]
+                      "app's exit and no logout hang; log back in and read ~/Library/Logs/carapace.log."]
 
 
 def step9(c):
-    """A deliberate panic leaves the stamped panic line in gary-wm.log."""
+    """A deliberate panic leaves the stamped panic line in carapace.log."""
     if not c.panic_app:
         return "MANUAL", ["Needs a debug build with a deliberate panic: pass --panic-app <bundle in the guest>",
-                          "(GARY_WM_PANIC_APP to scripts/vm-check.sh) and the step runs it."]
+                          "(CARAPACE_PANIC_APP to scripts/vm-check.sh) and the step runs it."]
     c.quit_app()
     c.log.mark()
     sh("open", c.panic_app)
@@ -474,7 +474,7 @@ def step10(c):
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     link_target = os.readlink(CONFIG) if os.path.islink(CONFIG) else None
     original = open(CONFIG).read() if os.path.exists(CONFIG) and not link_target else None
-    dotfiles = os.path.join(HOME, "gary-wm-check-dotfiles")
+    dotfiles = os.path.join(HOME, "carapace-check-dotfiles")
     os.makedirs(dotfiles, exist_ok=True)
     ev, ok = [], True
 
@@ -521,7 +521,7 @@ def step10(c):
         os.replace(CONFIG, CONFIG + "~"); write(CONFIG, config(40)); os.remove(CONFIG + "~")
     measure("atomic (vim)", 40, vim)
 
-    first, second = os.path.join(dotfiles, "wm.toml"), os.path.join(dotfiles, "wm-other.toml")
+    first, second = os.path.join(dotfiles, "carapace.toml"), os.path.join(dotfiles, "carapace-other.toml")
     write(first, config(40))
     write(second, config(60))
     os.remove(CONFIG)
@@ -615,7 +615,7 @@ def step12(c):
 
 
 def step13(c):
-    """`gary-wm debug events` prints live; `debug ax-close`/`ax-minimize` act; a negative id fails cleanly."""
+    """`carapace debug events` prints live; `debug ax-close`/`ax-minimize` act; a negative id fails cleanly."""
     c.ensure_running()
     c.textedit_reset()
     c.open_docs(3, "events")
@@ -731,21 +731,21 @@ def step15(c):
         _, front = osa('tell application "System Events" to get name of first process whose frontmost is true')
         _, front_window = osa('tell application "System Events" to tell process "TextEdit" to get name of window 1')
         # During a drag, macOS may hold Cmd-W until the mouse is up or drop it; either is the system's, not
-        # gary-wm's, so the drag case asks only that nothing but the key window closed and focus stayed sound.
+        # carapace's, so the drag case asks only that nothing but the key window closed and focus stayed sound.
         closed = len(frames) - len(remaining)
         right_one = (closed in (0, 1)) if how == "during a drag" else (closed == 1 and name not in remaining)
         good = right_one and focused in ids and front.strip() == "TextEdit"
         ok &= good
         ev += [f"{how}: {len(frames)} windows, {len(remaining)} left {sorted(remaining)}; "
                f"{'clicked' if how == 'after a click' else 'dragged'} {name!r} closed: {name not in remaining}",
-               f"  gary-wm focused {focused} (TextEdit ids {ids}); frontmost app {front!r}, its window 1 {front_window!r}"]
+               f"  carapace focused {focused} (TextEdit ids {ids}); frontmost app {front!r}, its window 1 {front_window!r}"]
     return ("PASS" if ok else "FAIL"), ev
 
 
 # Borders, themes, appearance, triggers, deprecated keys, subscribe.
 
-HOOK = "/tmp/gary-wm-check-hook.sh"
-HOOK_LOG = "/tmp/gary-wm-check-hooks.log"
+HOOK = "/tmp/carapace-check-hook.sh"
+HOOK_LOG = "/tmp/carapace-check-hooks.log"
 EVENTS = ["startup", "workspace-changing", "workspace-changed", "focus-changed", "focused-display-changed",
           "display-changed", "theme-changed"]
 BORDERS = ("[borders]\nenabled = true\nwidth = 6\nactive-width = 10\n"
@@ -755,15 +755,15 @@ THEMES = ("\n[themes.night]\nactive-color = '#112233'\ninactive-color = '#445566
 
 
 def install_hook():
-    """A script that appends its first argument and its GARY_WM_ environment to HOOK_LOG, one atomic block per run."""
+    """A script that appends its first argument and its CARAPACE_ environment to HOOK_LOG, one atomic block per run."""
     with open(HOOK, "w") as f:
-        f.write('#!/bin/sh\nblock=$(printf "== %s\\n" "$1"; env | grep "^GARY_WM_" | sort)\nprintf "%s\\n" "$block" >> ' + HOOK_LOG + "\n")
+        f.write('#!/bin/sh\nblock=$(printf "== %s\\n" "$1"; env | grep "^CARAPACE_" | sort)\nprintf "%s\\n" "$block" >> ' + HOOK_LOG + "\n")
     os.chmod(HOOK, 0o755)
     if os.path.exists(HOOK_LOG): os.remove(HOOK_LOG)
 
 
 def hook_runs():
-    """[(label, {GARY_WM_ variable: value})] in the order they ran."""
+    """[(label, {CARAPACE_ variable: value})] in the order they ran."""
     if not os.path.exists(HOOK_LOG): return []
     runs = []
     for line in open(HOOK_LOG).read().splitlines():
@@ -790,7 +790,7 @@ def set_dark(on):
 
 
 def ring_widths(c):
-    """Each visible TextEdit window's border width as gary-wm draws it, from the window list: either one
+    """Each visible TextEdit window's border width as carapace draws it, from the window list: either one
     ring window or the four SkyLight edge windows (top, bottom, left, right) hugging the target window by
     the same width `d` on every side (None: no matching border). And the focused window's id."""
     s = c.state() or {}
@@ -969,12 +969,12 @@ def step18(c):
     env = runs[-1][1] if runs else {}
     resolved = t.get("resolved", {})
     checks.append(("dark: night", t.get("appearance") == "dark" and t.get("theme") == "night", json.dumps(t)[:300]))
-    want = {"GARY_WM_THEME": "night", "GARY_WM_PREV_THEME": "paper", "GARY_WM_APPEARANCE": "dark",
-            "GARY_WM_THEME_REASON": "appearance", "GARY_WM_THEME_ACTIVE_COLOR": resolved.get("active-color"),
-            "GARY_WM_THEME_INACTIVE_COLOR": resolved.get("inactive-color"), "GARY_WM_ACCENT": t.get("accent")}
+    want = {"CARAPACE_THEME": "night", "CARAPACE_PREV_THEME": "paper", "CARAPACE_APPEARANCE": "dark",
+            "CARAPACE_THEME_REASON": "appearance", "CARAPACE_THEME_ACTIVE_COLOR": resolved.get("active-color"),
+            "CARAPACE_THEME_INACTIVE_COLOR": resolved.get("inactive-color"), "CARAPACE_ACCENT": t.get("accent")}
     wrong = {k: (env.get(k), v) for k, v in want.items() if env.get(k) != v}
     checks.append(("theme-changed ran once with the new look", len(runs) == 1 and not wrong
-                   and "GARY_WM_THEME_WIDTH" in env and "GARY_WM_THEME_ACTIVE_WIDTH" in env,
+                   and "CARAPACE_THEME_WIDTH" in env and "CARAPACE_THEME_ACTIVE_WIDTH" in env,
                    f"{len(runs)} run(s); environment {env}; differs (got, want) {wrong}"))
     widths, focused = ring_widths(c)
     checks.append(("borders still drawn", widths and all(v is not None for v in widths.values()), f"rings {widths}"))
@@ -985,7 +985,7 @@ def step18(c):
     runs = hook_runs()[before:]
     env = runs[-1][1] if runs else {}
     checks.append(("light again: paper", t.get("theme") == "paper" and len(runs) == 1
-                   and env.get("GARY_WM_THEME") == "paper" and env.get("GARY_WM_PREV_THEME") == "night",
+                   and env.get("CARAPACE_THEME") == "paper" and env.get("CARAPACE_PREV_THEME") == "night",
                    f"{json.dumps(t)[:200]}; {len(runs)} run(s) {env}"))
     c.clear_config()
     result, ev = verdict(checks)
@@ -995,7 +995,7 @@ def step18(c):
 
 
 def step19(c):
-    """Triggers: a bound name runs its commands with GARY_WM_TRIGGER_*; an unbound one answers; a loop stops."""
+    """Triggers: a bound name runs its commands with CARAPACE_TRIGGER_*; an unbound one answers; a loop stops."""
     c.ensure_running()
     install_hook()
     c.write_config(BORDERS + THEMES + "\n[triggers]\n"
@@ -1008,15 +1008,15 @@ def step19(c):
     time.sleep(1.5)
     runs = hook_runs()
     env = runs[-1][1] if runs else {}
-    checks.append(("bound: its command ran", code == 0 and env.get("GARY_WM_TRIGGER") == "check-bound"
-                   and env.get("GARY_WM_TRIGGER_STATUS") == "failed" and env.get("GARY_WM_TRIGGER_PROJECT") == "docs a=b",
+    checks.append(("bound: its command ran", code == 0 and env.get("CARAPACE_TRIGGER") == "check-bound"
+                   and env.get("CARAPACE_TRIGGER_STATUS") == "failed" and env.get("CARAPACE_TRIGGER_PROJECT") == "docs a=b",
                    f"exit {code} {out!r}; environment {env}"))
     code, out = c.cli("trigger", "check-unbound")
     checks.append(("unbound: ok, no commands bound", code == 0 and "no commands bound" in out, f"exit {code} {out!r}"))
     code, out = c.cli("trigger", "check-theme")
     time.sleep(0.5)
     t = theme_json(c) or {}
-    checks.append(("a trigger runs a gary-wm command", code == 0 and t.get("selection") == "night",
+    checks.append(("a trigger runs a carapace command", code == 0 and t.get("selection") == "night",
                    f"exit {code} {out!r}; selection {t.get('selection')}"))
     c.log.mark()
     code, out = c.cli("trigger", "check-loop", timeout=10)
@@ -1091,11 +1091,11 @@ def step21(c):
         except ValueError: other.append(l.rstrip())
     initial = [p for p in parsed if p.get("_initial") == "true"]
     events = [p for p in parsed if p.get("_initial") != "true" and p.get("_event") != "workspaces"]
-    # What each hook run says, as a notice: the GARY_WM_ variables without the prefix, lower case, - for _.
+    # What each hook run says, as a notice: the CARAPACE_ variables without the prefix, lower case, - for _.
     expected = []
     for label, env in hook_runs():
         event = "trigger" if label == "trigger" else label
-        expected.append({"_event": event, **{k.removeprefix("GARY_WM_").lower().replace("_", "-"): v for k, v in env.items()}})
+        expected.append({"_event": event, **{k.removeprefix("CARAPACE_").lower().replace("_", "-"): v for k, v in env.items()}})
     unmatched_hooks = [e for e in expected if e not in events]
     unmatched_lines = [e for e in events if e not in expected]
     kinds = sorted({e["_event"] for e in events})
@@ -1190,12 +1190,12 @@ def step22(c):
     # SIGKILL watchdog rescue: switch to ws 2 (ws 1 parked), kill -9 daemon, verify watchdog rescues windows on-screen.
     c.cli("workspace", "2")
     time.sleep(1.5)
-    journal = os.path.join(HOME, "Library", "Application Support", "gary-wm", "journal.json")
+    journal = os.path.join(HOME, "Library", "Application Support", "carapace", "journal.json")
     journal_before = os.path.exists(journal)
-    daemon_pids = [int(p) for p in sh("pgrep", "-x", "gary-wm-daemon")[1].split()] if sh("pgrep", "-x", "gary-wm-daemon")[0] == 0 else []
+    daemon_pids = [int(p) for p in sh("pgrep", "-x", "carapace-daemon")[1].split()] if sh("pgrep", "-x", "carapace-daemon")[0] == 0 else []
     # Exclude the --recover-parked watchdog child; kill only the main daemon!
     _, ps_out = sh("ps", "-eo", "pid=,args=")
-    main_pids = [int(l.split()[0]) for l in ps_out.splitlines() if "gary-wm-daemon" in l and "--recover-parked" not in l]
+    main_pids = [int(l.split()[0]) for l in ps_out.splitlines() if "carapace-daemon" in l and "--recover-parked" not in l]
     for mp in main_pids:
         try: os.kill(mp, signal.SIGKILL)
         except ProcessLookupError: pass
@@ -1262,7 +1262,7 @@ def parse_steps(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--app", default=os.path.join(HOME, "Applications", "GaryWM.app"))
+    parser.add_argument("--app", default=os.path.join(HOME, "Applications", "Carapace.app"))
     parser.add_argument("--steps", default=f"1-{len(STEPS)}")
     parser.add_argument("--json")
     parser.add_argument("--panic-app")

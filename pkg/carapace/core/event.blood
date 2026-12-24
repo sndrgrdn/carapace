@@ -1,0 +1,188 @@
+namespace carapace.core
+
+@derive(std.Eq)
+pub struct Input {
+    pub now: Instant,
+    pub wall: WallTime,
+    pub event: Event,
+}
+
+@derive(std.Eq)
+pub struct LaunchInfo {
+    pub config_path: str,
+    pub socket_path: str,
+    pub config: Result<carapace.config.Config, carapace.config.Error>,
+    pub support_directory: str,
+    pub journal_path: str,
+    pub window_server_events: bool,
+    pub appearance: AppearanceSample,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum TerminateCause {
+    Quit,
+    Signal(i32),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum CommandOrigin {
+    Socket,
+    Binding,
+    Menu,
+    Hook,
+    Rule,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct CommandId {
+    pub token: Token,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct MenuItemId {
+    pub raw: u32,
+}
+
+@inline(always)
+pub fn MenuItemId.new(raw: u32) -> MenuItemId {
+    MenuItemId { raw: raw }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum OnboardingAction {
+    OpenAccessibilitySettings,
+    WindowClosed,
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum SkyKind {
+    WindowUpdate,
+    WindowClose,
+    WindowMove,
+    WindowResize,
+    WindowReorder,
+    WindowLevel,
+    WindowUnhide,
+    WindowHide,
+    WindowTitle,
+    WindowCreate,
+    WindowDestroy,
+    SpaceCreated,
+    SpaceDestroyed,
+    SpaceChange,
+    FrontApp,
+}
+
+pub fn SkyKind.watched(kind: SkyKind) -> bool {
+    match kind {
+        .WindowCreate
+        | .WindowDestroy
+        | .SpaceCreated
+        | .SpaceDestroyed
+        | .SpaceChange
+        | .FrontApp => false,
+        .WindowUpdate
+        | .WindowClose
+        | .WindowMove
+        | .WindowResize
+        | .WindowReorder
+        | .WindowLevel
+        | .WindowUnhide
+        | .WindowHide
+        | .WindowTitle => true,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct SkyEvent {
+    pub kind: SkyKind,
+    pub window: Option<carapace.types.WindowId>,
+    pub pid: Option<carapace.types.Pid>,
+    pub space: Option<carapace.types.SpaceId>,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct CreatedBorder {
+    pub handle: BorderHandle,
+    pub window: carapace.types.WindowId,
+}
+
+@derive(std.Eq)
+pub enum Completion {
+    Ax { id: RequestId, result: Result<AxReply, AxError> },
+    Focused { id: RequestId, error: Option<AxError> },
+    FramePass {
+        id: RequestId,
+        results: Vec<carapace.frames.FrameResult>,
+        minimums: Vec<(carapace.types.WindowId, Option<carapace.types.Size>)>,
+    },
+    FrameProgress { id: RequestId, results: Vec<carapace.frames.FrameResult> },
+    ConfigLoaded { id: RequestId, result: Result<carapace.config.Config, carapace.config.Error> },
+    BorderCreated { id: RequestId, border: Option<CreatedBorder> },
+    Spawned { id: RequestId, result: Result<carapace.types.Pid, SpawnError> },
+    File { id: RequestId, result: Result<FileReply, FileError> },
+    OtherTilers { id: RequestId, names: Vec<str> },
+}
+
+pub fn Completion.id(c: Completion) -> RequestId {
+    match c {
+        .Ax { id, .. } => id,
+        .Focused { id, .. } => id,
+        .FramePass { id, .. } => id,
+        .FrameProgress { id, .. } => id,
+        .ConfigLoaded { id, .. } => id,
+        .BorderCreated { id, .. } => id,
+        .Spawned { id, .. } => id,
+        .File { id, .. } => id,
+        .OtherTilers { id, .. } => id,
+    }
+}
+
+pub fn Completion.is_partial(c: Completion) -> bool {
+    match c {
+        .FrameProgress { .. } => true,
+        .Ax { .. }
+        | .Focused { .. }
+        | .FramePass { .. }
+        | .ConfigLoaded { .. }
+        | .BorderCreated { .. }
+        | .Spawned { .. }
+        | .File { .. }
+        | .OtherTilers { .. } => false,
+    }
+}
+
+@derive(std.Eq)
+pub enum Event {
+    Launched(LaunchInfo),
+    TerminateRequested(TerminateCause),
+    WindowServer(SkyEvent),
+    AppActivated(carapace.types.Pid),
+    AppHidden(carapace.types.Pid),
+    AppUnhidden(carapace.types.Pid),
+    AppLaunched(carapace.types.Pid),
+    AppTerminated(carapace.types.Pid),
+    ActiveSpaceChanged,
+    ScreenParametersChanged,
+    DesktopWallpaperChanged,
+    Power(PowerEvent),
+    HotkeyMatched { commands: Vec<str> },
+    CloseHint(CloseHintKind),
+    AppSwitcherCommitted,
+    LeftMouseUp { at: carapace.types.Point },
+    TapStarted { running: bool },
+    SwipeFrame { device: SwipeDeviceId, touches: Vec<SwipeTouch> },
+    SwipeTapDisabled,
+    WorkspaceCaptured { id: CaptureId, ok: bool },
+    DisplayFrame { timestamp: Instant, duration: std.time.Duration },
+    Command { id: CommandId, origin: CommandOrigin, line: str },
+    MenuOpened,
+    MenuChosen(MenuItemId),
+    Onboarding(OnboardingAction),
+    ConfigChanged(Result<carapace.config.Config, carapace.config.Error>),
+    Appearance(AppearanceSample),
+    SocketFailed(str),
+    NotificationsDropped { dropped: u64 },
+    Timer(TimerId),
+    Completed(Completion),
+}

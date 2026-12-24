@@ -1,0 +1,484 @@
+namespace carapace.commands
+
+priv struct ParseDetail { message: str }
+
+priv fn strip_leading_plus(w: view str) -> Option<view str> {
+    let b: [u8] = w
+    if b.is_empty() { return .None }
+    if b[0] == '+' {
+        if b.len() < 2u64 || !std.text.is_ascii_digit(b[1]) { return .None }
+        return .Some(w[1u64..b.len()])
+    }
+    .Some(w)
+}
+
+priv fn parse_i64_opt(w: str) -> Option<i64> {
+    let .Some(slice) = strip_leading_plus(w) else { return .None }
+    try { .Some(std.num.parse_i64(slice)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn parse_ordinal_opt(w: str) -> Option<Ordinal> {
+    match parse_i64_opt(w) { .Some(n) => Ordinal.new(n), .None => .None }
+}
+
+priv fn parse_u32_opt(w: str) -> Option<u32> {
+    let .Some(slice) = strip_leading_plus(w) else { return .None }
+    try { .Some(std.num.parse_u32(slice)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+@derive(std.Copy)
+priv struct ArgCursor { pos: u64 }
+
+priv fn ArgCursor.next(mut c: ArgCursor, args: [str]) -> Option<view str> {
+    if c.pos >= args.len() { return .None }
+    let w: view str = args[c.pos]
+    c.pos += 1u64
+    .Some(w)
+}
+
+priv fn ArgCursor.require(mut c: ArgCursor, args: [str], flag: str) -> str fails { ParseDetail } {
+    let .Some(w) = c.next(args) else { fail ParseDetail { message: "$flag needs a value" } }
+    w.to_owned()
+}
+
+priv fn ArgCursor.yn<T: std.Copy>(mut c: ArgCursor, args: [str], yes: T, no: T) -> T {
+    if c.pos >= args.len() { return yes }
+    if args[c.pos] == "yes" { c.pos += 1u64; yes }
+    else if args[c.pos] == "no" { c.pos += 1u64; no }
+    else { yes }
+}
+
+priv fn ArgCursor.list<T: std.Copy>(
+    mut c: ArgCursor,
+    args: [str],
+    flag: str,
+    desc: str,
+    parse_item: |str| -> Option<T>,
+) -> carapace.config.NonEmpty<T> fails { ParseDetail } {
+    let end: u64 = c.pos
+    while end < args.len() && !args[end].starts_with("--") { end += 1u64 }
+    let out: Vec<T> = Vec.with_capacity(end - c.pos)
+    for i in c.pos..end {
+        let w: str = args[i]
+        let .Some(item) = parse_item(w) else { fail ParseDetail { message: "$desc, not '$w'" } }
+        out.push(item)
+    }
+    c.pos = end
+    let .Some(ne) = carapace.config.NonEmpty.new(move out) else { fail ParseDetail { message: "$flag needs a value" } }
+    ne
+}
+
+priv fn ArgCursor.monitors(mut c: ArgCursor, args: [str]) -> carapace.config.NonEmpty<MonitorSpec> fails { ParseDetail } {
+    c.list(args, "--monitor", "--monitor takes focused, all or a display number", { w => MonitorSpec.from_word(w) })?
+}
+
+priv fn ArgCursor.format<V: Variable>(mut c: ArgCursor, args: [str]) -> Format<V> fails { ParseDetail } {
+    let raw: str = c.require(args, "--format")?
+    Format.parse(raw) catch { FormatError { message, .. } => fail ParseDetail { message } }
+}
+
+priv fn parse_workspace_query(args: [str]) -> WorkspaceQuery fails { ParseDetail } {
+    let q: WorkspaceQuery = WorkspaceQuery.default()
+    let c = ArgCursor { pos: 0u64 }
+    while c.next(args) is .Some(flag) {
+        match flag {
+            "--all" => q.monitors = carapace.config.NonEmpty.one(MonitorSpec.All),
+            "--focused" => { q.monitors = carapace.config.NonEmpty.one(MonitorSpec.Focused); q.visibility = .Some(.Visible) }
+            "--monitor" => q.monitors = c.monitors(args)?,
+            "--visible" => q.visibility = .Some(c.yn(args, Visibility.Visible, Visibility.Hidden)),
+            "--empty" => q.occupancy = .Some(c.yn(args, Occupancy.Empty, Occupancy.Occupied)),
+            "--format" => q.format = c.format(args)?,
+            _ => fail ParseDetail { message: "unknown flag '$flag'" },
+        }
+    }
+    q
+}
+
+priv fn parse_window_query(args: [str]) -> WindowQuery fails { ParseDetail } {
+    let q: WindowQuery = WindowQuery.default()
+    let ws: Vec<WorkspaceSpec> = []
+    let c = ArgCursor { pos: 0u64 }
+    while c.next(args) is .Some(flag) {
+        match flag {
+            "--all" => q.monitors = carapace.config.NonEmpty.one(MonitorSpec.All),
+            "--focused" => q.windows = .Focused,
+            "--monitor" => q.monitors = c.monitors(args)?,
+            "--workspace" => {
+                let specs = c.list(args, "--workspace", "--workspace takes focused, visible or a number", { w => WorkspaceSpec.from_word(w) })?
+                for s in specs.as_slice() { ws.push(s) }
+            }
+            "--app-bundle-id" | "--app-id" => q.app_bundle_id = .Some(c.require(args, flag.to_owned())?),
+            "--format" => q.format = c.format(args)?,
+            _ => fail ParseDetail { message: "unknown flag '$flag'" },
+        }
+    }
+    q.workspaces = match carapace.config.NonEmpty.new(move ws) { .Some(specs) => .Only { specs: move specs }, .None => .Any }
+    q
+}
+
+priv fn parse_monitor_query(args: [str]) -> MonitorQuery fails { ParseDetail } {
+    let q: MonitorQuery = MonitorQuery.default()
+    let c = ArgCursor { pos: 0u64 }
+    while c.next(args) is .Some(flag) {
+        match flag {
+            "--focused" => q.focus = .Some(c.yn(args, DisplayFocus.Focused, DisplayFocus.Unfocused)),
+            "--format" => q.format = c.format(args)?,
+            _ => fail ParseDetail { message: "unknown flag '$flag'" },
+        }
+    }
+    q
+}
+
+priv fn strip_window_id(args: [str], flag_idx: u64) -> Option<(Vec<str>, carapace.types.WindowId)> {
+    if flag_idx + 1u64 >= args.len() { return .None }
+    let .Some(raw_u32) = parse_u32_opt(args[flag_idx + 1u64]) else { return .None }
+    let .Some(id) = carapace.types.WindowId.new(raw_u32) else { return .None }
+    let out: Vec<str> = Vec.with_capacity(args.len() - 2u64)
+    for i in 0u64..args.len() {
+        if i == flag_idx || i == flag_idx + 1u64 { continue }
+        if args[i] == "--window-id" { return .None }
+        out.push(args[i].clone())
+    }
+    .Some((move out, id))
+}
+
+priv fn extract_follow_target(args: [str]) -> Option<(u64, Follow)> {
+    let follow: Follow = .Stay
+    let target_idx: Option<u64> = .None
+    for i in 0u64..args.len() {
+        if args[i] == "--follow" {
+            follow = .Follow
+        } else {
+            if target_idx.is_some() { return .None }
+            target_idx = .Some(i)
+        }
+    }
+    match target_idx { .Some(idx) => .Some((idx, follow)), .None => .None }
+}
+
+priv fn parse_focus(args: [str]) -> Option<Command> fails { ParseDetail } {
+    let dir: Option<carapace.types.Direction> = .None
+    let b: FocusBoundaries = .Workspace
+    let a: BoundariesAction = .Stop
+    let c = ArgCursor { pos: 0u64 }
+    while c.next(args) is .Some(w) {
+        if w == "--boundaries" {
+            let .Some(v) = c.next(args) else { return .None }
+            let .Some(pb) = FocusBoundaries.from_word(v) else { return .None }
+            b = pb
+        } else if w == "--boundaries-action" {
+            let .Some(v) = c.next(args) else { return .None }
+            let .Some(pa) = BoundariesAction.from_word(v) else { return .None }
+            a = pa
+        } else if w == "--wrap-around" {
+            a = .WrapAroundTheWorkspace
+        } else if dir.is_none() {
+            let .Some(d) = direction_from_word(w) else { return .None }
+            dir = .Some(d)
+        } else {
+            return .None
+        }
+    }
+    let .Some(direction) = dir else { return .None }
+    let .Some(edge) = FocusEdge.new(b, a) else {
+        fail ParseDetail { message: "wrap-around-all-monitors needs --boundaries all-monitors-outer-frame" }
+    }
+    .Some(.Focus { direction, edge })
+}
+
+priv fn parse_zero_arg(name: view str) -> Option<Command> {
+    match name {
+        "workspace-back-and-forth" => .Some(.WorkspaceBackAndForth),
+        "fullscreen" => .Some(.Fullscreen),
+        "rotate" => .Some(.Rotate { rotation: .Clockwise }),
+        "flatten-workspace-tree" => .Some(.FlattenWorkspaceTree),
+        "balance-sizes" => .Some(.BalanceSizes),
+        "retile" => .Some(.Retile),
+        "clear-minimum-sizes" => .Some(.ClearMinimumSizes),
+        "reload-config" => .Some(.ReloadConfig),
+        "debug-state" => .Some(.DebugState),
+        "list-themes" => .Some(.ListThemes { json: false }),
+        _ => .None,
+    }
+}
+
+priv fn parse_one_arg(name: view str, arg0: view str) -> Option<Command> {
+    match name {
+        "workspace" => match WorkspaceTarget.from_word(arg0) { .Some(target) => .Some(.Workspace { target }), .None => .None },
+        "move" => match direction_from_word(arg0) { .Some(direction) => .Some(.Move { direction }), .None => .None },
+        "join-with" => match direction_from_word(arg0) { .Some(direction) => .Some(.JoinWith { direction }), .None => .None },
+        "rotate" => if arg0 == "cw" { .Some(.Rotate { rotation: .Clockwise }) }
+            else if arg0 == "ccw" { .Some(.Rotate { rotation: .CounterClockwise }) }
+            else { .None },
+        "enable" => match Toggle.from_word(arg0) { .Some(toggle) => .Some(.Enable { toggle }), .None => .None },
+        "list-themes" => if arg0 == JSON_FLAG { .Some(.ListThemes { json: true }) } else { .None },
+        "focus-monitor" => if parse_i64_opt(arg0) is .Some(n) {
+            match Ordinal.new(n) { .Some(ordinal) => .Some(.FocusMonitorNumber { ordinal }), .None => .None }
+        } else {
+            match MonitorTarget.from_word(arg0) { .Some(target) => .Some(.FocusMonitor { target }), .None => .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_resize_args(dim_w: view str, delta_w: view str) -> Option<Command> {
+    if !delta_w.starts_with("+") && !delta_w.starts_with("-") { return .None }
+    let .Some(dimension) = ResizeDimension.from_word(dim_w) else { return .None }
+    let .Some(by) = parse_i64_opt(delta_w) else { return .None }
+    .Some(.Resize { dimension, by })
+}
+
+priv fn parse_args(name: str, raw_args: [str]) -> Option<Command> fails { ParseDetail } {
+    let win_idx: Option<u64> = if name == "layout" || name.starts_with("move-window-to-") {
+        for i in 0u64..raw_args.len() { if raw_args[i] == "--window-id" { break .Some(i) } } else { .None }
+    } else {
+        .None
+    }
+    let owned_args: Vec<str> = []
+    let window: Option<carapace.types.WindowId> = .None
+    let use_owned: bool = false
+    if win_idx is .Some(idx) {
+        let .Some((stripped, id)) = strip_window_id(raw_args, idx) else { return .None }
+        owned_args = move stripped
+        window = .Some(id)
+        use_owned = true
+    }
+    let args: [str] = if use_owned { owned_args.view_of() } else { raw_args }
+
+    if args.is_empty() {
+        if parse_zero_arg(name) is .Some(cmd) { return .Some(move cmd) }
+    } else if args.len() == 1u64 {
+        if parse_one_arg(name, args[0]) is .Some(cmd) { return .Some(move cmd) }
+    }
+
+    match name {
+        "move-window-to-workspace" => match extract_follow_target(args) {
+            .Some((idx, follow)) => match WorkspaceTarget.from_word(args[idx]) {
+                .Some(target) => .Some(.MoveWindowToWorkspace { target, follow, window }),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        "move-window-to-display" => match extract_follow_target(args) {
+            .Some((idx, follow)) => match DisplayTarget.from_word(args[idx]) {
+                .Some(target) => .Some(.MoveWindowToDisplay { target, follow, window }),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        "focus" => parse_focus(args)?,
+        "resize" => if args.len() == 2u64 { parse_resize_args(args[0], args[1]) } else { .None },
+        "layout" => {
+            let ns: Vec<LayoutName> = Vec.with_capacity(args.len())
+            for w in args {
+                let .Some(l) = LayoutName.from_word(w) else { return .None }
+                ns.push(l)
+            }
+            match carapace.config.NonEmpty.new(move ns) {
+                .Some(names) => .Some(.Layout { names: move names, window }),
+                .None => .None,
+            }
+        }
+        "list-windows" => .Some(.ListWindows { query: parse_window_query(args)? }),
+        "list-workspaces" => .Some(.ListWorkspaces { query: parse_workspace_query(args)? }),
+        "list-monitors" | "list-displays" => .Some(.ListMonitors { query: parse_monitor_query(args)? }),
+        "theme" => match parse_theme_command(args)? { .Some(command) => .Some(.Theme { command: move command }), .None => .None },
+        "subscribe" => .Some(.Subscribe { subscription: parse_subscription(args)? }),
+        "trigger" => match parse_trigger(args)? { .Some(trigger) => .Some(.Trigger { trigger: move trigger }), .None => .None },
+        _ => .None,
+    }
+}
+
+priv fn find_reference_doc(name: str) -> Option<Doc> {
+    for i in 0u64..REFERENCE.len() { if REFERENCE[i].name() == name { return .Some(REFERENCE[i]) } }
+    .None
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn scan_ascii_word(input: str, mut pos: u64) -> Option<(u64, u64)> {
+    let n = input.len()
+    let p = pos
+    while p < n {
+        let c = input.byte(p)
+        if c >= 128u8 || c == 34u8 || c == 39u8 { return .None }
+        if !is_ascii_ws(c) { break }
+        p += 1u64
+    }
+    if p >= n { pos = p; return .Some((n, n)) }
+    let start = p
+    while p < n {
+        let c = input.byte(p)
+        if c >= 128u8 || c == 34u8 || c == 39u8 { return .None }
+        if is_ascii_ws(c) { break }
+        p += 1u64
+    }
+    pos = p
+    .Some((start, p))
+}
+
+priv fn try_parse_fast(input: str) -> Option<Command> {
+    let pos: u64 = 0u64
+    let .Some((n0, n1)) = scan_ascii_word(input, mut pos) else { return .None }
+    if n0 == n1 { return .None }
+    let .Some((a0, a1)) = scan_ascii_word(input, mut pos) else { return .None }
+    let name: view str = input[n0..n1]
+    if a0 == a1 { return parse_zero_arg(name) }
+    let .Some((b0, b1)) = scan_ascii_word(input, mut pos) else { return .None }
+    let arg0: view str = input[a0..a1]
+    if b0 == b1 {
+        if name == "focus" {
+            return match direction_from_word(arg0) {
+                .Some(direction) => .Some(.Focus { direction, edge: FocusEdge.DEFAULT }),
+                .None => .None,
+            }
+        }
+        return parse_one_arg(name, arg0)
+    }
+    if name == "resize" {
+        let .Some((c0, c1)) = scan_ascii_word(input, mut pos) else { return .None }
+        if c0 < c1 { return .None }
+        return parse_resize_args(arg0, input[b0..b1])
+    }
+    .None
+}
+
+pub fn Command.parse(input: str) -> Command fails { CommandError } {
+    if try_parse_fast(input) is .Some(cmd) { return move cmd }
+    let ws: Vec<str> = words(input)
+    if ws.is_empty() { fail CommandError.new(input, "empty command") }
+    let name: str = ws[0]
+    let .Some(doc) = find_reference_doc(name) else {
+        let all: Vec<str> = Vec.with_capacity(28u64)
+        for d in REFERENCE { all.push(d.name().to_owned()) }
+        fail CommandError.new(input, expected_list("command", input, all.view_of()))
+    }
+    if name == "exec-and-forget" {
+        let offset: u64 = 0u64
+        let _ = pop_word(input, mut offset)
+        while offset < input.len() {
+            let d: std.text.Decoded = std.text.decode_char(input, offset)
+            if !carapace.types.scalar_is_whitespace(d.c) { break }
+            offset += d.len
+        }
+        let tail: view str = input[offset..input.len()]
+        let .Some(shell) = ShellCommand.new(tail.to_owned()) else {
+            fail CommandError.new(input, "can't parse '$input', expected '${doc.syntax}'")
+        }
+        return .ExecAndForget { shell: move shell }
+    }
+    let ws_view: [str] = ws.view_of()
+    let parsed: Option<Command> = parse_args(name, ws_view[1u64..ws_view.len()]) catch {
+        ParseDetail { message } => fail CommandError.new(input, "can't parse '$input': $message")
+    }
+    match parsed {
+        .Some(cmd) => move cmd,
+        .None => fail CommandError.new(input, "can't parse '$input', expected '${doc.syntax}'"),
+    }
+}
+
+priv fn push_list<T: std.Show>(mut s: str, xs: [T]) {
+    for x in xs { s.push(" "); std.Show.show(x, mut s) }
+}
+
+priv fn push_opt<T: std.Copy + std.Eq>(mut s: str, flag: str, v: Option<T>, yes: T) {
+    if v is .Some(x) {
+        s.push(" ")
+        s.push(flag)
+        if x != yes { s.push(" no") }
+    }
+}
+
+priv fn push_flags(mut s: str, follow: Follow, window: Option<carapace.types.WindowId>) {
+    if follow == .Follow { s.push(" --follow") }
+    if window is .Some(id) { s.push(" --window-id "); std.Show.show(id, mut s) }
+}
+
+priv fn push_monitors(mut s: str, m: carapace.config.NonEmpty<MonitorSpec>) {
+    let slice: [MonitorSpec] = m.as_slice()
+    if slice.len() != 1u64 || slice[0] != .Focused {
+        s.push(" --monitor")
+        push_list(mut s, slice)
+    }
+}
+
+priv fn push_format<V: Variable + std.Eq>(mut s: str, fmt: Format<V>, def: Format<V>) {
+    if fmt != def { s.push(" --format "); s.push(quote(std.text.show(fmt))) }
+}
+
+impl std.Show for Command {
+    fn show(x: Command, mut s: str) {
+        match x {
+            .Workspace { target } => { s.push("workspace "); std.Show.show(target, mut s) }
+            .WorkspaceBackAndForth => s.push("workspace-back-and-forth"),
+            .MoveWindowToWorkspace { target, follow, window } => {
+                s.push("move-window-to-workspace "); std.Show.show(target, mut s); push_flags(mut s, follow, window)
+            }
+            .MoveWindowToDisplay { target, follow, window } => {
+                s.push("move-window-to-display "); std.Show.show(target, mut s); push_flags(mut s, follow, window)
+            }
+            .Focus { direction, edge } => {
+                s.push("focus "); s.push(direction_word(direction))
+                if edge.boundaries() == .AllMonitorsOuterFrame { s.push(" --boundaries all-monitors-outer-frame") }
+                if edge.action() != .Stop { s.push(" --boundaries-action "); std.Show.show(edge.action(), mut s) }
+            }
+            .FocusMonitor { target } => { s.push("focus-monitor "); std.Show.show(target, mut s) }
+            .FocusMonitorNumber { ordinal } => { s.push("focus-monitor "); std.Show.show(ordinal, mut s) }
+            .Move { direction } => { s.push("move "); s.push(direction_word(direction)) }
+            .JoinWith { direction } => { s.push("join-with "); s.push(direction_word(direction)) }
+            .Resize { dimension, by } => {
+                s.push("resize "); std.Show.show(dimension, mut s); s.push(" ")
+                if by >= 0i64 { s.push("+") }
+                std.text.push_i64(mut s, by)
+            }
+            .Layout { names, window } => { s.push("layout"); push_list(mut s, names.as_slice()); push_flags(mut s, .Stay, window) }
+            .Fullscreen => s.push("fullscreen"),
+            .Rotate { rotation: .Clockwise } => s.push("rotate"),
+            .Rotate { rotation: .CounterClockwise } => s.push("rotate ccw"),
+            .FlattenWorkspaceTree => s.push("flatten-workspace-tree"),
+            .BalanceSizes => s.push("balance-sizes"),
+            .Retile => s.push("retile"),
+            .ClearMinimumSizes => s.push("clear-minimum-sizes"),
+            .ReloadConfig => s.push("reload-config"),
+            .Enable { toggle } => { s.push("enable "); std.Show.show(toggle, mut s) }
+            .ListWindows { query } => {
+                s.push("list-windows")
+                push_monitors(mut s, query.monitors)
+                if query.workspaces is .Only { specs } { s.push(" --workspace"); push_list(mut s, specs.as_slice()) }
+                if query.windows == .Focused { s.push(" --focused") }
+                if query.app_bundle_id is .Some(id) { s.push(" --app-bundle-id "); s.push(quote(id)) }
+                push_format(mut s, query.format, Format.default_window())
+            }
+            .ListWorkspaces { query } => {
+                s.push("list-workspaces")
+                push_monitors(mut s, query.monitors)
+                push_opt(mut s, "--visible", query.visibility, Visibility.Visible)
+                push_opt(mut s, "--empty", query.occupancy, Occupancy.Empty)
+                push_format(mut s, query.format, Format.default_workspace())
+            }
+            .ListMonitors { query } => {
+                s.push("list-monitors")
+                push_opt(mut s, "--focused", query.focus, DisplayFocus.Focused)
+                push_format(mut s, query.format, Format.default_monitor())
+            }
+            .DebugState => s.push("debug-state"),
+            .Theme { command } => std.Show.show(command, mut s),
+            .ListThemes { json: false } => s.push("list-themes"),
+            .ListThemes { json: true } => s.push("list-themes --json"),
+            .Subscribe { subscription } => {
+                s.push("subscribe")
+                if !subscription.send_initial { s.push(" --no-send-initial") }
+                if subscription.events is .Named { events } { push_list(mut s, events.as_slice()) }
+            }
+            .Trigger { trigger } => {
+                s.push("trigger "); std.Show.show(trigger.name, mut s)
+                for i in 0u64..trigger.pairs.len() {
+                    s.push(" "); s.push(quote("${trigger.pairs[i].0.as_str()}=${trigger.pairs[i].1}"))
+                }
+            }
+            .ExecAndForget { shell } => { s.push("exec-and-forget "); std.Show.show(shell, mut s) }
+        }
+    }
+}

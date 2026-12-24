@@ -1,0 +1,463 @@
+namespace carapace.core
+
+priv const PIP_AGENT_BUNDLE: str = "com.apple.pipagent"
+priv const FIREFOX_BUNDLE: str = "org.mozilla.firefox"
+priv const ZEN_BROWSER_BUNDLE: str = "app.zen-browser.zen"
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum UnparkResume { Any, ParkedOrPausedRestore, PausedRestoreOnly }
+
+pub fn park_cancel_emitted_timers(actions: [ParkAction], mut fx: Vec<Effect>) {
+    for a in actions {
+        if a is .CancelRestoreTimer { window, token } { cancel_timer(mut fx, .ParkRestoreRetry(window), token) }
+    }
+}
+
+priv fn clamp_axis(pos: f64, len: f64, lo: f64, hi_edge: f64) -> f64 {
+    let hi = if hi_edge - len > lo { hi_edge - len } else { lo }
+    if pos < lo { lo } else if pos > hi { hi } else { pos }
+}
+
+pub fn clamp_to_display(frame: carapace.types.Rect, vis: carapace.types.Rect) -> carapace.types.Rect {
+    carapace.types.Rect.new(
+        clamp_axis(frame.min_x(), frame.width(), vis.min_x(), vis.max_x()),
+        clamp_axis(frame.min_y(), frame.height(), vis.min_y(), vis.max_y()),
+        frame.width(),
+        frame.height(),
+    )
+}
+
+pub fn clamp_into_display(frame: carapace.types.Rect, display: DisplayInfo) -> carapace.types.Rect {
+    if !frame.is_null() && !frame.intersection(display.frame).is_empty() { frame } else { clamp_to_display(frame, display.visible_area) }
+}
+
+pub fn restore_frame_on_display(saved: Option<carapace.types.Rect>, fallback: carapace.types.Rect, display: DisplayInfo) -> carapace.types.Rect {
+    match saved {
+        .Some(r) if !r.is_null() => clamp_into_display(r, display),
+        _ => clamp_to_display(fallback, display.visible_area),
+    }
+}
+
+pub fn Wm.is_sticky_or_pip(wm: Wm, w: Window) -> bool needs { AxQuery } {
+    if w.sticky { return true }
+    let Some(b) = w.bundle_id else { return false }
+    b == PIP_AGENT_BUNDLE || ((b == FIREFOX_BUNDLE || b == ZEN_BROWSER_BUNDLE) && AxQuery.is_minimize_disabled(w.pid, w.id))
+}
+
+pub fn Wm.needs_unpark(wm: Wm, id: carapace.types.WindowId) -> bool {
+    wm.park_table.is_parked_or_settling(id)
+        || wm.park_table.is_restore_stalled(id)
+        || (wm.park_table.state(id) is .Some(.Restoring { .. }))
+}
+
+pub fn Wm.window_display_fallback(wm: Wm, wid: carapace.types.WindowId) -> Option<DisplayInfo> {
+    if wm.virtual_ws.workspace_of(wid) is .Some(ws) && wm.workspace_display(ws) is .Some(d) {
+        return .Some(move d)
+    }
+    wm.displays.main_or_first()
+}
+
+pub fn Wm.begin_unpark(mut wm: Wm, window: carapace.types.WindowId, target: carapace.types.Rect, mut fx: Vec<Effect>) -> Option<carapace.types.Rect> {
+    let restore_target: Option<carapace.types.Rect> = .None
+    for a in wm.park_table.step(wm.now, .UnparkRequested { window: window, target: target }) {
+        match a {
+            .CancelRestoreTimer { window: w, token } => cancel_timer(mut fx, .ParkRestoreRetry(w), token),
+            .WriteRestore { window: w, target: t } => {
+                wm.arm_park_restore_retry(w, mut fx)
+                wm.modal_rescue.note_restored(wm.now, w)
+                restore_target = .Some(t)
+            }
+            _ => {}
+        }
+    }
+    restore_target
+}
+
+pub fn Wm.pending_unpark_resume(wm: Wm, wid: carapace.types.WindowId, mode: UnparkResume) -> Option<Option<carapace.types.Rect>> {
+    match wm.park_table.state(wid) {
+        .Some(.Settling { .. } | .Parked { .. }) => if mode != .PausedRestoreOnly { .Some(.None) } else { .None },
+        .Some(.Restoring { target, retry_timer, .. }) =>
+            if mode == .Any || retry_timer.is_none() { .Some(if !target.is_null() { .Some(target) } else { .None }) } else { .None },
+        .Some(.RestoreStalled { target }) => .Some(if !target.is_null() { .Some(target) } else { .None }),
+        .Some(.Exempt) | .None => if mode == .Any && wm.pre_park_frames.contains(wid) { .Some(.None) } else { .None },
+    }
+}
+
+pub fn Wm.resume_unpark_target(
+    mut wm: Wm,
+    wid: carapace.types.WindowId,
+    fallback_frame: carapace.types.Rect,
+    display: Option<DisplayInfo>,
+    mode: UnparkResume,
+    mut fx: Vec<Effect>,
+) -> Option<carapace.types.Rect> {
+    let pending_target = wm.pending_unpark_resume(wid, mode)?
+    let saved: Option<carapace.types.Rect> = match wm.pre_park_frames.remove(wid) {
+        .Some(r) if !r.is_null() => .Some(r),
+        _ => pending_target,
+    }
+    let target = match display {
+        .Some(d) => restore_frame_on_display(saved, fallback_frame, d),
+        .None => saved ?? fallback_frame,
+    }
+    wm.begin_unpark(wid, target, mut fx)
+}
+
+pub fn Wm.arm_park_restore_retry(mut wm: Wm, window: carapace.types.WindowId, mut fx: Vec<Effect>) {
+    if wm.park_table.clear_restore_timer(window) is .Some(tok) { cancel_timer(mut fx, .ParkRestoreRetry(window), tok) }
+    if !wm.layout_paused() && wm.park_table.state(window) is .Some(.Restoring { .. }) {
+        let _ = wm.park_table.set_restore_timer(window, arm_timer(mut wm.tokens, mut fx, .ParkRestoreRetry(window), RESTORE_RETRY_INTERVAL))
+    }
+}
+
+pub fn Wm.cancel_all_park_restore_retries(mut wm: Wm, mut fx: Vec<Effect>) {
+    for (wid, tok) in wm.park_table.take_all_restore_timers() { cancel_timer(mut fx, .ParkRestoreRetry(wid), tok) }
+}
+
+pub fn Wm.park_restore_retry_tick(mut wm: Wm, window: carapace.types.WindowId, tok: Token, mut fx: Vec<Effect>) needs { Observe } {
+    if wm.park_table.restore_timer(window) != .Some(tok) { return }
+    if !wm.tiling().is_on() || wm.layout_paused() { let _ = wm.park_table.clear_restore_timer(window); return }
+    for a in wm.park_table.step(wm.now, .RestoreTick { window: window, token: tok }) {
+        match a {
+            .RetryRestore { window: w, target } => { wm.arm_park_restore_retry(w, mut fx); wm.submit_park_jobs([(w, target)], mut fx) }
+            .Abandoned { window: w } => fx.push(.Log(LogLine.stamped(.Warning, "park: window ${w.get()} did not confirm restore after retries; abandoning Restoring state"))),
+            .CancelRestoreTimer { window: w, token } => cancel_timer(mut fx, .ParkRestoreRetry(w), token),
+            _ => {}
+        }
+    }
+}
+
+pub fn Wm.carry_floats_with_workspaces(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() { return }
+    let reclamp_jobs: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    for wid in wm.virtual_ws.visible_window_ids() {
+        if wm.coordinator.is_floating(wid) != .Some(true) || wm.park_table.is_parked_or_settling(wid) { continue }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !wm.is_manageable(w) || w.frame.is_null() { continue }
+        let Some(ws) = wm.virtual_ws.workspace_of(wid) else { continue }
+        let Some(disp) = wm.workspace_display(ws) else { continue }
+        if wm.display_suspended(disp.uuid) || disp.visible_area.is_empty() { continue }
+        let clamped = clamp_to_display(w.frame, disp.visible_area)
+        if !clamped.is_close(w.frame, 1.0) { reclamp_jobs.push((wid, clamped)) }
+    }
+    if !reclamp_jobs.is_empty() { wm.submit_park_jobs(move reclamp_jobs, mut fx) }
+}
+
+pub fn Wm.capture_pre_park_frame(wm: Wm, wid: carapace.types.WindowId) -> Option<carapace.types.Rect> {
+    match wm.park_table.state(wid) {
+        .Some(.Restoring { target, .. } | .RestoreStalled { target }) if !target.is_null() => .Some(target),
+        .Some(.Settling { .. } | .Parked { .. }) => .None,
+        _ => match wm.coordinator.table.get(wid) { .Some(w) if !w.frame.is_null() => .Some(w.frame), _ => .None },
+    }
+}
+
+pub fn Wm.show_workspace_windows(mut wm: Wm, ws_num: carapace.config.WorkspaceNumber, windows: [carapace.types.WindowId], display: DisplayInfo, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() || wm.display_suspended(display.uuid) { return }
+    if wm.coordinator.workspaces.contains(ws_num) {
+        wm.coord_fit_workspace(ws_num, display, Settings.dock().autohide, mut fx)
+        wm.coordinator.mark_flush(ws_num, .Snap)
+        wm.flush_workspace(ws_num, mut fx)
+    }
+    let restore_jobs: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    for wid in windows {
+        if wm.coordinator.workspace_of(wid) == .Some(ws_num) { continue }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !wm.is_manageable(w) { continue }
+        if wm.resume_unpark_target(wid, w.frame, .Some(display.clone()), .Any, mut fx) is .Some(target) {
+            restore_jobs.push((wid, target))
+        }
+    }
+    if !restore_jobs.is_empty() { wm.submit_park_jobs(move restore_jobs, mut fx) }
+}
+
+pub fn Wm.show_parked_visible_workspaces(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() { return }
+    let visible: Vec<(carapace.config.WorkspaceNumber, DisplayInfo)> = []
+    wm.virtual_ws.displays().for_each { uuid, s =>
+        if !s.is_suspended() && s.active() is .Some(ws) && wm.displays.display(uuid) is .Some(d) {
+            visible.push((ws, move d))
+        }
+    }
+    for (ws, display) in move visible {
+        let wins = wm.virtual_ws.windows_on(ws)
+        let any_pending = for wid in wins { if wm.pending_unpark_resume(wid, .Any).is_some() { break true } } else { false }
+        if any_pending { wm.show_workspace_windows(ws, wins.view_of(), display, mut fx) }
+    }
+    let sticky_jobs: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    for wid in wm.park_table.tracked_windows() {
+        if wm.pending_unpark_resume(wid, .ParkedOrPausedRestore).is_none() { continue }
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !wm.is_sticky_or_pip(w) { continue }
+        let disp = wm.window_display_fallback(wid)
+        if wm.resume_unpark_target(wid, w.frame, disp, .ParkedOrPausedRestore, mut fx) is .Some(target) {
+            sticky_jobs.push((wid, target))
+        }
+    }
+    if !sticky_jobs.is_empty() { wm.submit_park_jobs(move sticky_jobs, mut fx) }
+}
+
+pub fn Wm.probe_stalled_restores(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() { return }
+    let stalled = wm.park_table.stalled_restores()
+    if stalled.is_empty() { return }
+    let jobs: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+    for (wid, stalled_target) in stalled {
+        let Some(w) = wm.coordinator.table.get(wid) else { continue }
+        if !wm.is_manageable(w) || (!wm.is_sticky_or_pip(w) && !wm.virtual_ws.is_window_visible(wid)) { continue }
+        let Some(d) = wm.window_display_fallback(wid) else { continue }
+        if wm.display_suspended(d.uuid) { continue }
+        let live_raw = try { WindowServer.window_frame(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+        let live_frame: Option<carapace.types.Rect> = match live_raw { .Some(f) if !f.is_null() => .Some(f), _ => .None }
+        if live_frame is .Some(live) { wm.coordinator.table.note_observed_frame(wid, live) }
+        let ws = wm.virtual_ws.workspace_of(wid)
+        let target = match ws {
+            .Some(n) => wm.coordinator.workspace_layout_frame(n, wid) ?? restore_frame_on_display(.Some(stalled_target), live_frame ?? w.frame, d),
+            .None => restore_frame_on_display(.Some(stalled_target), live_frame ?? w.frame, d),
+        }
+        let actions = wm.park_table.step(wm.now, .RetryStalled { window: wid, target: target })
+        if live_frame is .Some(live) && !target.is_null() && live.is_close(target, RESTORE_CONFIRM_TOLERANCE) {
+            wm.park_observed_frame(wid, live, mut fx)
+            continue
+        }
+        for a in actions { if a is .RetryRestore { window, target: t } { jobs.push((window, t)) } }
+    }
+    if !jobs.is_empty() { wm.submit_park_jobs(move jobs, mut fx) }
+}
+
+pub fn Wm.park_workspace_windows(mut wm: Wm, windows: [carapace.types.WindowId], display: DisplayInfo, mut fx: Vec<Effect>) needs { Observe } {
+    if !windows.is_empty() && !wm.display_suspended(display.uuid) {
+        wm.park_workspaces_batch([(windows.to_vec(), display.clone())], false, mut fx)
+    }
+}
+
+pub fn Wm.park_hidden_workspaces(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } { wm.park_hidden_workspaces_with_mode(false, mut fx) }
+pub fn Wm.park_hidden_workspaces_reassert(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } { wm.park_hidden_workspaces_with_mode(true, mut fx) }
+
+priv fn Wm.park_hidden_workspaces_with_mode(mut wm: Wm, reassert: bool, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.recovery.mode().is_none() || wm.layout_paused() { return }
+    let batches: Vec<(Vec<carapace.types.WindowId>, DisplayInfo)> = []
+    wm.virtual_ws.workspaces().for_each { ws, _disp =>
+        if !wm.virtual_ws.is_workspace_visible(ws) && wm.workspace_display(ws) is .Some(display) && !wm.display_suspended(display.uuid) {
+            let wins = wm.virtual_ws.windows_on(ws)
+            if !wins.is_empty() { batches.push((move wins, move display)) }
+        }
+    }
+    if !batches.is_empty() { wm.park_workspaces_batch(move batches, reassert, mut fx) }
+}
+
+pub fn Wm.park_workspaces_batch(mut wm: Wm, move batches: Vec<(Vec<carapace.types.WindowId>, DisplayInfo)>, reassert: bool, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.recovery.mode().is_none() || wm.layout_paused() { return }
+    let filtered: Vec<(Vec<carapace.types.WindowId>, DisplayInfo)> = []
+    for (windows, display) in move batches {
+        if wm.display_suspended(display.uuid) { continue }
+        let candidates: Vec<carapace.types.WindowId> = []
+        for wid in windows {
+            if !wm.park_table.is_exempt(wid) && wm.coordinator.table.get(wid) is .Some(w) && wm.is_manageable(w) && !wm.is_sticky_or_pip(w) {
+                candidates.push(wid)
+            }
+        }
+        if !candidates.is_empty() { filtered.push((move candidates, move display)) }
+    }
+    if filtered.is_empty() { return }
+    if wm.drag.dragging() is .Some(dragging) {
+        let hits = for pair in filtered {
+            if pair.0.contains(dragging) { break true }
+        } else { false }
+        if hits { wm.drag_cancel(mut fx) }
+    }
+    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+    let server_frames: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect> = std.OrderedMap.new()
+    let front_to_back: Vec<carapace.types.WindowId> = Vec.with_capacity(listed.len())
+    for lw in listed { server_frames.insert(lw.id, lw.frame); front_to_back.push(lw.id) }
+    let all_displays = wm.displays.displays()
+    let planned_batches: Vec<Vec<(carapace.types.WindowId, carapace.types.Pid, DisplayUuid, ParkedPlacement)>> = []
+
+    for i in 0..filtered.len() {
+        let display = filtered[i].1.clone()
+        let ordered = order_back_to_front(filtered[i].0.view_of(), front_to_back.view_of())
+        let batch_items: Vec<(carapace.types.WindowId, carapace.types.Pid, DisplayUuid, ParkedPlacement)> = []
+        for wid in ordered {
+            let Some(w) = wm.coordinator.table.get(wid) else { continue }
+            if wm.capture_pre_park_frame(wid) is .Some(pre) && !wm.pre_park_frames.contains(wid) {
+                wm.pre_park_frames.insert(wid, pre)
+            }
+            let known = match wm.pre_park_frames.get_cloned(wid) { .Some(r) => r.size, .None => w.frame.size }
+            let live_opt: Option<carapace.types.Rect> = match server_frames.get_cloned(wid) {
+                .Some(f) if !f.is_null() => .Some(f),
+                _ => match try { WindowServer.window_frame(wid)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None } {
+                    .Some(f) if !f.is_null() => .Some(f),
+                    _ => .None,
+                },
+            }
+            let live_frame = live_opt ?? w.frame
+            let max_w = std.f64.max(live_frame.size.width, std.f64.max(known.width, w.frame.size.width))
+            let max_h = std.f64.max(live_frame.size.height, std.f64.max(known.height, w.frame.size.height))
+            let planned = plan_park(carapace.types.Size.new(max_w, max_h), display, all_displays)
+            let has_in_flight = false
+            wm.frames.in_flight.for_each { _rid, p =>
+                if !has_in_flight && p.kind == .Parking && wm.frames.gate.allows(p.permit) && !p.gone.contains(wid) {
+                    for j in p.jobs { if j.id == wid { has_in_flight = true; break } }
+                }
+            }
+            let already = !reassert && match wm.park_table.state(wid) {
+                .Some(.Settling { planned: cur, display: cd, .. }) => cd == display.uuid && cur == planned && (is_parked_at(live_frame, planned, display) || has_in_flight),
+                .Some(.Parked { planned: cur, display: cd, .. }) => cd == display.uuid && cur == planned && is_parked_at(live_frame, planned, display),
+                _ => false,
+            }
+            if !already { batch_items.push((wid, w.pid, display.uuid.clone(), planned)) }
+        }
+        if !batch_items.is_empty() { planned_batches.push(move batch_items) }
+    }
+    if planned_batches.is_empty() { return }
+    wm.recovery_flush_before_park(mut fx)
+    for batch_items in move planned_batches {
+        let park_jobs: Vec<(carapace.types.WindowId, carapace.types.Rect)> = []
+        for (wid, w_pid, disp_uuid, planned) in move batch_items {
+            for a in wm.park_table.step(wm.now, .ParkRequested { window: wid, planned: planned, display: move disp_uuid }) {
+                match a {
+                    .CancelRestoreTimer { window, token } => cancel_timer(mut fx, .ParkRestoreRetry(window), token),
+                    .WritePark { window, planned: pl } => {
+                        wm.frames_stop_window_anim(window, mut fx)
+                        wm.follow_note_parked(w_pid)
+                        wm.borders_mark_window(window)
+                        park_jobs.push((window, pl.frame))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !park_jobs.is_empty() { wm.submit_park_jobs(move park_jobs, mut fx) }
+    }
+}
+
+pub fn Wm.submit_park_jobs(mut wm: Wm, move entries: Vec<(carapace.types.WindowId, carapace.types.Rect)>, mut fx: Vec<Effect>) {
+    if entries.is_empty() { return }
+    let order: Vec<carapace.types.WindowId> = Vec.with_capacity(entries.len())
+    let frames: std.OrderedMap<carapace.types.WindowId, carapace.types.Rect> = std.OrderedMap.new()
+    let pids: std.OrderedMap<carapace.types.WindowId, carapace.types.Pid> = std.OrderedMap.new()
+    for (id, frame) in entries {
+        if wm.coordinator.table.get(id) is .Some(w) {
+            order.push(id)
+            frames.insert(id, frame)
+            pids.insert(id, w.pid)
+        }
+    }
+    if !order.is_empty() { let _ = wm.frames_submit(.Parking, carapace.layout.Layout.new(move frames, move order), move pids, .None, mut fx) }
+}
+
+pub fn Wm.park_observed_frame(mut wm: Wm, id: carapace.types.WindowId, frame: carapace.types.Rect, mut fx: Vec<Effect>) needs { Observe } {
+    let Some(state) = wm.park_table.state(id) else { return }
+    let disp: Option<DisplayInfo> = if wm.park_table.park_display(id) is .Some(u) && wm.displays.display(u) is .Some(d) {
+        .Some(move d)
+    } else if wm.virtual_ws.workspace_of(id) is .Some(ws) && wm.workspace_display(ws) is .Some(d) {
+        .Some(move d)
+    } else if wm.displays.display_containing(frame) is .Some(d) {
+        .Some(move d)
+    } else {
+        wm.displays.main_or_first()
+    }
+    let Some(d) = disp else { return }
+    if (state is .Settling { .. } || state is .Parked { .. }) && (!wm.tiling().is_on() || wm.layout_paused() || wm.display_suspended(d.uuid)) { return }
+    for a in wm.park_table.step(wm.now, .ObservedFrame { window: id, frame: frame, display: move d }) {
+        match a {
+            .CancelRestoreTimer { window, token } => cancel_timer(mut fx, .ParkRestoreRetry(window), token),
+            .WritePark { window, planned } => wm.submit_park_jobs([(window, planned.frame)], mut fx),
+            .WriteRestore { window, target } | .RetryRestore { window, target } => wm.submit_park_jobs([(window, target)], mut fx),
+            .RehomeToVisible(window) => wm.rehome_resisting_window(window, mut fx),
+            .Abandoned { .. } => {}
+        }
+    }
+}
+
+priv fn Wm.rehome_resisting_window(mut wm: Wm, id: carapace.types.WindowId, mut fx: Vec<Effect>) needs { Observe } {
+    let target: Option<carapace.config.WorkspaceNumber> = if wm.virtual_ws.workspace_of(id) is .Some(ws) && wm.virtual_ws.display_of(ws) is .Some(disp) {
+        wm.active_workspace_on(disp)
+    } else { .None }
+    let target: Option<carapace.config.WorkspaceNumber> = match target {
+        .Some(t) => .Some(t),
+        .None => match wm.virtual_ws.focused_workspace() {
+            .Some(ws) if wm.virtual_ws.is_workspace_visible(ws) => .Some(ws),
+            _ => .None,
+        },
+    }
+    let Some(t) = target else { return }
+    let saved = wm.pre_park_frames.remove(id)
+    wm.frames_stop_window_anim(id, mut fx)
+    let moved = wm.virtual_ws.workspace_of(id) != .Some(t)
+    if moved { let _ = wm.try_move_window(id, t) }
+    if wm.coordinator.tracked.get_cloned(id) is .Some(.Tiling(.Tiled { workspace, departing, tabs })) {
+        if workspace != t { let _ = wm.migrate_tiled_window(id, workspace, t, departing, tabs, true, mut fx) }
+        else { wm.coordinator.mark_flush(t, .Snap); wm.flush_workspace(t, mut fx) }
+    } else if wm.workspace_display(t) is .Some(disp) && !wm.display_suspended(disp.uuid)
+        && wm.coordinator.table.get(id) is .Some(w) && wm.is_manageable(w)
+    {
+        wm.submit_park_jobs([(id, restore_frame_on_display(saved, w.frame, disp))], mut fx)
+    }
+    if moved { fx.push(.Log(LogLine.stamped(.Info, "park: window ${id.get()} resisted parking; re-homed to visible workspace ${t.get()}"))) }
+    wm.borders_mark_window(id)
+}
+
+pub fn Wm.sync_covers(mut wm: Wm, mut fx: Vec<Effect>) {
+    let started = wm.lifecycle.started()
+    let quitting = wm.lifecycle is .Quitting(_) | .Gone
+    let tiling_on = wm.tiling().is_on()
+    let paused = wm.layout_paused()
+    let dark_mode = wm.theme.is_dark() ?? true
+    let key = CoversKey {
+        started: started, quitting: quitting, tiling_on: tiling_on, paused: paused,
+        park_rev: wm.park_table.revision(), displays_rev: wm.covers_displays_rev, dark_mode: dark_mode,
+    }
+    if wm.covers_key == .Some(key) { return }
+    wm.covers_key = .Some(key)
+    let desired: Vec<CoverPlacement> = if !started || quitting || !tiling_on || paused {
+        []
+    } else {
+        let pairs: Vec<(DisplayInfo, ParkedPlacement)> = []
+        for (wid, placement) in wm.park_table.active_placements() {
+            let disp: Option<DisplayInfo> = if wm.park_table.park_display(wid) is .Some(u) && wm.displays.display(u) is .Some(d) {
+                .Some(move d)
+            } else { wm.window_display_fallback(wid) }
+            if disp is .Some(d) && !wm.display_suspended(d.uuid) { pairs.push((move d, placement)) }
+        }
+        let out: Vec<CoverPlacement> = []
+        active_cover_rects(pairs.view_of()).for_each { k, frame =>
+            let scale = match wm.displays.display(k.0) { .Some(d) => d.backing_scale, .None => 2.0 }
+            out.push(CoverPlacement { display: k.0.clone(), corner: k.1, frame: frame, scale: scale, dark: dark_mode })
+        }
+        move out
+    }
+    if desired != wm.covers { wm.covers = desired.clone(); fx.push(.Covers(move desired)) }
+}
+
+pub fn Wm.rescue_offscreen_modals(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.tiling().is_on() || wm.layout_paused() || wm.park_table.is_empty() { return }
+    let active = wm.park_table.active_placements()
+    if active.is_empty() { return }
+    if wm.coordinator.rescue_pid_hint is .Some(hint_pid) {
+        let has = for pair in active {
+            if wm.coordinator.table.get(pair.0) is .Some(w) && w.pid == hint_pid { break true }
+        } else { false }
+        if !has { return }
+    }
+    let parked_windows: Set<carapace.types.WindowId> = Set.new()
+    let parked_pids: Set<carapace.types.Pid> = Set.new()
+    for (wid, _p) in active {
+        let _ = parked_windows.insert(wid)
+        if wm.coordinator.table.get(wid) is .Some(w) { let _ = parked_pids.insert(w.pid) }
+    }
+    if parked_pids.is_empty() { return }
+    let active_display: Option<DisplayInfo> = match wm.displays.focused_display(wm.virtual_ws, .Window(wm.focus.last_focused())) {
+        .Some(d) => .Some(move d),
+        .None => wm.displays.main_or_first(),
+    }
+    let Some(ad) = active_display else { return }
+    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => return }
+    for (pid, window, pt) in wm.modal_rescue.scan(wm.now, wm.displays.displays(), ad, parked_pids, parked_windows, listed.view_of()) {
+        if !AxQuery.is_rescuable_modal(pid, window) { continue }
+        let id = RequestId.new(wm.tokens.issue())
+        wm.req(.Coordinator, .Ax(AxRequest { id: id, pid: pid, window: window, op: .SetPosition(pt) }), mut fx)
+        let x_i = if pt.x.is_nan() { 0 } else { pt.x.to_i32() }
+        let y_i = if pt.y.is_nan() { 0 } else { pt.y.to_i32() }
+        fx.push(.Log(LogLine.stamped(.Info, "modal-rescue: moved off-screen modal ${window.get()} of pid ${pid.get()} to ($x_i, $y_i)")))
+    }
+}

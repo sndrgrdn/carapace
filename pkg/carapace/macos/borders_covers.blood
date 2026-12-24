@@ -1,0 +1,792 @@
+namespace carapace.macos
+
+pub extern service MacOverlays {
+    fn border_panel_create(mut out_wid: u32) -> u64 = "carapace_mac_border_panel_create"
+    fn border_panel_apply_batch(
+        handle: u64,
+        set_frame: u8,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        set_width: u8,
+        width: f64,
+        set_radius: u8,
+        radius: f64,
+        set_color: u8,
+        r: f64,
+        g: f64,
+        b: f64,
+        a: f64,
+        set_level: u8,
+        level: i32,
+        order_rel: u8,
+        above: u8,
+        target_wid: u32,
+        order_out: u8,
+        move_overlay: u8,
+        move_x: f64,
+        move_y: f64,
+    ) = "carapace_mac_border_panel_apply_batch"
+    fn border_panel_destroy(handle: u64) = "carapace_mac_border_panel_destroy"
+
+    fn cover_panel_create(x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64, level: i32) -> u64 = "carapace_mac_cover_panel_create"
+    fn cover_panel_update(handle: u64, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64, show: u8) = "carapace_mac_cover_panel_update"
+    fn cover_panel_hide(handle: u64) = "carapace_mac_cover_panel_hide"
+    fn cover_panel_destroy(handle: u64) = "carapace_mac_cover_panel_destroy"
+
+    fn swipe_overlay_create(level: i32) -> u64 = "carapace_mac_swipe_overlay_create"
+    fn swipe_overlay_show(
+        handle: u64,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        scale: f64,
+        prev_kind: u8,
+        prev_img: u64,
+        curr_kind: u8,
+        curr_img: u64,
+        next_kind: u8,
+        next_img: u64,
+        offset: f64,
+        transparent_bg: u8,
+        fixed_wp_img: u64,
+    ) = "carapace_mac_swipe_overlay_show"
+    fn swipe_overlay_update(handle: u64, offset: f64) = "carapace_mac_swipe_overlay_update"
+    fn swipe_overlay_hide(handle: u64) = "carapace_mac_swipe_overlay_hide"
+    fn swipe_overlay_destroy(handle: u64) = "carapace_mac_swipe_overlay_destroy"
+
+    fn placeholder_create(is_target: u8) -> u64 = "carapace_mac_placeholder_create"
+    fn placeholder_place(handle: u64, x: f64, y: f64, w: f64, h: f64, below_wid: u32, radius: f64) = "carapace_mac_placeholder_place"
+    fn placeholder_hide(handle: u64) = "carapace_mac_placeholder_hide"
+    fn placeholder_destroy(handle: u64) = "carapace_mac_placeholder_destroy"
+
+    fn capture_authorized() -> u8 = "carapace_mac_capture_authorized"
+    fn capture_request_access() -> u8 = "carapace_mac_capture_request_access"
+    fn capture_image_release(handle: u64) = "carapace_mac_capture_image_release"
+    fn load_image_file(path: [u8]) -> u64 = "carapace_mac_load_image_file"
+    fn load_desktop_wallpaper(display_id: u32) -> u64 = "carapace_mac_load_desktop_wallpaper"
+    fn capture_pop_result(mut out_token: u64, mut out_image: u64) -> u8 = "carapace_mac_capture_pop_result"
+    fn capture_rect_async(
+        token: u64,
+        display_id: u32,
+        df_x: f64,
+        df_y: f64,
+        df_w: f64,
+        df_h: f64,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        scale: f64,
+        exclude_desktop: u8,
+    ) = "carapace_mac_capture_rect_async"
+    fn capture_wallpaper_async(
+        token: u64,
+        display_id: u32,
+        df_x: f64,
+        df_y: f64,
+        df_w: f64,
+        df_h: f64,
+        vp_x: f64,
+        vp_y: f64,
+        vp_w: f64,
+        vp_h: f64,
+        scale: f64,
+    ) = "carapace_mac_capture_wallpaper_async"
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum BorderOrder {
+    Below,
+    Above,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct BorderColor {
+    pub red: f64,
+    pub green: f64,
+    pub blue: f64,
+    pub alpha: f64,
+}
+
+pub fn fitted_radius(r: carapace.types.Rect, radius: f64) -> f64 {
+    let half_min: f64 = (if r.size.width < r.size.height { r.size.width } else { r.size.height }) / 2.0
+    let clamped: f64 = if radius < half_min { radius } else { half_min }
+    if clamped > 0.0 { clamped } else { 0.0 }
+}
+
+pub const COVER_WINDOW_LEVEL: i32 = 18i32
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct CoverColor {
+    pub red: f64,
+    pub green: f64,
+    pub blue: f64,
+    pub alpha: f64,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub struct CoverKey {
+    pub display_uuid: str,
+    pub slot: u8,
+}
+
+pub fn CoverKey.new(move display_uuid: str, slot: u8) -> CoverKey {
+    CoverKey { display_uuid: move display_uuid, slot: slot }
+}
+
+@derive(std.Eq, std.Show)
+pub struct CoverSpec {
+    pub key: CoverKey,
+    pub frame: carapace.types.Rect,
+    pub scale: f64,
+    pub color: CoverColor,
+}
+
+pub fn sanitize_cover_frame(frame: carapace.types.Rect) -> Option<carapace.types.Rect> {
+    if frame.is_null() {
+        return .None
+    }
+    let s: carapace.types.Rect = frame.standardized()
+    let finite: bool = s.origin.x.is_finite()
+        && s.origin.y.is_finite()
+        && s.size.width.is_finite()
+        && s.size.height.is_finite()
+        && s.max_x().is_finite()
+        && s.max_y().is_finite()
+    if finite && s.size.width > 0.0 && s.size.height > 0.0 {
+        .Some(s)
+    } else {
+        .None
+    }
+}
+
+pub fn sanitize_cover_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct PanelStyle {
+    pub width: f64,
+    pub corner_radius: f64,
+    pub color: BorderColor,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PanelSnapshot {
+    pub appkit_outer: carapace.types.Rect,
+    pub ws_outer: carapace.types.Rect,
+    pub style: Option<PanelStyle>,
+    pub level: Option<i32>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum BorderPanelState {
+    Created,
+    Hidden(PanelSnapshot),
+    Shown(PanelSnapshot),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum BorderPanelEvent {
+    Update {
+        target: carapace.types.WindowId,
+        target_level: i32,
+        frame: carapace.types.Rect,
+        corner_radius: i32,
+        color: BorderColor,
+        width: f64,
+        order: BorderOrder,
+    },
+    Restyle {
+        frame: carapace.types.Rect,
+        corner_radius: i32,
+        color: BorderColor,
+        width: f64,
+    },
+    Place {
+        target: carapace.types.WindowId,
+        target_level: i32,
+        frame: carapace.types.Rect,
+        width: f64,
+        order: BorderOrder,
+    },
+    Follow {
+        frame: carapace.types.Rect,
+        width: f64,
+    },
+    Hide,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum BorderPanelEffect {
+    SetFrame { outer: carapace.types.Rect },
+    MoveOverlay { origin: carapace.types.Point },
+    SetBorderWidth(f64),
+    SetCornerRadius(f64),
+    SetBorderColor(BorderColor),
+    SetLevel(i32),
+    OrderRelative { mode: BorderOrder, target: carapace.types.WindowId },
+    OrderOut,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BorderPanelEffects {
+    priv items: [BorderPanelEffect; 6],
+    priv len: u64,
+}
+
+pub fn BorderPanelEffects.new() -> BorderPanelEffects {
+    BorderPanelEffects {
+        items: [.OrderOut; 6],
+        len: 0u64,
+    }
+}
+
+pub fn BorderPanelEffects.push(mut fx: BorderPanelEffects, effect: BorderPanelEffect) {
+    if fx.len < 6u64 {
+        fx.items[fx.len] = effect
+        fx.len += 1u64
+    }
+}
+
+pub fn BorderPanelEffects.len(fx: BorderPanelEffects) -> u64 {
+    fx.len
+}
+
+pub fn BorderPanelEffects.is_empty(fx: BorderPanelEffects) -> bool {
+    fx.len == 0u64
+}
+
+pub fn BorderPanelEffects.get(fx: BorderPanelEffects, idx: u64) -> Option<BorderPanelEffect> {
+    if idx < fx.len { .Some(fx.items[idx]) } else { .None }
+}
+
+pub fn outer_frame(frame: carapace.types.Rect, width: f64) -> carapace.types.Rect {
+    let w: f64 = if width.is_finite() && width > 0.0 { width } else { 0.0 }
+    let expanded: carapace.types.Rect = frame.inset_by(-w, -w)
+    let ew: f64 = if expanded.size.width > 0.0 { expanded.size.width } else { 0.0 }
+    let eh: f64 = if expanded.size.height > 0.0 { expanded.size.height } else { 0.0 }
+    carapace.types.Rect.new(expanded.origin.x, expanded.origin.y, ew, eh)
+}
+
+priv fn finite_rect(r: carapace.types.Rect) -> bool {
+    r.origin.x.is_finite()
+        && r.origin.y.is_finite()
+        && r.size.width.is_finite()
+        && r.size.height.is_finite()
+        && r.size.width >= 0.0
+        && r.size.height >= 0.0
+}
+
+priv fn finite_color(c: BorderColor) -> bool {
+    c.red.is_finite() && c.green.is_finite() && c.blue.is_finite() && c.alpha.is_finite()
+}
+
+@derive(std.Eq, std.Show)
+pub struct BorderPanelMachine {
+    priv state: BorderPanelState,
+}
+
+pub fn BorderPanelMachine.new() -> BorderPanelMachine {
+    BorderPanelMachine { state: .Created }
+}
+
+pub fn BorderPanelMachine.state(m: BorderPanelMachine) -> view BorderPanelState from { m } {
+    m.state
+}
+
+priv fn BorderPanelMachine.snapshot(m: BorderPanelMachine) -> Option<view PanelSnapshot> from { m } {
+    match m.state {
+        .Created => .None,
+        .Hidden(s) | .Shown(s) => .Some(s),
+    }
+}
+
+priv fn BorderPanelMachine.hide_if_shown(mut m: BorderPanelMachine) -> BorderPanelEffects {
+    let fx: BorderPanelEffects = BorderPanelEffects.new()
+    match m.state {
+        .Shown(snap) => {
+            let next_snap: PanelSnapshot = PanelSnapshot {
+                appkit_outer: snap.appkit_outer,
+                ws_outer: snap.ws_outer,
+                style: snap.style,
+                level: snap.level,
+            }
+            m.state = .Hidden(next_snap)
+            fx.push(.OrderOut)
+        },
+        .Created | .Hidden(_) => {},
+    }
+    fx
+}
+
+priv fn push_style_diff(
+    mut fx: BorderPanelEffects,
+    prev_style: Option<PanelStyle>,
+    width: f64,
+    outer_r: f64,
+    color: BorderColor,
+) {
+    let need_w: bool = match prev_style { .None => true, .Some(st) => st.width != width }
+    if need_w { fx.push(.SetBorderWidth(width)) }
+    let need_r: bool = match prev_style { .None => true, .Some(st) => st.corner_radius != outer_r }
+    if need_r { fx.push(.SetCornerRadius(outer_r)) }
+    let need_c: bool = match prev_style { .None => true, .Some(st) => st.color != color }
+    if need_c { fx.push(.SetBorderColor(color)) }
+}
+
+pub fn BorderPanelMachine.step(mut m: BorderPanelMachine, event: BorderPanelEvent) -> BorderPanelEffects {
+    let fx: BorderPanelEffects = BorderPanelEffects.new()
+    match event {
+        .Update { target, target_level, frame, corner_radius, color, width, order } => {
+            if !finite_rect(frame) || !width.is_finite() || width < 0.0 || !finite_color(color) {
+                return m.hide_if_shown()
+            }
+            let outer: carapace.types.Rect = outer_frame(frame, width)
+            let bounds: carapace.types.Rect = carapace.types.Rect.new(0.0, 0.0, outer.size.width, outer.size.height)
+            let outer_r: f64 = fitted_radius(bounds, corner_radius.to_f64() + width)
+            let prev: Option<view PanelSnapshot> = m.snapshot()
+            let need_frame: bool = match prev {
+                .None => true,
+                .Some(s) => s.appkit_outer != outer || s.ws_outer != outer,
+            }
+            if need_frame {
+                fx.push(.SetFrame { outer: outer })
+            }
+            let prev_style: Option<PanelStyle> = match prev { .None => .None, .Some(s) => s.style }
+            push_style_diff(mut fx, prev_style, width, outer_r, color)
+            let prev_level: Option<i32> = match prev { .None => .None, .Some(s) => s.level }
+            if prev_level != .Some(target_level) {
+                fx.push(.SetLevel(target_level))
+            }
+            fx.push(.OrderRelative { mode: order, target: target })
+            m.state = .Shown(PanelSnapshot {
+                appkit_outer: outer,
+                ws_outer: outer,
+                style: .Some(PanelStyle { width: width, corner_radius: outer_r, color: color }),
+                level: .Some(target_level),
+            })
+        },
+        .Restyle { frame, corner_radius, color, width } => {
+            if !finite_rect(frame) || !width.is_finite() || width < 0.0 || !finite_color(color) {
+                return m.hide_if_shown()
+            }
+            let .Shown(snap) = m.state else { return fx }
+            let outer: carapace.types.Rect = outer_frame(frame, width)
+            let bounds: carapace.types.Rect = carapace.types.Rect.new(0.0, 0.0, outer.size.width, outer.size.height)
+            let outer_r: f64 = fitted_radius(bounds, corner_radius.to_f64() + width)
+            let frame_changed: bool = snap.appkit_outer != outer || snap.ws_outer != outer
+            if frame_changed {
+                fx.push(.SetFrame { outer: outer })
+            }
+            push_style_diff(mut fx, snap.style, width, outer_r, color)
+            m.state = .Shown(PanelSnapshot {
+                appkit_outer: if frame_changed { outer } else { snap.appkit_outer },
+                ws_outer: if frame_changed { outer } else { snap.ws_outer },
+                style: .Some(PanelStyle { width: width, corner_radius: outer_r, color: color }),
+                level: snap.level,
+            })
+        },
+        .Place { target, target_level, frame, width, order } => {
+            if !finite_rect(frame) || !width.is_finite() || width < 0.0 {
+                return m.hide_if_shown()
+            }
+            let outer: carapace.types.Rect = outer_frame(frame, width)
+            let prev: Option<view PanelSnapshot> = m.snapshot()
+            let need_frame: bool = match prev {
+                .None => true,
+                .Some(s) => s.appkit_outer != outer || s.ws_outer != outer,
+            }
+            if need_frame {
+                fx.push(.SetFrame { outer: outer })
+            }
+            let prev_level: Option<i32> = match prev { .None => .None, .Some(s) => s.level }
+            if prev_level != .Some(target_level) {
+                fx.push(.SetLevel(target_level))
+            }
+            fx.push(.OrderRelative { mode: order, target: target })
+            let prev_style: Option<PanelStyle> = match prev { .None => .None, .Some(s) => s.style }
+            m.state = .Shown(PanelSnapshot {
+                appkit_outer: outer,
+                ws_outer: outer,
+                style: prev_style,
+                level: .Some(target_level),
+            })
+        },
+        .Follow { frame, width } => {
+            if !finite_rect(frame) || !width.is_finite() || width < 0.0 {
+                return fx
+            }
+            let outer: carapace.types.Rect = outer_frame(frame, width)
+            match m.state {
+                .Shown(snap) => {
+                    if snap.ws_outer == outer {
+                        return fx
+                    }
+                    if snap.ws_outer.size == outer.size {
+                        fx.push(.MoveOverlay { origin: outer.origin })
+                        m.state = .Shown(PanelSnapshot {
+                            appkit_outer: snap.appkit_outer,
+                            ws_outer: outer,
+                            style: snap.style,
+                            level: snap.level,
+                        })
+                    } else {
+                        fx.push(.SetFrame { outer: outer })
+                        m.state = .Shown(PanelSnapshot {
+                            appkit_outer: outer,
+                            ws_outer: outer,
+                            style: snap.style,
+                            level: snap.level,
+                        })
+                    }
+                },
+                .Hidden(snap) => {
+                    if snap.appkit_outer != outer || snap.ws_outer != outer {
+                        fx.push(.SetFrame { outer: outer })
+                        m.state = .Hidden(PanelSnapshot {
+                            appkit_outer: outer,
+                            ws_outer: outer,
+                            style: snap.style,
+                            level: snap.level,
+                        })
+                    }
+                },
+                .Created => {
+                    fx.push(.SetFrame { outer: outer })
+                    m.state = .Hidden(PanelSnapshot {
+                        appkit_outer: outer,
+                        ws_outer: outer,
+                        style: .None,
+                        level: .None,
+                    })
+                },
+            }
+        },
+        .Hide => return m.hide_if_shown(),
+    }
+    fx
+}
+
+priv fn check_panel_snapshot(snap: PanelSnapshot, must_have_level: bool) -> Result<(), carapace.types.InvariantViolation> {
+    if !finite_rect(snap.appkit_outer) || !finite_rect(snap.ws_outer) {
+        return .Err(carapace.types.InvariantViolation.new(
+            "BorderPanelMachine",
+            "border panel geometry must be finite and non-negative",
+        ))
+    }
+    if snap.appkit_outer.size != snap.ws_outer.size {
+        return .Err(carapace.types.InvariantViolation.new(
+            "BorderPanelMachine",
+            "border panel appkit_outer and ws_outer sizes diverged",
+        ))
+    }
+    if snap.style is .Some(st) {
+        if !st.width.is_finite() || st.width < 0.0 {
+            return .Err(carapace.types.InvariantViolation.new(
+                "BorderPanelMachine",
+                "border panel width must be finite and non-negative",
+            ))
+        }
+        if !st.corner_radius.is_finite() || st.corner_radius < 0.0 {
+            return .Err(carapace.types.InvariantViolation.new(
+                "BorderPanelMachine",
+                "border panel corner radius must be finite and non-negative",
+            ))
+        }
+        if !finite_color(st.color) {
+            return .Err(carapace.types.InvariantViolation.new(
+                "BorderPanelMachine",
+                "border panel color channels must be finite",
+            ))
+        }
+    }
+    if must_have_level && snap.level.is_none() {
+        return .Err(carapace.types.InvariantViolation.new(
+            "BorderPanelMachine",
+            "shown border panel must have a committed window level",
+        ))
+    }
+    .Ok(())
+}
+
+pub fn BorderPanelMachine.check_invariants(m: BorderPanelMachine) -> Result<(), carapace.types.InvariantViolation> {
+    match m.state {
+        .Created => .Ok(()),
+        .Hidden(snap) => check_panel_snapshot(snap, false),
+        .Shown(snap) => check_panel_snapshot(snap, true),
+    }
+}
+
+pub linear struct BorderPanel {
+    priv handle: u64,
+    priv window: carapace.types.WindowId,
+    priv machine: BorderPanelMachine,
+}
+
+pub fn BorderPanel.create() -> Option<BorderPanel> needs { MacOverlays } {
+    let raw_wid: u32 = 0u32
+    let h: u64 = MacOverlays.border_panel_create(mut raw_wid)
+    if h == 0u64 {
+        return .None
+    }
+    let .Some(wid) = carapace.types.WindowId.new(raw_wid) else {
+        MacOverlays.border_panel_destroy(h)
+        return .None
+    }
+    .Some(BorderPanel {
+        handle: h,
+        window: wid,
+        machine: BorderPanelMachine.new(),
+    })
+}
+
+pub fn BorderPanel.window(bp: BorderPanel) -> carapace.types.WindowId {
+    bp.window
+}
+
+priv fn apply_border_effects(handle: u64, fx: BorderPanelEffects) needs { MacOverlays } {
+    if fx.is_empty() {
+        return
+    }
+    let set_f: u8 = 0u8
+    let f_rect: carapace.types.Rect = carapace.types.Rect.ZERO
+    let set_w: u8 = 0u8
+    let w_val: f64 = 0.0
+    let set_r: u8 = 0u8
+    let r_val: f64 = 0.0
+    let set_c: u8 = 0u8
+    let c_val: BorderColor = BorderColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 }
+    let set_lvl: u8 = 0u8
+    let lvl_val: i32 = 0i32
+    let order_rel: u8 = 0u8
+    let above_val: u8 = 0u8
+    let target_val: u32 = 0u32
+    let order_out: u8 = 0u8
+    let move_ov: u8 = 0u8
+    let move_pt: carapace.types.Point = carapace.types.Point.new(0.0, 0.0)
+    for i in 0u64..fx.len() {
+        let .Some(eff) = fx.get(i) else { continue }
+        match eff {
+            .SetFrame { outer } => { set_f = 1u8; f_rect = outer },
+            .SetBorderWidth(w) => { set_w = 1u8; w_val = w },
+            .SetCornerRadius(r) => { set_r = 1u8; r_val = r },
+            .SetBorderColor(c) => { set_c = 1u8; c_val = c },
+            .SetLevel(lvl) => { set_lvl = 1u8; lvl_val = lvl },
+            .OrderRelative { mode, target } => {
+                order_rel = 1u8
+                above_val = if mode is .Above { 1u8 } else { 0u8 }
+                target_val = target.get()
+            },
+            .OrderOut => { order_out = 1u8 },
+            .MoveOverlay { origin } => { move_ov = 1u8; move_pt = origin },
+        }
+    }
+    MacOverlays.border_panel_apply_batch(
+        handle,
+        set_f,
+        f_rect.origin.x,
+        f_rect.origin.y,
+        f_rect.size.width,
+        f_rect.size.height,
+        set_w,
+        w_val,
+        set_r,
+        r_val,
+        set_c,
+        c_val.red,
+        c_val.green,
+        c_val.blue,
+        c_val.alpha,
+        set_lvl,
+        lvl_val,
+        order_rel,
+        above_val,
+        target_val,
+        order_out,
+        move_ov,
+        move_pt.x,
+        move_pt.y,
+    )
+}
+
+pub fn BorderPanel.update(
+    mut bp: BorderPanel,
+    target: carapace.types.WindowId,
+    frame: carapace.types.Rect,
+    corner_radius: i32,
+    color: BorderColor,
+    width: f64,
+    order: BorderOrder,
+) needs { MacSpi, MacOverlays } {
+    let lvl: i32 = Connection.query().window_level(target) ?? 0i32
+    let fx: BorderPanelEffects = bp.machine.step(.Update {
+        target: target,
+        target_level: lvl,
+        frame: frame,
+        corner_radius: corner_radius,
+        color: color,
+        width: width,
+        order: order,
+    })
+    apply_border_effects(bp.handle, fx)
+}
+
+pub fn BorderPanel.restyle(
+    mut bp: BorderPanel,
+    frame: carapace.types.Rect,
+    corner_radius: i32,
+    color: BorderColor,
+    width: f64,
+) needs { MacOverlays } {
+    let fx: BorderPanelEffects = bp.machine.step(.Restyle {
+        frame: frame,
+        corner_radius: corner_radius,
+        color: color,
+        width: width,
+    })
+    apply_border_effects(bp.handle, fx)
+}
+
+pub fn BorderPanel.place(
+    mut bp: BorderPanel,
+    target: carapace.types.WindowId,
+    frame: carapace.types.Rect,
+    width: f64,
+    order: BorderOrder,
+) needs { MacSpi, MacOverlays } {
+    let lvl: i32 = Connection.query().window_level(target) ?? 0i32
+    let fx: BorderPanelEffects = bp.machine.step(.Place {
+        target: target,
+        target_level: lvl,
+        frame: frame,
+        width: width,
+        order: order,
+    })
+    apply_border_effects(bp.handle, fx)
+}
+
+pub fn BorderPanel.follow(mut bp: BorderPanel, frame: carapace.types.Rect, width: f64) needs { MacOverlays } {
+    let fx: BorderPanelEffects = bp.machine.step(.Follow { frame: frame, width: width })
+    apply_border_effects(bp.handle, fx)
+}
+
+pub fn BorderPanel.hide(mut bp: BorderPanel) needs { MacOverlays } {
+    let fx: BorderPanelEffects = bp.machine.step(.Hide)
+    apply_border_effects(bp.handle, fx)
+}
+
+pub fn BorderPanel.close(move bp: BorderPanel) needs { MacOverlays } {
+    let BorderPanel { handle, .. } = move bp
+    if handle != 0u64 {
+        MacOverlays.border_panel_destroy(handle)
+    }
+}
+
+priv struct CoverEntry {
+    handle: u64,
+    frame: carapace.types.Rect,
+    color: CoverColor,
+}
+
+pub linear struct CoverPanelSet {
+    priv active: std.OrderedMap<CoverKey, CoverEntry>,
+    priv hidden: Vec<u64>,
+}
+
+pub fn CoverPanelSet.new() -> CoverPanelSet {
+    CoverPanelSet {
+        active: std.OrderedMap.new<CoverKey, CoverEntry>(),
+        hidden: [],
+    }
+}
+
+pub fn CoverPanelSet.sync(mut set: CoverPanelSet, desired: [CoverSpec]) needs { MacOverlays } {
+    let wanted: std.OrderedMap<CoverKey, (carapace.types.Rect, CoverColor)> = std.OrderedMap.new()
+    for spec in desired {
+        if sanitize_cover_frame(spec.frame) is .Some(f) {
+            wanted.insert(spec.key.clone(), (f, spec.color))
+        }
+    }
+    let stale: Vec<CoverKey> = []
+    set.active.for_each { k, _v =>
+        if !wanted.contains(k) {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        if set.active.remove(k) is .Some(entry) {
+            if set.hidden.len() < 8u64 {
+                MacOverlays.cover_panel_hide(entry.handle)
+                set.hidden.push(entry.handle)
+            } else {
+                MacOverlays.cover_panel_destroy(entry.handle)
+            }
+        }
+    }
+    wanted.for_each { k, pair =>
+        let (frame, color) = pair
+        if set.active.get_view(k) is .Some(existing) {
+            if existing.frame != frame || existing.color != color {
+                MacOverlays.cover_panel_update(
+                    existing.handle,
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                    color.red,
+                    color.green,
+                    color.blue,
+                    color.alpha,
+                    0u8,
+                )
+                set.active.insert(k.clone(), CoverEntry { handle: existing.handle, frame: frame, color: color })
+            }
+        } else if !set.hidden.is_empty() {
+            let h: u64 = try { set.hidden.pop()? } catch { std.NotFound { .. } => 0u64 }
+            if h != 0u64 {
+                MacOverlays.cover_panel_update(
+                    h,
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                    color.red,
+                    color.green,
+                    color.blue,
+                    color.alpha,
+                    1u8,
+                )
+                set.active.insert(k.clone(), CoverEntry { handle: h, frame: frame, color: color })
+            }
+        } else {
+            let h: u64 = MacOverlays.cover_panel_create(
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+                color.red,
+                color.green,
+                color.blue,
+                color.alpha,
+                COVER_WINDOW_LEVEL,
+            )
+            if h != 0u64 {
+                set.active.insert(k.clone(), CoverEntry { handle: h, frame: frame, color: color })
+            }
+        }
+    }
+}
+
+pub fn CoverPanelSet.close(move set: CoverPanelSet) needs { MacOverlays } {
+    let CoverPanelSet { active, hidden } = move set
+    active.for_each { _k, entry =>
+        MacOverlays.cover_panel_destroy(entry.handle)
+    }
+    for h in hidden {
+        MacOverlays.cover_panel_destroy(h)
+    }
+}

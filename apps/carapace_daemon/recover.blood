@@ -1,0 +1,263 @@
+namespace carapace_daemon
+
+priv const RECOVERY_TOTAL_TIMEOUT: std.time.Duration = std.time.Duration { ns: 60_000_000_000i64 }
+priv const RECOVERY_CONFIRM_TOLERANCE: f64 = 64.0
+priv const PID_LAUNCH_TOLERANCE_SECS: f64 = 2.0
+priv const CASCADE_STEP: f64 = 28.0
+
+@derive(std.Eq, std.Show)
+priv struct DisplayArea {
+    frame: carapace.types.Rect,
+    visible_area: carapace.types.Rect,
+    main: bool,
+}
+
+priv fn valid_restore_frame(frame: carapace.types.Rect) -> Option<carapace.types.Rect> {
+    if frame.is_null() { return .None }
+    let s = frame.standardized()
+    let ok = rect_finite(s) && s.size.width > 0.0 && s.size.height > 0.0 && s.max_x().is_finite() && s.max_y().is_finite()
+    if ok { .Some(s) } else { .None }
+}
+
+priv fn pid_matches_entry(
+    entry_bundle_id: Option<str>,
+    entry_first_seen_secs: f64,
+    live_info: Option<(Option<str>, Option<f64>)>,
+) -> bool {
+    let .Some((live_bundle, live_launch)) = live_info else { return entry_bundle_id.is_none() }
+    if entry_bundle_id != live_bundle { return false }
+    match live_launch {
+        .Some(launch) => launch.is_finite() && entry_first_seen_secs.is_finite() && launch <= entry_first_seen_secs + PID_LAUNCH_TOLERANCE_SECS,
+        .None => true,
+    }
+}
+
+priv fn rects_intersect(a: carapace.types.Rect, b: carapace.types.Rect) -> bool {
+    if a.is_null() || b.is_null() { return false }
+    let (sa, sb) = (a.standardized(), b.standardized())
+    sa.min_x() < sb.max_x() && sb.min_x() < sa.max_x() && sa.min_y() < sb.max_y() && sb.min_y() < sa.max_y()
+}
+
+priv fn f64_rem(a: f64, b: f64) -> f64 {
+    if b == 0.0 || !a.is_finite() || !b.is_finite() { 0.0 } else { a - (a / b).floor() * b }
+}
+
+priv fn clamp_or_cascade_frame(frame: carapace.types.Rect, displays: [DisplayArea], cascade_index: u64) -> carapace.types.Rect {
+    if displays.is_empty() { return frame }
+    for d in displays { if rects_intersect(frame, d.frame) { return frame } }
+    let target = displays[0u64]
+    for d in displays { if d.main { target = d; break } }
+    let area = valid_restore_frame(target.visible_area) ?? (valid_restore_frame(target.frame) ?? frame)
+    let w = frame.size.width.min(area.size.width).max(1.0)
+    let h = frame.size.height.min(area.size.height).max(1.0)
+    let max_dx = (area.size.width - w).max(0.0)
+    let max_dy = (area.size.height - h).max(0.0)
+    let offset = cascade_index.to_f64() * CASCADE_STEP
+    let dx = if max_dx > 0.0 { f64_rem(offset, max_dx + CASCADE_STEP).min(max_dx) } else { 0.0 }
+    let dy = if max_dy > 0.0 { f64_rem(offset, max_dy + CASCADE_STEP).min(max_dy) } else { 0.0 }
+    carapace.types.Rect.new(area.min_x() + dx, area.min_y() + dy, w, h)
+}
+
+priv fn frame_confirmed(actual: carapace.types.Rect, target: carapace.types.Rect, tolerance: f64) -> bool {
+    if actual.is_null() || target.is_null() || !tolerance.is_finite() || tolerance < 0.0 { return false }
+    let (a, t) = (actual.standardized(), target.standardized())
+    (a.origin.x - t.origin.x).abs() <= tolerance
+        && (a.origin.y - t.origin.y).abs() <= tolerance
+        && (a.size.width - t.size.width).abs() <= tolerance
+        && (a.size.height - t.size.height).abs() <= tolerance
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+priv enum WindowRestoreOutcome { Restored, NotFound, Unconfirmed, TimedOut }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct RecoverySummary {
+    attempted: u64 = 0u64,
+    restored: u64 = 0u64,
+    not_found: u64 = 0u64,
+    unconfirmed: u64 = 0u64,
+    timed_out: u64 = 0u64,
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn RecoverySummary.record(mut s: RecoverySummary, outcome: WindowRestoreOutcome) {
+    s.attempted = sat_add_u64(s.attempted, 1u64)
+    match outcome {
+        .Restored => s.restored = sat_add_u64(s.restored, 1u64),
+        .NotFound => s.not_found = sat_add_u64(s.not_found, 1u64),
+        .Unconfirmed => s.unconfirmed = sat_add_u64(s.unconfirmed, 1u64),
+        .TimedOut => s.timed_out = sat_add_u64(s.timed_out, 1u64),
+    }
+}
+
+pub fn RecoverySummary.should_remove_journal(s: RecoverySummary) -> bool {
+    s.attempted > 0u64 && s.unconfirmed == 0u64 && s.timed_out == 0u64
+}
+
+priv service WindowRecoverOps {
+    fn write_size_pos_size(pid: carapace.types.Pid, wid: carapace.types.WindowId, target: carapace.types.Rect) -> bool
+    fn read_window_frame(wid: carapace.types.WindowId) -> Option<carapace.types.Rect>
+}
+
+priv fn restore_window_with_retry(
+    pid: carapace.types.Pid,
+    wid: carapace.types.WindowId,
+    target: carapace.types.Rect,
+    deadline_reached: () -> bool,
+) -> WindowRestoreOutcome needs { WindowRecoverOps } {
+    for _ in 0u64..2u64 {
+        if deadline_reached() { return .TimedOut }
+        if !WindowRecoverOps.write_size_pos_size(pid, wid, target) {
+            if deadline_reached() { return .TimedOut }
+            if WindowRecoverOps.read_window_frame(wid).is_none() { return .NotFound }
+            continue
+        }
+        if deadline_reached() { return .TimedOut }
+        if WindowRecoverOps.read_window_frame(wid) is .Some(got) && frame_confirmed(got, target, RECOVERY_CONFIRM_TOLERANCE) {
+            return .Restored
+        }
+    }
+    .Unconfirmed
+}
+
+priv fn clamp_targets_to_displays(
+    by_pid: std.OrderedMap<carapace.types.Pid, Vec<(carapace.types.WindowId, carapace.types.Rect)>>,
+    displays: [DisplayArea],
+) -> std.OrderedMap<carapace.types.Pid, Vec<(carapace.types.WindowId, carapace.types.Rect)>> {
+    if displays.is_empty() { return by_pid.clone() }
+    let out: std.OrderedMap<carapace.types.Pid, Vec<(carapace.types.WindowId, carapace.types.Rect)>> = std.OrderedMap.new()
+    let cascade_index: u64 = 0u64
+    by_pid.for_each { pid, windows =>
+        let clamped: Vec<(carapace.types.WindowId, carapace.types.Rect)> = Vec.with_capacity(windows.len())
+        for (wid, frame) in windows {
+            let on_any = for d in displays { if rects_intersect(frame, d.frame) { break true } } else { false }
+            if on_any {
+                clamped.push((wid, frame))
+            } else {
+                clamped.push((wid, clamp_or_cascade_frame(frame, displays, cascade_index)))
+                cascade_index = sat_add_u64(cascade_index, 1u64)
+            }
+        }
+        out.insert(pid, clamped)
+    }
+    out
+}
+
+priv fn plan_recovery_targets(
+    entries: [carapace.core.JournalEntry],
+    is_alive: (carapace.types.Pid) -> bool,
+    proc_info: (carapace.types.Pid) -> Option<(Option<str>, Option<f64>)>,
+) -> std.OrderedMap<carapace.types.Pid, Vec<(carapace.types.WindowId, carapace.types.Rect)>> {
+    let info_cache: std.OrderedMap<carapace.types.Pid, Option<(Option<str>, Option<f64>)>> = std.OrderedMap.new()
+    let by_pid: std.OrderedMap<carapace.types.Pid, Vec<(carapace.types.WindowId, carapace.types.Rect)>> = std.OrderedMap.new()
+    for entry in entries {
+        let .Some(pid) = carapace.types.Pid.new(entry.pid) else { continue }
+        let .Some(wid) = entry.window() else { continue }
+        let .Some(frame) = valid_restore_frame(entry.frame) else { continue }
+        if !is_alive(pid) { continue }
+        let info = match info_cache.get_cloned(pid) {
+            .Some(cached) => cached,
+            .None => { let fetched = proc_info(pid); info_cache.insert(pid, fetched.clone()); fetched }
+        }
+        if !pid_matches_entry(entry.bundle_id, entry.first_seen.since_1970(), info) { continue }
+        let list = by_pid.get_cloned(pid) ?? []
+        list.push((wid, frame))
+        by_pid.insert(pid, list)
+    }
+    by_pid
+}
+
+priv fn recover_journal_file_with(
+    journal_path: str,
+    boot_session: Option<str>,
+    get_displays: () -> Vec<DisplayArea>,
+    is_alive: (carapace.types.Pid) -> bool,
+    proc_info: (carapace.types.Pid) -> Option<(Option<str>, Option<f64>)>,
+    deadline_reached: () -> bool,
+) -> RecoverySummary needs { std.sys.Fs, WindowRecoverOps } {
+    let bytes = try { std.sys.Fs.read(journal_path)? } catch { std.sys.IoError { .. } => return RecoverySummary {} }
+    let journal = carapace.core.decode_journal(bytes) ?? return RecoverySummary {}
+    if !carapace.core.boot_session_matches(journal.boot_session_uuid, boot_session) { return RecoverySummary {} }
+    let live = plan_recovery_targets(journal.windows, is_alive, proc_info)
+    if live.is_empty() { return RecoverySummary {} }
+    let displays = get_displays()
+    let by_pid = clamp_targets_to_displays(live, displays)
+    let total = RecoverySummary {}
+    by_pid.for_each { pid, windows =>
+        for (wid, target) in windows {
+            let outcome = restore_window_with_retry(pid, wid, target, deadline_reached)
+            total.record(outcome)
+            if outcome == .TimedOut { break }
+        }
+    }
+    if total.should_remove_journal() { let _ = remove_file_best_effort(journal_path) }
+    total
+}
+
+priv fn display_area_for(
+    id: carapace.macos.DisplayId,
+    by_num: std.OrderedMap<u32, carapace.types.Rect>,
+    pframe: Option<carapace.types.Rect>,
+) -> DisplayArea needs { carapace.macos.MacSys } {
+    let bounds = carapace.macos.display_bounds(id)
+    let vis = match (by_num.get_cloned(id.get()), pframe) {
+        (.Some(v), .Some(p)) => carapace.types.Rect.new(v.min_x(), p.max_y() - v.max_y(), v.width(), v.height()),
+        _ => bounds,
+    }
+    DisplayArea { frame: bounds, visible_area: vis, main: carapace.macos.display_is_main(id) }
+}
+
+priv fn connected_display_areas() -> Vec<DisplayArea> needs { carapace.macos.MacBridges } {
+    let screens = carapace.macos.screens()
+    let pframe: Option<carapace.types.Rect> = if screens.is_empty() { .None } else { .Some(screens[0u64].frame) }
+    let by_num: std.OrderedMap<u32, carapace.types.Rect> = std.OrderedMap.new()
+    for s in screens { if s.display_number is .Some(n) { by_num.insert(n, s.visible_frame) } }
+    let listed: Vec<DisplayArea> = []
+    for d in carapace.macos.Connection.query().displays() {
+        if d.display_id is .Some(id) && carapace.macos.display_is_online(id) {
+            listed.push(display_area_for(id, by_num, pframe))
+        }
+    }
+    if !listed.is_empty() { return listed }
+    let online = try { carapace.macos.online_displays()? } catch { carapace.macos.CgError { .. } => [] }
+    let out: Vec<DisplayArea> = []
+    for id in online { out.push(display_area_for(id, by_num, pframe)) }
+    out
+}
+
+priv layer MacRecoverOps: WindowRecoverOps needs { carapace.macos.MacAx, carapace.macos.MacSys } {
+    fn write_size_pos_size(pid: carapace.types.Pid, wid: carapace.types.WindowId, target: carapace.types.Rect) -> bool {
+        let .Some(el) = move find_window(pid, wid, carapace.macos.MessagingTimeout.FRAME) else { return false }
+        let _ = (try el.set_size(target.size)).is_ok()
+        let _ = (try el.set_position(target.origin)).is_ok()
+        let _ = (try el.set_size(target.size)).is_ok()
+        el.close()
+        true
+    }
+    fn read_window_frame(wid: carapace.types.WindowId) -> Option<carapace.types.Rect> {
+        for w in carapace.macos.windows(carapace.macos.ListOptions.ALL, .None) {
+            if w.id == .Some(wid) { return w.bounds }
+        }
+        .None
+    }
+}
+
+priv fn run_recover_parked(journal_path: str) -> ExitStatus needs { CliHost, std.sys.Fs, carapace.macos.MacBridges } {
+    CliHost.ignore_recovery_signals()
+    if carapace.macos.parse_watchdog_signal(CliHost.read_stdin_to_end()) is .CleanExit { return .Success }
+    let deadline_ns = sat_add_u64(carapace.macos.uptime_nanos(), RECOVERY_TOTAL_TIMEOUT.ns.to_u64())
+    provide { MacRecoverOps } {
+        let _ = recover_journal_file_with(
+            journal_path,
+            carapace.macos.boot_session_uuid(),
+            { => connected_display_areas() },
+            { pid => carapace.macos.is_process_alive(pid) },
+            { pid => carapace.macos.process_bundle_and_launch_date(pid) },
+            { => carapace.macos.uptime_nanos() >= deadline_ns },
+        )
+    }
+    .Success
+}

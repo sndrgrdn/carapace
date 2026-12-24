@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>com.sndrgrdn.gary-wm</string>
+	<string>com.sndrgrdn.carapace</string>
 	<key>CFBundleName</key>
-	<string>Gary WM</string>
+	<string>Carapace</string>
 	<key>CFBundleExecutable</key>
-	<string>gary-wm-daemon</string>
+	<string>carapace-daemon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key>

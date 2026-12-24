@@ -1,0 +1,630 @@
+namespace carapace.macos
+
+pub extern service MacTaps {
+    fn tap_create(location: u32, placement: u32, mode: u32, mask: u64, auto_reenable: u8) -> u64 = "carapace_mac_tap_create"
+    fn tap_set_enabled(handle: u64, enabled: u8) = "carapace_mac_tap_set_enabled"
+    fn tap_set_hotkey_filters(
+        handle: u64,
+        keycodes: [u32],
+        mod_masks: [u64],
+        mod_values: [u64],
+    ) = "carapace_mac_tap_set_hotkey_filters"
+    fn tap_pop_event(
+        handle: u64,
+        mut out_notice_kind: u32,
+        mut out_event_code: u32,
+        mut out_flags: u64,
+        mut out_xy: [f64],
+        mut out_timestamp: u64,
+        mut out_keycode: i64,
+        mut out_autorepeat: u8,
+        mut out_touch_count: u32,
+        mut out_touch_dev_ids: [u64],
+        mut out_touch_ids: [u64],
+        mut out_touch_xs: [f64],
+        mut out_touch_ys: [f64],
+        mut out_touch_phases: [u8],
+        mut out_touch_resting: [u8],
+    ) -> u8 = "carapace_mac_tap_pop_event"
+    fn tap_destroy(handle: u64) = "carapace_mac_tap_destroy"
+
+    fn display_link_create() -> u64 = "carapace_mac_display_link_create"
+    fn display_link_start(handle: u64) = "carapace_mac_display_link_start"
+    fn display_link_stop(handle: u64) = "carapace_mac_display_link_stop"
+    fn display_link_invalidate(handle: u64) = "carapace_mac_display_link_invalidate"
+    fn display_link_pop_tick(handle: u64, mut out_ts: u64, mut out_dur: u64) -> u8 = "carapace_mac_display_link_pop_tick"
+    fn display_link_destroy(handle: u64) = "carapace_mac_display_link_destroy"
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TapLocation {
+    Hid,
+    Session,
+    AnnotatedSession,
+}
+
+priv fn TapLocation.raw(l: TapLocation) -> u32 {
+    match l {
+        .Hid => 0u32,
+        .Session => 1u32,
+        .AnnotatedSession => 2u32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TapPlacement {
+    Head,
+    Tail,
+}
+
+priv fn TapPlacement.raw(p: TapPlacement) -> u32 {
+    match p {
+        .Head => 0u32,
+        .Tail => 1u32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TapMode {
+    Filter,
+    ListenOnly,
+}
+
+priv fn TapMode.raw(m: TapMode) -> u32 {
+    match m {
+        .Filter => 0u32,
+        .ListenOnly => 1u32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum EventKind {
+    Null,
+    LeftMouseDown,
+    LeftMouseUp,
+    RightMouseDown,
+    RightMouseUp,
+    MouseMoved,
+    LeftMouseDragged,
+    RightMouseDragged,
+    KeyDown,
+    KeyUp,
+    FlagsChanged,
+    ScrollWheel,
+    TabletPointer,
+    TabletProximity,
+    OtherMouseDown,
+    OtherMouseUp,
+    OtherMouseDragged,
+    Gesture,
+    Other(u8),
+}
+
+priv const EVENT_KIND_TABLE: [(EventKind, u32); 18] = [
+    (.Null, 0u32),
+    (.LeftMouseDown, 1u32),
+    (.LeftMouseUp, 2u32),
+    (.RightMouseDown, 3u32),
+    (.RightMouseUp, 4u32),
+    (.MouseMoved, 5u32),
+    (.LeftMouseDragged, 6u32),
+    (.RightMouseDragged, 7u32),
+    (.KeyDown, 10u32),
+    (.KeyUp, 11u32),
+    (.FlagsChanged, 12u32),
+    (.ScrollWheel, 22u32),
+    (.TabletPointer, 23u32),
+    (.TabletProximity, 24u32),
+    (.OtherMouseDown, 25u32),
+    (.OtherMouseUp, 26u32),
+    (.OtherMouseDragged, 27u32),
+    (.Gesture, 29u32),
+]
+
+pub fn EventKind.code(k: EventKind) -> u32 {
+    if k is .Other(c) {
+        return c.to_u32()
+    }
+    for entry in EVENT_KIND_TABLE {
+        let (kind, code) = entry
+        if kind == k {
+            return code
+        }
+    }
+    0u32
+}
+
+pub fn EventKind.from_code(c: u32) -> Option<EventKind> {
+    for entry in EVENT_KIND_TABLE {
+        let (kind, code) = entry
+        if code == c {
+            return .Some(kind)
+        }
+    }
+    if c < 64u32 { .Some(.Other(c.to_u8())) } else { .None }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ModifierFlags {
+    pub raw: u64,
+}
+
+pub fn ModifierFlags.bits(f: ModifierFlags) -> u64 {
+    f.raw
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct EventMask {
+    priv raw: u64,
+}
+
+pub fn EventMask.of(ks: [EventKind]) -> EventMask {
+    let m: u64 = 0u64
+    for k in ks {
+        m = m | (1u64 << (k.code().to_u64() & 63u64))
+    }
+    EventMask { raw: m }
+}
+
+pub fn EventMask.contains(m: EventMask, k: EventKind) -> bool {
+    (m.raw & (1u64 << (k.code().to_u64() & 63u64))) != 0u64
+}
+
+pub fn EventMask.bits(m: EventMask) -> u64 {
+    m.raw
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DisableReason {
+    Timeout,
+    UserInput,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum Recovery {
+    ReEnable,
+    StayDisabled,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TapError {
+    CreateFailed,
+    NoSource,
+    NoRunLoop,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TapSpec {
+    pub location: TapLocation,
+    pub placement: TapPlacement,
+    pub mode: TapMode,
+    pub mask: EventMask,
+}
+
+pub fn TapSpec.hotkeys() -> TapSpec {
+    let ks: [EventKind; 3] = [.KeyDown, .FlagsChanged, .LeftMouseUp]
+    TapSpec {
+        location: .Session,
+        placement: .Head,
+        mode: .Filter,
+        mask: EventMask.of(ks),
+    }
+}
+
+pub fn TapSpec.gestures() -> TapSpec {
+    let ks: [EventKind; 1] = [.Gesture]
+    TapSpec {
+        location: .Hid,
+        placement: .Head,
+        mode: .ListenOnly,
+        mask: EventMask.of(ks),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum GestureTouchPhase {
+    Active,
+    Ended,
+    Cancelled,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct GestureTouch {
+    pub device_id: u64,
+    pub touch_id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub phase: GestureTouchPhase,
+    pub resting: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct InputEvent {
+    pub kind: EventKind,
+    pub flags: ModifierFlags,
+    pub location: carapace.types.Point,
+    pub timestamp: u64,
+    pub keycode: i64,
+    pub autorepeat: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct HotkeyFilter {
+    pub keycode: u32,
+    pub mod_mask: u64,
+    pub mod_value: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub enum TapNotice {
+    Input(InputEvent),
+    Gesture { timestamp: u64, touches: Vec<GestureTouch> },
+    Disabled(DisableReason),
+    Unknown(u32),
+}
+
+pub linear struct EventTapSession {
+    priv handle: u64,
+}
+
+pub fn EventTapSession.start(spec: TapSpec, recovery: Recovery) -> EventTapSession needs { MacTaps } fails { TapError } {
+    let auto_re: u8 = if recovery is .ReEnable { 1u8 } else { 0u8 }
+    let h: u64 = MacTaps.tap_create(spec.location.raw(), spec.placement.raw(), spec.mode.raw(), spec.mask.bits(), auto_re)
+    if h == 0u64 {
+        fail .CreateFailed
+    }
+    EventTapSession { handle: h }
+}
+
+pub fn EventTapSession.enable(s: EventTapSession) needs { MacTaps } {
+    MacTaps.tap_set_enabled(s.handle, 1u8)
+}
+
+pub fn EventTapSession.disable(s: EventTapSession) needs { MacTaps } {
+    MacTaps.tap_set_enabled(s.handle, 0u8)
+}
+
+pub fn EventTapSession.set_hotkey_filters(s: EventTapSession, filters: [HotkeyFilter]) needs { MacTaps } {
+    let keycodes: Vec<u32> = Vec.with_capacity<u32>(filters.len())
+    let masks: Vec<u64> = Vec.with_capacity<u64>(filters.len())
+    let vals: Vec<u64> = Vec.with_capacity<u64>(filters.len())
+    for f in filters {
+        keycodes.push(f.keycode)
+        masks.push(f.mod_mask)
+        vals.push(f.mod_value)
+    }
+    MacTaps.tap_set_hotkey_filters(s.handle, keycodes, masks, vals)
+}
+
+pub fn EventTapSession.pop(s: EventTapSession) -> Option<TapNotice> needs { MacTaps } {
+    let nkind: u32 = 0u32
+    let ecode: u32 = 0u32
+    let flags: u64 = 0u64
+    let xy: [f64; 2] = [0.0; 2]
+    let ts: u64 = 0u64
+    let kc: i64 = 0i64
+    let autorep: u8 = 0u8
+    let tc: u32 = 0u32
+    let dev_ids: [u64; 12] = [0u64; 12]
+    let touch_ids: [u64; 12] = [0u64; 12]
+    let xs: [f64; 12] = [0.0; 12]
+    let ys: [f64; 12] = [0.0; 12]
+    let phases: [u8; 12] = [0u8; 12]
+    let resting: [u8; 12] = [0u8; 12]
+    if MacTaps.tap_pop_event(
+        s.handle,
+        mut nkind,
+        mut ecode,
+        mut flags,
+        mut xy,
+        mut ts,
+        mut kc,
+        mut autorep,
+        mut tc,
+        mut dev_ids,
+        mut touch_ids,
+        mut xs,
+        mut ys,
+        mut phases,
+        mut resting,
+    ) == 0u8 {
+        return .None
+    }
+    if nkind == 1u32 {
+        return .Some(.Disabled(.Timeout))
+    }
+    if nkind == 2u32 {
+        return .Some(.Disabled(.UserInput))
+    }
+    if ecode == 29u32 {
+        let capped: u64 = if tc > 12u32 { 12u64 } else { tc.to_u64() }
+        let touches: Vec<GestureTouch> = Vec.with_capacity<GestureTouch>(capped)
+        for i in 0u64..capped {
+            let ph: GestureTouchPhase = match phases[i] {
+                1u8 => .Ended,
+                2u8 => .Cancelled,
+                _ => .Active,
+            }
+            touches.push(GestureTouch {
+                device_id: dev_ids[i],
+                touch_id: touch_ids[i],
+                x: xs[i],
+                y: ys[i],
+                phase: ph,
+                resting: resting[i] != 0u8,
+            })
+        }
+        return .Some(.Gesture { timestamp: ts, touches: touches })
+    }
+    match EventKind.from_code(ecode) {
+        .Some(k) => .Some(.Input(InputEvent {
+            kind: k,
+            flags: ModifierFlags { raw: flags },
+            location: carapace.types.Point.new(xy[0], xy[1]),
+            timestamp: ts,
+            keycode: kc,
+            autorepeat: autorep != 0u8,
+        })),
+        .None => .Some(.Unknown(ecode)),
+    }
+}
+
+pub fn EventTapSession.close(move s: EventTapSession) needs { MacTaps } {
+    let EventTapSession { handle } = move s
+    if handle != 0u64 {
+        MacTaps.tap_destroy(handle)
+    }
+}
+
+pub fn preferred_frame_rate_range(max_fps: i64) -> (f32, f32, f32) {
+    if max_fps <= 0i64 {
+        return (60.0f32, 120.0f32, 120.0f32)
+    }
+    let clamped: i64 = if max_fps > 1000i64 { 1000i64 } else { max_fps }
+    let max_f: f32 = clamped.to_f32()
+    let min_f: f32 = if max_f >= 240.0f32 {
+        120.0f32
+    } else if max_f > 60.0f32 {
+        60.0f32
+    } else {
+        max_f
+    }
+    (min_f, max_f, max_f)
+}
+
+pub linear struct DisplayLinkSession {
+    priv handle: u64,
+}
+
+pub fn DisplayLinkSession.new() -> Option<DisplayLinkSession> needs { MacTaps } {
+    let h: u64 = MacTaps.display_link_create()
+    if h == 0u64 {
+        return .None
+    }
+    .Some(DisplayLinkSession { handle: h })
+}
+
+pub fn DisplayLinkSession.start(s: DisplayLinkSession) needs { MacTaps } {
+    MacTaps.display_link_start(s.handle)
+}
+
+pub fn DisplayLinkSession.stop(s: DisplayLinkSession) needs { MacTaps } {
+    MacTaps.display_link_stop(s.handle)
+}
+
+pub fn DisplayLinkSession.invalidate(s: DisplayLinkSession) needs { MacTaps } {
+    MacTaps.display_link_invalidate(s.handle)
+}
+
+pub fn DisplayLinkSession.pop_tick(s: DisplayLinkSession) -> Option<(u64, u64)> needs { MacTaps } {
+    let ts: u64 = 0u64
+    let dur: u64 = 0u64
+    if MacTaps.display_link_pop_tick(s.handle, mut ts, mut dur) == 0u8 {
+        return .None
+    }
+    .Some((ts, dur))
+}
+
+pub fn DisplayLinkSession.close(move s: DisplayLinkSession) needs { MacTaps } {
+    let DisplayLinkSession { handle } = move s
+    if handle != 0u64 {
+        MacTaps.display_link_destroy(handle)
+    }
+}
+
+pub linear struct CapturedImage {
+    priv handle: u64,
+}
+
+pub fn CapturedImage.raw_handle(img: CapturedImage) -> u64 {
+    img.handle
+}
+
+pub fn CapturedImage.close(move img: CapturedImage) needs { MacOverlays } {
+    let CapturedImage { handle } = move img
+    if handle != 0u64 {
+        MacOverlays.capture_image_release(handle)
+    }
+}
+
+pub fn load_image_file(path: str) -> Option<CapturedImage> needs { MacOverlays } {
+    let raw: [u8] = path
+    if raw.is_empty() {
+        return .None
+    }
+    let h: u64 = MacOverlays.load_image_file(raw)
+    if h == 0u64 {
+        .None
+    } else {
+        .Some(CapturedImage { handle: h })
+    }
+}
+
+pub fn load_desktop_wallpaper(display_id: u32) -> Option<CapturedImage> needs { MacOverlays } {
+    if display_id == 0u32 {
+        return .None
+    }
+    let h: u64 = MacOverlays.load_desktop_wallpaper(display_id)
+    if h == 0u64 {
+        .None
+    } else {
+        .Some(CapturedImage { handle: h })
+    }
+}
+
+pub fn screen_capture_authorized() -> bool needs { MacOverlays } {
+    MacOverlays.capture_authorized() != 0u8
+}
+
+pub fn request_screen_capture_access() -> bool needs { MacOverlays } {
+    MacOverlays.capture_request_access() != 0u8
+}
+
+pub fn capture_rect_async(
+    token: u64,
+    display_id: u32,
+    display_frame: carapace.types.Rect,
+    rect: carapace.types.Rect,
+    scale: f64,
+    exclude_desktop: bool,
+) needs { MacOverlays } {
+    MacOverlays.capture_rect_async(
+        token,
+        display_id,
+        display_frame.min_x(),
+        display_frame.min_y(),
+        display_frame.width(),
+        display_frame.height(),
+        rect.min_x(),
+        rect.min_y(),
+        rect.width(),
+        rect.height(),
+        scale,
+        if exclude_desktop { 1u8 } else { 0u8 },
+    )
+}
+
+pub fn capture_wallpaper_async(
+    token: u64,
+    display_id: u32,
+    display_frame: carapace.types.Rect,
+    viewport: carapace.types.Rect,
+    scale: f64,
+) needs { MacOverlays } {
+    MacOverlays.capture_wallpaper_async(
+        token,
+        display_id,
+        display_frame.min_x(),
+        display_frame.min_y(),
+        display_frame.width(),
+        display_frame.height(),
+        viewport.min_x(),
+        viewport.min_y(),
+        viewport.width(),
+        viewport.height(),
+        scale,
+    )
+}
+
+pub fn capture_pop_result() -> Option<(u64, Option<CapturedImage>)> needs { MacOverlays } {
+    let tok: u64 = 0u64
+    let img: u64 = 0u64
+    if MacOverlays.capture_pop_result(mut tok, mut img) == 0u8 {
+        return .None
+    }
+    let wrapped: Option<CapturedImage> = if img != 0u64 { .Some(CapturedImage { handle: img }) } else { .None }
+    .Some((tok, move wrapped))
+}
+
+pub fn strip_translation_x(width: f64, offset: f64) -> f64 {
+    let w: f64 = if width.is_finite() && width > 0.0 { width } else { 1.0 }
+    let off: f64 = if offset.is_finite() { offset } else { 0.0 }
+    -off * w
+}
+
+pub fn slide_layer_frames(width: f64, height: f64, offset: f64) -> [carapace.types.Rect; 3] {
+    let w: f64 = if width.is_finite() && width > 0.0 { width } else { 1.0 }
+    let h: f64 = if height.is_finite() && height > 0.0 { height } else { 1.0 }
+    let tx: f64 = strip_translation_x(w, offset)
+    [
+        carapace.types.Rect.new(-w + tx, 0.0, w, h),
+        carapace.types.Rect.new(tx, 0.0, w, h),
+        carapace.types.Rect.new(w + tx, 0.0, w, h),
+    ]
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SwipeSlot {
+    Absent,
+    Backdrop,
+    ImageHandle(u64),
+}
+
+priv fn SwipeSlot.encode(slot: SwipeSlot) -> (u8, u64) {
+    match slot {
+        .Absent => (0u8, 0u64),
+        .Backdrop => (1u8, 0u64),
+        .ImageHandle(h) => (2u8, h),
+    }
+}
+
+pub linear struct SwipeOverlaySession {
+    priv handle: u64,
+}
+
+pub fn SwipeOverlaySession.new() -> Option<SwipeOverlaySession> needs { MacOverlays } {
+    let h: u64 = MacOverlays.swipe_overlay_create(COVER_WINDOW_LEVEL)
+    if h == 0u64 {
+        return .None
+    }
+    .Some(SwipeOverlaySession { handle: h })
+}
+
+pub fn SwipeOverlaySession.show(
+    s: SwipeOverlaySession,
+    viewport: carapace.types.Rect,
+    scale: f64,
+    prev: SwipeSlot,
+    curr: SwipeSlot,
+    next: SwipeSlot,
+    offset: f64,
+    transparent_bg: bool,
+    fixed_wp_img: u64,
+) needs { MacOverlays } {
+    let (pk, pi) = prev.encode()
+    let (ck, ci) = curr.encode()
+    let (nk, ni) = next.encode()
+    let trans_u8: u8 = if transparent_bg { 1u8 } else { 0u8 }
+    MacOverlays.swipe_overlay_show(
+        s.handle,
+        viewport.min_x(),
+        viewport.min_y(),
+        viewport.width(),
+        viewport.height(),
+        scale,
+        pk,
+        pi,
+        ck,
+        ci,
+        nk,
+        ni,
+        offset,
+        trans_u8,
+        fixed_wp_img,
+    )
+}
+
+pub fn SwipeOverlaySession.update(s: SwipeOverlaySession, offset: f64) needs { MacOverlays } {
+    MacOverlays.swipe_overlay_update(s.handle, offset)
+}
+
+pub fn SwipeOverlaySession.hide(s: SwipeOverlaySession) needs { MacOverlays } {
+    MacOverlays.swipe_overlay_hide(s.handle)
+}
+
+pub fn SwipeOverlaySession.close(move s: SwipeOverlaySession) needs { MacOverlays } {
+    let SwipeOverlaySession { handle } = move s
+    if handle != 0u64 {
+        MacOverlays.swipe_overlay_destroy(handle)
+    }
+}

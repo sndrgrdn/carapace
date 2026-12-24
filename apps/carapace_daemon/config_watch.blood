@@ -1,0 +1,213 @@
+namespace carapace_daemon
+
+@derive(std.Eq, std.Show)
+pub enum ConfigWatchEvent {
+    Tokens { tokens: Vec<carapace.macos.WatchToken>, now: carapace.core.Instant },
+    Tick { now: carapace.core.Instant },
+    Stop,
+}
+
+priv service WatchBackend {
+    fn watch(path: str) -> Option<(carapace.macos.WatchToken, carapace.config.FileIdentity)>
+    fn unwatch(token: carapace.macos.WatchToken)
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv struct WatchDeadline { at: carapace.core.Instant, timer: carapace.config.TimerId }
+
+pub struct ConfigWatchState {
+    priv stopped: bool = false,
+    priv watcher: carapace.config.Watcher,
+    priv watches: std.OrderedMap<carapace.config.WatchId, carapace.macos.WatchToken> = std.OrderedMap.new(),
+    priv timer: Option<WatchDeadline> = .None,
+}
+
+pub fn ConfigWatchState.start(config_path: str, now: carapace.core.Instant) -> ConfigWatchState needs { WatchBackend, carapace.config.Namespace } {
+    let (watcher, init) = carapace.config.Watcher.start(config_path.clone())
+    let state = ConfigWatchState { watcher: move watcher }
+    let _ = state.apply(now, move init)
+    state
+}
+
+priv fn config_watch_is_stopped(s: ConfigWatchState) -> bool { s.stopped }
+
+priv fn ConfigWatchState.watch_id_for(s: ConfigWatchState, token: carapace.macos.WatchToken) -> Option<carapace.config.WatchId> {
+    let found: Option<carapace.config.WatchId> = .None
+    s.watches.for_each { id, tok => if found.is_none() && tok == token { found = .Some(id) } }
+    found
+}
+
+priv fn ConfigWatchState.apply(mut s: ConfigWatchState, now: carapace.core.Instant, move initial: Vec<carapace.config.WatcherEffect>) -> bool needs { WatchBackend, carapace.config.Namespace } {
+    let reloaded = false
+    let effects = move initial
+    while !effects.is_empty() {
+        let next: Vec<carapace.config.WatcherEffect> = []
+        for effect in move effects {
+            match move effect {
+                .Watch { watch } => match WatchBackend.watch(watch.path) {
+                    .Some(pair) if pair.1 == watch.identity => s.watches.insert(watch.id, pair.0),
+                    other => {
+                        if other is .Some(pair) { WatchBackend.unwatch(pair.0) }
+                        for f in move s.watcher.step(.ObservationFailed { id: watch.id }) { next.push(move f) }
+                    }
+                },
+                .Unwatch { id } => if s.watches.remove(id) is .Some(t) { WatchBackend.unwatch(t) },
+                .ArmTimer { id, delay_ms } => {
+                    s.timer = .Some(WatchDeadline {
+                        at: now.saturating_add(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() }),
+                        timer: id,
+                    })
+                }
+                .CancelTimer => { s.timer = .None }
+                .Reload => reloaded = true,
+            }
+        }
+        effects = move next
+    }
+    reloaded
+}
+
+pub fn ConfigWatchState.step(mut s: ConfigWatchState, move event: ConfigWatchEvent) -> bool needs { WatchBackend, carapace.config.Namespace } {
+    if s.stopped { return false }
+    match move event {
+        .Stop => {
+            let _ = s.apply(carapace.core.Instant.ZERO, s.watcher.step(.Stop))
+            let toks: Vec<carapace.macos.WatchToken> = []
+            s.watches.for_each { _id, tok => toks.push(tok) }
+            s.watches = std.OrderedMap.new()
+            for t in toks { WatchBackend.unwatch(t) }
+            s.timer = .None
+            s.stopped = true
+            false
+        }
+        .Tokens { tokens, now } => {
+            let reloaded = false
+            for token in tokens {
+                if s.watch_id_for(token) is .Some(id) {
+                    if s.apply(now, s.watcher.step(.NodeChanged { id: id })) { reloaded = true }
+                }
+            }
+            reloaded
+        }
+        .Tick { now } => {
+            let .Some(d) = s.timer else { return false }
+            if now < d.at { return false }
+            s.timer = .None
+            s.apply(now, s.watcher.step(.TimerFired { id: d.timer }))
+        }
+    }
+}
+
+priv fn config_watch_check_invariants(s: ConfigWatchState) -> Result<(), carapace.types.InvariantViolation> {
+    if s.stopped { return .Ok(()) }
+    if s.watcher.check_invariants() is .Err(e) {
+        return .Err(carapace.types.InvariantViolation.new("ConfigWatchState", e.detail))
+    }
+    let seen_tokens: Set<carapace.macos.WatchToken> = Set.new()
+    let dup = false
+    s.watches.for_each { _id, tok => if !seen_tokens.insert(tok) { dup = true } }
+    if dup {
+        return .Err(carapace.types.InvariantViolation.new("ConfigWatchState", "duplicate watch token"))
+    }
+    .Ok(())
+}
+
+priv layer FsSource: carapace.config.Source needs { std.sys.Fs } {
+    fn read_text(path: str) -> Option<str> {
+        try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    }
+    fn exists(path: str) -> bool { fs_exists_quiet(path) }
+    fn write_atomic_new(path: str, _staged_path: str, content: str) {
+        if fs_exists_quiet(path) { return }
+        let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+        if parent_opt is .Some(dir) {
+            try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
+        }
+        let fd_res: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, .CreateNew)?) } catch { std.sys.IoError { .. } => .Err(()) }
+        let .Ok(fd) = move fd_res else { return }
+        let bytes: [u8] = content
+        let wrote: bool = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        if !wrote {
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+priv layer LiveNamespace: carapace.config.Namespace needs { std.sys.Fs, carapace.macos.MacSys } {
+    fn lstat(path: str) -> Option<carapace.config.NodeInfo> {
+        let meta = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+        let kind: carapace.config.NodeKind = if meta.kind == .Dir { .Directory } else if meta.kind == .Symlink { .Symlink } else { .Other }
+        let .Some(id) = carapace.macos.FileIdentity.from_link(path) else { return .None }
+        .Some(carapace.config.NodeInfo { identity: carapace.config.FileIdentity { device: id.device, inode: id.inode }, kind: kind })
+    }
+    fn stat(path: str) -> Option<carapace.config.FileIdentity> {
+        let .Some(id) = carapace.macos.FileIdentity.of(path) else { return .None }
+        .Some(carapace.config.FileIdentity { device: id.device, inode: id.inode })
+    }
+    fn read_link(path: str) -> Option<str> { try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None } }
+    fn observation(path: str) -> Option<carapace.config.FileIdentity> {
+        let .Some(id) = carapace.macos.open_evtonly_identity(path) else { return .None }
+        .Some(carapace.config.FileIdentity { device: id.device, inode: id.inode })
+    }
+}
+
+priv layer FsWatcherBackend(watcher: view carapace.macos.FsWatcher): WatchBackend needs { carapace.macos.MacSys } {
+    fn watch(path: str) -> Option<(carapace.macos.WatchToken, carapace.config.FileIdentity)> {
+        match try watcher.watch(path) {
+            .Ok(w) => .Some((w.token, carapace.config.FileIdentity { device: w.identity.device, inode: w.identity.inode })),
+            .Err(_) => .None,
+        }
+    }
+    fn unwatch(token: carapace.macos.WatchToken) { watcher.unwatch(token) }
+}
+
+pub linear struct ConfigWatchSource {
+    priv watcher: carapace.macos.FsWatcher,
+    priv state: ConfigWatchState,
+    priv cfg_path: str,
+}
+
+pub fn ConfigWatchSource.start(path: str) -> ConfigWatchSource needs { std.sys.Fs, carapace.macos.MacSys } fails { carapace.macos.OsError } {
+    let watcher = carapace.macos.FsWatcher.new()?
+    let now = carapace.core.Instant.from_nanos(carapace.macos.uptime_nanos())
+    let state = provide { FsWatcherBackend(watcher), LiveNamespace } { ConfigWatchState.start(path, now) }
+    ConfigWatchSource { watcher: move watcher, state: move state, cfg_path: path.clone() }
+}
+
+pub fn ConfigWatchSource.next_deadline_ns(src: ConfigWatchSource) -> Option<u64> {
+    if src.state.stopped { return .None }
+    match src.state.timer {
+        .Some(d) => .Some(d.at.as_nanos()),
+        .None => .None,
+    }
+}
+
+pub fn ConfigWatchSource.poll(mut src: ConfigWatchSource) -> Option<Result<carapace.config.Config, carapace.config.Error>> needs { std.sys.Fs, carapace.macos.MacSys } {
+    let now = carapace.core.Instant.from_nanos(carapace.macos.uptime_nanos())
+    let waited = try { src.watcher.wait(.Some(0i64))? } catch { carapace.macos.OsError { .. } => .TimedOut }
+    let tokens: Vec<carapace.macos.WatchToken> = match waited {
+        .Events(evs) | .Woken(evs) | .Closed(evs) => {
+            let out: Vec<carapace.macos.WatchToken> = Vec.with_capacity(evs.len())
+            for ev in evs { out.push(ev.token) }
+            out
+        }
+        .TimedOut => []
+    }
+    let should_reload: bool = provide { FsWatcherBackend(src.watcher), LiveNamespace } {
+        let r1 = if !tokens.is_empty() { src.state.step(.Tokens { tokens: tokens, now: now }) } else { false }
+        let r2 = src.state.step(.Tick { now: now })
+        r1 || r2
+    }
+    if should_reload {
+        .Some(provide { FsSource } { try carapace.config.Config.load(src.cfg_path) })
+    } else {
+        .None
+    }
+}
+
+pub fn ConfigWatchSource.close(move src: ConfigWatchSource) needs { std.sys.Fs, carapace.macos.MacSys } {
+    let ConfigWatchSource { watcher, state, .. } = move src
+    provide { FsWatcherBackend(watcher), LiveNamespace } { let _ = state.step(.Stop) }
+    watcher.close()
+}

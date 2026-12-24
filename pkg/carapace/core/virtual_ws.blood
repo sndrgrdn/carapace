@@ -1,0 +1,489 @@
+namespace carapace.core
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DisplayWorkspaces {
+    Empty,
+    Single(carapace.config.WorkspaceNumber),
+    Pair { active: carapace.config.WorkspaceNumber, previous: carapace.config.WorkspaceNumber },
+}
+
+@inline(always)
+pub fn DisplayWorkspaces.active(dw: DisplayWorkspaces) -> Option<carapace.config.WorkspaceNumber> {
+    match dw { .Empty => .None, .Single(ws) => .Some(ws), .Pair { active, .. } => .Some(active) }
+}
+
+@inline(always)
+pub fn DisplayWorkspaces.previous(dw: DisplayWorkspaces) -> Option<carapace.config.WorkspaceNumber> {
+    match dw { .Empty | .Single(_) => .None, .Pair { previous, .. } => .Some(previous) }
+}
+
+pub fn DisplayWorkspaces.from_parts(
+    active: Option<carapace.config.WorkspaceNumber>,
+    previous: Option<carapace.config.WorkspaceNumber>,
+) -> DisplayWorkspaces {
+    match (active, previous) {
+        (.None, _) => .Empty,
+        (.Some(a), .Some(p)) if a.get() != p.get() => .Pair { active: a, previous: p },
+        (.Some(a), _) => .Single(a),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum DisplaySuspension { None, Fullscreen, NonPrimarySpace }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct DisplayWorkspaceState {
+    pub workspaces: DisplayWorkspaces = .Empty,
+    pub suspension: DisplaySuspension = .None,
+}
+
+@inline(always)
+pub fn DisplayWorkspaceState.active(s: DisplayWorkspaceState) -> Option<carapace.config.WorkspaceNumber> { s.workspaces.active() }
+@inline(always)
+pub fn DisplayWorkspaceState.previous(s: DisplayWorkspaceState) -> Option<carapace.config.WorkspaceNumber> { s.workspaces.previous() }
+@inline(always)
+pub fn DisplayWorkspaceState.is_suspended(s: DisplayWorkspaceState) -> bool { s.suspension != .None }
+@inline(always)
+pub fn DisplayWorkspaceState.is_fullscreen(s: DisplayWorkspaceState) -> bool { s.suspension == .Fullscreen }
+
+@derive(std.Eq)
+pub enum SwitchError {
+    UnknownWorkspace(carapace.config.WorkspaceNumber),
+    DisplayInFullscreen(DisplayUuid),
+    DisplayOnOtherSpace(DisplayUuid),
+    NoPreviousWorkspace,
+}
+
+impl std.Show for SwitchError {
+    fn show(e: SwitchError, mut s: str) {
+        match e {
+            .UnknownWorkspace(ws) => s.push("unknown workspace $ws"),
+            .DisplayInFullscreen(disp) => s.push("display $disp is currently in native fullscreen"),
+            .DisplayOnOtherSpace(disp) => s.push("display $disp is on another native Desktop Space"),
+            .NoPreviousWorkspace => s.push("no previous workspace to switch back to"),
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct SwitchOutcome {
+    pub display: DisplayUuid,
+    pub from: Option<carapace.config.WorkspaceNumber>,
+    pub to: carapace.config.WorkspaceNumber,
+    pub show: Vec<carapace.types.WindowId>,
+    pub park: Vec<carapace.types.WindowId>,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct MoveOutcome {
+    pub window: carapace.types.WindowId,
+    pub from: Option<carapace.config.WorkspaceNumber>,
+    pub to: carapace.config.WorkspaceNumber,
+    pub was_visible: bool,
+    pub now_visible: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReconcileDelta {
+    pub reassigned: std.OrderedMap<carapace.config.WorkspaceNumber, (Option<DisplayUuid>, DisplayUuid)> = std.OrderedMap.new(),
+    pub newly_visible: Set<carapace.config.WorkspaceNumber> = Set.new(),
+    pub newly_hidden: Set<carapace.config.WorkspaceNumber> = Set.new(),
+    pub orphaned: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new(),
+    pub restored: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new(),
+    pub migrated_windows: std.OrderedMap<carapace.types.WindowId, (carapace.config.WorkspaceNumber, carapace.config.WorkspaceNumber)> = std.OrderedMap.new(),
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+priv enum FocusHistory {
+    Empty,
+    Single(carapace.config.WorkspaceNumber),
+    Pair { current: carapace.config.WorkspaceNumber, previous: carapace.config.WorkspaceNumber },
+}
+
+@derive(std.Eq, std.Show)
+pub struct VirtualWorkspaces {
+    priv workspace_count_value: u64 = 0,
+    priv workspaces_map: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new(),
+    priv orphaned_map: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new(),
+    priv displays_map: std.OrderedMap<DisplayUuid, DisplayWorkspaceState> = std.OrderedMap.new(),
+    priv home_spaces_map: std.OrderedMap<DisplayUuid, carapace.types.SpaceId> = std.OrderedMap.new(),
+    priv membership: std.OrderedMap<carapace.types.WindowId, carapace.config.WorkspaceNumber> = std.OrderedMap.new(),
+    priv focus: FocusHistory = .Empty,
+}
+
+priv fn has_user_space(spaces: [SpaceInfo], sid: carapace.types.SpaceId) -> bool {
+    for s in spaces { if s.id == sid && s.kind == .User { return true } }
+    false
+}
+
+priv fn resolve_home_space(prev_home: Option<carapace.types.SpaceId>, display: DisplayInfo) -> Option<carapace.types.SpaceId> {
+    if prev_home is .Some(sid) && has_user_space(display.spaces, sid) { return .Some(sid) }
+    if display.current is .Some(cur) && has_user_space(display.spaces, cur) { return .Some(cur) }
+    for s in display.spaces { if s.kind == .User { return .Some(s.id) } }
+    .None
+}
+
+priv fn compute_display_suspension(display: DisplayInfo, home_space: Option<carapace.types.SpaceId>) -> DisplaySuspension {
+    let .Some(cur) = display.current else { return .None }
+    for s in display.spaces {
+        if s.id == cur {
+            return match s.kind {
+                .Fullscreen => .Fullscreen,
+                .User => match home_space { .Some(h) if h != cur => .NonPrimarySpace, _ => .None },
+                .System => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn dedup_displays(displays: [DisplayInfo]) -> Vec<DisplayInfo> {
+    let seen: Set<DisplayUuid> = Set.new()
+    let out: Vec<DisplayInfo> = Vec.with_capacity(displays.len())
+    for d in displays { if seen.insert(d.uuid.clone()) { out.push(d.clone()) } }
+    out
+}
+
+priv fn to_plan_displays(displays: [DisplayInfo]) -> Vec<carapace.config.PlanDisplay> {
+    let count = displays.len()
+    let out: Vec<carapace.config.PlanDisplay> = Vec.with_capacity(count)
+    for d in displays {
+        out.push(carapace.config.PlanDisplay {
+            uuid: d.uuid.as_str().to_owned(),
+            monitor: carapace.config.Monitor.new(d.name.clone(), d.main, count),
+        })
+    }
+    out
+}
+
+pub fn VirtualWorkspaces.new() -> VirtualWorkspaces { VirtualWorkspaces {} }
+@inline(always)
+pub fn VirtualWorkspaces.workspace_count(v: VirtualWorkspaces) -> u64 { v.workspace_count_value }
+pub fn VirtualWorkspaces.workspaces(v: VirtualWorkspaces) -> view std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> from { v } { v.workspaces_map }
+pub fn VirtualWorkspaces.orphaned_from(v: VirtualWorkspaces) -> view std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> from { v } { v.orphaned_map }
+pub fn VirtualWorkspaces.displays(v: VirtualWorkspaces) -> view std.OrderedMap<DisplayUuid, DisplayWorkspaceState> from { v } { v.displays_map }
+pub fn VirtualWorkspaces.home_space(v: VirtualWorkspaces, display: DisplayUuid) -> Option<carapace.types.SpaceId> { v.home_spaces_map.get_cloned(display) }
+pub fn VirtualWorkspaces.display_of(v: VirtualWorkspaces, ws: carapace.config.WorkspaceNumber) -> Option<view DisplayUuid> from { v } { v.workspaces_map.get_view(ws) }
+pub fn VirtualWorkspaces.display_state(v: VirtualWorkspaces, display: DisplayUuid) -> Option<DisplayWorkspaceState> { v.displays_map.get_cloned(display) }
+pub fn VirtualWorkspaces.workspace_of(v: VirtualWorkspaces, window: carapace.types.WindowId) -> Option<carapace.config.WorkspaceNumber> { v.membership.get_cloned(window) }
+
+pub fn VirtualWorkspaces.workspaces_on(v: VirtualWorkspaces, display: DisplayUuid) -> Vec<carapace.config.WorkspaceNumber> {
+    let out: Vec<carapace.config.WorkspaceNumber> = []
+    v.workspaces_map.for_each { ws, d => if d == display { out.push(ws) } }
+    out.sort()
+    out
+}
+
+@inline(always)
+pub fn VirtualWorkspaces.last_focused_workspace(v: VirtualWorkspaces) -> Option<(carapace.config.WorkspaceNumber, carapace.config.WorkspaceNumber)> {
+    match v.focus { .Pair { current, previous } => .Some((current, previous)), .Empty | .Single(_) => .None }
+}
+
+@inline(always)
+pub fn VirtualWorkspaces.focused_workspace(v: VirtualWorkspaces) -> Option<carapace.config.WorkspaceNumber> {
+    match v.focus { .Empty => .None, .Single(ws) => .Some(ws), .Pair { current, .. } => .Some(current) }
+}
+
+pub fn VirtualWorkspaces.is_active_workspace(v: VirtualWorkspaces, ws: carapace.config.WorkspaceNumber) -> bool {
+    let .Some(disp) = v.workspaces_map.get_view(ws) else { return false }
+    match v.displays_map.get_view(disp) { .Some(state) => state.active() == .Some(ws), .None => false }
+}
+
+pub fn VirtualWorkspaces.is_workspace_visible(v: VirtualWorkspaces, ws: carapace.config.WorkspaceNumber) -> bool {
+    let .Some(disp) = v.workspaces_map.get_view(ws) else { return false }
+    match v.displays_map.get_view(disp) { .Some(state) => !state.is_suspended() && state.active() == .Some(ws), .None => false }
+}
+
+pub fn VirtualWorkspaces.is_window_visible(v: VirtualWorkspaces, window: carapace.types.WindowId) -> bool {
+    match v.workspace_of(window) { .Some(ws) => v.is_workspace_visible(ws), .None => false }
+}
+
+pub fn VirtualWorkspaces.windows_on(v: VirtualWorkspaces, ws: carapace.config.WorkspaceNumber) -> Vec<carapace.types.WindowId> {
+    let out: Vec<carapace.types.WindowId> = []
+    v.membership.for_each { wid, w => if w == ws { out.push(wid) } }
+    out.sort()
+    out
+}
+
+pub fn VirtualWorkspaces.for_each_window(v: VirtualWorkspaces, f: |carapace.types.WindowId| -> ()) {
+    v.membership.for_each { wid, _ws => f(wid) }
+}
+
+pub fn VirtualWorkspaces.visible_window_ids(v: VirtualWorkspaces) -> Vec<carapace.types.WindowId> {
+    let out: Vec<carapace.types.WindowId> = []
+    v.membership.for_each { wid, ws => if v.is_workspace_visible(ws) { out.push(wid) } }
+    out.sort()
+    out
+}
+
+priv fn default_focus_workspace(v: VirtualWorkspaces, unique: [DisplayInfo]) -> Option<carapace.config.WorkspaceNumber> {
+    let main_disp: Option<DisplayUuid> = for d in unique {
+        if d.main { break Option.Some(d.uuid.clone()) }
+    } else {
+        if !unique.is_empty() { .Some(unique[0].uuid.clone()) } else { .None }
+    }
+    if main_disp is .Some(uuid) && v.displays_map.get_view(uuid) is .Some(state) && state.active() is .Some(ws) {
+        return .Some(ws)
+    }
+    let found: Option<carapace.config.WorkspaceNumber> = .None
+    v.displays_map.for_each { _disp, state => if found is .None && state.active() is .Some(ws) { found = .Some(ws) } }
+    found
+}
+
+priv fn resolve_active_focus(
+    v: VirtualWorkspaces,
+    ws: carapace.config.WorkspaceNumber,
+    old_workspaces: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid>,
+    unique: [DisplayInfo],
+) -> Option<carapace.config.WorkspaceNumber> {
+    if v.is_active_workspace(ws) { return .Some(ws) }
+    if old_workspaces.get_view(ws) is .Some(d) && v.displays_map.get_view(d) is .Some(state) && state.active() is .Some(active_ws) {
+        return .Some(active_ws)
+    }
+    default_focus_workspace(v, unique)
+}
+
+priv fn reconcile_focus(mut v: VirtualWorkspaces, unique: [DisplayInfo], old_workspaces: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid>) {
+    v.focus = match v.focus {
+        .Empty => match default_focus_workspace(v, unique) { .Some(ws) => .Single(ws), .None => .Empty },
+        .Single(cur) => match resolve_active_focus(v, cur, old_workspaces, unique) { .Some(ws) => .Single(ws), .None => .Empty },
+        .Pair { current, previous } => match resolve_active_focus(v, current, old_workspaces, unique) {
+            .None => .Empty,
+            .Some(new_cur) => if v.workspaces_map.contains(previous) && previous != new_cur {
+                .Pair { current: new_cur, previous: previous }
+            } else { .Single(new_cur) },
+        },
+    }
+}
+
+priv fn record_focus_transition(mut v: VirtualWorkspaces, from_display_active: Option<carapace.config.WorkspaceNumber>, target: carapace.config.WorkspaceNumber) {
+    v.focus = match v.focus {
+        .Empty => match from_display_active {
+            .Some(prev) if prev != target => .Pair { current: target, previous: prev },
+            _ => .Single(target),
+        },
+        .Single(cur) => if cur != target { .Pair { current: target, previous: cur } } else { .Single(cur) },
+        .Pair { current, previous } => if current != target { .Pair { current: target, previous: current } } else { .Pair { current: current, previous: previous } },
+    }
+}
+
+pub fn VirtualWorkspaces.reconcile_displays(mut v: VirtualWorkspaces, displays: [DisplayInfo], config: carapace.config.Config) -> ReconcileDelta {
+    let delta = ReconcileDelta {}
+    let old_visible = visible_workspaces_set(v)
+    let old_workspaces = v.workspaces_map.clone()
+    let old_displays = v.displays_map.clone()
+    let old_orphaned = v.orphaned_map.clone()
+
+    let unique = dedup_displays(displays)
+    v.workspace_count_value = config.workspaces.get()
+
+    if unique.is_empty() {
+        let max_ws = v.workspace_count_value
+        v.workspaces_map.clear()
+        map_retain(mut v.orphaned_map, { ws, _d => ws.get() <= max_ws })
+        v.displays_map.clear()
+        v.focus = .Empty
+        let migrated: Vec<(carapace.types.WindowId, carapace.config.WorkspaceNumber)> = []
+        v.membership.for_each { wid, ws => if ws.get() > v.workspace_count_value { migrated.push((wid, ws)) } }
+        for (wid, from) in migrated {
+            v.membership.insert(wid, carapace.config.WorkspaceNumber.ONE)
+            delta.migrated_windows.insert(wid, (from, carapace.config.WorkspaceNumber.ONE))
+        }
+        delta.newly_hidden = move old_visible
+        return delta
+    }
+
+    let connected: Set<DisplayUuid> = Set.new()
+    for d in unique { connected.insert(d.uuid.clone()) }
+    let homes = carapace.config.WorkspacePlan.from_config(config).homes(to_plan_displays(unique))
+
+    let new_workspaces: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new()
+    let new_orphaned: std.OrderedMap<carapace.config.WorkspaceNumber, DisplayUuid> = std.OrderedMap.new()
+
+    for ws in config.workspaces.through() {
+        let .Some(planned_raw) = homes.get_cloned(ws) else { continue }
+        let planned_disp = DisplayUuid.new(move planned_raw)
+        let assigned = match old_orphaned.get_cloned(ws) {
+            .Some(orig) => if connected.contains(orig) {
+                if planned_disp == orig { delta.restored.insert(ws, orig.clone()); orig } else { planned_disp.clone() }
+            } else {
+                new_orphaned.insert(ws, orig)
+                planned_disp.clone()
+            },
+            .None => {
+                if old_workspaces.get_cloned(ws) is .Some(old_disp) && old_disp != planned_disp && !connected.contains(old_disp) {
+                    new_orphaned.insert(ws, old_disp.clone())
+                    delta.orphaned.insert(ws, old_disp)
+                }
+                planned_disp.clone()
+            }
+        }
+        let prev_disp = old_workspaces.get_cloned(ws)
+        if prev_disp != .Some(assigned.clone()) { delta.reassigned.insert(ws, (prev_disp, assigned.clone())) }
+        new_workspaces.insert(ws, move assigned)
+    }
+
+    let new_displays: std.OrderedMap<DisplayUuid, DisplayWorkspaceState> = std.OrderedMap.new()
+    let new_home_spaces: std.OrderedMap<DisplayUuid, carapace.types.SpaceId> = std.OrderedMap.new()
+    for d in unique {
+        let assigned_ws: Vec<carapace.config.WorkspaceNumber> = []
+        new_workspaces.for_each { ws, disp => if disp == d.uuid { assigned_ws.push(ws) } }
+        assigned_ws.sort()
+        let old_state = old_displays.get_cloned(d.uuid) ?? DisplayWorkspaceState {}
+        let active: Option<carapace.config.WorkspaceNumber> = match old_state.active() {
+            .Some(ws) if assigned_ws.contains(ws) => .Some(ws),
+            _ => if !assigned_ws.is_empty() { .Some(assigned_ws[0]) } else { .None },
+        }
+        let previous: Option<carapace.config.WorkspaceNumber> = match old_state.previous() {
+            .Some(ws) if assigned_ws.contains(ws) => .Some(ws),
+            _ => .None,
+        }
+        let home_space = resolve_home_space(v.home_spaces_map.get_cloned(d.uuid), d)
+        if home_space is .Some(h) { new_home_spaces.insert(d.uuid.clone(), h) }
+        new_displays.insert(d.uuid.clone(), DisplayWorkspaceState {
+            workspaces: DisplayWorkspaces.from_parts(active, previous),
+            suspension: compute_display_suspension(d, home_space),
+        })
+    }
+
+    let migrated: Vec<(carapace.types.WindowId, carapace.config.WorkspaceNumber, carapace.config.WorkspaceNumber)> = []
+    v.membership.for_each { wid, ws =>
+        if !new_workspaces.contains(ws) {
+            let target = match old_workspaces.get_view(ws) {
+                .Some(d) => match new_displays.get_view(d) {
+                    .Some(st) => st.active() ?? carapace.config.WorkspaceNumber.ONE,
+                    .None => carapace.config.WorkspaceNumber.ONE,
+                },
+                .None => carapace.config.WorkspaceNumber.ONE,
+            }
+            migrated.push((wid, ws, target))
+        }
+    }
+    for (wid, from, target) in migrated {
+        v.membership.insert(wid, target)
+        delta.migrated_windows.insert(wid, (from, target))
+    }
+
+    v.workspaces_map = move new_workspaces
+    v.orphaned_map = move new_orphaned
+    v.displays_map = move new_displays
+    v.home_spaces_map = move new_home_spaces
+    reconcile_focus(mut v, unique, old_workspaces)
+
+    let new_visible = visible_workspaces_set(v)
+    for ws in new_visible.items_view() { if !old_visible.contains(ws) { delta.newly_visible.insert(ws) } }
+    for ws in old_visible.items_view() { if !new_visible.contains(ws) { delta.newly_hidden.insert(ws) } }
+    delta
+}
+
+pub fn VirtualWorkspaces.switch(mut v: VirtualWorkspaces, target: carapace.config.WorkspaceNumber) -> SwitchOutcome fails { SwitchError } {
+    let .Some(display) = v.workspaces_map.get_cloned(target) else { fail SwitchError.UnknownWorkspace(target) }
+    let .Some(state) = v.displays_map.get_cloned(display) else { fail SwitchError.UnknownWorkspace(target) }
+    match state.suspension {
+        .Fullscreen => fail SwitchError.DisplayInFullscreen(display),
+        .NonPrimarySpace => fail SwitchError.DisplayOnOtherSpace(display),
+        .None => {}
+    }
+    let from = state.active()
+    if from == .Some(target) {
+        record_focus_transition(mut v, from, target)
+        return SwitchOutcome { display: move display, from: from, to: target, show: [], park: [] }
+    }
+    v.displays_map.insert(display.clone(), DisplayWorkspaceState {
+        workspaces: DisplayWorkspaces.from_parts(.Some(target), from),
+        suspension: state.suspension,
+    })
+    record_focus_transition(mut v, from, target)
+    let park: Vec<carapace.types.WindowId> = match from { .Some(prev) => v.windows_on(prev), .None => [] }
+    SwitchOutcome { display: move display, from: from, to: target, show: v.windows_on(target), park: move park }
+}
+
+pub fn VirtualWorkspaces.step_on_display(v: VirtualWorkspaces, display: DisplayUuid, forward: bool) -> Option<carapace.config.WorkspaceNumber> {
+    let active = v.displays_map.get_view(display)?.active()?
+    let assigned = v.workspaces_on(display)
+    let idx = for i in 0..assigned.len() { if assigned[i] == active { break Option.Some(i) } } else { Option.None }?
+    if forward {
+        if idx + 1 < assigned.len() { .Some(assigned[idx + 1]) } else { .None }
+    } else {
+        if idx > 0 { .Some(assigned[idx - 1]) } else { .None }
+    }
+}
+
+pub fn VirtualWorkspaces.assign_window(mut v: VirtualWorkspaces, window: carapace.types.WindowId, workspace: carapace.config.WorkspaceNumber) -> bool {
+    if !v.workspaces_map.contains(workspace) { return false }
+    v.membership.insert(window, workspace)
+    true
+}
+
+pub fn VirtualWorkspaces.move_window(mut v: VirtualWorkspaces, window: carapace.types.WindowId, to: carapace.config.WorkspaceNumber) -> MoveOutcome fails { SwitchError } {
+    if !v.workspaces_map.contains(to) { fail SwitchError.UnknownWorkspace(to) }
+    let was_visible = v.is_window_visible(window)
+    let from = v.membership.replace(window, to)
+    MoveOutcome { window: window, from: from, to: to, was_visible: was_visible, now_visible: v.is_window_visible(window) }
+}
+
+pub fn VirtualWorkspaces.remove_window(mut v: VirtualWorkspaces, window: carapace.types.WindowId) -> Option<carapace.config.WorkspaceNumber> {
+    v.membership.remove(window)
+}
+
+pub fn VirtualWorkspaces.check_invariants(v: VirtualWorkspaces) -> Result<(), carapace.types.InvariantViolation> {
+    if v.displays_map.is_empty() {
+        check_inv(v.workspaces_map.is_empty(), "VirtualWorkspaces", "workspaces is non-empty while displays is empty")?
+        let err: Option<str> = .None
+        v.orphaned_map.for_each { ws, _d => if err is .None && ws.get() > v.workspace_count_value { err = .Some("orphaned_from references workspace $ws > workspace_count") } }
+        v.membership.for_each { wid, ws => if err is .None && ws.get() > v.workspace_count_value { err = .Some("window $wid belongs to workspace $ws > workspace_count") } }
+        if err is .Some(m) { return .Err(carapace.types.InvariantViolation.new("VirtualWorkspaces", move m)) }
+        return check_inv(v.focus == .Empty, "VirtualWorkspaces", "focus history is non-empty while displays is empty")
+    }
+
+    check_inv(v.workspaces_map.len() == v.workspace_count_value, "VirtualWorkspaces", "workspaces count mismatch")?
+    for n in 1..=v.workspace_count_value {
+        let .Some(ws) = carapace.config.WorkspaceNumber.new(n) else { continue }
+        let .Some(disp) = v.workspaces_map.get_view(ws) else { return .Err(carapace.types.InvariantViolation.new("VirtualWorkspaces", "missing assignment for workspace $ws")) }
+        if !v.displays_map.contains(disp) { return .Err(carapace.types.InvariantViolation.new("VirtualWorkspaces", "workspace $ws points to disconnected display $disp")) }
+    }
+
+    let err: Option<str> = .None
+    let ws_map = v.workspaces_map
+    v.displays_map.for_each { disp_uuid, state =>
+        if err is .None {
+            let has_ws = false
+            ws_map.for_each { _ws, d => if d == disp_uuid { has_ws = true } }
+            match state.workspaces {
+                .Empty => { if has_ws { err = .Some("display $disp_uuid has assigned workspaces but active is None") } }
+                .Single(a) => {
+                    if !has_ws || ws_map.get_view(a) != .Some(disp_uuid) {
+                        err = .Some("display $disp_uuid active workspace $a mismatch")
+                    }
+                }
+                .Pair { active, previous } => {
+                    if !has_ws || active == previous || ws_map.get_view(active) != .Some(disp_uuid) || ws_map.get_view(previous) != .Some(disp_uuid) {
+                        err = .Some("display $disp_uuid active/previous workspace mismatch")
+                    }
+                }
+            }
+        }
+    }
+    v.home_spaces_map.for_each { d, _s => if err is .None && !v.displays_map.contains(d) { err = .Some("home_spaces references disconnected display $d") } }
+    v.membership.for_each { wid, ws => if err is .None && !v.workspaces_map.contains(ws) { err = .Some("window $wid belongs to unknown workspace $ws") } }
+    v.orphaned_map.for_each { ws, orig =>
+        if err is .None && (!v.workspaces_map.contains(ws) || v.displays_map.contains(orig) || v.workspaces_map.get_view(ws) == .Some(orig)) {
+            err = .Some("orphaned_from[$ws] invariant violated")
+        }
+    }
+    if err is .Some(m) { return .Err(carapace.types.InvariantViolation.new("VirtualWorkspaces", move m)) }
+
+    let any_active = false
+    v.displays_map.for_each { _d, st => if st.active().is_some() { any_active = true } }
+    if any_active {
+        let .Some(cur) = v.focused_workspace() else { return check_inv(false, "VirtualWorkspaces", "displays have active workspaces but focused_workspace is None") }
+        if !v.is_active_workspace(cur) { return .Err(carapace.types.InvariantViolation.new("VirtualWorkspaces", "focused workspace $cur is not active")) }
+    }
+    match v.focus {
+        .Empty => .Ok(()),
+        .Single(cur) => if !v.is_active_workspace(cur) { .Err(carapace.types.InvariantViolation.new("VirtualWorkspaces", "focused workspace $cur is not active")) } else { .Ok(()) },
+        .Pair { current, previous } => {
+            check_inv(current != previous && v.is_active_workspace(current) && v.workspaces_map.contains(previous), "VirtualWorkspaces", "focus history invalid")
+        }
+    }
+}
