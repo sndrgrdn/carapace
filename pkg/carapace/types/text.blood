@@ -127,8 +127,9 @@ pub fn scalar_is_whitespace(c: std.text.Char) -> bool {
 
 @inline(always)
 priv fn is_ascii_str(s: str) -> bool {
-    for i in 0u64..s.len() {
-        if s.byte(i) >= 0x80u8 { return false }
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        if bs[i] >= 0x80u8 { return false }
     }
     true
 }

@@ -299,10 +299,11 @@ priv fn is_ascii_ws(b: u8) -> bool {
 }
 
 priv fn scan_ascii_word(input: str, mut pos: u64) -> Option<(u64, u64)> {
-    let n = input.len()
+    let bs: [u8] = input
+    let n = bs.len()
     let p = pos
     while p < n {
-        let c = input.byte(p)
+        let c = bs[p]
         if c >= 128u8 || c == 34u8 || c == 39u8 { return .None }
         if !is_ascii_ws(c) { break }
         p += 1u64
@@ -310,7 +311,7 @@ priv fn scan_ascii_word(input: str, mut pos: u64) -> Option<(u64, u64)> {
     if p >= n { pos = p; return .Some((n, n)) }
     let start = p
     while p < n {
-        let c = input.byte(p)
+        let c = bs[p]
         if c >= 128u8 || c == 34u8 || c == 39u8 { return .None }
         if is_ascii_ws(c) { break }
         p += 1u64
