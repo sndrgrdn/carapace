@@ -171,7 +171,7 @@ priv struct PendingCapture {
 pub linear struct SwipeCompositor {
     priv overlay: Option<carapace.macos.SwipeOverlaySession>,
     priv workspaces: Vec<WorkspaceCaptureEntry>,
-    priv pending: std.OrderedMap<u64, PendingCapture>,
+    priv pending: Map<u64, PendingCapture>,
     priv next_token: u64,
     priv workspace_gen: u64,
 }
@@ -180,7 +180,7 @@ pub fn SwipeCompositor.new() -> SwipeCompositor needs { carapace.macos.MacOverla
     SwipeCompositor {
         overlay: carapace.macos.SwipeOverlaySession.new(),
         workspaces: Vec.new_linear<WorkspaceCaptureEntry>(),
-        pending: std.OrderedMap.new(),
+        pending: Map.new(),
         next_token: 1u64,
         workspace_gen: 0u64,
     }

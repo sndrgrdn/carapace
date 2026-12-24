@@ -220,6 +220,15 @@ priv fn hot_geometry_kernel(a: Rect, b: Rect) -> bool {
     u.inset_by(4.0, 4.0).integral().contains_rect(i) && a.is_close(a.standardized(), 0.0)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn hot_ascii_text_kernel(a: str, b: str) -> bool {
+    !text_equal(a, b) && text_compare(a, b) == .Less && text_equal(a, a)
+}
+
 test "budget zero heap allocs on hot geometry" {
     assert hot_geometry_kernel(Rect.new(0.0, 0.0, 100.0, 100.0), Rect.new(20.0, 20.0, 60.0, 60.0))
+}
+
+test "budget zero heap allocs on ASCII text_equal and text_compare" {
+    assert hot_ascii_text_kernel("com.apple.Safari", "pl.maketheweb.cleanshotx")
 }

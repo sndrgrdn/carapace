@@ -621,7 +621,7 @@ test "SwipeCompositor clears workspace snapshots and bumps generation" {
         let comp = SwipeCompositor {
             overlay: .None,
             workspaces: Vec.new_linear<WorkspaceCaptureEntry>(),
-            pending: std.OrderedMap.new(),
+            pending: Map.new(),
             next_token: 1u64,
             workspace_gen: 0u64,
         }

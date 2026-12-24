@@ -52,6 +52,37 @@ priv fn budget_vws_for_each_window(vws: VirtualWorkspaces) -> u64 {
     count
 }
 
+@budget(max_heap_allocs: 0)
+priv fn budget_wm_unchanged_config(mut wm: Wm, world: view SimWorld, move cfg: carapace.config.Config) -> u64 {
+    let fx = provide {
+        SimClock(world),
+        SimWindowServer(world),
+        SimDisplays(world),
+        SimPointer(world),
+        SimApps(world),
+        SimSettings(world),
+        SimAxQuery(world),
+    } {
+        wm.step(Input {
+            now: world.now,
+            wall: world.wall,
+            event: .ConfigChanged(.Ok(move cfg)),
+        })
+    }
+    fx.len()
+}
+
+test "budget zero heap allocs on Wm unchanged ConfigChanged short-circuit" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n"))
+    d.world.apply(.GrantAccessibility)
+    let _ = d.launch()
+    assert d.settle_ms(400) is .Ok(())
+    let cfg = d.wm.config.clone()
+    let n = budget_wm_unchanged_config(mut d.wm, d.world, move cfg)
+    assert n == 0
+}
+
 test "budget zero heap allocs on Wm idle DisplayFrame short-circuit" {
     let d = Driver.new(WorldConfig.default())
     d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n"))

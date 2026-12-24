@@ -2,15 +2,15 @@ namespace carapace.core
 
 priv struct ObserveCacheState {
     window_ids: Option<Result<Vec<carapace.types.WindowId>, ObserveError>> = .None,
-    windows: std.OrderedMap<carapace.types.WindowId, Result<Option<WindowInfo>, ObserveError>> = std.OrderedMap.new(),
-    window_frames: std.OrderedMap<carapace.types.WindowId, Result<Option<carapace.types.Rect>, ObserveError>> = std.OrderedMap.new(),
-    window_alphas: std.OrderedMap<carapace.types.WindowId, Option<f64>> = std.OrderedMap.new(),
+    windows: Map<carapace.types.WindowId, Result<Option<WindowInfo>, ObserveError>> = Map.new(),
+    window_frames: Map<carapace.types.WindowId, Result<Option<carapace.types.Rect>, ObserveError>> = Map.new(),
+    window_alphas: Map<carapace.types.WindowId, Option<f64>> = Map.new(),
     window_list_on_screen: Option<Result<Vec<ListedWindow>, ObserveError>> = .None,
     window_list_all: Option<Result<Vec<ListedWindow>, ObserveError>> = .None,
-    space_windows_vis: std.OrderedMap<carapace.types.SpaceId, Result<Vec<carapace.types.WindowId>, ObserveError>> = std.OrderedMap.new(),
-    space_windows_min: std.OrderedMap<carapace.types.SpaceId, Result<Vec<carapace.types.WindowId>, ObserveError>> = std.OrderedMap.new(),
+    space_windows_vis: Map<carapace.types.SpaceId, Result<Vec<carapace.types.WindowId>, ObserveError>> = Map.new(),
+    space_windows_min: Map<carapace.types.SpaceId, Result<Vec<carapace.types.WindowId>, ObserveError>> = Map.new(),
     focused: Option<Option<carapace.types.WindowId>> = .None,
-    desktop_roles: std.OrderedMap<str, Vec<carapace.types.WindowId>> = std.OrderedMap.new(),
+    desktop_roles: Map<str, Vec<carapace.types.WindowId>> = Map.new(),
     displays: Option<Result<Vec<DisplayInfo>, ObserveError>> = .None,
     sizes: Option<Vec<carapace.types.Size>> = .None,
     refresh: Option<Option<std.time.Duration>> = .None,
@@ -20,23 +20,23 @@ priv struct ObserveCacheState {
     counters: Option<InputCounters> = .None,
     frontmost: Option<Option<carapace.types.Pid>> = .None,
     key_focus: Option<Option<carapace.types.Pid>> = .None,
-    apps: std.OrderedMap<carapace.types.Pid, Option<AppInfo>> = std.OrderedMap.new(),
+    apps: Map<carapace.types.Pid, Option<AppInfo>> = Map.new(),
     dock_pid: Option<Option<carapace.types.Pid>> = .None,
-    running: std.OrderedMap<str, Vec<carapace.types.Pid>> = std.OrderedMap.new(),
+    running: Map<str, Vec<carapace.types.Pid>> = Map.new(),
     own_pid: Option<carapace.types.Pid> = .None,
-    alive: std.OrderedMap<carapace.types.Pid, bool> = std.OrderedMap.new(),
+    alive: Map<carapace.types.Pid, bool> = Map.new(),
     dock: Option<DockSettings> = .None,
     reduce_motion: Option<bool> = .None,
     boot_uuid: Option<Option<str>> = .None,
     locked: Option<bool> = .None,
     capture_auth: Option<bool> = .None,
     trusted: Option<bool> = .None,
-    kb: std.OrderedMap<carapace.types.Pid, AxAnswer<Option<carapace.types.WindowId>>> = std.OrderedMap.new(),
-    main: std.OrderedMap<carapace.types.Pid, AxAnswer<Option<carapace.types.WindowId>>> = std.OrderedMap.new(),
-    desktop: std.OrderedMap<carapace.types.Pid, bool> = std.OrderedMap.new(),
+    kb: Map<carapace.types.Pid, AxAnswer<Option<carapace.types.WindowId>>> = Map.new(),
+    main: Map<carapace.types.Pid, AxAnswer<Option<carapace.types.WindowId>>> = Map.new(),
+    desktop: Map<carapace.types.Pid, bool> = Map.new(),
     canary: Option<bool> = .None,
-    min_dis: std.OrderedMap<(carapace.types.Pid, carapace.types.WindowId), bool> = std.OrderedMap.new(),
-    modal: std.OrderedMap<(carapace.types.Pid, carapace.types.WindowId), bool> = std.OrderedMap.new(),
+    min_dis: Map<(carapace.types.Pid, carapace.types.WindowId), bool> = Map.new(),
+    modal: Map<(carapace.types.Pid, carapace.types.WindowId), bool> = Map.new(),
 }
 
 pub linear struct ObserveCache {
@@ -63,8 +63,8 @@ priv fn cache_opt<T: std.Clone>(mut slot: Option<T>, fetch: () -> T) -> T {
     move val
 }
 
-priv fn cache_map<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut map: std.OrderedMap<K, V>, key: K, fetch: () -> V) -> V {
-    if map.get_cloned(key) is .Some(v) { return move v }
+priv fn cache_map<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut map: Map<K, V>, key: K, fetch: () -> V) -> V {
+    if map.lookup(key) is .Some(v) { return move v }
     let val = fetch()
     map.insert(key.clone(), val.clone())
     move val
@@ -90,7 +90,7 @@ pub layer CachedWindowServer(c: view ObserveCache): WindowServer needs { WindowS
             }
             let out: std.OrderedMap<carapace.types.WindowId, WindowInfo> = std.OrderedMap.new()
             for id in ids {
-                if s.windows.get_cloned(id) is .Some(r) {
+                if s.windows.lookup(id) is .Some(r) {
                     match move r {
                         .Ok(.Some(info)) => out.insert(id, move info),
                         .Ok(.None) => {}

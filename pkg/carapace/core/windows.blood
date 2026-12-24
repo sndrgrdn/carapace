@@ -108,7 +108,7 @@ pub enum TableInput {
 pub struct WindowTable {
     pub windows: std.OrderedMap<carapace.types.WindowId, Window> = std.OrderedMap.new(),
     pub seeded: Option<(Instant, carapace.types.Pid)> = .None,
-    pub settling: std.OrderedMap<carapace.types.WindowId, Token> = std.OrderedMap.new(),
+    pub settling: Map<carapace.types.WindowId, Token> = Map.new(),
     pub watched: Vec<carapace.types.WindowId> = [],
     pub watch_dirty: bool = false,
 }
@@ -250,8 +250,9 @@ priv fn retire_missing(mut t: WindowTable, live: [carapace.types.WindowId], reti
     let live_set: Set<carapace.types.WindowId> = Set.new()
     for id in live { let _ = live_set.insert(id) }
     let missing: Vec<carapace.types.WindowId> = []
-    for id in t.ids() { if !live_set.contains(id) { missing.push(id) } }
+    t.windows.for_each { id, _w => if !live_set.contains(id) { missing.push(id) } }
     if missing.is_empty() { return }
+    missing.sort()
     let batch = fetch_batch_opt(missing)
     for id in missing {
         let gone = match batch {
