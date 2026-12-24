@@ -12,26 +12,9 @@ pub fn Wm.apply_config(
     match move load {
         .Ok(cfg) => {
             let next_cfg = move cfg
-            let live_theme = wm.gary_theme_authority is .Live { preview: true }
-            let live_insets = wm.gary_insets_authority == .Live
+            next_cfg.gary_palette = wm.config.gary_palette.clone()
+            next_cfg.gary_insets = wm.config.gary_insets.clone()
             let started = wm.lifecycle.started()
-            if !live_theme && !live_insets && started && wm.config_error.is_none() && next_cfg == wm.config {
-                if wm.disk_gary_palette.is_none() {
-                    wm.disk_gary_palette = .Some(next_cfg.gary_palette.clone())
-                }
-                if wm.disk_gary_insets.is_none() {
-                    wm.disk_gary_insets = .Some(next_cfg.gary_insets.clone())
-                }
-                return warnings
-            }
-            wm.disk_gary_palette = .Some(next_cfg.gary_palette.clone())
-            wm.disk_gary_insets = .Some(next_cfg.gary_insets.clone())
-            if live_theme {
-                next_cfg.gary_palette = wm.config.gary_palette.clone()
-            }
-            if live_insets {
-                next_cfg.gary_insets = wm.config.gary_insets.clone()
-            }
             let unchanged = started && wm.config_error.is_none() && next_cfg == wm.config
             let previous = std.mem.replace(mut wm.config, move next_cfg)
             wm.config_error = .None
@@ -107,10 +90,9 @@ priv fn Wm.set_gary_insets(
 pub fn Wm.apply_gary_theme(
     mut wm: Wm,
     move palette: gary_wm.config.GaryPalette,
-    preview: bool,
+    _preview: bool,
     mut fx: Vec<Effect>,
 ) needs { Observe } {
-    wm.gary_theme_authority = .Live { preview: preview }
     wm.set_gary_palette(move palette, mut fx)
 }
 
@@ -119,7 +101,6 @@ pub fn Wm.apply_gary_insets(
     move insets: gary_wm.config.GaryInsets,
     mut fx: Vec<Effect>,
 ) needs { Observe } {
-    wm.gary_insets_authority = .Live
     wm.set_gary_insets(move insets, mut fx)
 }
 
@@ -140,16 +121,10 @@ pub fn Wm.apply_gary_wallpaper(
 }
 
 pub fn Wm.handle_gary_bus_disconnected(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    wm.gary_theme_authority = .Disk
-    wm.gary_insets_authority = .Disk
     wm.gary_wallpaper = .None
     wm.loaded_wallpaper_gen = std.OrderedMap.new()
-    if wm.disk_gary_palette is .Some(disk_palette) {
-        wm.set_gary_palette(disk_palette.clone(), mut fx)
-    }
-    if wm.disk_gary_insets is .Some(disk_insets) {
-        wm.set_gary_insets(disk_insets.clone(), mut fx)
-    }
+    wm.set_gary_palette(gary_wm.config.GaryPalette.default(), mut fx)
+    wm.set_gary_insets(gary_wm.config.GaryInsets.default(), mut fx)
     if wm.lifecycle.started() && wm.config.swipe.wallpaper == .Slide {
         wm.swipe_capture_wallpapers(mut fx)
     }
@@ -280,14 +255,13 @@ pub fn Wm.theme_command(
 pub fn Wm.list_themes(mut wm: Wm, json: bool, move to: ReplyTo) {
     let names = wm.config.themes.names()
     let text: str = if json {
-        let buf = std.bytes.Bytes.with_capacity(64)
-        buf.push_byte('[')
-        for i in 0..names.len() {
-            if i > 0 { buf.push_byte(',') }
-            std.json.push_str(mut buf, names[i].as_str().to_owned())
+        let w = std.json.Writer.with_capacity(64)
+        w.array { mut a =>
+            for i in 0..names.len() {
+                a.str(names[i].as_str().to_owned())
+            }
         }
-        buf.push_byte(']')
-        try { buf.into_str()? } catch { std.Malformed { .. } => "[]" }
+        w.finish()
     } else {
         let strs: Vec<str> = Vec.with_capacity(names.len())
         for i in 0..names.len() {

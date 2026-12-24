@@ -82,8 +82,6 @@ pub fn TopologySignature.from_displays(displays: [DisplayInfo]) -> TopologySigna
     TopologySignature { items: move items }
 }
 
-pub fn TopologySignature.entries(sig: TopologySignature) -> [TopologyEntry] from { sig } { sig.items }
-pub fn TopologySignature.len(sig: TopologySignature) -> u64 { sig.items.len() }
 pub fn TopologySignature.is_empty(sig: TopologySignature) -> bool { sig.items.is_empty() }
 
 @derive(std.Eq, std.Show)
@@ -100,7 +98,6 @@ pub enum SleepWakeAction { SuspendLayout, ArmWakePoll, CancelWakePoll(Token), Re
 pub struct SleepWake { priv current_phase: SleepWakePhase = .Awake { grace_until: .None } }
 
 pub fn SleepWake.new() -> SleepWake { SleepWake {} }
-pub fn SleepWake.phase(sw: SleepWake) -> view SleepWakePhase from { sw } { sw.current_phase }
 
 pub fn SleepWake.poll_timer(sw: SleepWake) -> Option<Token> {
     match sw.current_phase { .SettlingWake { poll_timer, .. } => poll_timer, _ => .None }
@@ -219,7 +216,9 @@ pub fn SleepWake.check_invariants(sw: SleepWake, tokens: Tokens) -> Result<(), g
                 check_inv(pair.1 > 0, "SleepWake", "SettlingWake stored zero match count")?
                 check_inv(!(pair.1 >= WAKE_TOPOLOGY_REQUIRED_MATCHES && ax_canary_passed), "SleepWake", "SettlingWake should have resumed")?
             }
-            if poll_timer is .Some(tok) { check_inv(tokens.issued(tok), "SleepWake", "SettlingWake has unissued poll_timer $tok")? }
+            if poll_timer is .Some(tok) && !tokens.issued(tok) {
+                return .Err(gary_wm.types.InvariantViolation.new("SleepWake", "SettlingWake has unissued poll_timer $tok"))
+            }
             .Ok(())
         }
     }
@@ -237,7 +236,6 @@ pub struct LogoutGuard {
 pub fn LogoutGuard.new() -> LogoutGuard { LogoutGuard {} }
 @inline(always)
 pub fn LogoutGuard.state(g: LogoutGuard) -> LogoutState { g.current_state }
-pub fn LogoutGuard.recent(g: LogoutGuard) -> view std.OrderedMap<gary_wm.types.Pid, Instant> from { g } { g.recent_map }
 
 pub fn LogoutGuard.expire(mut g: LogoutGuard, now: Instant) {
     map_retain(mut g.recent_map, { _pid, ts => now.saturating_since(ts) < LOGOUT_BURST_WINDOW })

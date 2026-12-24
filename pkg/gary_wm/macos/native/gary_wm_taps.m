@@ -120,8 +120,7 @@ static CGEventRef wm_tap_callback(
         return event;
     }
 
-    NativeTapEvent ev;
-    memset(&ev, 0, offsetof(NativeTapEvent, touches));
+    NativeTapEvent ev = {0};
     ev.notice_kind = 0u;
     ev.event_code = (uint32_t)type;
     ev.flags = (uint64_t)CGEventGetFlags(event);

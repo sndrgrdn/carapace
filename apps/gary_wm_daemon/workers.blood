@@ -171,13 +171,15 @@ priv fn merge_lane_pass_completion(
     .Some(.FramePass { id: tr.id, results: tr.results, minimums: out_mins })
 }
 
-priv layer MacFrameClock: gary_wm.frames.FrameClock needs { gary_wm.macos.MacSys, std.sys.Clock } {
+priv layer MacFrameClock: gary_wm.frames.FrameClock needs { gary_wm.macos.MacSys, std.tasks.Tasks } {
     fn now() -> gary_wm.frames.Time { current_frame_time() }
     fn wait_until(deadline: gary_wm.frames.Time) fails { gary_wm.frames.IoFault } {
         let now_ns = gary_wm.macos.uptime_nanos()
         let raw_ns = deadline.since_origin().ns
         let dl_ns: u64 = if raw_ns > 0i64 { raw_ns.to_u64() } else { 0u64 }
-        if dl_ns > now_ns { std.sys.Clock.sleep(std.time.Duration { ns: (dl_ns - now_ns).to_i64() }) }
+        if dl_ns > now_ns {
+            let _ = try { std.tasks.sleep(std.time.Duration { ns: (dl_ns - now_ns).to_i64() })?; true } catch { std.tasks.Cancelled { .. } => false }
+        }
     }
 }
 
@@ -255,7 +257,7 @@ priv fn handle_frame_lane_batch(
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
     pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
     cancel_gen: std.sync.Atomic<u64>,
-) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys, EnhancedUiBackend, std.sys.Clock } {
+) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys, EnhancedUiBackend, std.tasks.Tasks } {
     let pending: Vec<PendingLanePass> = []
     let needs_drain = false
     for msg in move batch {
@@ -313,7 +315,7 @@ priv fn run_frame_lane_worker(
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
     pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
     cancel_gen: std.sync.Atomic<u64>,
-) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys, EnhancedUiBackend, std.sys.Clock } {
+) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys, EnhancedUiBackend, std.tasks.Tasks } {
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let sched = gary_wm.frames.FrameScheduler.new(gary_wm.frames.DEFAULT_SETTLE)
     let lane_state = std.sync.Mutex.new(FrameLaneState { cache: ElementCache.new(), eui: EnhancedUiController.new(.Active) })
@@ -487,7 +489,7 @@ priv fn run_gary_bus_worker(
     out_ch: view std.sync.Channel<WorkerMsg>,
     bus_out_ch: view std.sync.Channel<BusOutMsg>,
     wake_handoff_ch: view std.sync.Channel<std.os.Fd>,
-) needs { std.os.Libc, std.sys.Clock, gary_wm.macos.MacSys } {
+) needs { std.os.Libc, std.tasks.Tasks, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.Utility)
     let wake_rx: Option<std.os.Fd> = match wake_handoff_ch.try_recv() { .Ok(fd) => .Some(move fd), .Err(_) => .None }
     let src = GaryBusSource.new(socket_path.clone())

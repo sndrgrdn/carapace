@@ -6,7 +6,7 @@ pub const DEFAULT_SOCKET_NAME: str = "gary-wm.sock"
 pub const FALLBACK_SOCKET_PATH: str = "/tmp/gary-wm.sock"
 pub const DEFAULT_SOCKET_MODE: u32 = 0o600u32
 
-pub const Limit.SWIFT: Limit = Limit { bytes: 1048576u64 }
+pub const Limit.DEFAULT: Limit = Limit { bytes: 1048576u64 }
 pub const MAX_LINE_LIMIT: Limit = Limit { bytes: MAX_LINE_BYTES }
 
 pub fn default_socket_path() -> str needs { std.sys.Env } {
@@ -90,17 +90,11 @@ pub struct Error {
     pub message: str,
 }
 
-@derive(std.Eq, std.Show)
-pub struct ServerPanic {
-    pub message: str,
-}
-
 @derive(std.Eq)
 pub enum ServerError {
     Listen { path: str, detail: str },
     AlreadyRunning { path: str },
     Spawn { detail: str },
-    Chmod { path: str, detail: str },
     PathTooLong { path: str },
 }
 
@@ -110,7 +104,6 @@ impl std.Show for ServerError {
             .Listen { path, detail } => out.push("socket: can't listen on $path: $detail"),
             .AlreadyRunning { path } => out.push("gary-wm: already running ($path)"),
             .Spawn { detail } => out.push("socket: can't start the server: $detail"),
-            .Chmod { path, detail } => out.push("socket: can't chmod $path: $detail"),
             .PathTooLong { path } => out.push("socket: path exceeds maximum length: $path"),
         }
     }
@@ -170,16 +163,14 @@ pub fn unterminated_line_error() -> Error {
 }
 
 pub fn parse_reply(response: str) -> Reply {
-    let .Some(nl) = gary_wm.types.first_index(response, "\n") else {
-        return Reply.error(NO_REPLY)
-    }
+    let nl: u64 = response.find("\n") catch { NotFound { .. } => return Reply.error(NO_REPLY) }
     let head: view str = response[0u64..nl]
     let rest: str = if nl + 1u64 <= response.len() {
         response[nl + 1u64..response.len()].clone()
     } else {
         ""
     }
-    if gary_wm.types.text_equal(head.clone(), "ok") {
+    if head == "ok" {
         Reply.Ok { text: move rest }
     } else {
         Reply.Error { text: move rest }
@@ -220,26 +211,4 @@ pub fn overflow_line_bytes(dropped: u64) -> Vec<u8> {
     out.push_u64(dropped)
     out.push_str("\"}\n")
     std.bytes.Bytes.into_vec(move out)
-}
-
-pub shareable extern service ChmodSys {
-    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
-}
-
-pub fn chmod_socket(path: str, mode: u32) needs { ChmodSys } fails { ServerError } {
-    provide { std.mem.Arena } {
-        let cpath: std.ffi.CStr = try {
-            std.ffi.CStr.from_str(path)?
-        } catch {
-            std.Malformed { .. } => fail ServerError.Chmod { path: path.clone(), detail: "invalid socket path" },
-        }
-        try {
-            let _rc: i32 = ChmodSys.chmod(cpath, mode)?
-        } catch {
-            std.os.Errno { code } => {
-                let err: std.os.Errno = std.os.Errno { code: code }
-                fail ServerError.Chmod { path: path.clone(), detail: err.message() }
-            },
-        }
-    }
 }

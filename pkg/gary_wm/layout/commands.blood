@@ -64,14 +64,6 @@ pub fn Workspace.set_orientation(mut ws: Workspace, orientation: gary_wm.types.C
     let _: Outcome = ws.apply(.SetLayout { mode: .None, orientation: .Some(orientation) })
 }
 
-pub fn Workspace.set_layout(
-    mut ws: Workspace,
-    mode: Option<gary_wm.types.LayoutMode>,
-    orientation: Option<gary_wm.types.ContainerOrientation>,
-) {
-    let _: Outcome = ws.apply(.SetLayout { mode: mode, orientation: orientation })
-}
-
 pub fn Workspace.toggle_fullscreen(mut ws: Workspace) {
     let _: Outcome = ws.apply(.ToggleFullscreen)
 }

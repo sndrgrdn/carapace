@@ -93,14 +93,6 @@ pub fn RecoverySummary.record(mut s: RecoverySummary, outcome: WindowRestoreOutc
     }
 }
 
-pub fn RecoverySummary.merge(mut s: RecoverySummary, o: RecoverySummary) {
-    s.attempted = sat_add_u64(s.attempted, o.attempted)
-    s.restored = sat_add_u64(s.restored, o.restored)
-    s.not_found = sat_add_u64(s.not_found, o.not_found)
-    s.unconfirmed = sat_add_u64(s.unconfirmed, o.unconfirmed)
-    s.timed_out = sat_add_u64(s.timed_out, o.timed_out)
-}
-
 pub fn RecoverySummary.should_remove_journal(s: RecoverySummary) -> bool {
     s.attempted > 0u64 && s.unconfirmed == 0u64 && s.timed_out == 0u64
 }
@@ -187,7 +179,7 @@ priv fn recover_journal_file_with(
     deadline_reached: () -> bool,
 ) -> RecoverySummary needs { std.sys.Fs, WindowRecoverOps } {
     let bytes = try { std.sys.Fs.read(journal_path)? } catch { std.sys.IoError { .. } => return RecoverySummary {} }
-    let journal = gary_wm.core.decode_journal(bytes) ?? (gary_wm.core.salvage_journal(bytes) ?? return RecoverySummary {})
+    let journal = gary_wm.core.decode_journal(bytes) ?? return RecoverySummary {}
     if !gary_wm.core.boot_session_matches(journal.boot_session_uuid, boot_session) { return RecoverySummary {} }
     let live = plan_recovery_targets(journal.windows, is_alive, proc_info)
     if live.is_empty() { return RecoverySummary {} }

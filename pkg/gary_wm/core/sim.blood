@@ -1298,12 +1298,6 @@ pub fn Driver.deliver(mut d: Driver) -> bool {
     }
 }
 
-pub fn Driver.run(mut d: Driver, limit: u64) -> u64 {
-    let count: u64 = 0
-    while count < limit && d.deliver() { count += 1 }
-    count
-}
-
 pub fn Driver.settle_ms(mut d: Driver, ms: u64) -> Result<(), gary_wm.types.InvariantViolation> {
     let until = d.world.now.saturating_add(std.time.Duration { ns: ms.to_i64() * 1_000_000 })
     while d.world.now < until && d.deliver() { d.wm.check_invariants()? }

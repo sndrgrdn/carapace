@@ -11,8 +11,6 @@ pub struct ThemeConfig {
     pub gary_palette: gary_wm.config.GaryPalette = gary_wm.config.GaryPalette.default(),
 }
 
-pub fn ThemeConfig.default() -> ThemeConfig { ThemeConfig {} }
-
 @derive(std.Eq)
 pub enum ThemeEvent {
     Launched(AppearanceSample),
@@ -60,8 +58,6 @@ pub struct ThemeSources {
     pub width: ThemeSource = .Borders,
     pub active_width: ThemeSource = .Borders,
 }
-
-pub fn ThemeSources.borders() -> ThemeSources { ThemeSources {} }
 
 pub fn ThemeSources.get(s: ThemeSources, key: gary_wm.config.ThemeKey) -> ThemeSource {
     match key {
@@ -219,8 +215,6 @@ pub struct ThemeOutput {
     pub warnings: Vec<str> = [],
 }
 
-pub fn ThemeOutput.empty() -> ThemeOutput { ThemeOutput {} }
-
 @derive(std.Eq)
 pub struct Theming {
     pub config: ThemeConfig,
@@ -245,10 +239,6 @@ pub fn Theme.resolved(th: Theme) -> Option<ResolvedTheme> {
 
 pub fn Theme.reported(th: Theme) -> Option<ReportedTheme> {
     match th { .Running(t) => .Some(ReportedTheme.new(t.resolved, t.appearance)), _ => .None }
-}
-
-pub fn Theme.pinned(th: Theme) -> Option<gary_wm.config.ThemeName> {
-    match th { .Running(t) => t.pinned.clone(), _ => .None }
 }
 
 pub fn Theme.is_dark(th: Theme) -> Option<bool> {
@@ -368,59 +358,45 @@ pub fn Theme.check_invariants(th: Theme) -> Result<(), gary_wm.types.InvariantVi
     .Ok(())
 }
 
-priv fn push_kv_str(mut buf: std.bytes.Bytes, prefix: str, val: str) {
-    buf.push_str(prefix)
-    std.json.push_str(mut buf, val)
-}
-
-priv fn push_json_f64_bytes(mut buf: std.bytes.Bytes, v: f64) {
-    if !v.is_finite() { buf.push_str("null") } else { buf.push_str(gary_wm.config.config_number(v)) }
-}
-
 priv fn theme_query_json(
     pinned: Option<gary_wm.config.ThemeName>,
     a: AppearanceSample,
     overrides: gary_wm.config.ThemeTable,
     r: ResolvedTheme,
 ) -> str {
-    let buf = std.bytes.Bytes.with_capacity(256)
-    buf.push_str("{\"theme\":")
-    match r.name {
-        .Some(n) => std.json.push_str(mut buf, n.as_str().to_owned()),
-        .None => buf.push_str("null"),
-    }
-    push_kv_str(mut buf, ",\"selection\":", match pinned { .Some(n) => n.as_str().to_owned(), .None => gary_wm.config.ThemeName.AUTO })
-    push_kv_str(mut buf, ",\"appearance\":", if a.dark { "dark" } else { "light" })
-    buf.push_str(",\"increase-contrast\":")
-    buf.push_str(if a.increase_contrast { "true" } else { "false" })
-    push_kv_str(mut buf, ",\"accent\":", gary_wm.config.color_hex(a.accent))
-    push_kv_str(mut buf, ",\"resolved\":{\"active-color\":", gary_wm.config.color_hex(r.active_color))
-    push_kv_str(mut buf, ",\"inactive-color\":", gary_wm.config.color_hex(r.inactive_color))
-    buf.push_str(",\"width\":")
-    push_json_f64_bytes(mut buf, r.width.get())
-    buf.push_str(",\"active-width\":")
-    push_json_f64_bytes(mut buf, r.focused_width())
-    buf.push_str("},\"overrides\":{")
-    let ov = overrides.settings()
-    for i in 0..ov.len() {
-        if i > 0 { buf.push_byte(',') }
-        let s = ov[i]
-        std.json.push_str(mut buf, s.key().name())
-        buf.push_byte(':')
-        match s {
-            .ActiveColor(_) | .InactiveColor(_) => std.json.push_str(mut buf, "$s"),
-            .Width(w) | .ActiveWidth(w) => push_json_f64_bytes(mut buf, w.get()),
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut o =>
+        match r.name {
+            .Some(n) => o.field_str("theme", n.as_str().to_owned()),
+            .None => o.field_null("theme"),
         }
+        o.field_str("selection", match pinned { .Some(n) => n.as_str().to_owned(), .None => gary_wm.config.ThemeName.AUTO })
+        o.field_str("appearance", if a.dark { "dark" } else { "light" })
+        o.field_bool("increase-contrast", a.increase_contrast)
+        o.field_str("accent", gary_wm.config.color_hex(a.accent))
+        o.field_object("resolved", { mut ro =>
+            ro.field_str("active-color", gary_wm.config.color_hex(r.active_color))
+            ro.field_str("inactive-color", gary_wm.config.color_hex(r.inactive_color))
+            ro.field_f64("width", r.width.get())
+            ro.field_f64("active-width", r.focused_width())
+        })
+        let ov = overrides.settings()
+        o.field_object("overrides", { mut oo =>
+            for i in 0..ov.len() {
+                let s = ov[i]
+                match s {
+                    .ActiveColor(_) | .InactiveColor(_) => oo.field_str(s.key().name(), "$s"),
+                    .Width(wd) | .ActiveWidth(wd) => oo.field_f64(s.key().name(), wd.get()),
+                }
+            }
+        })
+        o.field_object("sources", { mut so =>
+            for i in 0..gary_wm.config.ThemeKey.ALL.len() {
+                let k = gary_wm.config.ThemeKey.ALL[i]
+                let src = r.sources.get(k)
+                so.field_str(k.name(), "$src")
+            }
+        })
     }
-    buf.push_str("},\"sources\":{")
-    for i in 0..gary_wm.config.ThemeKey.ALL.len() {
-        if i > 0 { buf.push_byte(',') }
-        let k = gary_wm.config.ThemeKey.ALL[i]
-        std.json.push_str(mut buf, k.name())
-        buf.push_byte(':')
-        let src = r.sources.get(k)
-        std.json.push_str(mut buf, "$src")
-    }
-    buf.push_str("}}")
-    try { buf.into_str()? } catch { std.Malformed { .. } => "{}" }
+    w.finish()
 }

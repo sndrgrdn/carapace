@@ -301,180 +301,130 @@ pub fn Wm.cmd_list_windows(mut wm: Wm, move q: gary_wm.commands.WindowQuery, mut
     .Err(TitleQuery { format: move q.format, rows: move values, pending: move pending })
 }
 
-priv fn push_f64_arr(mut buf: std.bytes.Bytes, nums: [f64]) {
-    buf.push_byte('[')
-    for i in 0..nums.len() {
-        if i > 0 { buf.push_byte(',') }
-        let n = nums[i]
-        if n.is_nan() || n.is_infinite() { buf.push_str("null") } else { buf.push_str("$n") }
-    }
-    buf.push_byte(']')
-}
-
-priv fn push_frame(mut buf: std.bytes.Bytes, r: gary_wm.types.Rect) {
+priv fn write_frame(mut w: std.json.Writer, r: gary_wm.types.Rect) {
     let x = r.min_x()
     let y = r.min_y()
-    let w = r.width()
+    let wd = r.width()
     let h = r.height()
-    if r.is_null() || !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
-        buf.push_str("[]")
-    } else {
-        push_f64_arr(mut buf, [x, y, w, h])
+    w.array { mut a =>
+        if !r.is_null() && x.is_finite() && y.is_finite() && wd.is_finite() && h.is_finite() {
+            a.f64(x)
+            a.f64(y)
+            a.f64(wd)
+            a.f64(h)
+        }
     }
-}
-
-priv fn push_bool(mut buf: std.bytes.Bytes, b: bool) {
-    buf.push_str(if b { "true" } else { "false" })
 }
 
 pub fn Wm.debug_state(wm: Wm) -> str needs { Observe } {
-    let buf = std.bytes.Bytes.with_capacity(512)
-    buf.push_str("{\"enabled\":")
-    push_bool(mut buf, wm.enablement.is_enabled())
-    buf.push_str(",\"focused\":")
-    buf.push_u64(match WindowServer.focused_window() { .Some(w) => w.get().to_u64(), .None => 0 })
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("enabled", wm.enablement.is_enabled())
+    w.field_u64("focused", match WindowServer.focused_window() { .Some(id) => id.get().to_u64(), .None => 0 })
 
-    buf.push_str(",\"displays\":[")
     let ds = wm.displays.displays()
-    for i in 0..ds.len() {
-        if i > 0 { buf.push_byte(',') }
-        let d = ds[i]
-        let st = wm.virtual_ws.display_state(d.uuid) ?? DisplayWorkspaceState {}
-        buf.push_str("{\"uuid\":")
-        std.json.push_str(mut buf, d.uuid.raw)
-        buf.push_str(",\"active-workspace\":")
-        buf.push_u64(match st.active() { .Some(n) => n.get(), .None => 0 })
-        buf.push_str(",\"fullscreen\":")
-        push_bool(mut buf, st.is_fullscreen())
-        buf.push_str(",\"visible-area\":")
-        push_frame(mut buf, d.visible_area)
-        buf.push_byte('}')
-    }
-
-    buf.push_str("],\"workspaces\":{")
-    let first = true
-    wm.virtual_ws.workspaces().for_each { n, u =>
-        if !first { buf.push_byte(',') }
-        first = false
-        std.json.push_str(mut buf, "${n.get()}")
-        buf.push_byte(':')
-        std.json.push_str(mut buf, u.raw)
-    }
-
-    buf.push_str("},\"trees\":[")
-    first = true
-    wm.coordinator.workspaces.for_each { ws_num, ws =>
-        if !first { buf.push_byte(',') }
-        first = false
-        buf.push_str("{\"display\":")
-        std.json.push_str(mut buf, match wm.virtual_ws.display_of(ws_num) { .Some(u) => u.raw.clone(), .None => "" })
-        buf.push_str(",\"workspace\":")
-        buf.push_u64(ws_num.get())
-        buf.push_str(",\"mode\":")
-        std.json.push_str(mut buf, if ws.root().mode() == .Accordion { "accordion" } else { "tiles" })
-        buf.push_str(",\"windows\":[")
-        let wins = ws.windows()
-        for i in 0..wins.len() {
-            if i > 0 { buf.push_byte(',') }
-            buf.push_u64(wins[i].get().to_u64())
-        }
-        buf.push_str("],\"focused\":")
-        buf.push_u64(match ws.focused() { .Some(w) => w.get().to_u64(), .None => 0 })
-        buf.push_str(",\"fullscreen\":")
-        buf.push_u64(match ws.fullscreen() { .Some(w) => w.get().to_u64(), .None => 0 })
-        buf.push_str(",\"expected\":{")
-        let first_e = true
-        ws.layout().frames.for_each { wid, f =>
-            if !first_e { buf.push_byte(',') }
-            first_e = false
-            std.json.push_str(mut buf, "${wid.get()}")
-            buf.push_byte(':')
-            push_frame(mut buf, f)
-        }
-        buf.push_str("}}")
-    }
-
-    buf.push_str("],\"placements\":[")
-    first = true
-    wm.coordinator.tracked.for_each { wid, t =>
-        if t.placement() is .Some(p) {
-            if !first { buf.push_byte(',') }
-            first = false
-            let disp_str = match p.workspace {
-                .Some(ws) => match wm.virtual_ws.display_of(ws) { .Some(u) => u.raw.clone(), .None => "" },
-                .None => "",
+    w.field_array("displays", { mut a =>
+        for i in 0..ds.len() {
+            let d = ds[i]
+            let st = wm.virtual_ws.display_state(d.uuid) ?? DisplayWorkspaceState {}
+            a.object { mut o =>
+                o.field_str("uuid", d.uuid.raw)
+                o.field_u64("active-workspace", match st.active() { .Some(n) => n.get(), .None => 0 })
+                o.field_bool("fullscreen", st.is_fullscreen())
+                o.key("visible-area")
+                write_frame(mut o, d.visible_area)
             }
-            buf.push_str("{\"id\":")
-            buf.push_u64(wid.get().to_u64())
-            buf.push_str(",\"floating\":")
-            push_bool(mut buf, p.floating)
-            buf.push_str(",\"display\":")
-            std.json.push_str(mut buf, disp_str)
-            buf.push_str(",\"workspace\":")
-            buf.push_u64(match p.workspace { .Some(n) => n.get(), .None => 0 })
-            buf.push_byte('}')
         }
-    }
+    })
 
-    buf.push_str("],\"parked\":[")
+    w.field_object("workspaces", { mut o =>
+        wm.virtual_ws.workspaces().for_each { n, u =>
+            o.field_str("${n.get()}", u.raw)
+        }
+    })
+
+    w.field_array("trees", { mut a =>
+        wm.coordinator.workspaces.for_each { ws_num, ws =>
+            a.object { mut o =>
+                o.field_str("display", match wm.virtual_ws.display_of(ws_num) { .Some(u) => u.raw.clone(), .None => "" })
+                o.field_u64("workspace", ws_num.get())
+                o.field_str("mode", if ws.root().mode() == .Accordion { "accordion" } else { "tiles" })
+                let wins = ws.windows()
+                o.field_array("windows", { mut wa =>
+                    for i in 0..wins.len() { wa.u64(wins[i].get().to_u64()) }
+                })
+                o.field_u64("focused", match ws.focused() { .Some(id) => id.get().to_u64(), .None => 0 })
+                o.field_u64("fullscreen", match ws.fullscreen() { .Some(id) => id.get().to_u64(), .None => 0 })
+                o.field_object("expected", { mut eo =>
+                    ws.layout().frames.for_each { wid, f =>
+                        eo.key("${wid.get()}")
+                        write_frame(mut eo, f)
+                    }
+                })
+            }
+        }
+    })
+
+    w.field_array("placements", { mut a =>
+        wm.coordinator.tracked.for_each { wid, t =>
+            if t.placement() is .Some(p) {
+                let disp_str = match p.workspace {
+                    .Some(ws) => match wm.virtual_ws.display_of(ws) { .Some(u) => u.raw.clone(), .None => "" },
+                    .None => "",
+                }
+                a.object { mut o =>
+                    o.field_u64("id", wid.get().to_u64())
+                    o.field_bool("floating", p.floating)
+                    o.field_str("display", disp_str)
+                    o.field_u64("workspace", match p.workspace { .Some(n) => n.get(), .None => 0 })
+                }
+            }
+        }
+    })
+
     let parked = wm.park_table.active_placements()
-    for i in 0..parked.len() {
-        if i > 0 { buf.push_byte(',') }
-        buf.push_u64(parked[i].0.get().to_u64())
-    }
+    w.field_array("parked", { mut a =>
+        for i in 0..parked.len() { a.u64(parked[i].0.get().to_u64()) }
+    })
 
-    buf.push_str("],\"animating\":[")
-    if wm.frames.running is .Some(r) {
-        first = true
-        r.entries.for_each { wid, _e =>
-            if !first { buf.push_byte(',') }
-            first = false
-            buf.push_u64(wid.get().to_u64())
+    w.field_array("animating", { mut a =>
+        if wm.frames.running is .Some(r) {
+            r.entries.for_each { wid, _e => a.u64(wid.get().to_u64()) }
+        }
+    })
+
+    w.field_u64("dragging", match wm.drag.dragging() { .Some(id) => id.get().to_u64(), .None => 0 })
+
+    w.field_object("minimum-sizes", { mut o =>
+        wm.frames.learned.for_each { wid, s =>
+            o.field_array("${wid.get()}", { mut a =>
+                a.f64(s.width)
+                a.f64(s.height)
+            })
+        }
+    })
+
+    w.key("windows")
+    w.begin_array()
+    wm.coordinator.table.windows.for_each { wid, win =>
+        let live = observe_window_opt(wid)
+        let app_hidden = match Apps.app(win.pid) { .Some(a) => a.hidden, .None => false }
+        w.object { mut o =>
+            o.field_u64("id", wid.get().to_u64())
+            o.field_i64("pid", win.pid.get().to_i64())
+            o.field_str("app", win.app_name ?? "")
+            o.field_str("bundle-id", win.bundle_id ?? "")
+            o.key("frame")
+            write_frame(mut o, win.frame)
+            o.field_u64("workspace", match wm.virtual_ws.workspace_of(wid) { .Some(n) => n.get(), .None => 0 })
+            o.field_bool("normal", win.is_normal())
+            o.field_bool("minimized", win.minimized)
+            o.field_bool("hidden", app_hidden)
+            o.key("live-frame")
+            match live { .Some(inf) => write_frame(mut o, inf.frame), .None => o.array { _a => {} } }
         }
     }
-
-    buf.push_str("],\"dragging\":")
-    buf.push_u64(match wm.drag.dragging() { .Some(w) => w.get().to_u64(), .None => 0 })
-
-    buf.push_str(",\"minimum-sizes\":{")
-    first = true
-    wm.frames.learned.for_each { wid, s =>
-        if !first { buf.push_byte(',') }
-        first = false
-        std.json.push_str(mut buf, "${wid.get()}")
-        buf.push_byte(':')
-        push_f64_arr(mut buf, [s.width, s.height])
-    }
-
-    buf.push_str("},\"windows\":[")
-    first = true
-    wm.coordinator.table.windows.for_each { wid, w =>
-        if !first { buf.push_byte(',') }
-        first = false
-        let live = observe_window_opt(wid)
-        let app_hidden = match Apps.app(w.pid) { .Some(a) => a.hidden, .None => false }
-        buf.push_str("{\"id\":")
-        buf.push_u64(wid.get().to_u64())
-        buf.push_str(",\"pid\":")
-        buf.push_i64(w.pid.get().to_i64())
-        buf.push_str(",\"app\":")
-        std.json.push_str(mut buf, w.app_name ?? "")
-        buf.push_str(",\"bundle-id\":")
-        std.json.push_str(mut buf, w.bundle_id ?? "")
-        buf.push_str(",\"frame\":")
-        push_frame(mut buf, w.frame)
-        buf.push_str(",\"workspace\":")
-        buf.push_u64(match wm.virtual_ws.workspace_of(wid) { .Some(n) => n.get(), .None => 0 })
-        buf.push_str(",\"normal\":")
-        push_bool(mut buf, w.is_normal())
-        buf.push_str(",\"minimized\":")
-        push_bool(mut buf, w.minimized)
-        buf.push_str(",\"hidden\":")
-        push_bool(mut buf, app_hidden)
-        buf.push_str(",\"live-frame\":")
-        match live { .Some(inf) => push_frame(mut buf, inf.frame), .None => buf.push_str("[]") }
-        buf.push_byte('}')
-    }
-    buf.push_str("]}")
-    try { buf.into_str()? } catch { std.Malformed { .. } => "{}" }
+    w.end_array()
+    w.end_object()
+    w.finish()
 }

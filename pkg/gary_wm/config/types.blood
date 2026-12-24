@@ -271,32 +271,6 @@ impl std.Show for Warning {
     }
 }
 
-pub fn config_lines(text: view str) -> Vec<view str> {
-    let out: Vec<view str> = []
-    let b: [u8] = text
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    let n: u64 = b.len()
-    while i < n {
-        let c: u8 = b[i]
-        if c == '\n' || c == '\r' {
-            let seg: view str = text[start..i]
-            out.push(seg)
-            if c == '\r' && i + 1u64 < n && b[i + 1u64] == '\n' {
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-            start = i
-        } else {
-            i += 1u64
-        }
-    }
-    let tail: view str = text[start..n]
-    out.push(tail)
-    out
-}
-
 pub fn default_config_path(home: str) -> str {
     std.path.join(std.path.join(std.path.join(home, ".config"), "gary"), "wm.toml")
 }
@@ -443,10 +417,6 @@ pub fn NonEmpty.as_slice<T>(ne: NonEmpty<T>) -> [T] {
 
 pub fn NonEmpty.len<T>(ne: NonEmpty<T>) -> u64 {
     ne.items.len()
-}
-
-pub fn NonEmpty.get_view<T>(ne: NonEmpty<T>, index: u64) -> Option<view T> {
-    ne.items.get_view(index)
 }
 
 pub fn NonEmpty.into_vec<T>(move ne: NonEmpty<T>) -> Vec<T> {

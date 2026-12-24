@@ -127,10 +127,6 @@ pub fn FocusTracker.pending_in(f: FocusTracker, now: Instant, table: WindowTable
     }
 }
 
-pub fn FocusTracker.owns_request(f: FocusTracker, id: RequestId) -> bool {
-    f.requests.contains(id)
-}
-
 pub fn FocusTracker.check_invariants(
     f: FocusTracker,
     tokens: Tokens,

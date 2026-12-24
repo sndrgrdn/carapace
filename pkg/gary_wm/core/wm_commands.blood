@@ -623,8 +623,8 @@ priv fn Wm.relocate_window(
         let base = wm.pre_park_frames.get_cloned(window) ?? match wm.coordinator.table.get(window) { .Some(w) => w.frame, .None => gary_wm.types.Rect.ZERO }
         if !base.is_null() {
             wm.pre_park_frames.insert(window, gary_wm.types.Rect.new(
-                to_display.frame.min_x() + gary_wm.types.swift_max(0.0, base.min_x() - from_disp.frame.min_x()),
-                to_display.frame.min_y() + gary_wm.types.swift_max(0.0, base.min_y() - from_disp.frame.min_y()),
+                to_display.frame.min_x() + std.f64.max(0.0, base.min_x() - from_disp.frame.min_x()),
+                to_display.frame.min_y() + std.f64.max(0.0, base.min_y() - from_disp.frame.min_y()),
                 base.width(), base.height(),
             ))
         }

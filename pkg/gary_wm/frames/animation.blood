@@ -48,7 +48,7 @@ pub struct Spring {
 }
 
 pub fn Spring.new(response: f64, damping: f64) -> Spring {
-    let omega: f64 = 2.0 * std.f64.PI / gary_wm.types.swift_max(response, 0.001)
+    let omega: f64 = 2.0 * std.f64.PI / std.f64.max(response, 0.001)
     let friction: f64 = if omega.is_nan() {
         omega
     } else {
@@ -61,7 +61,7 @@ pub fn Spring.new(response: f64, damping: f64) -> Spring {
 }
 
 pub fn Spring.step(spring: Spring, mut value: f64, mut velocity: f64, target: f64, dt: f64) {
-    let limit: f64 = 0.5 / gary_wm.types.swift_max(std.f64.sqrt(spring.stiffness), spring.friction)
+    let limit: f64 = 0.5 / std.f64.max(std.f64.sqrt(spring.stiffness), spring.friction)
     let count: f64 = std.f64.ceil(dt / limit)
     if count.is_nan() || !(count >= -INT_LIMIT && count < INT_LIMIT) {
         value = target
@@ -111,11 +111,6 @@ pub fn FrameAnimation.new(start: gary_wm.types.Rect, target: gary_wm.types.Rect)
 @inline(always)
 pub fn FrameAnimation.target(anim: FrameAnimation) -> gary_wm.types.Rect {
     anim.target
-}
-
-@inline(always)
-pub fn FrameAnimation.value(anim: FrameAnimation) -> [f64; 4] {
-    anim.value
 }
 
 @inline(always)

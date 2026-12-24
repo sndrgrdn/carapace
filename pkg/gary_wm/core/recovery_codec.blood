@@ -1,13 +1,11 @@
 namespace gary_wm.core
 
-priv const REF_1970: f64 = 978_307_200.0
-
 @derive(std.Copy, std.Eq, std.Show)
 pub struct JournalDate {
     pub raw: f64,
 }
 
-pub const JournalDate.DISTANT_PAST: JournalDate = JournalDate { raw: -63_114_076_800.0 }
+pub const JournalDate.DISTANT_PAST: JournalDate = JournalDate { raw: -62_135_769_600.0 }
 
 pub fn JournalDate.from_wall(wall: WallTime) -> JournalDate {
     let m = wall.as_micros()
@@ -15,16 +13,16 @@ pub fn JournalDate.from_wall(wall: WallTime) -> JournalDate {
     let rem = m % 1_000_000
     let adj_secs = if rem < 0 { secs - 1 } else { secs }
     let adj_rem = if rem < 0 { rem + 1_000_000 } else { rem }
-    JournalDate { raw: (adj_secs.to_f64() - REF_1970) + 1.0e-6 * adj_rem.to_f64() }
+    JournalDate { raw: adj_secs.to_f64() + 1.0e-6 * adj_rem.to_f64() }
 }
 
 pub fn JournalDate.from_since_1970(seconds: f64) -> JournalDate {
-    JournalDate { raw: seconds - REF_1970 }
+    JournalDate { raw: seconds }
 }
 
 @inline(always)
 pub fn JournalDate.since_1970(d: JournalDate) -> f64 {
-    d.raw + REF_1970
+    d.raw
 }
 
 @derive(std.Eq, std.Show)
@@ -68,52 +66,10 @@ pub fn corrupt_journal_path(journal_path: str) -> str {
     }
 }
 
-priv fn has_float_underflow(s: str) -> bool {
-    let b: [u8] = s
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        if c == '"' {
-            i += 1
-            while i < b.len() {
-                if b[i] == '\\' { i = i.saturating_add(2) }
-                else if b[i] == '"' { i += 1; break }
-                else { i += 1 }
-            }
-        } else if c == '-' || (c >= '0' && c <= '9') {
-            let start = i
-            let has_frac_or_exp = false
-            i += 1
-            while i < b.len() {
-                let ch = b[i]
-                if (ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-' {
-                    if ch == '.' || ch == 'e' || ch == 'E' { has_frac_or_exp = true }
-                    i += 1
-                } else { break }
-            }
-            if has_frac_or_exp {
-                let tok: view str = s[start..i]
-                let parsed: Option<f64> = try { .Some(std.num.parse_f64(tok.to_owned())?) } catch { std.Malformed { .. } => .None }
-                if parsed == .Some(0.0) {
-                    let tb: [u8] = tok
-                    for ch in tb {
-                        if ch == 'e' || ch == 'E' { break }
-                        if ch >= '1' && ch <= '9' { return true }
-                    }
-                }
-            }
-        } else {
-            i += 1
-        }
-    }
-    false
-}
-
 priv fn parse_json_value(bytes: [u8]) -> Option<std.json.Value> {
     let clean = gary_wm.types.strip_utf8_bom_bytes(bytes)
-    let text = try { std.text.from_utf8_slice(clean)? } catch { std.Malformed { .. } => return .None }
-    if has_float_underflow(text) { return .None }
-    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let val = try { std.json.Value.parse_bytes(clean)? } catch { std.json.Bad { .. } => return .None }
+    .Some(move val)
 }
 
 priv fn val_as_f64(v: view std.json.Value) -> Option<f64> {
@@ -280,136 +236,6 @@ pub fn decode_journal(bytes: [u8]) -> Option<JournalFile> {
         launched: launched,
         boot_session_uuid: move boot_session_uuid,
         active_workspaces: move active_workspaces,
-        windows: move windows,
-    })
-}
-
-priv fn is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-priv fn find_key_value_offset(bytes: [u8], key: str) -> Option<u64> {
-    let needle = "\"$key\""
-    let nb: [u8] = needle
-    if nb.len() == 0 || bytes.len() < nb.len() { return .None }
-    let limit = bytes.len() - nb.len()
-    let p = for i in 0..=limit {
-        let matched = for j in 0..nb.len() {
-            if bytes[i + j] != nb[j] { break false }
-        } else { true }
-        if matched { break Option.Some(i) }
-    } else { Option.None }?
-    let i = p + nb.len()
-    while i < bytes.len() && is_ws(bytes[i]) { i += 1 }
-    if i >= bytes.len() || bytes[i] != ':' { return .None }
-    i += 1
-    while i < bytes.len() && is_ws(bytes[i]) { i += 1 }
-    .Some(i)
-}
-
-priv fn extract_header_value(bytes: [u8], key: str) -> Option<std.json.Value> {
-    let start = find_key_value_offset(bytes, key)?
-    if start >= bytes.len() { return .None }
-    if bytes[start] == '"' {
-        let i = start + 1
-        let escaped = false
-        while i < bytes.len() {
-            if escaped { escaped = false }
-            else if bytes[i] == '\\' { escaped = true }
-            else if bytes[i] == '"' { return parse_json_value(bytes[start..i + 1]) }
-            i += 1
-        }
-        .None
-    } else {
-        let end = start
-        while end < bytes.len() && !is_ws(bytes[end]) && bytes[end] != ',' && bytes[end] != '}' && bytes[end] != ']' {
-            end += 1
-        }
-        parse_json_value(bytes[start..end])
-    }
-}
-
-priv fn salvage_header(
-    pid_v: Option<view std.json.Value>,
-    launched_v: Option<view std.json.Value>,
-    boot_v: Option<view std.json.Value>,
-) -> (i32, JournalDate, Option<str>) {
-    let pid = match pid_v { .Some(v) => val_as_i32(v) ?? 0, .None => 0 }
-    let launched = match launched_v {
-        .Some(v) => match val_as_f64(v) { .Some(f) => JournalDate.from_since_1970(f), .None => JournalDate.DISTANT_PAST },
-        .None => JournalDate.DISTANT_PAST,
-    }
-    let boot: Option<str> = match boot_v { .Some(v) => v.as_str(), .None => .None }
-    (pid, launched, move boot)
-}
-
-pub fn salvage_journal(bytes: [u8]) -> Option<JournalFile> {
-    let clean = gary_wm.types.strip_utf8_bom_bytes(bytes)
-    if parse_json_value(clean) is .Some(json) && json.is_object() {
-        let hdr = salvage_header(json.get_view("pid"), json.get_view("launched"), json.get_view("bootSessionUUID"))
-        let active_workspaces = decode_active_workspaces(json) ?? std.OrderedMap.new()
-        let w_arr = json.get_view("windows")?
-        if !w_arr.is_array() { return .None }
-        let windows: Vec<JournalEntry> = []
-        for i in 0..w_arr.len() {
-            if w_arr.at_view(i) is .Some(item) && decode_entry(item) is .Some(entry) {
-                windows.push(move entry)
-            }
-        }
-        if windows.is_empty() { return .None }
-        return .Some(JournalFile {
-            pid: hdr.0,
-            launched: hdr.1,
-            boot_session_uuid: move hdr.2,
-            active_workspaces: move active_workspaces,
-            windows: move windows,
-        })
-    }
-
-    let win_off = find_key_value_offset(clean, "windows")?
-    let array_start = for i in win_off..clean.len() {
-        if clean[i] == '[' { break Option.Some(i) }
-    } else { Option.None }?
-    let header = clean[0..win_off]
-    let pid_o = extract_header_value(header, "pid")
-    let launched_o = extract_header_value(header, "launched")
-    let boot_o = extract_header_value(header, "bootSessionUUID")
-    let pid = match pid_o { .Some(v) => val_as_i32(v) ?? 0, .None => 0 }
-    let launched = match launched_o {
-        .Some(v) => match val_as_f64(v) { .Some(f) => JournalDate.from_since_1970(f), .None => JournalDate.DISTANT_PAST },
-        .None => JournalDate.DISTANT_PAST,
-    }
-    let boot: Option<str> = match boot_o { .Some(v) => v.as_str(), .None => .None }
-
-    let windows: Vec<JournalEntry> = []
-    let obj_start: Option<u64> = .None
-    let in_str = false
-    let escaped = false
-    for i in (array_start + 1)..clean.len() {
-        let b = clean[i]
-        if in_str {
-            if escaped { escaped = false }
-            else if b == '\\' { escaped = true }
-            else if b == '"' { in_str = false }
-        } else if b == '"' {
-            in_str = true
-        } else if b == '{' {
-            obj_start = .Some(i)
-        } else if b == '}' {
-            if obj_start is .Some(start) {
-                obj_start = .None
-                if parse_json_value(clean[start..i + 1]) is .Some(v) && decode_entry(v) is .Some(entry) {
-                    windows.push(move entry)
-                }
-            }
-        }
-    }
-    if windows.is_empty() { return .None }
-    .Some(JournalFile {
-        pid: pid,
-        launched: launched,
-        boot_session_uuid: move boot,
-        active_workspaces: std.OrderedMap.new(),
         windows: move windows,
     })
 }

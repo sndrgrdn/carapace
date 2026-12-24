@@ -145,7 +145,6 @@ pub fn ParkTable.active_placements(p: ParkTable) -> Vec<(gary_wm.types.WindowId,
     out
 }
 
-pub fn ParkTable.len(p: ParkTable) -> u64 { p.states.len() }
 pub fn ParkTable.is_empty(p: ParkTable) -> bool { p.states.is_empty() }
 
 pub fn ParkTable.step(mut p: ParkTable, now: Instant, move event: ParkEvent) -> Vec<ParkAction> {

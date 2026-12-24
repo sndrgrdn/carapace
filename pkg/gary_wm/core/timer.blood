@@ -5,16 +5,6 @@ pub struct Token {
     priv raw: u64,
 }
 
-@inline(always)
-pub fn Token.new(raw: u64) -> Option<Token> {
-    if raw == 0 { .None } else { .Some(Token { raw: raw }) }
-}
-
-@inline(always)
-pub fn Token.get(t: Token) -> u64 {
-    t.raw
-}
-
 impl std.Show for Token {
     fn show(t: Token, mut s: str) {
         s.push("#${t.raw}")

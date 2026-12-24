@@ -21,14 +21,7 @@ priv fn parse_ordinal_opt(w: str) -> Option<Ordinal> {
     match parse_i64_opt(w) { .Some(n) => Ordinal.new(n), .None => .None }
 }
 
-priv fn swift_uint32(w: str) -> Option<u32> {
-    let b: [u8] = w
-    if b.is_empty() { return .None }
-    if b[0] == '-' {
-        if b.len() < 2u64 { return .None }
-        for i in 1u64..b.len() { if b[i] != '0' { return .None } }
-        return .Some(0u32)
-    }
+priv fn parse_u32_opt(w: str) -> Option<u32> {
     let .Some(slice) = strip_leading_plus(w) else { return .None }
     try { .Some(std.num.parse_u32(slice)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
@@ -63,7 +56,7 @@ priv fn ArgCursor.list<T: std.Copy>(
     parse_item: |str| -> Option<T>,
 ) -> gary_wm.config.NonEmpty<T> fails { ParseDetail } {
     let end: u64 = c.pos
-    while end < args.len() && !gary_wm.types.has_prefix(args[end], "--") { end += 1u64 }
+    while end < args.len() && !args[end].starts_with("--") { end += 1u64 }
     let out: Vec<T> = Vec.with_capacity(end - c.pos)
     for i in c.pos..end {
         let w: str = args[i]
@@ -138,7 +131,7 @@ priv fn parse_monitor_query(args: [str]) -> MonitorQuery fails { ParseDetail } {
 
 priv fn strip_window_id(args: [str], flag_idx: u64) -> Option<(Vec<str>, gary_wm.types.WindowId)> {
     if flag_idx + 1u64 >= args.len() { return .None }
-    let .Some(raw_u32) = swift_uint32(args[flag_idx + 1u64]) else { return .None }
+    let .Some(raw_u32) = parse_u32_opt(args[flag_idx + 1u64]) else { return .None }
     let .Some(id) = gary_wm.types.WindowId.new(raw_u32) else { return .None }
     let out: Vec<str> = Vec.with_capacity(args.len() - 2u64)
     for i in 0u64..args.len() {
@@ -229,7 +222,7 @@ priv fn parse_one_arg(name: view str, arg0: view str) -> Option<Command> {
 }
 
 priv fn parse_resize_args(dim_w: view str, delta_w: view str) -> Option<Command> {
-    if !gary_wm.types.has_prefix(delta_w, "+") && !gary_wm.types.has_prefix(delta_w, "-") { return .None }
+    if !delta_w.starts_with("+") && !delta_w.starts_with("-") { return .None }
     let .Some(dimension) = ResizeDimension.from_word(dim_w) else { return .None }
     let .Some(by) = parse_i64_opt(delta_w) else { return .None }
     .Some(.Resize { dimension, by })

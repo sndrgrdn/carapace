@@ -103,8 +103,6 @@ pub fn SwitchOrigin.check_invariants(so: SwitchOrigin, now: Instant) -> Result<(
 @derive(std.Eq, std.Show)
 pub enum LoopGuard { Watching { recent: Vec<(Instant, str)> }, Paused { until: Instant } }
 
-pub fn LoopGuard.new() -> LoopGuard { .Watching { recent: [] } }
-
 @derive(std.Eq, std.Show)
 pub enum LoopEvent { Check(Instant), Record { now: Instant, text: str } }
 

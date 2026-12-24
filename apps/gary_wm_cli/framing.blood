@@ -14,7 +14,7 @@ priv const ERR_WRITE_FAILED: str = "gary-wm: write failed\n"
 priv const ERR_OUT_OF_MEMORY: str = "gary-wm: out of memory\n"
 
 @inline(always)
-priv fn max_reply_bytes() -> u64 { gary_wm.socket.Limit.SWIFT.bytes() }
+priv fn max_reply_bytes() -> u64 { gary_wm.socket.Limit.DEFAULT.bytes() }
 
 priv fn err_no_reply() -> str { "${gary_wm.socket.NO_REPLY}\n" }
 

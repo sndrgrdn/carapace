@@ -436,49 +436,17 @@ test "border width edge cases, color specs, and diagnostic errors" {
     }
 }
 
-test "removed keys, unicode whitespace, and gary integration" {
-    let sels: [str; 6] = [
-        "app-id-regex",
-        "app-name",
-        "title",
-        "window-identifier",
-        "exclude-window-identifier",
-        "kind",
+test "unknown keys, unicode whitespace, and gary integration" {
+    let unknown_cases: [str; 5] = [
+        "follow-space-order = 'yes'\n",
+        "[scrolling]\nx = 1\n",
+        "[drag]\nsplit-trigger = 's'\n",
+        "[display.main]\nlone-window-width = 0.0\n",
+        "[[rules]]\ntitle = 'x'\nrun = 'layout floating'\n",
     ]
-    let skip_msg: str = "no longer supported; this rule is skipped"
-    for i in 0u64..6u64 {
-        let sel: str = sels[i]
-        let r: Config = parse_ok("[[rules]]\n${sel} = 'x'\nrun = 'layout floating'\n")
-        let expected_w: Warning = Warning.at("rules[0].${sel}", skip_msg.clone()).on_line(.Some(2u64))
-        assert r.rules.is_empty()
-        assert r.warnings == [expected_w]
-    }
-
-    let rem: Config = parse_ok(
-        "follow-space-order = 'yes'\n[scrolling]\nx = 1\n[drag]\nsplit-trigger = 's'\n[display.main]\nlone-window-width = 0.0\n",
-    )
-    assert rem.warnings.len() == 4u64
-    for i in 0u64..rem.warnings.len() {
-        assert rem.warnings[i].message == "no longer supported; ignored"
-    }
-
-    assert REMOVED_KEYS.len() == 19u64
-    for i in 0u64..19u64 {
-        let entry: str = REMOVED_KEYS[i]
-        let src: str = if entry.starts_with("display.*.") {
-            let key: view str = entry[10u64..entry.len()]
-            "[display.main]\n${key} = 'x'\n"
-        } else if entry.starts_with("rules.") {
-            let key: view str = entry[6u64..entry.len()]
-            "[[rules]]\n${key} = 'x'\nrun = 'retile'\n"
-        } else if entry.contains(".") {
-            let parts: Vec<str> = entry.split(".")
-            "[${parts[0]}]\n${parts[1]} = 'x'\n"
-        } else {
-            "${entry} = 'x'\n"
-        }
-        let cfg: Config = parse_ok(src)
-        assert cfg.warnings.len() == 1u64
+    for i in 0u64..unknown_cases.len() {
+        let err: Error = parse_err(unknown_cases[i])
+        assert err.message == "unknown key"
     }
 
     let ws_cases: [str; 4] = [
@@ -492,10 +460,6 @@ test "removed keys, unicode whitespace, and gary integration" {
         assert err.message.contains("commands can't be empty")
     }
 
-    let pal_ws: GaryPalette = GaryPalette.parse("\u{200b} accent \u{00a0} = \u{3000} '#112233' \u{200b} # ok\n")
-    let expected_c: Color = Color.from_hex("#112233") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
-    assert pal_ws.color("accent") == .Some(expected_c)
-
     let width_setting: ThemeSetting = ThemeKey.Width.parse("\u{200b} 3.5 \u{200b}") catch {
         Error { .. } => { assert false; .Width { width: NonNegativeWidth.new(0.0) ?? NonNegativeWidth.checked(0.0) catch { Error { .. } => return } } }
     }
@@ -506,8 +470,6 @@ test "removed keys, unicode whitespace, and gary integration" {
     let cfg_path: str = default_config_path("/Users/test")
     assert cfg_path == "/Users/test/.config/gary/wm.toml"
     assert default_config_staged_path(cfg_path) == "/Users/test/.config/gary/.wm.toml.gary-wm-default"
-    files.insert("/Users/test/.config/gary/palette.toml", "# Gary palette\nmode = \"dark\"\naccent = \"#89b4fa\"\ncolor8 = \"#585b70\"\nshort = \"#abc\"\n")
-    files.insert("/Users/test/.config/gary/theme.json", "{\"bar\":{\"height\":36}}")
     files.insert(
         cfg_path.clone(),
         "[gaps]\nouter = { top = 'gary-bar+8', bottom = 8, left = 8, right = 8 }\n[display.dell]\ngaps.outer.top = 'gary-bar'\n[borders]\nactive-color = 'gary:accent'\ninactive-color = 'gary:muted/0.5'\n[themes.short]\nactive-color = 'gary:short'\n",
@@ -518,19 +480,21 @@ test "removed keys, unicode whitespace, and gary integration" {
         }
     }
     let dell: Monitor = Monitor.new("DELL U2720Q", false, 2u64)
-    assert loaded.gaps.outer.top == 44i64
-    assert loaded.gaps_for(dell).outer.top == 36i64
-    let ac_exp: Color = Color.from_hex("#89b4fa") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
+    assert loaded.gaps.outer.top == DEFAULT_BAR_HEIGHT + 8i64
+    assert loaded.gaps_for(dell).outer.top == DEFAULT_BAR_HEIGHT
+    let .Some(ac_exp) = GaryPalette.default().color("accent") else { assert false; return }
     assert loaded.borders.active_color == ac_exp
-    let ic_base: Color = Color.from_hex("#585b70") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
+    let .Some(ic_base) = GaryPalette.default().color("muted") else { assert false; return }
     assert loaded.borders.inactive_color == Color { red: ic_base.red, green: ic_base.green, blue: ic_base.blue, alpha: 0.5 }
     let .Some(short_theme) = ThemeName.new("short") else { assert false; return }
     let .Some(short_tbl) = loaded.themes.get_view(short_theme) else { assert false; return }
-    let short_col: Color = Color.from_hex("#aabbcc") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
-    assert short_tbl.active_color == .Some(.Fixed { color: short_col })
+    let .Some(short_key) = GaryKey.new("short") else { assert false; return }
+    assert short_tbl.active_color == .Some(.Gary { key: move short_key, alpha: .None })
     assert loaded.warnings.is_empty()
 
-    assert parse_ok("[borders]\nactive-color = 'gary:unknown_key'\n").warnings.len() == 1u64
+    let custom_cfg: Config = parse_ok("[borders]\nactive-color = 'gary:custom_key'\n")
+    let .Some(custom_key) = GaryKey.new("custom_key") else { assert false; return }
+    assert custom_cfg.border_specs.active_color == .Some(.Gary { key: move custom_key, alpha: .None })
     let _ = parse_err("[borders]\nactive-color = 'gary:'\n")
     let _ = parse_err("[borders]\nactive-color = 'gary:accent/2'\n")
     let _ = parse_err("[gaps]\nouter.top = 'gary-bar+x'\n")
@@ -644,7 +608,7 @@ test "keys, combos, workspace plan, swipe, and diff predicates" {
         assert next.requires_window_update(base)
     }
 
-    let no_update: [str; 13] = [
+    let no_update: [str; 12] = [
         "start-at-login = false\n",
         "status-item = true\n",
         "follow-app-activation = false\n",
@@ -657,9 +621,8 @@ test "keys, combos, workspace plan, swipe, and diff predicates" {
         "[hooks]\nstartup = 'retile'\n",
         "[triggers]\nnight = 'theme night'\n",
         "[bindings]\nalt-h = 'focus left'\n",
-        "follow-space-order = 'yes'\n",
     ]
-    for i in 0u64..13u64 {
+    for i in 0u64..12u64 {
         let next: Config = parse_ok(no_update[i])
         assert !next.requires_retrack(base)
         assert !next.requires_refit(base)
@@ -667,63 +630,20 @@ test "keys, combos, workspace plan, swipe, and diff predicates" {
     }
 }
 
-test "parse_insets hostile inputs and gary color specs" {
-    let .Some(empty) = parse_insets("{\"displays\":{}}") else { assert false; return }
+test "gary color specs and display insets lookup" {
+    let empty = GaryInsets.default()
     assert empty.pid.is_none() && empty.is_empty()
     assert empty.for_display(1u32, "UUID-1") == ScreenInsets.ZERO
 
-    let .Some(null_pid) = parse_insets("{\"pid\":null,\"displays\":{}}") else { assert false; return }
-    assert null_pid.pid.is_none()
-
-    let .Some(max_in) = parse_insets("{\"pid\":4294967295,\"displays\":{\"cg-4294967295\":{\"top\":10000,\"bottom\":0.6,\"left\":0.4,\"right\":12.5}}}") else { assert false; return }
-    assert max_in.pid == .Some(std.u32.MAX)
-    assert max_in.for_display(std.u32.MAX, "") == ScreenInsets { top: 10000i64, bottom: 1i64, left: 0i64, right: 13i64 }
-
-    let .Some(escaped) = parse_insets("{\"extra\":\"hi\\n\\t\\\"\\\\\\/\\b\\f\\uD83D\\uDE00\",\"displays\":{\"cg-\\u0031\":{\"top\":32,\"ignored\":[true,false,null,{\"a\":1}]}}}") else { assert false; return }
-    assert escaped.for_display(1u32, "").top == 32i64
-
-    let .Some(dupes) = parse_insets("{\"pid\":0,\"pid\":77,\"displays\":{\"cg-1\":{\"top\":32},\"cg-1\":{\"top\":0},\"cg-2\":{\"top\":10},\"cg-2\":{\"top\":20}}}") else { assert false; return }
-    assert dupes.pid == .Some(77u32)
-    assert dupes.for_display(1u32, "") == ScreenInsets.ZERO
-    assert dupes.for_display(2u32, "").top == 20i64
-
-    let .Some(filtered) = parse_insets("{\"displays\":{\"\":{\"top\":32},\"cg-0\":{\"top\":14},\"cg-1\":[1,2],\"cg-2\":\"bad\",\"cg-3\":null,\"UUID-A\":{\"bottom\":18},\"*\":{\"left\":6}}}") else { assert false; return }
-    assert filtered.for_display(0u32, "UUID-A").top == 14i64
-    assert filtered.for_display(9u32, "UUID-A").bottom == 18i64
-    assert filtered.for_display(9u32, "UUID-OTHER").left == 6i64
-    assert filtered.for_display(9u32, "").left == 6i64
-
-    let hostile: [str; 26] = [
-        "",
-        "   ",
-        "[]",
-        "null",
-        "123",
-        "\"str\"",
-        "{}",
-        "{\"displays\":null}",
-        "{\"displays\":[]}",
-        "{\"pid\":0,\"displays\":{}}",
-        "{\"pid\":-1,\"displays\":{}}",
-        "{\"pid\":1.5,\"displays\":{}}",
-        "{\"pid\":1e2,\"displays\":{}}",
-        "{\"pid\":4294967296,\"displays\":{}}",
-        "{\"pid\":\"123\",\"displays\":{}}",
-        "{\"pid\":true,\"displays\":{}}",
-        "{\"displays\":{}} extra",
-        "{\"displays\":{},}",
-        "{\"displays\":{\"cg-1\":{\"top\":32,}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":01}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":1.}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":.5}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":+5}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":NaN}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":Infinity}}}",
-        "{\"displays\":{\"cg-1\":{\"top\":32",
-    ]
-    for i in 0u64..26u64 {
-        assert parse_insets(hostile[i]).is_none()
-    }
+    let displays: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.new()
+    displays.insert("cg-0", ScreenInsets { top: 14i64, bottom: 0i64, left: 0i64, right: 0i64 })
+    displays.insert("UUID-A", ScreenInsets { top: 0i64, bottom: 18i64, left: 0i64, right: 0i64 })
+    displays.insert("*", ScreenInsets { top: 0i64, bottom: 0i64, left: 6i64, right: 0i64 })
+    let insets = GaryInsets { pid: .Some(77u32), displays: move displays }
+    assert insets.for_display(0u32, "UUID-A").top == 14i64
+    assert insets.for_display(9u32, "UUID-A").bottom == 18i64
+    assert insets.for_display(9u32, "UUID-OTHER").left == 6i64
+    assert insets.for_display(9u32, "").left == 6i64
 
     let spec: ColorSpec = ColorSpec.parse("gary:accent/0.67") catch {
         Error { .. } => { assert false; .Accent { alpha: 1.0 } }
@@ -1362,9 +1282,9 @@ priv fn hot_insets_lookup_budget(insets: GaryInsets) -> i64 {
 test "hot path zero heap allocation budgets" {
     assert hot_key_lookup_budget() == 0x4Cu16
     assert hot_bus_backoff_budget() == 5800u64
-    let .Some(insets) = parse_insets("{\"displays\":{\"cg-1\":{\"top\":32},\"UUID-2\":{\"bottom\":16}}}") else {
-        assert false
-        return
-    }
+    let displays: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.new()
+    displays.insert("cg-1", ScreenInsets { top: 32i64, bottom: 0i64, left: 0i64, right: 0i64 })
+    displays.insert("UUID-2", ScreenInsets { top: 0i64, bottom: 16i64, left: 0i64, right: 0i64 })
+    let insets = GaryInsets { pid: .None, displays: move displays }
     assert hot_insets_lookup_budget(insets) == 48i64
 }

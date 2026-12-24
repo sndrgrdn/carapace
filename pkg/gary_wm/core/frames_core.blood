@@ -1,7 +1,6 @@
 namespace gary_wm.core
 
 pub const MINIMUMS_FILE: str = "learned-minimum-sizes.json"
-pub const LEGACY_MINIMUMS_FILE: str = "minimum-sizes.json"
 pub const ANIMATOR_WATCHDOG_PERIOD: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
 pub const ANIMATOR_STALL: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
 

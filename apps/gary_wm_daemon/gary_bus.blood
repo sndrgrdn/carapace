@@ -179,7 +179,7 @@ pub fn GaryBusSource.poll(mut src: GaryBusSource, now_ns: u64, mut out_events: V
     close_bus_conn(std.mem.replace(mut src.conn, move next_conn))
 }
 
-pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32, wake_fd: Option<std.os.BorrowedFd>) needs { std.os.Libc, std.sys.Clock } {
+pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32, wake_fd: Option<std.os.BorrowedFd>) needs { std.os.Libc, std.tasks.Tasks } {
     match src.conn {
         .Connected { fd, .. } => {
             let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
@@ -198,7 +198,9 @@ pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32, wak
                     let batch = std.os.poll_batch_fd(wfd, std.os.POLLIN)
                     let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), sleep_ms.to_i32())? } catch { std.os.Errno { .. } => 0i32 }
                 }
-                .None => std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 }),
+                .None => {
+                    let _ = try { std.tasks.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })?; true } catch { std.tasks.Cancelled { .. } => false }
+                },
             }
         }
     }

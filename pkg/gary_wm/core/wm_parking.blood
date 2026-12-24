@@ -290,8 +290,8 @@ pub fn Wm.park_workspaces_batch(mut wm: Wm, move batches: Vec<(Vec<gary_wm.types
                 },
             }
             let live_frame = live_opt ?? w.frame
-            let max_w = gary_wm.types.swift_max(live_frame.size.width, gary_wm.types.swift_max(known.width, w.frame.size.width))
-            let max_h = gary_wm.types.swift_max(live_frame.size.height, gary_wm.types.swift_max(known.height, w.frame.size.height))
+            let max_w = std.f64.max(live_frame.size.width, std.f64.max(known.width, w.frame.size.width))
+            let max_h = std.f64.max(live_frame.size.height, std.f64.max(known.height, w.frame.size.height))
             let planned = plan_park(gary_wm.types.Size.new(max_w, max_h), display, all_displays)
             let has_in_flight = false
             wm.frames.in_flight.for_each { _rid, p =>

@@ -379,11 +379,6 @@ pub fn Connection.all_space_ids(c: Connection) -> Vec<gary_wm.types.SpaceId> nee
     out
 }
 
-pub fn Connection.current_space(c: Connection, display_uuid: str) -> Option<gary_wm.types.SpaceId> needs { MacSpi } {
-    let b: [u8] = display_uuid
-    gary_wm.types.SpaceId.new(MacSpi.current_space_for_uuid(c.cid, b))
-}
-
 priv fn collect_window_ids(buf: [u32], count: u32) -> Vec<gary_wm.types.WindowId> {
     let capped: u64 = if count.to_u64() > buf.len() { buf.len() } else { count.to_u64() }
     let out: Vec<gary_wm.types.WindowId> = Vec.with_capacity<gary_wm.types.WindowId>(capped)
@@ -574,10 +569,6 @@ pub fn Connection.watch_windows(c: Connection, windows: [gary_wm.types.WindowId]
     MacSpi.watch_windows(c.cid, ids)
 }
 
-pub fn Connection.focused_window_single_space(c: Connection, space: gary_wm.types.SpaceId) -> Option<gary_wm.types.WindowId> needs { MacSpi } {
-    gary_wm.types.WindowId.new(MacSpi.focused_window_single_space(c.cid, space.get()))
-}
-
 pub fn Connection.focused_window_in_spaces(c: Connection, spaces: [gary_wm.types.SpaceId]) -> Option<gary_wm.types.WindowId> needs { MacSpi } {
     if spaces.is_empty() {
         return .None
@@ -592,10 +583,6 @@ pub fn Connection.focused_window_in_spaces(c: Connection, spaces: [gary_wm.types
 pub fn Connection.focused_window(c: Connection) -> Option<gary_wm.types.WindowId> needs { MacSpi } {
     let spaces: Vec<gary_wm.types.SpaceId> = c.current_space_ids()
     c.focused_window_in_spaces(spaces)
-}
-
-pub fn Connection.move_overlay(c: Connection, window: gary_wm.types.WindowId, origin: gary_wm.types.Point) needs { MacSpi } {
-    MacSpi.move_overlay(c.cid, window.get(), origin.x, origin.y)
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)

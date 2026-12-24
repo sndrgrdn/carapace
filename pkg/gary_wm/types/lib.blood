@@ -1,7 +1,5 @@
 namespace gary_wm.types
 
-pub const PACKAGE_VERSION: str = "0.1.0-blood"
-
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Json)
 pub struct WindowId {
     priv value: u32,
@@ -72,10 +70,6 @@ pub fn SpaceId.raw(id: Option<SpaceId>) -> u64 {
     }
 }
 
-pub fn SpaceId.debug(id: SpaceId) -> str {
-    "SpaceId(${id.value})"
-}
-
 impl std.Show for SpaceId {
     fn show(x: SpaceId, mut s: str) {
         std.text.push_u64(mut s, x.value)
@@ -110,10 +104,6 @@ pub fn Pid.raw(pid: Option<Pid>) -> i32 {
         .Some(v) => v.value,
         .None => 0i32,
     }
-}
-
-pub fn Pid.debug(pid: Pid) -> str {
-    "Pid(${pid.value})"
 }
 
 impl std.Show for Pid {

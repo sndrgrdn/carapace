@@ -13,18 +13,6 @@ pub const Modifiers.SHIFT: Modifiers = Modifiers { bits_value: 8u8 }
 pub const Modifiers.HYPER: Modifiers = Modifiers { bits_value: 0b1111u8 }
 pub const Modifiers.MEH: Modifiers = Modifiers { bits_value: 0b1011u8 }
 
-pub const Modifiers.NAMES: [(str, Modifiers); 4] = [
-    ("alt", Modifiers.ALT),
-    ("ctrl", Modifiers.CTRL),
-    ("cmd", Modifiers.CMD),
-    ("shift", Modifiers.SHIFT),
-]
-
-pub const Modifiers.ALIASES: [(str, Modifiers); 2] = [
-    ("hyper", Modifiers.HYPER),
-    ("meh", Modifiers.MEH),
-]
-
 @inline(always)
 pub fn Modifiers.contains(m: Modifiers, other: Modifiers) -> bool {
     (m.bits_value & other.bits_value) == other.bits_value
@@ -33,21 +21,6 @@ pub fn Modifiers.contains(m: Modifiers, other: Modifiers) -> bool {
 @inline(always)
 pub fn Modifiers.union(m: Modifiers, other: Modifiers) -> Modifiers {
     Modifiers { bits_value: m.bits_value | other.bits_value }
-}
-
-@inline(always)
-pub fn Modifiers.is_empty(m: Modifiers) -> bool {
-    m.bits_value == 0u8
-}
-
-@inline(always)
-pub fn Modifiers.from_bits_truncate(bits: u8) -> Modifiers {
-    Modifiers { bits_value: bits & 0b1111u8 }
-}
-
-@inline(always)
-pub fn Modifiers.bits(m: Modifiers) -> u8 {
-    m.bits_value
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)

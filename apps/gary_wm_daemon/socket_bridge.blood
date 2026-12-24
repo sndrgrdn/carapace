@@ -95,7 +95,7 @@ priv fn run_socket_server_task(
     move ready_sink: std.sync.Sink<SocketReady>,
     move req_sink: std.sync.Sink<SocketReq>,
     move left_sink: std.sync.Sink<gary_wm.socket.SubscriberId>,
-) needs { std.os.Libc, std.sys.Poll, gary_wm.socket.ChmodSys, std.sys.Clock } {
+) needs { std.os.Libc, std.sys.Poll, std.sys.Clock } {
     match move (try gary_wm.socket.Server.bind(move config, false)) {
         .Ok(s) => {
             let ready = SocketReady { stopper: s.stopper(), publisher: s.publisher() }

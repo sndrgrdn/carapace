@@ -65,7 +65,7 @@ pub fn Triggers.default() -> Triggers {
 pub fn Triggers.from_pairs(move pairs: Vec<(TriggerName, Vec<str>)>) -> Triggers {
     pairs.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
     let m: std.OrderedMap<TriggerName, Vec<str>> = std.OrderedMap.with_capacity(pairs.len())
-    for pair in pairs { m.insert(pair.0.clone(), pair.1.clone()) }
+    for pair in move pairs { m.insert(move pair.0, move pair.1) }
     Triggers { map: move m }
 }
 
@@ -77,7 +77,7 @@ pub fn Triggers.entries(tr: Triggers) -> Vec<(TriggerName, Vec<str>)> {
     tr.map.entries()
 }
 
-priv fn read_triggers(mut t: TableReader, spans: SpanIndex, mut warnings: Vec<Warning>) -> Triggers fails { Error } {
+priv fn read_triggers(mut t: TableReader, spans: SpanIndex) -> Triggers fails { Error } {
     let pairs: Vec<(TriggerName, Vec<str>)> = []
     let keys: Vec<str> = table_keys(t, spans)
     for i in 0u64..keys.len() {
@@ -88,6 +88,6 @@ priv fn read_triggers(mut t: TableReader, spans: SpanIndex, mut warnings: Vec<Wa
         let cmds: Vec<str> = table_commands(mut t, spans, key, true)? ?? []
         pairs.push((move name, move cmds))
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     Triggers.from_pairs(move pairs)
 }

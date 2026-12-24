@@ -294,7 +294,6 @@ uint64_t gary_wm_mac_swipe_overlay_create(int32_t level) {
         GaryWmOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
         panel.opaque = NO;
-        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor clearColor];
         panel.level = (NSWindowLevel)level;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |

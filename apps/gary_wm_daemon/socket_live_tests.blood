@@ -1,0 +1,569 @@
+namespace gary_wm_daemon
+
+priv fn make_live_line(s: str) -> gary_wm.socket.Line {
+    match try gary_wm.socket.Line.new(s) {
+        .Ok(l) => l,
+        .Err(_) => {
+            assert false
+            make_live_line("")
+        },
+    }
+}
+
+priv fn repeat_str_n(ch: str, count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * ch.len())
+    for _ in 0u64..count {
+        b.push_str(ch)
+    }
+    let res: Result<str, bool> = try { .Ok(b.to_str()?) } catch { std.Malformed { .. } => .Err(false) }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => ch.clone(),
+    }
+}
+
+priv fn join_temp_sock(td: std.r#test.TempDir, rel: str) -> Option<str> {
+    try {
+        .Some(td.join(rel)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn send_all_sock_ok(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.send_all(fd, bytes)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv linear struct EchoHandler {
+    log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+}
+
+impl gary_wm.socket.Handler for EchoHandler {
+    fn handle(mut h: EchoHandler, request: str) -> gary_wm.socket.Reply fails { gary_wm.socket.Error } {
+        std.sync.Shared.with_mutex(h.log, { mut entries =>
+            entries.push(request.clone())
+        })
+        if request == "boom" {
+            fail gary_wm.socket.Error { message: "boom" }
+        }
+        gary_wm.socket.Reply.ok("ran $request")
+    }
+}
+
+priv linear struct BusHandler {
+    snap: Vec<gary_wm.socket.Line>,
+    early: Vec<gary_wm.socket.Line>,
+    publisher: gary_wm.socket.Publisher,
+    joined: std.sync.Sink<gary_wm.socket.SubscriberId>,
+    left_sink: std.sync.Sink<gary_wm.socket.SubscriberId>,
+}
+
+impl gary_wm.socket.Handler for BusHandler {
+    fn handle(mut _h: BusHandler, request: str) -> gary_wm.socket.Reply fails { gary_wm.socket.Error } {
+        gary_wm.socket.Reply.ok("ran $request")
+    }
+
+    fn answer(mut h: BusHandler, request: str, subscriber: gary_wm.socket.SubscriberId) -> gary_wm.socket.Answer fails { gary_wm.socket.Error } {
+        if request != "subscribe" {
+            return gary_wm.socket.Answer.Reply { reply: gary_wm.socket.Reply.ok("ran $request") }
+        }
+        for l in h.early {
+            h.publisher.publish([subscriber], l)
+        }
+        let _sent = h.joined.try_send(subscriber)
+        gary_wm.socket.Answer.Subscribe { initial: h.snap.clone() }
+    }
+
+    fn left(mut h: BusHandler, subscriber: gary_wm.socket.SubscriberId) fails { gary_wm.socket.Error } {
+        let _sent = h.left_sink.try_send(subscriber)
+    }
+}
+
+test "live round trip, chmod 0600, limits, fault isolation, and exclusive bind" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.new_in("/tmp", "gwms1")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = try {
+            td.join("s")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let lock_file: str = try {
+            td.join("l")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        let ready_ch: std.sync.Channel<gary_wm.socket.Stopper> = std.sync.Channel.new(1u64)
+
+        scope {
+            let server_task = fork {
+                let cfg: gary_wm.socket.ServerConfig = gary_wm.socket.ServerConfig.new(sock.clone())
+                cfg.limit = gary_wm.socket.Limit.new(16u64) ?? gary_wm.socket.Limit.DEFAULT
+                cfg.lock_path = .Some(lock_file.clone())
+                let srv_res: Result<gary_wm.socket.Server, gary_wm.socket.ServerError> = try { .Ok(gary_wm.socket.Server.bind(move cfg, true)?) } catch {
+                    gary_wm.socket.ServerError.Listen { path, detail } => .Err(.Listen { path, detail }),
+                    gary_wm.socket.ServerError.AlreadyRunning { path } => .Err(.AlreadyRunning { path }),
+                    gary_wm.socket.ServerError.Spawn { detail } => .Err(.Spawn { detail }),
+                    gary_wm.socket.ServerError.PathTooLong { path } => .Err(.PathTooLong { path }),
+                }
+                match srv_res {
+                    .Ok(srv) => {
+                        match ready_ch.send(srv.stopper()) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) | .Err(.Closed { item }) => gary_wm.socket.Stopper.close(move item),
+                        }
+                        let handler: EchoHandler = EchoHandler { log: log.share() }
+                        srv.run(mut handler)
+                        let EchoHandler { log: hlog } = move handler
+                        std.sync.Shared.release_mutex(move hlog)
+                        gary_wm.socket.Server.close(move srv)
+                    },
+                    .Err(_) => std.sync.Channel.close(ready_ch),
+                }
+            }
+            match ready_ch.recv_timeout(5_000_000_000u64) {
+                .Ok(stopper) => {
+                    let st_ok: bool = try {
+                        let st: std.sys.CStat = std.os.lstat(sock)?
+                        (std.sys.stat_mode(st) & 0o777u16) == 0o600u16
+                    } catch { std.os.Errno { .. } => false }
+                    assert st_ok && gary_wm.socket.app_is_running(sock)
+                    assert gary_wm.socket.send_to_app("  ws 2 \n", sock) == .Some(gary_wm.socket.Reply.ok("ran ws 2"))
+                    assert gary_wm.socket.send_to_app(" \t\r\n", sock) == .Some(gary_wm.socket.Reply.error(gary_wm.socket.NO_REPLY))
+                    assert gary_wm.socket.send_to_app("sixteen bytes...", sock) == .Some(gary_wm.socket.Reply.error("socket message exceeds 16 bytes"))
+                    match gary_wm.socket.send_to_app("boom", sock) {
+                        .Some(.Error { text }) => assert text.contains("boom"),
+                        _ => assert false,
+                    }
+
+                    let dup_res: Result<gary_wm.socket.Server, gary_wm.socket.ServerError> = try { .Ok(gary_wm.socket.Server.bind(gary_wm.socket.ServerConfig.new(sock.clone()), true)?) } catch {
+                        gary_wm.socket.ServerError.Listen { path, detail } => .Err(.Listen { path, detail }),
+                        gary_wm.socket.ServerError.AlreadyRunning { path } => .Err(.AlreadyRunning { path }),
+                        gary_wm.socket.ServerError.Spawn { detail } => .Err(.Spawn { detail }),
+                        gary_wm.socket.ServerError.PathTooLong { path } => .Err(.PathTooLong { path }),
+                    }
+                    match dup_res {
+                        .Err(.AlreadyRunning { path }) => assert path == sock,
+                        .Ok(extra) => { gary_wm.socket.Server.close(move extra); assert false },
+                        .Err(_) => assert false,
+                    }
+                    stopper.stop()
+                    gary_wm.socket.Stopper.close(move stopper)
+                },
+                .Err(_) => assert false,
+            }
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.close_drain(move ready_ch, { move stp => gary_wm.socket.Stopper.close(move stp) })
+        let seen: Vec<str> = std.sync.Shared.with_mutex(log, { mut entries => entries.clone() })
+        std.sync.Shared.release_mutex(move log)
+        assert seen == ["ws 2", "boom"] && !gary_wm.socket.app_is_running(sock)
+    }
+}
+
+priv linear struct BusReady {
+    stopper: gary_wm.socket.Stopper,
+    publisher: gary_wm.socket.Publisher,
+}
+
+test "live subscribe streaming, cancel, and early publish overflow" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.new_in("/tmp", "gwms2")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = try {
+            td.join("s")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let ready_ch: std.sync.Channel<BusReady> = std.sync.Channel.new(1u64)
+        let joined_ch: std.sync.Channel<gary_wm.socket.SubscriberId> = std.sync.Channel.unbounded()
+        let left_ch: std.sync.Channel<gary_wm.socket.SubscriberId> = std.sync.Channel.unbounded()
+
+        scope {
+            let server_task = fork {
+                let cfg: gary_wm.socket.ServerConfig = gary_wm.socket.ServerConfig.new(sock.clone())
+                let bound: Result<gary_wm.socket.Server, ()> = try {
+                    .Ok(gary_wm.socket.Server.bind(move cfg, false)?)
+                } catch {
+                    gary_wm.socket.ServerError.Listen { .. } | gary_wm.socket.ServerError.AlreadyRunning { .. } | gary_wm.socket.ServerError.Spawn { .. } | gary_wm.socket.ServerError.PathTooLong { .. } => .Err(()),
+                }
+                match bound {
+                    .Ok(srv) => {
+                        let ready: BusReady = BusReady {
+                            stopper: srv.stopper(),
+                            publisher: srv.publisher(),
+                        }
+                        match ready_ch.send(move ready) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                let BusReady { stopper: s0, publisher: p0 } = move item
+                                gary_wm.socket.Stopper.close(move s0)
+                                gary_wm.socket.Publisher.close(move p0)
+                            },
+                        }
+                        let handler: BusHandler = BusHandler {
+                            snap: [make_live_line("s1"), make_live_line("s2")],
+                            early: [],
+                            publisher: srv.publisher(),
+                            joined: joined_ch.sink(),
+                            left_sink: left_ch.sink(),
+                        }
+                        srv.run(mut handler)
+                        let BusHandler { publisher: hp, joined: hj, left_sink: hl, .. } = move handler
+                        gary_wm.socket.Publisher.close(move hp)
+                        std.sync.Sink.release(move hj)
+                        std.sync.Sink.release(move hl)
+                        gary_wm.socket.Server.close(move srv)
+                    },
+                    .Err(_) => std.sync.Channel.close(ready_ch),
+                }
+            }
+            match ready_ch.recv_timeout(5_000_000_000u64) {
+                .Ok(ready) => {
+                    match gary_wm.socket.subscribe("subscribe", sock) {
+                        .Some(.Ok(lines)) => {
+                            let sub_id_res = joined_ch.recv_timeout(5_000_000_000u64)
+                            if sub_id_res is .Ok(sub_id) {
+                                ready.publisher.publish([sub_id], make_live_line("a"))
+                                assert lines.next_line() == .Some(.Ok("s1"))
+                                assert lines.next_line() == .Some(.Ok("s2"))
+                                assert lines.next_line() == .Some(.Ok("a"))
+
+                                let cancel: gary_wm.socket.Cancel = lines.canceller()
+                                let lines_ch: std.sync.Channel<gary_wm.socket.Lines> = std.sync.Channel.new(1u64)
+                                match lines_ch.send(move lines) {
+                                    .Ok(()) => {},
+                                    .Err(.Full { item }) | .Err(.Closed { item }) => gary_wm.socket.Lines.close(move item),
+                                }
+                                let reader_task = fork {
+                                    let extra: Vec<str> = []
+                                    match lines_ch.recv_timeout(5_000_000_000u64) {
+                                        .Ok(l) => {
+                                            while l.next_line() is .Some(item) {
+                                                if item is .Ok(text) {
+                                                    extra.push(move text)
+                                                }
+                                            }
+                                            gary_wm.socket.Lines.close(move l)
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                    extra
+                                }
+                                cancel.cancel()
+                                let extra: Vec<str> = std.tasks.Task.join_ok(move reader_task)
+                                assert extra.is_empty()
+                                gary_wm.socket.Cancel.close(move cancel)
+                                std.sync.Channel.close_drain(move lines_ch, { move l => gary_wm.socket.Lines.close(move l) })
+
+                                assert left_ch.recv_timeout(5_000_000_000u64) == .Ok(sub_id)
+                            } else {
+                                gary_wm.socket.Lines.close(move lines)
+                                assert false
+                            }
+                        },
+                        .Some(.Err(_)) | .None => assert false,
+                    }
+                    let BusReady { stopper: r_stopper, publisher: r_pub } = move ready
+                    r_stopper.stop()
+                    gary_wm.socket.Stopper.close(move r_stopper)
+                    gary_wm.socket.Publisher.close(move r_pub)
+                },
+                .Err(_) => assert false,
+            }
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.close_drain(move ready_ch, { move r =>
+            let BusReady { stopper: rs, publisher: rp } = move r
+            gary_wm.socket.Stopper.close(move rs)
+            gary_wm.socket.Publisher.close(move rp)
+        })
+        std.sync.Channel.release(move joined_ch)
+        std.sync.Channel.release(move left_ch)
+
+        let sock2: str = try {
+            td.join("s2")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let ready_ch2: std.sync.Channel<gary_wm.socket.Stopper> = std.sync.Channel.new(1u64)
+        let jch2: std.sync.Channel<gary_wm.socket.SubscriberId> = std.sync.Channel.unbounded()
+        let lch2: std.sync.Channel<gary_wm.socket.SubscriberId> = std.sync.Channel.unbounded()
+
+        scope {
+            let t2 = fork {
+                let cfg2: gary_wm.socket.ServerConfig = gary_wm.socket.ServerConfig.new(sock2.clone())
+                cfg2.stream_lines = 2u64
+                let bound2: Result<gary_wm.socket.Server, ()> = try {
+                    .Ok(gary_wm.socket.Server.bind(move cfg2, false)?)
+                } catch {
+                    gary_wm.socket.ServerError.Listen { .. } | gary_wm.socket.ServerError.AlreadyRunning { .. } | gary_wm.socket.ServerError.Spawn { .. } | gary_wm.socket.ServerError.PathTooLong { .. } => .Err(()),
+                }
+                match bound2 {
+                    .Ok(srv2) => {
+                        match ready_ch2.send(srv2.stopper()) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) | .Err(.Closed { item }) => gary_wm.socket.Stopper.close(move item),
+                        }
+                        let early: Vec<gary_wm.socket.Line> = []
+                        for n in 0u64..300u64 {
+                            early.push(make_live_line("e$n"))
+                        }
+                        let h2: BusHandler = BusHandler {
+                            snap: [make_live_line("s0")],
+                            early: move early,
+                            publisher: srv2.publisher(),
+                            joined: jch2.sink(),
+                            left_sink: lch2.sink(),
+                        }
+                        srv2.run(mut h2)
+                        let BusHandler { publisher: hp2, joined: hj2, left_sink: hl2, .. } = move h2
+                        gary_wm.socket.Publisher.close(move hp2)
+                        std.sync.Sink.release(move hj2)
+                        std.sync.Sink.release(move hl2)
+                        gary_wm.socket.Server.close(move srv2)
+                    },
+                    .Err(_) => std.sync.Channel.close(ready_ch2),
+                }
+            }
+            match ready_ch2.recv_timeout(5_000_000_000u64) {
+                .Ok(stopper2) => {
+                    match gary_wm.socket.subscribe("subscribe", sock2) {
+                        .Some(.Ok(lines2)) => {
+                            let got: Vec<str> = []
+                            while lines2.next_line() is .Some(item) {
+                                if item is .Ok(text) {
+                                    got.push(move text)
+                                }
+                            }
+                            gary_wm.socket.Lines.close(move lines2)
+                            assert got.len() == 1u64
+                            assert got[0u64] == "{\"_event\":\"overflow\",\"dropped\":\"301\"}"
+                        },
+                        .Some(.Err(_)) | .None => assert false,
+                    }
+                    stopper2.stop()
+                    gary_wm.socket.Stopper.close(move stopper2)
+                },
+                .Err(_) => assert false,
+            }
+            std.tasks.Task.join_ok(move t2)
+        }
+        std.sync.Channel.close_drain(move ready_ch2, { move stp => gary_wm.socket.Stopper.close(move stp) })
+        std.sync.Channel.release(move jch2)
+        std.sync.Channel.release(move lch2)
+    }
+}
+
+priv fn read_raw_stream_first_line(
+    sock: str,
+    fill_byte: u8,
+    fill_len: u64,
+    with_newline: bool,
+) -> Option<Result<str, gary_wm.socket.Error>> needs { std.os.Libc, std.tasks.Tasks } {
+    let ready: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let first: Option<Result<str, gary_wm.socket.Error>> = .None
+    scope {
+        let peer = fork {
+            let bound: Result<std.os.Fd, ()> = try { .Ok(std.os.unix_listen(sock, 4i32)?) } catch { std.os.Errno { .. } => .Err(()) }
+            match bound {
+                .Ok(listener) => {
+                    let _s = ready.send(true)
+                    let accepted: Result<std.os.Fd, ()> = try { .Ok(std.os.unix_accept(listener)?) } catch { std.os.Errno { .. } => .Err(()) }
+                    match accepted {
+                        .Ok(fd) => {
+                            let scratch: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                            let _r = try { std.os.recv(fd, mut scratch.items.slice_mut(0u64, 8u64))? } catch { std.os.Errno { .. } => 0u64 }
+                            let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fill_len + 4u64)
+                            wire.push_str("ok\n")
+                            for _ in 0u64..fill_len {
+                                wire.push_byte(fill_byte)
+                            }
+                            if with_newline {
+                                wire.push_byte('\n')
+                            }
+                            let _w: bool = send_all_sock_ok(fd, wire.view_of())
+                            std.os.close_quiet(move fd)
+                        },
+                        .Err(_) => {},
+                    }
+                    std.os.close_quiet(move listener)
+                },
+                .Err(_) => {
+                    let _s = ready.send(false)
+                },
+            }
+        }
+        if ready.recv_timeout(5_000_000_000u64) == .Ok(true) {
+            match gary_wm.socket.subscribe("sub", sock) {
+                .Some(.Ok(lines)) => {
+                    first = lines.next_line()
+                    let trailing: Option<Result<str, gary_wm.socket.Error>> = lines.next_line()
+                    if trailing.is_some() {
+                        first = .None
+                    }
+                    gary_wm.socket.Lines.close(move lines)
+                },
+                .Some(.Err(_)) | .None => {},
+            }
+        }
+        std.tasks.Task.join_ok(move peer)
+    }
+    std.sync.Channel.release(move ready)
+    first
+}
+
+test "live lines 64 KiB boundary and unterminated eof" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.new_in("/tmp", "gwms3")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let .Some(s1) = join_temp_sock(td, "b1") else {
+            assert false
+            return
+        }
+        assert read_raw_stream_first_line(s1, 'a', 65536u64, true) == .Some(.Ok(repeat_str_n("a", 65536u64)))
+
+        let .Some(s2) = join_temp_sock(td, "b2") else {
+            assert false
+            return
+        }
+        match read_raw_stream_first_line(s2, 'a', 65537u64, true) {
+            .Some(.Err(e)) => assert e.message.contains("64 KiB"),
+            _ => assert false,
+        }
+
+        let .Some(s3) = join_temp_sock(td, "b3") else {
+            assert false
+            return
+        }
+        match read_raw_stream_first_line(s3, 'b', 100u64, false) {
+            .Some(.Err(e)) => assert e.message.contains("before newline"),
+            _ => assert false,
+        }
+    }
+}
+
+test "live stalled client does not block concurrent clients and receive timeout fires" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.new_in("/tmp", "gwms4")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = try {
+            td.join("s")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        let ready_ch: std.sync.Channel<gary_wm.socket.Stopper> = std.sync.Channel.new(1u64)
+
+        scope {
+            let server_task = fork {
+                let cfg: gary_wm.socket.ServerConfig = gary_wm.socket.ServerConfig.new(sock.clone())
+                cfg.receive_timeout_ns = 120_000_000u64
+                cfg.send_timeout_ns = 200_000_000u64
+                let bound: Result<gary_wm.socket.Server, ()> = try {
+                    .Ok(gary_wm.socket.Server.bind(move cfg, false)?)
+                } catch {
+                    gary_wm.socket.ServerError.Listen { .. } | gary_wm.socket.ServerError.AlreadyRunning { .. } | gary_wm.socket.ServerError.Spawn { .. } | gary_wm.socket.ServerError.PathTooLong { .. } => .Err(()),
+                }
+                match bound {
+                    .Ok(srv) => {
+                        match ready_ch.send(srv.stopper()) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) | .Err(.Closed { item }) => gary_wm.socket.Stopper.close(move item),
+                        }
+                        let h: EchoHandler = EchoHandler { log: log.share() }
+                        srv.run(mut h)
+                        let EchoHandler { log: hlog } = move h
+                        std.sync.Shared.release_mutex(move hlog)
+                        gary_wm.socket.Server.close(move srv)
+                    },
+                    .Err(_) => std.sync.Channel.close(ready_ch),
+                }
+            }
+            match ready_ch.recv_timeout(5_000_000_000u64) {
+                .Ok(stopper) => {
+                    let conn_res: Result<std.os.Fd, ()> = try { .Ok(std.os.unix_connect(sock)?) } catch { std.os.Errno { .. } => .Err(()) }
+                    match conn_res {
+                        .Ok(stalled) => {
+                            let _w: bool = send_all_sock_ok(stalled, "unfinished")
+
+                            let t0: std.time.Timer = std.time.Timer.start()
+                            assert gary_wm.socket.send_to_app("fast", sock) == .Some(gary_wm.socket.Reply.ok("ran fast"))
+                            assert t0.elapsed_ms() < 200u64
+
+                            let reply_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+                            let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+                            loop {
+                                let n: u64 = try { std.os.recv(stalled, mut buf.items.slice_mut(0u64, 256u64))? } catch { std.os.Errno { .. } => 0u64 }
+                                if n == 0u64 {
+                                    break
+                                }
+                                reply_bytes.push_bytes(buf.view_of()[0u64..n])
+                            }
+                            std.os.close_quiet(move stalled)
+                            let reply_text: Option<str> = gary_wm.socket.decode_utf8(reply_bytes.view_of())
+                            assert reply_text == .Some("error\nsocket receive timed out")
+                        },
+                        .Err(_) => assert false,
+                    }
+                    stopper.stop()
+                    gary_wm.socket.Stopper.close(move stopper)
+                },
+                .Err(_) => assert false,
+            }
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.close_drain(move ready_ch, { move stp => gary_wm.socket.Stopper.close(move stp) })
+        std.sync.Shared.release_mutex(move log)
+    }
+}

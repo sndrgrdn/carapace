@@ -48,10 +48,6 @@ pub enum Decision {
     LeftMouseUp { at: gary_wm.types.Point },
 }
 
-pub fn Decision.verdict(d: Decision) -> Verdict {
-    match d { .Swallow(_) => .Swallow, _ => .Pass }
-}
-
 pub fn Decision.into_event(move d: Decision) -> Option<Event> {
     match move d {
         .Swallow(commands) => .Some(.HotkeyMatched { commands: commands.into_vec() }),
@@ -128,17 +124,6 @@ pub fn Keymap.apply(mut km: Keymap, move command: KeymapCommand) {
         .Load(b) => { km.bindings = move b }
         .SetEnabled(e) => { km.enabled = e }
     }
-}
-
-pub fn Keymap.check_invariants(km: Keymap) -> Result<(), gary_wm.types.InvariantViolation> {
-    let bad = false
-    km.bindings.entries.for_each { press, _cmds =>
-        if !bad {
-            let valid = for k in gary_wm.config.Key.ALL { if k.code() == press.code { break true } } else { false }
-            if !valid { bad = true }
-        }
-    }
-    check_inv(!bad, "Keymap", "unknown key code in bindings")
 }
 
 @derive(std.Copy, std.Eq, std.Show)

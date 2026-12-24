@@ -90,7 +90,6 @@ pub fn WindowEvent.is_removal(e: WindowEvent) -> bool { e.change is .Removed(_) 
 
 @derive(std.Eq)
 pub struct TableStep { pub effects: Vec<Effect> = [], pub published: Vec<WindowEvent> = [] }
-pub fn TableStep.empty() -> TableStep { TableStep {} }
 
 @derive(std.Copy, std.Eq, std.Show)
 pub enum RetirePolicy { Normal, PauseInaccessible }
@@ -117,7 +116,6 @@ pub struct WindowTable {
 pub fn WindowTable.new() -> WindowTable { WindowTable {} }
 pub fn WindowTable.get(t: WindowTable, id: gary_wm.types.WindowId) -> Option<Window> { t.windows.get_cloned(id) }
 pub fn WindowTable.contains(t: WindowTable, id: gary_wm.types.WindowId) -> bool { t.windows.contains(id) }
-pub fn WindowTable.is_empty(t: WindowTable) -> bool { t.windows.is_empty() }
 
 pub fn WindowTable.ids(t: WindowTable) -> Vec<gary_wm.types.WindowId> {
     let out = t.windows.keys()

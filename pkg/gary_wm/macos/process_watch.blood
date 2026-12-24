@@ -179,10 +179,6 @@ pub fn RecoveryWatchdog.spawn(executable: str, journal_path: str) -> RecoveryWat
     }
 }
 
-pub fn RecoveryWatchdog.pid(w: RecoveryWatchdog) -> Option<gary_wm.types.Pid> {
-    w.child_pid
-}
-
 pub fn RecoveryWatchdog.shutdown_and_wait(move w: RecoveryWatchdog) -> i32 needs { MacSys } fails { OsError } {
     let RecoveryWatchdog { handle, .. } = move w
     let exit_code: i32 = -1i32
@@ -191,13 +187,6 @@ pub fn RecoveryWatchdog.shutdown_and_wait(move w: RecoveryWatchdog) -> i32 needs
         fail OsError { errno: err }
     }
     exit_code
-}
-
-pub fn RecoveryWatchdog.close(move w: RecoveryWatchdog) needs { MacSys } {
-    let RecoveryWatchdog { handle, .. } = move w
-    if handle != 0u64 {
-        MacSys.watchdog_drop(handle)
-    }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
@@ -298,27 +287,10 @@ pub struct FsChanges {
     priv raw: u32,
 }
 
-pub const FsChanges.NONE: FsChanges = FsChanges { raw: 0u32 }
-pub const FsChanges.DELETE: FsChanges = FsChanges { raw: 0x01u32 }
-pub const FsChanges.WRITE: FsChanges = FsChanges { raw: 0x02u32 }
-pub const FsChanges.EXTEND: FsChanges = FsChanges { raw: 0x04u32 }
-pub const FsChanges.ATTRIB: FsChanges = FsChanges { raw: 0x08u32 }
-pub const FsChanges.LINK: FsChanges = FsChanges { raw: 0x10u32 }
-pub const FsChanges.RENAME: FsChanges = FsChanges { raw: 0x20u32 }
-pub const FsChanges.REVOKE: FsChanges = FsChanges { raw: 0x40u32 }
 pub const FsChanges.ALL: FsChanges = FsChanges { raw: 0x7Fu32 }
-pub const FsChanges.WATCHED: FsChanges = FsChanges { raw: 0x7Fu32 & (0xFFFF_FFFFu32 ^ 0x10u32) }
 
 pub fn FsChanges.from_notes(n: u32) -> FsChanges {
     FsChanges { raw: n & FsChanges.ALL.raw }
-}
-
-pub fn FsChanges.bits(c: FsChanges) -> u32 {
-    c.raw
-}
-
-pub fn FsChanges.contains(c: FsChanges, other: FsChanges) -> bool {
-    (c.raw & other.raw) == other.raw
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)

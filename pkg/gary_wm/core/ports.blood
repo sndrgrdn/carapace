@@ -170,10 +170,6 @@ pub struct Turn {
     pub focused_owner: Option<gary_wm.types.Pid>,
 }
 
-pub fn Turn.empty() -> Turn {
-    Turn { on_screen: [], focused: .None, focused_owner: .None }
-}
-
 pub fn raise_at_turn(
     plan: RaisePlan,
     writes: gary_wm.frames.FrameWrites,
@@ -253,15 +249,6 @@ pub struct AxSnapshot {
     pub resizable: bool,
     pub fullscreen_button: Option<bool>,
     pub close_button: Option<bool>,
-}
-
-pub fn AxSnapshot.default() -> AxSnapshot {
-    AxSnapshot {
-        subrole: .None,
-        resizable: false,
-        fullscreen_button: .None,
-        close_button: .None,
-    }
 }
 
 @derive(std.Eq, std.Show)

@@ -331,8 +331,6 @@ pub fn SubscribeState.current_write(sub: SubscribeState) -> [u8] from { sub } {
     }
 }
 
-pub fn SubscribeState.is_closed(sub: SubscribeState) -> bool { sub.phase is .Closed }
-
 pub fn SubscribeState.advance_write(mut sub: SubscribeState, written: u64) -> SubFlushAction {
     let phase: SubPhase = std.mem.replace(mut sub.phase, .Closed)
     match phase {

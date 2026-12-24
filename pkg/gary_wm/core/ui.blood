@@ -34,16 +34,16 @@ priv const SPECIAL_MENU_KEYS: [str; 25] = [
 
 pub fn has_menu_key(c: gary_wm.config.KeyCombo) -> bool {
     let k = c.key.name()
-    if gary_wm.types.text_equal(k, "backspace") {
+    if k == "backspace" {
         return true
     }
     for i in 0..SPECIAL_MENU_KEYS.len() {
-        if gary_wm.types.text_equal(SPECIAL_MENU_KEYS[i], k) {
+        if SPECIAL_MENU_KEYS[i] == k {
             return true
         }
     }
     for n in 1..=20 {
-        if gary_wm.types.text_equal("f$n", k) {
+        if "f$n" == k {
             return true
         }
     }
@@ -55,7 +55,7 @@ pub fn tilers_named(names: [str]) -> Vec<str> {
     for i in 0..names.len() {
         let lower = gary_wm.types.lowercased(names[i])
         for j in 0..KNOWN_TILERS.len() {
-            if gary_wm.types.text_equal(KNOWN_TILERS[j].0, lower) {
+            if KNOWN_TILERS[j].0 == lower {
                 let _ = found.insert(KNOWN_TILERS[j].1.clone())
                 break
             }

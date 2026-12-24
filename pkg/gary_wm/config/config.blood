@@ -33,27 +33,6 @@ impl std.Show for LayoutKind {
     fn show(x: LayoutKind, mut s: str) { s.push(x.name()) }
 }
 
-priv const IGNORED_MSG: str = "no longer supported; ignored"
-priv const SKIPPED_RULE_MSG: str = "no longer supported; this rule is skipped"
-
-pub const REMOVED_KEYS: [str; 19] = [
-    "follow-space-order", "workspace", "scrolling", "master", "focus-follows-mouse",
-    "modifiers", "mode", "display.*.fullscreen-width", "display.*.lone-window-width",
-    "borders.rules", "drag.split-trigger", "drag.split-delay-ms", "hooks.mode-changed",
-    "rules.app-id-regex", "rules.app-name", "rules.title", "rules.window-identifier",
-    "rules.exclude-window-identifier", "rules.kind",
-]
-
-priv fn removed_msg(table: str, key: str) -> Option<str> {
-    let full: str = if table.is_empty() { key.clone() } else { "$table.$key" }
-    for i in 0u64..REMOVED_KEYS.len() {
-        if gary_wm.types.text_equal(full, REMOVED_KEYS[i]) {
-            return .Some(if table == "rules" { SKIPPED_RULE_MSG } else { IGNORED_MSG })
-        }
-    }
-    .None
-}
-
 priv fn read_non_negative_width(
     mut t: TableReader,
     spans: SpanIndex,
@@ -85,8 +64,7 @@ pub fn WindowRule.matches(rule: WindowRule, app_id: Option<str>) -> bool {
 priv fn read_window_rule(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
-) -> Option<WindowRule> fails { Error } {
+) -> WindowRule fails { Error } {
     let app_id: Option<str> = table_string(mut t, spans, "app-id")?
     let cmds_opt: Option<Vec<str>> = table_commands(mut t, spans, "run", false)?
     let run_opt: Option<NonEmpty<str>> = match cmds_opt {
@@ -96,24 +74,19 @@ priv fn read_window_rule(
     let .Some(run) = run_opt else {
         fail table_err(t, spans, "run", "missing, every rule needs 'run'")
     }
-    let warned: bool = table_done(t, spans, mut warnings)?
-    if warned {
-        .None
-    } else {
-        .Some(WindowRule {
-            app_id: move app_id,
-            run: move run,
-        })
+    table_done(t, spans)?
+    WindowRule {
+        app_id: move app_id,
+        run: move run,
     }
 }
 
 priv fn read_bindings(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
 ) -> std.OrderedMap<KeyCombo, NonEmpty<str>> fails { Error } {
     let pairs: Vec<(KeyCombo, NonEmpty<str>)> = []
-    let seen: std.OrderedMap<KeyCombo, bool> = std.OrderedMap.new()
+    let seen: Set<KeyCombo> = Set.new()
     let keys: Vec<str> = table_keys(t, spans)
     for i in 0u64..keys.len() {
         let key: str = keys[i]
@@ -126,16 +99,16 @@ priv fn read_bindings(
         }
         if table_commands(mut t, spans, key, false)? is .Some(cmds) {
             if NonEmpty.new(move cmds) is .Some(ne) {
-                seen.insert(combo, true)
+                let _ = seen.insert(combo)
                 pairs.push((combo, move ne))
             }
         }
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     pairs.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
     let bindings: std.OrderedMap<KeyCombo, NonEmpty<str>> = std.OrderedMap.with_capacity(pairs.len())
-    for pair in pairs {
-        bindings.insert(pair.0, pair.1.clone())
+    for pair in move pairs {
+        bindings.insert(pair.0, move pair.1)
     }
     bindings
 }
@@ -226,7 +199,6 @@ priv fn read_borders(
     spans: SpanIndex,
     mut warnings: Vec<Warning>,
     mut specs: ThemeTable,
-    env: GaryEnv,
 ) -> Borders fails { Error } {
     let b: Borders = Borders.default()
     if table_bool(mut t, spans, "enabled")? is .Some(v) {
@@ -259,8 +231,8 @@ priv fn read_borders(
         }
     }
     b.active_width = read_non_negative_width(mut t, spans, "active-width")?
-    let (ac, a_spec): (Option<Color>, Option<ColorSpec>) = read_border_color(mut t, spans, mut warnings, "active-color", env)?
-    let (ic, i_spec): (Option<Color>, Option<ColorSpec>) = read_border_color(mut t, spans, mut warnings, "inactive-color", env)?
+    let (ac, a_spec): (Option<Color>, Option<ColorSpec>) = read_border_color(mut t, spans, "active-color")?
+    let (ic, i_spec): (Option<Color>, Option<ColorSpec>) = read_border_color(mut t, spans, "inactive-color")?
     specs.active_color = move a_spec
     specs.inactive_color = move i_spec
     if ac is .Some(c) {
@@ -275,7 +247,7 @@ priv fn read_borders(
     if table_strings(mut t, spans, "exclude-apps", false)? is .Some(apps) {
         b.exclude_apps = move apps
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     b
 }
 
@@ -344,7 +316,6 @@ pub fn Swipe.default() -> Swipe {
 priv fn read_swipe(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
 ) -> Swipe fails { Error } {
     let s: Swipe = Swipe.default()
     if table_bool(mut t, spans, "enabled")? is .Some(v) { s.enabled = v }
@@ -365,7 +336,7 @@ priv fn read_swipe(
     if read_enum_word(mut t, spans, "wallpaper", [("fixed", SwipeWallpaper.Fixed), ("slide", .Slide)], "'fixed', 'slide'")? is .Some(w) {
         s.wallpaper = w
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     s
 }
 
@@ -511,20 +482,11 @@ pub fn Config.requires_window_update(c: Config, prev: Config) -> bool {
     c.requires_retrack(prev) || c.requires_refit(prev)
 }
 
-pub fn Config.parse(toml_text: str) -> Config fails { Error } {
-    Config.parse_with_gary(toml_text, GaryEnv.default())?
-}
-
 pub fn Config.load(path: str) -> Config needs { Source } fails { Error } {
     let .Some(raw) = Source.read_text(path) else {
         fail Error.new("can't read ${path}")
     }
-    let dir: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
-    let env: GaryEnv = match dir {
-        .Some(d) if !d.is_empty() => GaryEnv.load_from_dir(d),
-        _ => GaryEnv.default(),
-    }
-    Config.parse_with_gary(raw, env)?
+    Config.parse(raw)?
 }
 
 pub fn write_default_if_missing(path: str) needs { Source } {
@@ -548,7 +510,7 @@ priv fn read_ws_displays(
     spans: SpanIndex,
     mut warnings: Vec<Warning>,
 ) fails { Error } {
-    let .Some(a) = table_sub(mut t, spans, "workspace-to-display", false)? else {
+    let .Some(a) = table_sub(mut t, spans, "workspace-to-display")? else {
         return
     }
     let keys: Vec<str> = table_keys(a, spans)
@@ -613,14 +575,14 @@ priv fn read_ws_displays(
             pairs.push((wn, move ne))
         }
     }
-    let _ = table_done(a, spans, mut warnings)?
+    table_done(a, spans)?
     pairs.sort_by { x, y => std.Ord.cmp(x.0, y.0) }
-    for pair in pairs {
-        c.workspace_displays.insert(pair.0, pair.1.clone())
+    for pair in move pairs {
+        c.workspace_displays.insert(pair.0, move pair.1)
     }
 }
 
-pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Error } {
+pub fn Config.parse(toml_text: str) -> Config fails { Error } {
     let clean: str = gary_wm.types.strip_utf8_bom(toml_text).to_owned()
     let doc: ParsedDoc = parse_toml_root(move clean)?
     let spans: SpanIndex = move doc.spans
@@ -628,8 +590,6 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
     let warnings: Vec<Warning> = []
 
     let c: Config = Config.default()
-    c.gary_insets = env.insets.clone()
-    c.gary_palette = env.palette.clone()
 
     if table_bool(mut t, spans, "start-at-login")? is .Some(v) { c.start_at_login = v }
     if table_bool(mut t, spans, "status-item")? is .Some(v) { c.status_item = v }
@@ -657,7 +617,7 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
     if read_win_width(mut t, spans, "fullscreen-width")? is .Some(v) { c.fullscreen_width = v }
     c.lone_window_width = read_win_width(mut t, spans, "lone-window-width")?
 
-    if table_sub(mut t, spans, "accordion", false)? is .Some(sub) {
+    if table_sub(mut t, spans, "accordion")? is .Some(sub) {
         if table_int(mut sub, spans, "padding")? is .Some(p) {
             c.accordion.padding = p
         }
@@ -669,37 +629,37 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
         if read_enum_word(mut sub, spans, "orientation", [("auto", AccordionOrientation.Auto), ("keep", .Keep)], "'auto', 'keep'")? is .Some(o) {
             c.accordion.orientation = o
         }
-        let _ = table_done(sub, spans, mut warnings)?
+        table_done(sub, spans)?
     }
 
-    if table_sub(mut t, spans, "gaps", false)? is .Some(sub) {
-        let patch: GapsPatch = read_gaps_patch(mut sub, spans, mut warnings, env)?
+    if table_sub(mut t, spans, "gaps")? is .Some(sub) {
+        let patch: GapsPatch = read_gaps_patch(mut sub, spans, mut warnings)?
         c.gaps = c.gaps.applying(patch)
     }
 
-    if table_sub(mut t, spans, "display", false)? is .Some(d) {
+    if table_sub(mut t, spans, "display")? is .Some(d) {
         let pats: Vec<str> = table_keys(d, spans)
         for i in 0u64..pats.len() {
             let pat: str = pats[i]
-            if table_sub(mut d, spans, pat, true)? is .Some(sub) {
-                c.displays.push(read_display_override(pat, mut sub, spans, mut warnings, env)?)
+            if table_sub(mut d, spans, pat)? is .Some(sub) {
+                c.displays.push(read_display_override(pat, mut sub, spans, mut warnings)?)
             }
         }
     }
 
-    if table_sub(mut t, spans, "borders", false)? is .Some(sub) {
-        c.borders = read_borders(mut sub, spans, mut warnings, mut c.border_specs, env)?
+    if table_sub(mut t, spans, "borders")? is .Some(sub) {
+        c.borders = read_borders(mut sub, spans, mut warnings, mut c.border_specs)?
     }
 
-    if table_sub(mut t, spans, "themes", false)? is .Some(sub) {
-        c.themes = read_themes(mut sub, spans, mut warnings, env)?
+    if table_sub(mut t, spans, "themes")? is .Some(sub) {
+        c.themes = read_themes(mut sub, spans)?
     }
 
-    if table_sub(mut t, spans, "theme", false)? is .Some(sub) {
+    if table_sub(mut t, spans, "theme")? is .Some(sub) {
         c.theme = read_theme_selection(mut sub, spans, mut warnings, c.themes)?
     }
 
-    if table_sub(mut t, spans, "animations", false)? is .Some(sub) {
+    if table_sub(mut t, spans, "animations")? is .Some(sub) {
         if table_bool(mut sub, spans, "enabled")? is .Some(v) { c.animations.enabled = v }
         if table_int(mut sub, spans, "duration-ms")? is .Some(ms) {
             if ms < 0i64 || ms > AnimationDuration.MAX_MS.to_i64() {
@@ -710,19 +670,19 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
             }
             c.animations.duration = dur
         }
-        let _ = table_done(sub, spans, mut warnings)?
+        table_done(sub, spans)?
     }
 
-    if table_sub(mut t, spans, "drag", false)? is .Some(sub) {
+    if table_sub(mut t, spans, "drag")? is .Some(sub) {
         if table_bool(mut sub, spans, "placeholders")? is .Some(v) { c.drag.placeholders = v }
-        let _ = table_done(sub, spans, mut warnings)?
+        table_done(sub, spans)?
     }
 
-    if table_sub(mut t, spans, "swipe", false)? is .Some(sub) {
-        c.swipe = read_swipe(mut sub, spans, mut warnings)?
+    if table_sub(mut t, spans, "swipe")? is .Some(sub) {
+        c.swipe = read_swipe(mut sub, spans)?
     }
 
-    if table_sub(mut t, spans, "hooks", false)? is .Some(sub) {
+    if table_sub(mut t, spans, "hooks")? is .Some(sub) {
         c.hooks.startup = table_commands(mut sub, spans, "startup", true)? ?? []
         c.hooks.workspace_changing = table_commands(mut sub, spans, "workspace-changing", true)? ?? []
         c.hooks.workspace_changed = table_commands(mut sub, spans, "workspace-changed", true)? ?? []
@@ -730,26 +690,24 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
         c.hooks.focused_display_changed = table_commands(mut sub, spans, "focused-display-changed", true)? ?? []
         c.hooks.display_changed = table_commands(mut sub, spans, "display-changed", true)? ?? []
         c.hooks.theme_changed = table_commands(mut sub, spans, "theme-changed", true)? ?? []
-        let _ = table_done(sub, spans, mut warnings)?
+        table_done(sub, spans)?
     }
 
-    if table_sub(mut t, spans, "triggers", false)? is .Some(sub) {
-        c.triggers = read_triggers(mut sub, spans, mut warnings)?
+    if table_sub(mut t, spans, "triggers")? is .Some(sub) {
+        c.triggers = read_triggers(mut sub, spans)?
     }
 
     if table_tables(mut t, spans, "rules")? is .Some(rule_tables) {
         for r in mut rule_tables {
-            if read_window_rule(mut r, spans, mut warnings)? is .Some(rule) {
-                c.rules.push(move rule)
-            }
+            c.rules.push(read_window_rule(mut r, spans)?)
         }
     }
 
-    if table_sub(mut t, spans, "bindings", false)? is .Some(sub) {
-        c.bindings = read_bindings(mut sub, spans, mut warnings)?
+    if table_sub(mut t, spans, "bindings")? is .Some(sub) {
+        c.bindings = read_bindings(mut sub, spans)?
     }
 
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     c.warnings = move warnings
     c
 }

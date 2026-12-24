@@ -370,25 +370,6 @@ pub fn Workspace.accordion_padding(ws: Workspace) -> f64 {
     ws.settings.accordion_padding
 }
 
-@inline(always)
-pub fn Workspace.auto_orient_accordions(ws: Workspace) -> bool {
-    ws.settings.auto_orient_accordions
-}
-
-@inline(always)
-pub fn Workspace.fullscreen_width(ws: Workspace) -> f64 {
-    ws.settings.fullscreen_width
-}
-
-@inline(always)
-pub fn Workspace.lone_window_width(ws: Workspace) -> Option<f64> {
-    ws.settings.lone_window_width
-}
-
-pub fn Workspace.minimum_sizes(ws: Workspace) -> view std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> from { ws } {
-    ws.settings.minimum_sizes
-}
-
 pub fn Workspace.for_each_window(ws: Workspace, f: |gary_wm.types.WindowId| -> ()) {
     ws.root.for_each_window(f)
 }

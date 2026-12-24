@@ -7,8 +7,6 @@ pub const TAB_HANDOFF_SETTLE: std.time.Duration = std.time.Duration { ns: 1_000_
 pub const GHOSTTY_SETTLE_CYCLES: u8 = 3
 pub const GHOSTTY_BUNDLE: str = "com.mitchellh.ghostty"
 pub const DRAG_POLL_INTERVAL: std.time.Duration = std.time.Duration { ns: 50_000_000 }
-pub const CLASSIFY_SETTLE_LIMIT: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
-pub const CLASSIFY_RETRY_DELAY: std.time.Duration = std.time.Duration { ns: 200_000_000 }
 
 priv const TITLE_BAR_OPTIONAL_BUNDLES: [str; 13] = [
     "com.google.Chrome", "com.apple.ActivityMonitor", "org.gimp.gimp-2.10",
@@ -64,8 +62,6 @@ pub struct Drag { pub state: DragState = .Idle }
 pub fn Drag.new() -> Drag { Drag {} }
 @inline(always)
 pub fn Drag.dragging(d: Drag) -> Option<gary_wm.types.WindowId> { match d.state { .Idle => .None, .Active { window, .. } => .Some(window) } }
-@inline(always)
-pub fn Drag.placeholders(d: Drag) -> PlaceholderView { match d.state { .Idle => .Hidden, .Active { placeholders, .. } => placeholders } }
 
 pub fn drop_target(id: gary_wm.types.WindowId, layout: gary_wm.layout.Layout, pt: gary_wm.types.Point) -> Option<gary_wm.types.WindowId> {
     for w in layout.order {
@@ -192,7 +188,6 @@ pub struct Coordinator {
 }
 
 pub fn Coordinator.new() -> Coordinator { Coordinator {} }
-pub fn Coordinator.windows(c: Coordinator) -> view WindowTable from { c } { c.table }
 pub fn Coordinator.placement(c: Coordinator, id: gary_wm.types.WindowId) -> Option<Placement> { c.tracked.get_view(id)?.placement() }
 pub fn Coordinator.workspace_of(c: Coordinator, id: gary_wm.types.WindowId) -> Option<gary_wm.config.WorkspaceNumber> { c.placement(id)?.workspace }
 pub fn Coordinator.workspace(c: Coordinator, ws: gary_wm.config.WorkspaceNumber) -> Option<view gary_wm.layout.Workspace> from { c } { c.workspaces.get_view(ws) }
@@ -218,12 +213,6 @@ pub fn Coordinator.layout_name(c: Coordinator, id: gary_wm.types.WindowId) -> st
     let .Some(axis) = ws.container_axis_of(id) else { return "floating" }
     if ws.fullscreen() == .Some(id) { return "fullscreen" }
     "${if axis == .Horizontal { "h_" } else { "v_" }}${if container.mode() == .Accordion { "accordion" } else { "tiles" }}"
-}
-
-pub fn Coordinator.owns_request(c: Coordinator, id: RequestId) -> bool {
-    let found = false
-    c.tracked.for_each { _wid, tr => if tr is .Classifying { request, .. } && request == id { found = true } }
-    found
 }
 
 pub fn Coordinator.mark_flush(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, mode: FlushMode) {
@@ -260,13 +249,7 @@ pub fn Coordinator.remove_from_workspace(mut c: Coordinator, ws_num: gary_wm.con
 pub fn Coordinator.replace_in_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, old: gary_wm.types.WindowId, new_id: gary_wm.types.WindowId) -> Option<()> { c.edit(ws_num, { mut w => w.replace(old, new_id) }) }
 
 pub fn Coordinator.set_workspace_minimum_sizes(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, move sizes: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>) -> Option<bool> {
-    let ws = c.workspaces.remove(ws_num)?
-    let before = ws.layout()
-    let ok = ws.set_minimum_sizes(move sizes) is .Ok(_)
-    let needs_pass = ws.layout().requires_pass(before)
-    c.workspaces.insert(ws_num, move ws)
-    if needs_pass { c.mark_flush(ws_num, .Animate) }
-    .Some(ok)
+    c.edit(ws_num, { mut ws => ws.set_minimum_sizes(std.mem.take(mut sizes)) is .Ok(_) })
 }
 
 pub fn Coordinator.fit_workspace_bounds_and_gaps(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, bounds: gary_wm.types.Rect, gaps: gary_wm.layout.Gaps) -> Vec<str> {

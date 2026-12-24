@@ -399,7 +399,7 @@ priv fn parse_subscription(args: [str]) -> Subscription fails { ParseDetail } {
             all = true
         } else if w == "--no-send-initial" {
             send_initial = false
-        } else if gary_wm.types.has_prefix(w, "--") {
+        } else if w.starts_with("--") {
             fail ParseDetail { message: "unknown flag '$w'" }
         } else if EventName.from_word(w) is .Some(ev) {
             evs.push(ev)
@@ -463,10 +463,6 @@ pub enum WorkspaceVariable {
     Workspace, WorkspaceIsFocused, WorkspaceIsVisible, WorkspaceLayout,
     MonitorId, MonitorName, MonitorIsMain,
 }
-pub const WorkspaceVariable.ALL: [WorkspaceVariable; 7] = [
-    .Workspace, .WorkspaceIsFocused, .WorkspaceIsVisible, .WorkspaceLayout,
-    .MonitorId, .MonitorName, .MonitorIsMain,
-]
 priv const WORKSPACE_VAR_WORDS: [(WorkspaceVariable, str); 7] = [
     (.Workspace, "workspace"), (.WorkspaceIsFocused, "workspace-is-focused"),
     (.WorkspaceIsVisible, "workspace-is-visible"), (.WorkspaceLayout, "workspace-layout"),
@@ -488,12 +484,6 @@ pub enum WindowVariable {
     Workspace, WorkspaceIsFocused, WorkspaceIsVisible, WorkspaceLayout,
     MonitorId, MonitorName, MonitorIsMain,
 }
-pub const WindowVariable.ALL: [WindowVariable; 16] = [
-    .WindowId, .WindowTitle, .WindowLayout, .WindowParentContainerLayout,
-    .WindowIsFloating, .WindowIsFullscreen, .AppName, .AppBundleId, .AppPid,
-    .Workspace, .WorkspaceIsFocused, .WorkspaceIsVisible, .WorkspaceLayout,
-    .MonitorId, .MonitorName, .MonitorIsMain,
-]
 priv const WINDOW_VAR_WORDS: [(WindowVariable, str); 16] = [
     (.WindowId, "window-id"), (.WindowTitle, "window-title"), (.WindowLayout, "window-layout"),
     (.WindowParentContainerLayout, "window-parent-container-layout"),
@@ -514,7 +504,6 @@ impl Variable for WindowVariable {
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
 pub enum MonitorVariable { MonitorId, MonitorName, MonitorIsMain }
-pub const MonitorVariable.ALL: [MonitorVariable; 3] = [.MonitorId, .MonitorName, .MonitorIsMain]
 priv const MONITOR_VAR_WORDS: [(MonitorVariable, str); 3] = [
     (.MonitorId, "monitor-id"), (.MonitorName, "monitor-name"), (.MonitorIsMain, "monitor-is-main"),
 ]

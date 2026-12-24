@@ -35,11 +35,6 @@ pub struct WindowInfo {
     pub corner_radius: f64,
 }
 
-@inline(always)
-pub fn WindowInfo.is_normal(w: WindowInfo) -> bool {
-    w.level == 0 && w.ordered_in && w.visible && w.document
-}
-
 @derive(std.Eq, std.Show, Copy)
 pub struct ListedWindow {
     pub id: gary_wm.types.WindowId,
@@ -89,22 +84,6 @@ pub struct AppInfo {
 pub struct InputCounters {
     pub counts: [u32; 8],
     pub dragged: bool,
-}
-
-pub const InputCounters.KEY_DOWN: u64 = 0
-pub const InputCounters.LEFT_DOWN: u64 = 1
-pub const InputCounters.LEFT_UP: u64 = 2
-pub const InputCounters.RIGHT_DOWN: u64 = 3
-pub const InputCounters.RIGHT_UP: u64 = 4
-pub const InputCounters.OTHER_DOWN: u64 = 5
-pub const InputCounters.OTHER_UP: u64 = 6
-pub const InputCounters.LEFT_DRAGGED: u64 = 7
-
-pub fn InputCounters.zero() -> InputCounters {
-    InputCounters {
-        counts: [0, 0, 0, 0, 0, 0, 0, 0],
-        dragged: false,
-    }
 }
 
 @derive(std.Copy, std.Eq, std.Show)
@@ -239,10 +218,6 @@ pub struct KeyCode {
     pub raw: i64,
 }
 
-pub fn KeyCode.of(key: gary_wm.config.Key) -> KeyCode {
-    KeyCode { raw: key.code().to_i64() }
-}
-
 impl std.Show for KeyCode {
     fn show(k: KeyCode, mut s: str) {
         s.push("${k.raw}")
@@ -254,13 +229,10 @@ pub struct EventFlags {
     pub raw: u64,
 }
 
-pub const EventFlags.CAPS_LOCK: u64 = 0x0001_0000
 pub const EventFlags.SHIFT: u64 = 0x0002_0000
 pub const EventFlags.CONTROL: u64 = 0x0004_0000
 pub const EventFlags.ALTERNATE: u64 = 0x0008_0000
 pub const EventFlags.COMMAND: u64 = 0x0010_0000
-pub const EventFlags.NUMERIC_PAD: u64 = 0x0020_0000
-pub const EventFlags.SECONDARY_FN: u64 = 0x0080_0000
 
 @inline(always)
 pub fn EventFlags.contains(f: EventFlags, mask: u64) -> bool {

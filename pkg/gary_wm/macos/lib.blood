@@ -174,10 +174,6 @@ pub fn display_is_main(d: DisplayId) -> bool needs { MacSys } {
     MacSys.display_is_main(d.get()) != 0u8
 }
 
-pub fn display_is_active(d: DisplayId) -> bool needs { MacSys } {
-    MacSys.display_is_active(d.get()) != 0u8
-}
-
 pub fn display_is_asleep(d: DisplayId) -> bool needs { MacSys } {
     MacSys.display_is_asleep(d.get()) != 0u8
 }

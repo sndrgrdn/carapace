@@ -225,16 +225,6 @@ pub fn split_text(text: view str, sep: str, omit_empty: bool) -> Vec<view str> {
     out
 }
 
-pub fn first_index(text: str, target: str) -> Option<u64> {
-    let at: u64 = 0u64
-    while at < text.len() {
-        let next: u64 = std.text.next_grapheme(text, at)
-        if text_equal(text[at..next], target) { return .Some(at) }
-        at = next
-    }
-    .None
-}
-
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
 pub enum CharacterSet {
     Whitespaces,

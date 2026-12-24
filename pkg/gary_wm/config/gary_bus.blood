@@ -15,7 +15,6 @@ pub const TAG_REQ_HELLO: u8 = 0x01u8
 pub const TAG_REQ_SET_SUBSCRIPTIONS: u8 = 0x02u8
 pub const TAG_REQ_UPDATE_WORKSPACES: u8 = 0x0Bu8
 pub const TAG_REQ_UPDATE_FOCUS: u8 = 0x0Cu8
-pub const TAG_REQ_PING: u8 = 0x0Du8
 
 pub const TAG_MSG_WELCOME: u8 = 0x81u8
 pub const TAG_MSG_PONG: u8 = 0x82u8
@@ -32,10 +31,7 @@ pub const TAG_MSG_FOCUS: u8 = 0x8Bu8
 pub const TOPIC_THEME: u8 = 0u8
 pub const TOPIC_DISPLAYS: u8 = 1u8
 pub const TOPIC_INSETS: u8 = 2u8
-pub const TOPIC_ACTIONS: u8 = 3u8
 pub const TOPIC_WALLPAPER: u8 = 4u8
-pub const TOPIC_WORKSPACES: u8 = 5u8
-pub const TOPIC_FOCUS: u8 = 6u8
 
 @derive(std.Copy, std.Eq, std.Show)
 pub enum BusWireError {
@@ -81,16 +77,6 @@ pub struct GaryWallpaper {
     pub fit: GaryWallpaperFit,
     pub displays: std.OrderedMap<str, GaryWallpaperDisplayOverride>,
     pub generation: u64,
-}
-
-pub fn GaryWallpaper.default() -> GaryWallpaper {
-    GaryWallpaper {
-        static_path: "",
-        video_path: .None,
-        fit: .Fill,
-        displays: std.OrderedMap.new(),
-        generation: 0u64,
-    }
 }
 
 pub fn GaryWallpaper.static_path_for(w: GaryWallpaper, cg_id: u32, uuid: str) -> str {

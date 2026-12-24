@@ -2,9 +2,6 @@ namespace gary_wm.core
 
 pub const QUITTING_REPLY: str = "gary-wm is quitting"
 
-@derive(std.Copy, std.Eq, std.Ord, std.Show)
-pub enum BusyOwner { Reload, Restore, CommandRun }
-
 @derive(std.Eq, std.Show)
 pub enum ReplyTo { Command(CommandId), Binding(str), Hook(str), Menu(str), Rule }
 
@@ -34,11 +31,6 @@ pub enum Blocker {
     CommandRun { reply_to: ReplyTo, titles: TitleQuery },
 }
 
-@inline(always)
-pub fn Blocker.owner(b: Blocker) -> BusyOwner {
-    match b { .Reload { .. } => .Reload, .Restore { .. } => .Restore, .CommandRun { .. } => .CommandRun }
-}
-
 pub fn Blocker.reply_to(b: Blocker) -> Option<ReplyTo> {
     match b {
         .Reload { reply_to, .. } | .CommandRun { reply_to, .. } => .Some(reply_to.clone()),
@@ -53,8 +45,6 @@ pub enum Phase {
 
 @inline(always)
 pub fn Phase.is_busy(p: Phase) -> bool { p is .Busy { .. } }
-@inline(always)
-pub fn Phase.owner(p: Phase) -> Option<BusyOwner> { match p { .Idle => .None, .Busy { blocker, .. } => .Some(blocker.owner()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Show)
 pub enum Owner { Reload, Coordinator, Frames, Recovery, Focus, Commands, Ui, Borders }
@@ -69,12 +59,6 @@ pub struct CoversKey {
     pub displays_rev: u64,
     pub dark_mode: bool,
 }
-
-@derive(std.Copy, std.Eq, std.Show)
-pub enum GaryThemeAuthority { Disk, Live { preview: bool } }
-
-@derive(std.Copy, std.Eq, std.Show)
-pub enum GaryInsetsAuthority { Disk, Live }
 
 @derive(std.Eq)
 pub struct CommandLine {
@@ -131,10 +115,6 @@ pub fn Chain.focus_changed(mut ch: Chain, focused: Option<gary_wm.types.WindowId
 
 pub struct Wm {
     pub config: gary_wm.config.Config = gary_wm.config.Config.default(),
-    pub disk_gary_palette: Option<gary_wm.config.GaryPalette> = .None,
-    pub disk_gary_insets: Option<gary_wm.config.GaryInsets> = .None,
-    pub gary_theme_authority: GaryThemeAuthority = .Disk,
-    pub gary_insets_authority: GaryInsetsAuthority = .Disk,
     pub gary_wallpaper: Option<gary_wm.config.GaryWallpaper> = .None,
     pub loaded_wallpaper_gen: std.OrderedMap<DisplayUuid, (u64, str)> = std.OrderedMap.new(),
     pub config_error: Option<gary_wm.config.Error> = .None,

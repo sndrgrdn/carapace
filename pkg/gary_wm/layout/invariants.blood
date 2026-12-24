@@ -21,10 +21,6 @@ pub enum InvariantViolation {
     FramesOverlap { first: gary_wm.types.WindowId, second: gary_wm.types.WindowId },
 }
 
-pub fn Container.check_invariants(c: Container) -> Result<(), InvariantViolation> {
-    check_container_tree(c, false)
-}
-
 priv fn check_container_tree(c: Container, check_non_root_shape: bool) -> Result<(), InvariantViolation> {
     let path: Vec<u64> = []
     let seen: Vec<gary_wm.types.WindowId> = []

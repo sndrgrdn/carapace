@@ -221,10 +221,6 @@ pub fn Watcher.watches(w: Watcher) -> [Watch] {
     w.active_watches.view_of()
 }
 
-pub fn Watcher.is_stopped(w: Watcher) -> bool {
-    w.stopped
-}
-
 priv fn Watcher.alloc_id(mut w: Watcher) -> u64 {
     let id: u64 = w.next_id_value
     if w.next_id_value < std.u64.MAX {

@@ -98,10 +98,6 @@ pub fn CloseWatch.new() -> CloseWatch {
     CloseWatch { current_state: .Idle }
 }
 
-pub fn CloseWatch.state(cw: CloseWatch) -> view CloseWatchState from { cw } {
-    cw.current_state
-}
-
 @inline(always)
 pub fn CloseWatch.is_idle(cw: CloseWatch) -> bool {
     match cw.current_state {
@@ -133,19 +129,6 @@ pub fn CloseWatch.is_closing(cw: CloseWatch, id: gary_wm.types.WindowId) -> bool
             },
             .None => false,
         },
-    }
-}
-
-pub fn CloseWatch.windows(cw: CloseWatch) -> Vec<gary_wm.types.WindowId> {
-    match cw.current_state {
-        .Idle => [],
-        .Active { windows, .. } => {
-            let out: Vec<gary_wm.types.WindowId> = Vec.with_capacity(windows.len())
-            for i in 0..windows.len() {
-                out.push(windows[i].window)
-            }
-            out
-        }
     }
 }
 

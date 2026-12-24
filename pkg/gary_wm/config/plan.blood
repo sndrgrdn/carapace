@@ -111,7 +111,6 @@ priv fn read_top_pts(
     spans: SpanIndex,
     mut warnings: Vec<Warning>,
     key: str,
-    env: GaryEnv,
 ) -> Option<i64> fails { Error } {
     let exp: str = "an integer, 'gary-bar', 'gary-bar+<n>' or 'gary-bar-<n>'"
     let (v, is_int): (i64, bool) = match table_int_or_string(mut t, spans, key, exp)? {
@@ -121,7 +120,7 @@ priv fn read_top_pts(
             let .Some(offset) = parse_gary_bar_expr(value) else {
                 fail table_err(t, spans, key, "'${value}' is not valid: expected ${exp}")
             }
-            (saturating_add_i64(env.bar_height, offset), false)
+            (saturating_add_i64(DEFAULT_BAR_HEIGHT, offset), false)
         }
     }
     if v < 0i64 {
@@ -137,30 +136,29 @@ priv fn read_gaps_patch(
     mut t: TableReader,
     spans: SpanIndex,
     mut warnings: Vec<Warning>,
-    env: GaryEnv,
 ) -> GapsPatch fails { Error } {
     let p: GapsPatch = GapsPatch.default()
     if table_sub_if_table(mut t, spans, "inner")? is .Some(sub) {
         p.horizontal = read_pts(mut sub, spans, mut warnings, "horizontal")?
         p.vertical = read_pts(mut sub, spans, mut warnings, "vertical")?
-        let _ = table_done(sub, spans, mut warnings)?
+        table_done(sub, spans)?
     } else if read_pts(mut t, spans, mut warnings, "inner")? is .Some(v) {
         p.horizontal = .Some(v)
         p.vertical = .Some(v)
     }
     if table_sub_if_table(mut t, spans, "outer")? is .Some(sub) {
-        p.top = read_top_pts(mut sub, spans, mut warnings, "top", env)?
+        p.top = read_top_pts(mut sub, spans, mut warnings, "top")?
         p.bottom = read_pts(mut sub, spans, mut warnings, "bottom")?
         p.left = read_pts(mut sub, spans, mut warnings, "left")?
         p.right = read_pts(mut sub, spans, mut warnings, "right")?
-        let _ = table_done(sub, spans, mut warnings)?
+        table_done(sub, spans)?
     } else if read_pts(mut t, spans, mut warnings, "outer")? is .Some(v) {
         p.top = .Some(v)
         p.bottom = .Some(v)
         p.left = .Some(v)
         p.right = .Some(v)
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     p
 }
 
@@ -223,19 +221,18 @@ priv fn read_display_override(
     mut t: TableReader,
     spans: SpanIndex,
     mut warnings: Vec<Warning>,
-    env: GaryEnv,
 ) -> DisplayOverride fails { Error } {
     if pattern.is_empty() {
         fail Error.at(t.path.clone(), "a display pattern can't be empty")
     }
-    let gaps: GapsPatch = match table_sub(mut t, spans, "gaps", false)? {
-        .Some(sub) => read_gaps_patch(mut sub, spans, mut warnings, env)?,
+    let gaps: GapsPatch = match table_sub(mut t, spans, "gaps")? {
+        .Some(sub) => read_gaps_patch(mut sub, spans, mut warnings)?,
         .None => GapsPatch.default(),
     }
     if table_int(mut t, spans, "workspaces")?.is_some() {
         fail table_err(t, spans, "workspaces", "workspaces are numbered across displays now; put one on a display with [workspace-to-display]")
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     DisplayOverride {
         pattern: MonitorPattern.new(pattern),
         gaps: gaps,

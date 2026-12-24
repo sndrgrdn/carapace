@@ -6,7 +6,7 @@ Package {
         Dep { name: "gary_wm.frames" },
         Dep { name: "gary_wm.config" },
         Dep { name: "gary_wm.commands" },
-        Dep { name: "gary_wm.socket", allow_ffi: true },
+        Dep { name: "gary_wm.socket" },
         Dep { name: "gary_wm.core" },
         Dep { name: "gary_wm.macos", caps: [.Env], allow_ffi: true },
     ]

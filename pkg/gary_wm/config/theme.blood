@@ -90,22 +90,6 @@ pub fn ColorSpec.resolve_with(spec: ColorSpec, accent: Color, palette: GaryPalet
     }
 }
 
-pub fn ColorSpec.resolve(spec: ColorSpec, accent: Color) -> Color {
-    match spec {
-        .Fixed { color } => color,
-        .Accent { alpha } => Color {
-            red: accent.red,
-            green: accent.green,
-            blue: accent.blue,
-            alpha: alpha,
-        },
-        .Gary { key, alpha } => {
-            let base: Color = GaryPalette.default().color(key.as_str()) ?? accent
-            with_alpha(base, alpha)
-        }
-    }
-}
-
 impl std.Show for ColorSpec {
     fn show(x: ColorSpec, mut s: str) {
         match x {
@@ -314,57 +298,50 @@ pub fn ThemeTable.settings(t: ThemeTable) -> Vec<ThemeSetting> {
     out
 }
 
-priv fn read_border_color(
+priv fn read_color_spec(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
     key: str,
-    env: GaryEnv,
-) -> (Option<Color>, Option<ColorSpec>) fails { Error } {
+) -> Option<ColorSpec> fails { Error } {
     let .Some(s) = table_string(mut t, spans, key)? else {
-        return (.None, .None)
+        return .None
     }
     let spec: ColorSpec = ColorSpec.parse(s) catch {
         Error { message, .. } => fail table_err(t, spans, key, message)
     }
-    match spec {
-        .Fixed { color } => (.Some(color), .None),
-        .Accent { alpha } => (.None, .Some(.Accent { alpha: alpha })),
-        .Gary { key: gary_key, alpha } => match env.palette.color(gary_key.as_str()) {
-            .Some(c) => (.Some(with_alpha(c, alpha)), .Some(.Gary { key: gary_key.clone(), alpha: alpha })),
-            .None => {
-                table_warn(t, spans, mut warnings, key, "Gary palette has no '${gary_key.as_str()}'; using default", .None)
-                (.None, .None)
-            }
-        },
-    }
+    .Some(move spec)
 }
 
-priv fn read_color_spec(
+priv fn read_border_color(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
     key: str,
-    env: GaryEnv,
-) -> Option<ColorSpec> fails { Error } {
-    let (fixed, spec): (Option<Color>, Option<ColorSpec>) = read_border_color(mut t, spans, mut warnings, key, env)?
-    match fixed {
-        .Some(c) => .Some(.Fixed { color: c }),
-        .None => move spec,
+) -> (Option<Color>, Option<ColorSpec>) fails { Error } {
+    let .Some(spec) = read_color_spec(mut t, spans, key)? else {
+        return (.None, .None)
+    }
+    match move spec {
+        .Fixed { color } => (.Some(color), .None),
+        .Accent { alpha } => (.None, .Some(.Accent { alpha: alpha })),
+        .Gary { key: gary_key, alpha } => {
+            let fallback: Option<Color> = match GaryPalette.default().color(gary_key.as_str()) {
+                .Some(c) => .Some(with_alpha(c, alpha)),
+                .None => .None,
+            }
+            (fallback, .Some(.Gary { key: move gary_key, alpha: alpha }))
+        }
     }
 }
 
 priv fn read_theme_table(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
-    env: GaryEnv,
 ) -> ThemeTable fails { Error } {
-    let ac: Option<ColorSpec> = read_color_spec(mut t, spans, mut warnings, "active-color", env)?
-    let ic: Option<ColorSpec> = read_color_spec(mut t, spans, mut warnings, "inactive-color", env)?
+    let ac: Option<ColorSpec> = read_color_spec(mut t, spans, "active-color")?
+    let ic: Option<ColorSpec> = read_color_spec(mut t, spans, "inactive-color")?
     let w: Option<NonNegativeWidth> = read_non_negative_width(mut t, spans, "width")?
     let aw: Option<NonNegativeWidth> = read_non_negative_width(mut t, spans, "active-width")?
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     ThemeTable {
         active_color: move ac,
         inactive_color: move ic,
@@ -379,7 +356,6 @@ pub struct ThemeName {
 }
 
 pub const ThemeName.AUTO: str = "auto"
-pub const ThemeName.RESERVED: [str; 3] = ["auto", "set", "unset"]
 
 pub fn ThemeName.new(move name: str) -> Option<ThemeName> {
     if name.is_empty()
@@ -436,14 +412,6 @@ pub fn Themes.names(t: Themes) -> Vec<ThemeName> {
     t.entries.keys()
 }
 
-pub fn Themes.is_empty(t: Themes) -> bool {
-    t.entries.is_empty()
-}
-
-pub fn Themes.len(t: Themes) -> u64 {
-    t.entries.len()
-}
-
 pub fn Themes.listing(t: Themes) -> str {
     if t.entries.is_empty() {
         return "no [themes] are defined"
@@ -466,8 +434,6 @@ pub fn Themes.listing(t: Themes) -> str {
 priv fn read_themes(
     mut t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
-    env: GaryEnv,
 ) -> Themes fails { Error } {
     let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY))
     let raw: std.OrderedMap<ThemeName, ThemeTable> = std.OrderedMap.new()
@@ -486,14 +452,14 @@ priv fn read_themes(
         }
         let canon: str = gary_wm.types.nfc(w)
         if !seen.contains_str(canon) {
-            if table_sub(mut t, spans, w, true)? is .Some(sub) {
-                let tbl: ThemeTable = read_theme_table(mut sub, spans, mut warnings, env)?
+            if table_sub(mut t, spans, w)? is .Some(sub) {
+                let tbl: ThemeTable = read_theme_table(mut sub, spans)?
                 raw.insert(move name, move tbl)
                 seen.insert(move canon, true)
             }
         }
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     Themes.new(move raw)
 }
 
@@ -577,6 +543,6 @@ priv fn read_theme_selection(
         dark: read_theme_slot(mut t, spans, mut warnings, themes, "dark")?,
         high_contrast: read_theme_slot(mut t, spans, mut warnings, themes, "high-contrast")?,
     }
-    let _ = table_done(t, spans, mut warnings)?
+    table_done(t, spans)?
     sel
 }

@@ -13,16 +13,6 @@ pub fn Instant.from_nanos(nanos: u64) -> Instant {
 }
 
 @inline(always)
-pub fn Instant.from_millis(millis: u64) -> Instant {
-    Instant { nanos_value: millis.saturating_mul(1_000_000) }
-}
-
-@inline(always)
-pub fn Instant.from_secs(secs: u64) -> Instant {
-    Instant { nanos_value: secs.saturating_mul(1_000_000_000) }
-}
-
-@inline(always)
 pub fn Instant.as_nanos(t: Instant) -> u64 {
     t.nanos_value
 }
@@ -87,11 +77,6 @@ pub fn WallTime.from_micros(micros: i64) -> WallTime {
 @inline(always)
 pub fn WallTime.as_micros(w: WallTime) -> i64 {
     w.micros_value
-}
-
-@inline(always)
-pub fn WallTime.as_secs_f64(w: WallTime) -> f64 {
-    w.micros_value.to_f64() / 1_000_000.0
 }
 
 @inline(always)

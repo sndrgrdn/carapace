@@ -10,7 +10,7 @@ pub const VELOCITY_LOOKAHEAD_S: f64 = 0.12
 pub const COMMIT_PROJECTED_THRESHOLD: f64 = 0.26
 pub const COMMIT_OFFSET_THRESHOLD: f64 = 0.36
 pub const MAX_SPRING_DT_S: f64 = 1.0 / 30.0
-pub const CAPTURE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 150_000_000 }
+pub const CAPTURE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 250_000_000 }
 pub const PRE_COMMIT_DEADLINE: std.time.Duration = std.time.Duration { ns: 260_000_000 }
 pub const MAX_SETTLE_DURATION: std.time.Duration = std.time.Duration { ns: 650_000_000 }
 
@@ -124,18 +124,10 @@ pub enum TransitionEffect {
 pub struct SwipeTransition { priv current_state: TransitionState = .Idle }
 
 pub fn SwipeTransition.new() -> SwipeTransition { SwipeTransition {} }
-pub fn SwipeTransition.state(tr: SwipeTransition) -> view TransitionState from { tr } { tr.current_state }
 @inline(always) pub fn SwipeTransition.is_idle(tr: SwipeTransition) -> bool { tr.current_state is .Idle }
 @inline(always) pub fn SwipeTransition.overlay_visible(tr: SwipeTransition) -> bool { tr.current_state is .Dragging { .. } | .Settling { .. } | .Cancelling { .. } }
 @inline(always) pub fn SwipeTransition.needs_display_link(tr: SwipeTransition) -> bool { tr.current_state is .Settling { .. } | .Cancelling { .. } }
 @inline(always) pub fn SwipeTransition.is_pre_committing(tr: SwipeTransition) -> bool { tr.current_state is .Settling { pre_commit: .InFlight { .. }, .. } }
-
-pub fn SwipeTransition.timeout(tr: SwipeTransition) -> Option<Token> {
-    match tr.current_state {
-        .Capturing { timeout, .. } | .Settling { timeout, .. } | .Cancelling { timeout, .. } => .Some(timeout),
-        .Idle | .Dragging { .. } => .None,
-    }
-}
 
 pub fn SwipeTransition.check_invariants(tr: SwipeTransition, tokens: Tokens) -> Result<(), gary_wm.types.InvariantViolation> {
     let max_bound = 1.0 + RUBBER_BAND_MAX + 1.0e-6

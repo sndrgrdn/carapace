@@ -18,8 +18,6 @@ pub struct WorkspacesSnapshot {
     pub workspaces: Vec<WorkspaceItem>,
 }
 
-pub fn WorkspacesSnapshot.empty() -> WorkspacesSnapshot { WorkspacesSnapshot { workspaces: [] } }
-
 @derive(std.Eq, std.Show)
 pub enum NoticeValue {
     Text(str),

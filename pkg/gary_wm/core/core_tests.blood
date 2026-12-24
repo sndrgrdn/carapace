@@ -111,7 +111,7 @@ test "sleep_wake suspend settle ax_canary and logout_guard burst" {
     assert lg.state() == .Normal && (lg.check_invariants() is .Ok(()))
 }
 
-test "recovery journal codec roundtrip BOM salvage and underflow rejection" {
+test "recovery journal codec roundtrip BOM and malformed rejection" {
     let entry = JournalEntry {
         id: 77,
         pid: 500,
@@ -136,6 +136,8 @@ test "recovery journal codec roundtrip BOM salvage and underflow rejection" {
     let with_bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
     for i in 0..encoded.len() { with_bom.push(encoded[i]) }
     assert decode_journal(with_bom.view_of()) is .Some(_)
+
+    assert decode_journal(std.bytes.of_str("{\"pid\":1,\"windows\":[{\"id\":1")).is_none()
 
     assert boot_session_matches(.Some("boot-1"), .Some("boot-1"))
     assert !boot_session_matches(.Some("boot-1"), .Some("boot-2"))
@@ -173,7 +175,31 @@ test "driver launch tile workspace switch park covers and commands" {
 
     let c_dbg = d.command("debug-state")
     assert d.settle_ms(100) is .Ok(())
-    match d.reply(c_dbg) { .Some(.Ok(body)) => assert body.contains("\"enabled\":true"), _ => assert false }
+    match d.reply(c_dbg) {
+        .Some(.Ok(body)) => {
+            let parsed = std.json.Value.parse(body) catch { std.json.Bad { .. } => { assert false; return } }
+            assert parsed.get_view("enabled") is .Some(v) && v.as_bool() == .Some(true)
+            assert parsed.get_view("displays") is .Some(v) && v.is_array()
+            assert parsed.get_view("workspaces") is .Some(v) && v.is_object()
+            assert parsed.get_view("trees") is .Some(v) && v.is_array()
+            assert parsed.get_view("placements") is .Some(v) && v.is_array()
+            assert parsed.get_view("windows") is .Some(v) && v.is_array()
+        }
+        _ => assert false,
+    }
+
+    let c_th = d.command("theme --json")
+    assert d.settle_ms(100) is .Ok(())
+    match d.reply(c_th) {
+        .Some(.Ok(body)) => {
+            let parsed = std.json.Value.parse(body) catch { std.json.Bad { .. } => { assert false; return } }
+            assert parsed.get_view("selection") is .Some(v) && v.as_str() == .Some("auto")
+            assert parsed.get_view("resolved") is .Some(r) && r.get_view("width").is_some() && r.get_view("active-width").is_some()
+            assert parsed.get_view("overrides") is .Some(v) && v.is_object()
+            assert parsed.get_view("sources") is .Some(v) && v.is_object()
+        }
+        _ => assert false,
+    }
 
     let c_off = d.command("enable off")
     assert d.settle_ms(600) is .Ok(()) && (d.reply(c_off) is .Some(.Ok(_))) && !d.wm.enablement.is_enabled()
@@ -451,4 +477,38 @@ test "swipe wallpaper fixed vs slide modes and garyd wallpaper generation cachin
         if eff is .CaptureWallpaper { .. } { saw_fallback_after_disc = true }
     }
     assert saw_fallback_after_disc && d.wm.check_invariants().is_ok()
+}
+
+test "garyd bus theme and insets survive wm.toml reload and reset on disconnect" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n[borders]\nactive-color = 'gary:accent'\n"))
+    d.world.apply(.GrantAccessibility)
+    let _ = d.launch()
+    assert d.settle_ms(200) is .Ok(())
+
+    let live_accent = gary_wm.config.Color.rgb(0.9, 0.2, 0.3)
+    let colors: std.OrderedMap<str, gary_wm.config.Color> = std.OrderedMap.new()
+    colors.insert("accent", live_accent)
+    let live_pal = gary_wm.config.GaryPalette { mode: .Dark, colors: move colors }
+    let disp_insets: std.OrderedMap<str, gary_wm.config.ScreenInsets> = std.OrderedMap.new()
+    disp_insets.insert("*", gary_wm.config.ScreenInsets { top: 38i64, bottom: 0i64, left: 0i64, right: 0i64 })
+    let live_ins = gary_wm.config.GaryInsets { pid: .None, displays: move disp_insets }
+
+    let _ = d.step_wm(.GaryTheme { palette: live_pal.clone(), preview: false })
+    let _ = d.step_wm(.GaryInsets(live_ins.clone()))
+    assert d.wm.config.gary_palette == live_pal
+    assert d.wm.config.gary_insets == live_ins
+    assert d.wm.look().active_color == live_accent
+
+    let reloaded = gary_wm.config.Config.parse("workspaces = 3\n[animations]\nenabled = false\n[borders]\nactive-color = 'gary:accent'\n")?
+    let _ = d.step_wm(.ConfigChanged(.Ok(move reloaded)))
+    assert d.wm.config.workspaces.get() == 3u64
+    assert d.wm.config.gary_palette == live_pal
+    assert d.wm.config.gary_insets == live_ins
+    assert d.wm.look().active_color == live_accent
+
+    let _ = d.step_wm(.GaryBusDisconnected)
+    assert d.wm.config.gary_palette == gary_wm.config.GaryPalette.default()
+    assert d.wm.config.gary_insets == gary_wm.config.GaryInsets.default()
+    assert d.wm.check_invariants().is_ok()
 }

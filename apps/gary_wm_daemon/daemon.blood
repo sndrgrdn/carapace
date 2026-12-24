@@ -79,6 +79,15 @@ pub fn TimerWheel.drain_due(mut w: TimerWheel, now_ns: u64) -> Vec<gary_wm.core.
     due
 }
 
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
 pub fn TimerWheel.next_deadline_ns(w: TimerWheel) -> Option<u64> {
     let earliest: Option<u64> = .None
     w.armed.for_each { _id, at => earliest = min_opt_u64(earliest, .Some(at)) }
@@ -147,14 +156,13 @@ priv fn launch_daemon(
     paths: Paths,
     home: str,
     assistive_flag: std.sync.Atomic<bool>,
-) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, gary_wm.socket.ChmodSys, gary_wm.macos.MacBridges, EnhancedUiBackend } {
+) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, gary_wm.macos.MacBridges, EnhancedUiBackend } {
     let _ = gary_wm.macos.set_activation_policy(.Accessory)
     let .Some(obs_state) = MacObserveState.new() else { return .Failure }
     let sig_watcher: Option<gary_wm.macos.SignalWatcher> = try { .Some(gary_wm.macos.SignalWatcher.new(WATCHED_SIGNALS)?) } catch { gary_wm.macos.OsError { .. } => .None }
     let app_delegate = gary_wm.macos.AppDelegateGuard.install(.Later)
     let app_machine = AppMachine.new()
     let config = load_config(paths.config)
-    let initial_cfg: Option<gary_wm.config.Config> = match config { .Ok(c) => .Some(c.clone()), .Err(_) => .None }
 
     let (appearance_obs, sample): (Option<gary_wm.macos.AppearanceObserver>, gary_wm.core.AppearanceSample) = match move gary_wm.macos.AppearanceObserver.start() {
         .Some((obs, raw_app)) => (.Some(move obs), appearance_sample(raw_app)),
@@ -176,7 +184,7 @@ priv fn launch_daemon(
     let power_obs = gary_wm.macos.PowerObserver.new()
     let disp_reconfig: Option<gary_wm.macos.DisplayReconfigObserver> = try { .Some(gary_wm.macos.DisplayReconfigObserver.new()?) } catch { gary_wm.macos.CgError { .. } => .None }
     let display_link = gary_wm.macos.DisplayLinkSession.new()
-    let cfg_watch: Option<ConfigWatchSource> = try { .Some(ConfigWatchSource.start(paths.config, move initial_cfg)?) } catch { gary_wm.macos.OsError { .. } => .None }
+    let cfg_watch: Option<ConfigWatchSource> = try { .Some(ConfigWatchSource.start(paths.config)?) } catch { gary_wm.macos.OsError { .. } => .None }
 
     let gary_bus_path = default_garyd_socket_path()
     let bus_stop = std.sync.Atomic.new(false)
@@ -408,7 +416,11 @@ priv fn launch_daemon(
                                         focused: item.focused, visible: item.visible, occupied: item.occupied,
                                     })
                                 }
-                                if last_bus_workspaces != .Some(entries.clone()) {
+                                let changed = match last_bus_workspaces {
+                                    .Some(prev) => prev != entries,
+                                    .None => true,
+                                }
+                                if changed {
                                     last_bus_workspaces = .Some(entries.clone())
                                     let _ = bus_out_ch.try_send(.UpdateWorkspaces(move entries))
                                     if bus_wake_tx is .Some(wtx) { notify_bus_wake(wtx) }

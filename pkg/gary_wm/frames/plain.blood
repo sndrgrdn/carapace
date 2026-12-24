@@ -150,6 +150,18 @@ pub fn RestoreProblem.retries(problem: RestoreProblem) -> bool {
     }
 }
 
+priv fn push_rect(mut s: str, r: gary_wm.types.Rect) {
+    s.push("(")
+    std.text.push_f64_shortest(mut s, r.origin.x)
+    s.push(", ")
+    std.text.push_f64_shortest(mut s, r.origin.y)
+    s.push(", ")
+    std.text.push_f64_shortest(mut s, r.size.width)
+    s.push(", ")
+    std.text.push_f64_shortest(mut s, r.size.height)
+    s.push(")")
+}
+
 impl std.Show for RestoreProblem {
     fn show(x: RestoreProblem, mut s: str) {
         match x {
@@ -157,10 +169,10 @@ impl std.Show for RestoreProblem {
             .MovedByHand => s.push("moved by hand since the last try, leaving it there"),
             .DisplayGone => s.push("its display is gone"),
             .NoAnswer { seconds } => { s.push("no answer within "); std.text.push_i64(mut s, seconds); s.push(" s") },
-            .Unreadable { wanted } => { s.push("unreadable, wanted "); s.push(gary_wm.types.describe_rect(wanted)) },
+            .Unreadable { wanted } => { s.push("unreadable, wanted "); push_rect(mut s, wanted) },
             .WrongFrame { got, wanted } => {
-                s.push("frame "); s.push(gary_wm.types.describe_rect(got))
-                s.push(", wanted "); s.push(gary_wm.types.describe_rect(wanted))
+                s.push("frame "); push_rect(mut s, got)
+                s.push(", wanted "); push_rect(mut s, wanted)
             },
         }
     }

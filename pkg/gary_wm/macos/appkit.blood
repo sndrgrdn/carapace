@@ -195,10 +195,6 @@ pub fn finish_launching() needs { MacAppKit } {
     MacAppKit.app_finish_launching()
 }
 
-pub fn app_run() needs { MacAppKit } {
-    MacAppKit.app_run()
-}
-
 pub fn pump_events_once(timeout_secs: f64) needs { MacAppKit } {
     MacAppKit.app_pump_events_once(timeout_secs)
 }
@@ -604,10 +600,6 @@ pub fn screens() -> Vec<ScreenInfo> needs { MacAppKit } {
         })
     }
     out
-}
-
-pub fn primary_screen_height() -> f64 needs { MacAppKit } {
-    MacAppKit.primary_screen_height()
 }
 
 pub fn screen_refresh_interval_ns() -> Option<u64> needs { MacAppKit } {

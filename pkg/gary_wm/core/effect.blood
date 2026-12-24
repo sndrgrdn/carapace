@@ -37,12 +37,6 @@ pub fn LogLine.stamped(level: Level, move message: str) -> LogLine {
     LogLine { level: level, message: move message, stamp: .TimeOfDay }
 }
 
-@derive(std.Copy, std.Eq, std.Show)
-pub enum Verdict {
-    Pass,
-    Swallow,
-}
-
 @derive(std.Eq, std.Show)
 pub enum StatusView {
     Hidden,
@@ -123,10 +117,6 @@ pub enum MenuEntry {
 @derive(std.Eq)
 pub struct MenuModel {
     pub entries: Vec<MenuEntry>,
-}
-
-pub fn MenuModel.empty() -> MenuModel {
-    MenuModel { entries: [] }
 }
 
 @derive(std.Eq)

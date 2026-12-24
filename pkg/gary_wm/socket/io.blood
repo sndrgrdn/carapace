@@ -85,12 +85,6 @@ priv fn open_request_fd(line: str, path: str) -> Option<Result<std.os.Fd, Error>
     }
 }
 
-priv fn alloc_zero_buf(len: u64) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0u64..len { buf.push(0u8) }
-    buf
-}
-
 priv fn recv_some_blocking(fd: std.os.Fd, raw: i32, mut scratch: [u8]) -> u64 needs { std.os.Libc } fails { Error } {
     loop {
         let res: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut scratch)?) }
@@ -105,7 +99,7 @@ priv fn recv_some_blocking(fd: std.os.Fd, raw: i32, mut scratch: [u8]) -> u64 ne
 
 priv fn read_all_bounded(fd: std.os.Fd, limit: Limit) -> str needs { std.os.Libc } fails { Error } {
     let data = std.bytes.Bytes.new()
-    let buf = alloc_zero_buf(4096u64)
+    let buf = Vec.filled(4096u64, 0u8)
     let raw = fd.borrow().raw_fd()
     let cap = limit.bytes()
     loop {
@@ -132,7 +126,7 @@ pub fn app_is_running(path: str) -> bool needs { std.os.Libc } {
 pub fn send_to_app(line: str, path: str) -> Option<Reply> needs { std.os.Libc } {
     let .Some(opened) = open_request_fd(line, path) else { return .None }
     let fd: std.os.Fd = match opened { .Ok(f) => move f, .Err(e) => return .Some(Reply.error(e.message)) }
-    let read_res: Result<str, Error> = try { .Ok(read_all_bounded(fd, Limit.SWIFT)?) }
+    let read_res: Result<str, Error> = try { .Ok(read_all_bounded(fd, Limit.DEFAULT)?) }
     catch { Error { message } => .Err(Error { message }) }
     std.os.close_quiet(move fd)
     match read_res {
@@ -209,7 +203,7 @@ pub fn Lines.next_line(mut lines: Lines) -> Option<Result<str, Error>> needs { s
             .Ok(0u64) => {
                 lines.done = true
                 if avail == 0u64 { return .None }
-                return .Some(.Err(if avail > MAX_LINE_BYTES { too_large_error(MAX_LINE_LIMIT) } else { unterminated_line_error() }))
+                return .Some(.Err(unterminated_line_error()))
             },
             .Ok(n) => lines.buf.push_bytes(lines.scratch.view_of()[0u64..n]),
             .Err(e) => { lines.done = true; return .Some(.Err(Error { message: e.message.clone() })) },
@@ -221,9 +215,9 @@ pub fn subscribe(request: str, path: str) -> Option<Result<Lines, Reply>> needs 
     let .Some(opened) = open_request_fd(request, path) else { return .None }
     let fd: std.os.Fd = match opened { .Ok(f) => move f, .Err(e) => return .Some(.Err(Reply.error(e.message))) }
     let raw: i32 = fd.borrow().raw_fd()
-    let max_bytes: u64 = Limit.SWIFT.bytes()
+    let max_bytes: u64 = Limit.DEFAULT.bytes()
     let resp = std.bytes.Bytes.new()
-    let chunk = alloc_zero_buf(4096u64)
+    let chunk = Vec.filled(4096u64, 0u8)
     let header_nl: Option<u64> = .None
     let saw_eof: bool = false
 
@@ -264,7 +258,7 @@ pub fn subscribe(request: str, path: str) -> Option<Result<Lines, Reply>> needs 
     }
     std.os.close_quiet(move fd)
     if resp.len() > max_bytes {
-        return .Some(.Err(Reply.error(too_large_error(Limit.SWIFT).message)))
+        return .Some(.Err(Reply.error(too_large_error(Limit.DEFAULT).message)))
     }
     match decode_utf8(resp.view_of()) {
         .Some(text) => .Some(.Err(parse_reply(text))),

@@ -56,7 +56,6 @@ pub shareable extern service MacAx {
         mut out_str_len: u64,
         mut out_bool: u8,
         mut out_num: f64,
-        mut out_el: u64,
     ) -> u8 = "gary_wm_mac_ax_multi_get"
     fn ax_multi_free(snap_handle: u64) = "gary_wm_mac_ax_multi_free"
 }
@@ -439,7 +438,6 @@ pub enum AxAttributeValue {
     String(str),
     Bool(bool),
     Number(f64),
-    ElementHandle(u64),
     Unsupported,
 }
 
@@ -471,8 +469,7 @@ pub fn AxElement.attributes(el: AxElement, attrs: [Attribute]) -> Vec<Option<AxA
         let str_len: u64 = 0u64
         let bval: u8 = 0u8
         let nval: f64 = 0.0
-        let el_h: u64 = 0u64
-        if MacAx.ax_multi_get(snap, i.to_u32(), mut kind, mut str_buf, mut str_len, mut bval, mut nval, mut el_h) == 0u8 {
+        if MacAx.ax_multi_get(snap, i.to_u32(), mut kind, mut str_buf, mut str_len, mut bval, mut nval) == 0u8 {
             out.push(.None)
             continue
         }
@@ -483,7 +480,6 @@ pub fn AxElement.attributes(el: AxElement, attrs: [Attribute]) -> Vec<Option<AxA
             },
             2u8 => out.push(.Some(.Bool(bval != 0u8))),
             3u8 => out.push(.Some(.Number(nval))),
-            4u8 => out.push(.Some(.ElementHandle(el_h))),
             5u8 => out.push(.Some(.Unsupported)),
             _ => out.push(.None),
         }

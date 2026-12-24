@@ -167,7 +167,7 @@ priv fn confirm_axis(now: Option<Refusal>, prev: Option<Refusal>) -> f64 {
     match (now, prev) {
         (.Some(r1), .Some(r0)) => {
             if r1.got > 0.0 && r0.got > 0.0 && (r1.got - r0.got).abs() <= 2.0 && (r1.asked - r0.asked).abs() > 2.0 {
-                gary_wm.types.swift_max(r1.got, r0.got)
+                std.f64.max(r1.got, r0.got)
             } else {
                 0.0
             }
@@ -222,13 +222,12 @@ priv fn RunningDrain.is_live(r: RunningDrain, index: u64) -> bool {
     !r.cancelled && match r.standings.get_view(index) { .Some(s) => s.live, .None => false }
 }
 
-@derive(std.Eq, std.Show)
 priv struct AppLane {
     lifecycle: LaneLifecycle,
     pending: Vec<FrameJob>,
     steps: Vec<FrameJob>,
     batches: Vec<u64>,
-    queue: Vec<LaneTask>,
+    queue: std.VecDeque<LaneTask>,
     running: Option<RunningDrain>,
     written: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
     step_sizes: std.OrderedMap<gary_wm.types.WindowId, Vec<gary_wm.types.Size>>,
@@ -236,7 +235,7 @@ priv struct AppLane {
 
 priv fn AppLane.new() -> AppLane {
     AppLane {
-        lifecycle: .Unprepared, pending: [], steps: [], batches: [], queue: [], running: .None,
+        lifecycle: .Unprepared, pending: [], steps: [], batches: [], queue: std.VecDeque.new(), running: .None,
         written: std.OrderedMap.new(), step_sizes: std.OrderedMap.new(),
     }
 }
@@ -249,8 +248,8 @@ priv fn AppLane.supersede(mut lane: AppLane, id: gary_wm.types.WindowId) {
 }
 
 priv fn AppLane.schedule_drain(mut lane: AppLane) {
-    for t in lane.queue { if t == .Drain { return } }
-    lane.queue.push(.Drain)
+    for i in 0u64..lane.queue.len() { if lane.queue.get(i) is .Some(t) && t == .Drain { return } }
+    lane.queue.push_back(.Drain)
 }
 
 priv fn replace_or_push_job(mut list: Vec<FrameJob>, move job: FrameJob) {
@@ -319,12 +318,11 @@ pub enum SchedulerDelivery {
     Complete { batch_id: u64, results: Vec<FrameResult> },
 }
 
-@derive(std.Eq, std.Show)
 pub struct FrameScheduler {
     priv settle: std.time.Duration,
-    priv apps: std.OrderedMap<gary_wm.types.Pid, AppLane>,
+    priv apps: Map<gary_wm.types.Pid, AppLane>,
     priv learned: LearnedMinimums,
-    priv batches: std.OrderedMap<u64, BatchAcc>,
+    priv batches: Map<u64, BatchAcc>,
     priv dispatch_queue: Vec<gary_wm.types.Pid>,
     priv next_batch: u64,
     priv deliveries: Vec<SchedulerDelivery>,
@@ -332,8 +330,8 @@ pub struct FrameScheduler {
 
 pub fn FrameScheduler.new(settle: std.time.Duration) -> FrameScheduler {
     FrameScheduler {
-        settle, apps: std.OrderedMap.new(), learned: LearnedMinimums.new(),
-        batches: std.OrderedMap.new(), dispatch_queue: [], next_batch: 0u64, deliveries: [],
+        settle, apps: Map.new(), learned: LearnedMinimums.new(),
+        batches: Map.new(), dispatch_queue: [], next_batch: 0u64, deliveries: [],
     }
 }
 
@@ -401,9 +399,8 @@ pub fn FrameScheduler.submit_with_priority(mut sched: FrameScheduler, move jobs:
     sched.batches.insert(batch_id, BatchAcc { pending_pids: move pending_pids, windows: move windows, results: [] })
     for entry in move ordered {
         let (pid, list) = move entry
-        let lane = sched.apps.remove(pid) ?? AppLane.new()
-        lane.submit_batch(move list, batch_id)
-        sched.apps.insert(pid, move lane)
+        let idx = sched.apps.ensure(pid, AppLane.new())
+        sched.apps.with_value_mut(idx, { mut lane => lane.submit_batch(std.mem.take(mut list), batch_id) })
         enqueue_dispatch_pid(mut sched.dispatch_queue, pid)
     }
     batch_id
@@ -416,25 +413,24 @@ pub fn FrameScheduler.step(mut sched: FrameScheduler, move jobs: Vec<FrameJob>) 
 pub fn FrameScheduler.step_with_priority(mut sched: FrameScheduler, move jobs: Vec<FrameJob>, priority: DispatchPriority) {
     for entry in group_by_pid_ordered(move jobs, priority) {
         let (pid, list) = move entry
-        let lane = sched.apps.remove(pid) ?? AppLane.new()
-        for job in move list {
-            replace_or_push_job(mut lane.steps, move job)
-            lane.schedule_drain()
-        }
-        sched.apps.insert(pid, move lane)
+        let idx = sched.apps.ensure(pid, AppLane.new())
+        sched.apps.with_value_mut(idx, { mut lane =>
+            for job in std.mem.take(mut list) {
+                replace_or_push_job(mut lane.steps, move job)
+                lane.schedule_drain()
+            }
+        })
         enqueue_dispatch_pid(mut sched.dispatch_queue, pid)
     }
 }
 
 pub fn FrameScheduler.forget(mut sched: FrameScheduler, id: gary_wm.types.WindowId) {
     sched.learned.forget(id)
-    sched.apps.for_each_mut { _, lane => lane.forget_window(id) }
+    sched.apps.for_each_mut { _, mut lane => lane.forget_window(id) }
 }
 
 pub fn FrameScheduler.forget_pid(mut sched: FrameScheduler, pid: gary_wm.types.Pid) {
-    if sched.apps.remove(pid) is .Some(lane) {
-        lane.queue.push(.ForgetPid)
-        sched.apps.insert(pid, move lane)
+    if sched.apps.modify(pid, { mut lane => lane.queue.push_back(.ForgetPid) }) {
         enqueue_dispatch_pid(mut sched.dispatch_queue, pid)
     }
 }
@@ -442,7 +438,7 @@ pub fn FrameScheduler.forget_pid(mut sched: FrameScheduler, pid: gary_wm.types.P
 pub fn FrameScheduler.forget_minimums(mut sched: FrameScheduler) { sched.learned.clear() }
 
 pub fn FrameScheduler.cancel(mut sched: FrameScheduler) {
-    sched.apps.for_each_mut { _, lane => lane.cancel() }
+    sched.apps.for_each_mut { _, mut lane => lane.cancel() }
 }
 
 priv fn lane_is_live(sched: FrameScheduler, pid: gary_wm.types.Pid, index: u64) -> bool {
@@ -470,20 +466,17 @@ priv fn enter_batch(pid: gary_wm.types.Pid, mut in_batch: bool) -> bool needs { 
 }
 
 priv fn pop_next_task(mut sched: FrameScheduler, pid: gary_wm.types.Pid) -> Option<LaneTask> {
-    let .Some(lane) = sched.apps.remove(pid) else { return .None }
-    if lane.running.is_some() || lane.queue.is_empty() {
-        sched.apps.insert(pid, move lane)
-        return .None
-    }
-    let task: LaneTask = lane.queue[0u64]
-    let rest: Vec<LaneTask> = Vec.with_capacity(lane.queue.len() - 1u64)
-    for i in 1u64..lane.queue.len() { rest.push(lane.queue[i]) }
-    lane.queue = move rest
-    if task == .Drain {
-        lane.running = .Some(RunningDrain { cancelled: false, standings: [], forgotten: Set.new() })
-    }
-    sched.apps.insert(pid, move lane)
-    .Some(task)
+    let out: Option<LaneTask> = .None
+    let _ = sched.apps.modify(pid, { mut lane =>
+        if lane.running.is_some() { return }
+        if lane.queue.pop_front() is .Some(task) {
+            if task == .Drain {
+                lane.running = .Some(RunningDrain { cancelled: false, standings: [], forgotten: Set.new() })
+            }
+            out = .Some(task)
+        }
+    })
+    out
 }
 
 priv fn scale_duration(d: std.time.Duration, num: i64, den: i64) -> std.time.Duration {
@@ -550,19 +543,23 @@ priv fn settle_written(
 }
 
 priv fn run_lane_drain(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs { WindowIo, FrameClock } {
-    let .Some(lane) = sched.apps.remove(pid) else { return }
-    let needs_prepare: bool = lane.lifecycle != .Prepared
-    if needs_prepare { lane.lifecycle = .Prepared }
-    let entries = std.mem.take(mut lane.pending)
-    let steps = std.mem.take(mut lane.steps)
-    let batches = std.mem.take(mut lane.batches)
-    if std.mem.take(mut lane.running) is .Some(r) {
-        let standings: Vec<Standing> = Vec.with_capacity(entries.len())
-        for e in entries { standings.push(Standing { id: e.id, live: true }) }
-        r.standings = move standings
-        lane.running = .Some(move r)
-    }
-    sched.apps.insert(pid, move lane)
+    let needs_prepare: bool = false
+    let entries: Vec<FrameJob> = []
+    let steps: Vec<FrameJob> = []
+    let batches: Vec<u64> = []
+    if !sched.apps.modify(pid, { mut lane =>
+        needs_prepare = lane.lifecycle != .Prepared
+        if needs_prepare { lane.lifecycle = .Prepared }
+        entries = std.mem.take(mut lane.pending)
+        steps = std.mem.take(mut lane.steps)
+        batches = std.mem.take(mut lane.batches)
+        if std.mem.take(mut lane.running) is .Some(r) {
+            let standings: Vec<Standing> = Vec.with_capacity(entries.len())
+            for e in entries { standings.push(Standing { id: e.id, live: true }) }
+            r.standings = move standings
+            lane.running = .Some(move r)
+        }
+    }) { return }
 
     if needs_prepare {
         let prepared: bool = try { WindowIo.prepare(pid)?; true } catch { IoFault { .. } => false }
@@ -590,15 +587,16 @@ priv fn run_lane_drain(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs 
         } else {
             try { WindowIo.step_write(step_job)?; true } catch { IoFault { .. } => false }
         }
-        if ok && sched.apps.remove(pid) is .Some(l) {
-            let record_step = match l.running { .Some(r) => !r.cancelled && !r.forgotten.contains(step_id), .None => false }
-            if record_step {
-                l.written.insert(step_id, step_job.frame.size)
-                let sizes: Vec<gary_wm.types.Size> = l.step_sizes.remove(step_id) ?? []
-                if !contains_size(sizes.view_of(), step_job.frame.size) { sizes.push(step_job.frame.size) }
-                l.step_sizes.insert(step_id, move sizes)
-            }
-            sched.apps.insert(pid, move l)
+        if ok {
+            let _ = sched.apps.modify(pid, { mut l =>
+                let record_step = match l.running { .Some(r) => !r.cancelled && !r.forgotten.contains(step_id), .None => false }
+                if record_step {
+                    l.written.insert(step_id, step_job.frame.size)
+                    let sizes: Vec<gary_wm.types.Size> = l.step_sizes.remove(step_id) ?? []
+                    if !contains_size(sizes.view_of(), step_job.frame.size) { sizes.push(step_job.frame.size) }
+                    l.step_sizes.insert(step_id, move sizes)
+                }
+            })
         }
     }
 
@@ -652,12 +650,13 @@ priv fn run_lane_drain(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs 
         }
     }
 
-    if !results.is_empty() && sched.apps.remove(pid) is .Some(l) {
-        for r in results {
-            if r.written() { let _ = l.written.remove(r.job.id) }
-            let _ = l.step_sizes.remove(r.job.id)
-        }
-        sched.apps.insert(pid, move l)
+    if !results.is_empty() {
+        let _ = sched.apps.modify(pid, { mut l =>
+            for r in results {
+                if r.written() { let _ = l.written.remove(r.job.id) }
+                let _ = l.step_sizes.remove(r.job.id)
+            }
+        })
     }
 
     if in_batch {
@@ -666,13 +665,16 @@ priv fn run_lane_drain(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs 
     }
     let alive: bool = try { WindowIo.alive(pid)? } catch { IoFault { .. } => true }
 
-    let running: Option<RunningDrain> = if sched.apps.remove(pid) is .Some(l) {
+    let running: Option<RunningDrain> = .None
+    let drop_lane: bool = false
+    let _ = sched.apps.modify(pid, { mut l =>
         let taken = std.mem.take(mut l.running)
         if !alive { l.lifecycle = .Forgotten }
         if taken is .Some(r) && r.cancelled { l.written.clear() }
-        if !l.is_done() { sched.apps.insert(pid, move l) }
-        move taken
-    } else { .None }
+        drop_lane = l.is_done()
+        running = move taken
+    })
+    if drop_lane { let _ = sched.apps.remove(pid) }
 
     for r in results {
         let is_forgotten = match running { .Some(rn) => rn.forgotten.contains(r.job.id), .None => false }
@@ -682,17 +684,17 @@ priv fn run_lane_drain(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs 
     }
 
     for batch_id in batches {
-        let .Some(acc) = sched.batches.remove(batch_id) else { continue }
+        let done: bool = false
         let scoped: Vec<FrameResult> = []
-        for r in results { if acc.windows.contains(r.job.id) { scoped.push(r.clone()) } }
-        let _ = acc.pending_pids.remove(pid)
-        for r in scoped { acc.results.push(r.clone()) }
-        let done = acc.pending_pids.len() == 0u64
+        if !sched.batches.modify(batch_id, { mut acc =>
+            for r in results { if acc.windows.contains(r.job.id) { scoped.push(r.clone()) } }
+            let _ = acc.pending_pids.remove(pid)
+            for r in scoped { acc.results.push(r.clone()) }
+            done = acc.pending_pids.len() == 0u64
+        }) { continue }
         sched.deliveries.push(.Progress { batch_id, results: move scoped })
-        if done {
+        if done && sched.batches.remove(batch_id) is .Some(acc) {
             sched.deliveries.push(.Complete { batch_id, results: move acc.results })
-        } else {
-            sched.batches.insert(batch_id, move acc)
         }
     }
 }
@@ -700,11 +702,15 @@ priv fn run_lane_drain(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs 
 pub fn FrameScheduler.drain_pid(mut sched: FrameScheduler, pid: gary_wm.types.Pid) needs { WindowIo, FrameClock } {
     while pop_next_task(mut sched, pid) is .Some(task) {
         match task {
-            .ForgetPid => if sched.apps.remove(pid) is .Some(lane) {
-                lane.written.clear()
-                lane.step_sizes.clear()
-                lane.lifecycle = .Forgotten
-                if !lane.is_done() { sched.apps.insert(pid, move lane) }
+            .ForgetPid => {
+                let drop_lane: bool = false
+                let _ = sched.apps.modify(pid, { mut lane =>
+                    lane.written.clear()
+                    lane.step_sizes.clear()
+                    lane.lifecycle = .Forgotten
+                    drop_lane = lane.is_done()
+                })
+                if drop_lane { let _ = sched.apps.remove(pid) }
             },
             .Drain => run_lane_drain(mut sched, pid),
         }

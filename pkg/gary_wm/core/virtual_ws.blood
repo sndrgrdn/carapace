@@ -37,7 +37,6 @@ pub struct DisplayWorkspaceState {
     pub suspension: DisplaySuspension = .None,
 }
 
-pub fn DisplayWorkspaceState.default() -> DisplayWorkspaceState { DisplayWorkspaceState {} }
 @inline(always)
 pub fn DisplayWorkspaceState.active(s: DisplayWorkspaceState) -> Option<gary_wm.config.WorkspaceNumber> { s.workspaces.active() }
 @inline(always)
@@ -94,18 +93,11 @@ pub struct ReconcileDelta {
     pub migrated_windows: std.OrderedMap<gary_wm.types.WindowId, (gary_wm.config.WorkspaceNumber, gary_wm.config.WorkspaceNumber)> = std.OrderedMap.new(),
 }
 
-pub fn ReconcileDelta.empty() -> ReconcileDelta { ReconcileDelta {} }
-
 @derive(std.Copy, std.Eq, std.Show)
 priv enum FocusHistory {
     Empty,
     Single(gary_wm.config.WorkspaceNumber),
     Pair { current: gary_wm.config.WorkspaceNumber, previous: gary_wm.config.WorkspaceNumber },
-}
-
-@derive(std.Eq, std.Show)
-pub struct VirtualWorkspacesSnapshot {
-    priv inner: VirtualWorkspaces,
 }
 
 @derive(std.Eq, std.Show)
@@ -223,9 +215,6 @@ pub fn VirtualWorkspaces.visible_window_ids(v: VirtualWorkspaces) -> Vec<gary_wm
     out.sort()
     out
 }
-
-pub fn VirtualWorkspaces.snapshot(v: VirtualWorkspaces) -> VirtualWorkspacesSnapshot { VirtualWorkspacesSnapshot { inner: v.clone() } }
-pub fn VirtualWorkspaces.restore_snapshot(mut v: VirtualWorkspaces, move snap: VirtualWorkspacesSnapshot) { v = move snap.inner }
 
 priv fn default_focus_workspace(v: VirtualWorkspaces, unique: [DisplayInfo]) -> Option<gary_wm.config.WorkspaceNumber> {
     let main_disp: Option<DisplayUuid> = for d in unique {
@@ -420,13 +409,6 @@ pub fn VirtualWorkspaces.step_on_display(v: VirtualWorkspaces, display: DisplayU
     }
 }
 
-pub fn VirtualWorkspaces.back_and_forth(mut v: VirtualWorkspaces) -> SwitchOutcome fails { SwitchError } {
-    match v.focus {
-        .Pair { previous, .. } => v.switch(previous)?,
-        .Empty | .Single(_) => fail SwitchError.NoPreviousWorkspace,
-    }
-}
-
 pub fn VirtualWorkspaces.assign_window(mut v: VirtualWorkspaces, window: gary_wm.types.WindowId, workspace: gary_wm.config.WorkspaceNumber) -> bool {
     if !v.workspaces_map.contains(workspace) { return false }
     v.membership.insert(window, workspace)
@@ -457,8 +439,8 @@ pub fn VirtualWorkspaces.check_invariants(v: VirtualWorkspaces) -> Result<(), ga
     check_inv(v.workspaces_map.len() == v.workspace_count_value, "VirtualWorkspaces", "workspaces count mismatch")?
     for n in 1..=v.workspace_count_value {
         let .Some(ws) = gary_wm.config.WorkspaceNumber.new(n) else { continue }
-        let .Some(disp) = v.workspaces_map.get_view(ws) else { return check_inv(false, "VirtualWorkspaces", "missing assignment for workspace $ws") }
-        check_inv(v.displays_map.contains(disp), "VirtualWorkspaces", "workspace $ws points to disconnected display $disp")?
+        let .Some(disp) = v.workspaces_map.get_view(ws) else { return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", "missing assignment for workspace $ws")) }
+        if !v.displays_map.contains(disp) { return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", "workspace $ws points to disconnected display $disp")) }
     }
 
     let err: Option<str> = .None
@@ -495,11 +477,11 @@ pub fn VirtualWorkspaces.check_invariants(v: VirtualWorkspaces) -> Result<(), ga
     v.displays_map.for_each { _d, st => if st.active().is_some() { any_active = true } }
     if any_active {
         let .Some(cur) = v.focused_workspace() else { return check_inv(false, "VirtualWorkspaces", "displays have active workspaces but focused_workspace is None") }
-        check_inv(v.is_active_workspace(cur), "VirtualWorkspaces", "focused workspace $cur is not active")?
+        if !v.is_active_workspace(cur) { return .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", "focused workspace $cur is not active")) }
     }
     match v.focus {
         .Empty => .Ok(()),
-        .Single(cur) => check_inv(v.is_active_workspace(cur), "VirtualWorkspaces", "focused workspace $cur is not active"),
+        .Single(cur) => if !v.is_active_workspace(cur) { .Err(gary_wm.types.InvariantViolation.new("VirtualWorkspaces", "focused workspace $cur is not active")) } else { .Ok(()) },
         .Pair { current, previous } => {
             check_inv(current != previous && v.is_active_workspace(current) && v.workspaces_map.contains(previous), "VirtualWorkspaces", "focus history invalid")
         }

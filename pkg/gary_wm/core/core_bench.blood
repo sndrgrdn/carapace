@@ -72,17 +72,6 @@ pub fn bench_frame_scheduler_dispatch_order_12p(mut b: std.perf.Bencher) -> u64 
     acc
 }
 
-pub fn bench_parse_insets_json(mut b: std.perf.Bencher) -> u64 {
-    let sample = "{\"pid\":12345,\"displays\":{\"*\":{\"top\":32,\"bottom\":0,\"left\":0,\"right\":0},\"1\":{\"top\":38,\"bottom\":4,\"left\":0,\"right\":0}}}"
-    let acc: u64 = 0u64
-    while b.step() {
-        if gary_wm.config.parse_insets(sample) is .Some(ins) {
-            acc += ins.for_display(1u32, "").top.to_u64()
-        }
-    }
-    acc
-}
-
 pub fn bench_cmd_parse_workspace(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {

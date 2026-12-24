@@ -14,7 +14,6 @@ priv fn Wm.frames_finish_running(mut wm: Wm, move run: RunningAnim, mut fx: Vec<
 
 pub fn Wm.frames_start(mut wm: Wm, mut fx: Vec<Effect>) {
     if wm.frames.min_load != .Unstarted { return }
-    let _ = wm.frames_file(LEGACY_MINIMUMS_FILE, .Remove, mut fx)
     wm.frames.min_load = .Loading(wm.frames_file(MINIMUMS_FILE, .Read, mut fx))
 }
 
@@ -163,20 +162,18 @@ priv fn Wm.frames_step_anim(mut wm: Wm, dt: f64, mut fx: Vec<Effect>) needs { Ob
     run.last_step_at = wm.now
     let steps: Vec<gary_wm.frames.FrameJob> = []
     let arrived: Vec<gary_wm.types.WindowId> = []
-    let updated: std.OrderedMap<gary_wm.types.WindowId, AnimEntry> = std.OrderedMap.new()
     let spring = wm.frames.spring
     let timeout = wm.frames.timeout
-    run.entries.for_each { wid, e =>
-        let entry = e.clone()
+    run.entries.for_each_mut { wid, mut entry =>
         let done = entry.anim.step(spring, dt, timeout)
         let frame = entry.anim.frame()
         if entry.last != .Some(frame) {
             entry.last = .Some(frame)
             steps.push(gary_wm.frames.FrameJob.new(entry.pid, wid, frame))
         }
-        if done { arrived.push(wid) } else { updated.insert(wid, move entry) }
+        if done { arrived.push(wid) }
     }
-    run.entries = move updated
+    for wid in arrived { let _ = run.entries.remove(wid) }
     let finished = if arrived.is_empty() { [] } else { take_arrived_finishes(run.entries, mut run.finishes) }
     if run.entries.is_empty() { run.stop(mut fx) } else { wm.frames.running = .Some(move run) }
     if !steps.is_empty() && wm.frames.gate.permit() is .Some(permit) {
@@ -197,18 +194,17 @@ pub fn Wm.frames_forget_workspace(mut wm: Wm, workspace: gary_wm.config.Workspac
 }
 
 priv fn strip_window_from_finishes(mut finishes: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite>, id: gary_wm.types.WindowId, drop_empty: bool) {
-    let next_f: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite> = std.OrderedMap.new()
-    finishes.for_each { ws, f =>
-        let pw = f.clone()
-        let next_order: Vec<gary_wm.types.WindowId> = []
+    let empty_ws: Vec<gary_wm.config.WorkspaceNumber> = []
+    finishes.for_each_mut { ws, mut pw =>
+        let next_order: Vec<gary_wm.types.WindowId> = Vec.with_capacity(pw.layout.order.len())
         for wid in pw.layout.order { if wid != id { next_order.push(wid) } }
         pw.layout.order = move next_order
         let _ = pw.layout.frames.remove(id)
         let _ = pw.pids.remove(id)
         if pw.front == .Some(id) { pw.front = .None }
-        if !drop_empty || !pw.layout.order.is_empty() { next_f.insert(ws, move pw) }
+        if drop_empty && pw.layout.order.is_empty() { empty_ws.push(ws) }
     }
-    finishes = move next_f
+    for ws in empty_ws { let _ = finishes.remove(ws) }
 }
 
 pub fn Wm.frames_stop_window_anim(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) {
@@ -586,17 +582,9 @@ pub fn Wm.recovery_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>
                 if !b.is_empty() {
                     let wid = wm.recovery_file_at(corrupt_journal_path(wm.recovery.path), .Write(b.clone()), mut fx)
                     let _ = wm.recovery.pending_writes.insert(wid)
+                    fx.push(log_effect(.Warning, "recovery: journal was corrupt and unparseable; quarantined raw file"))
                 }
-                match salvage_journal(b.view_of()) {
-                    .Some(j) => {
-                        fx.push(log_effect(.Warning, "recovery: journal was corrupt; salvaged ${j.windows.len()} entries and quarantined raw file"))
-                        .Some(move j)
-                    }
-                    .None => {
-                        if !b.is_empty() { fx.push(log_effect(.Warning, "recovery: journal was corrupt and unparseable; quarantined raw file")) }
-                        .None
-                    }
-                }
+                .None
             }
         }
         if move decoded is .Some(j) && j.pid != Apps.own_pid().get() {

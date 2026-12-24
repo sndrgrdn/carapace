@@ -347,13 +347,12 @@ test "socket_bridge subscriber cap" {
 priv fn fake_watch_id(path: str) -> Option<(u64, gary_wm.config.NodeKind)> {
     if path == "/" || path == "/cfg" { .Some((path.len() + 1u64, .Directory)) }
     else if path == "/cfg/wm.toml" { .Some((10u64, .Other)) }
-    else if path == "/cfg/insets.json" { .Some((20u64, .Other)) }
     else { .None }
 }
 
 priv layer FakeWatchBackend: WatchBackend {
     fn watch(path: str) -> Option<(gary_wm.macos.WatchToken, gary_wm.config.FileIdentity)> {
-        let id = if path.ends_with("wm.toml") { 10u64 } else if path.ends_with("insets.json") { 20u64 } else { path.len() + 1u64 }
+        let id = if path.ends_with("wm.toml") { 10u64 } else { path.len() + 1u64 }
         .Some((gary_wm.macos.WatchToken { raw: id }, gary_wm.config.FileIdentity { device: 1u64, inode: id }))
     }
     fn unwatch(_token: gary_wm.macos.WatchToken) {}
@@ -370,30 +369,28 @@ priv layer FakeWatchNamespace: gary_wm.config.Namespace {
     }
     fn read_link(_path: str) -> Option<str> { .None }
     fn observation(path: str) -> Option<gary_wm.config.FileIdentity> {
-        if path == "/cfg/wm.toml" || path == "/cfg/insets.json" {
+        if path == "/cfg/wm.toml" {
             let .Some((ino, _)) = fake_watch_id(path) else { return .None }
             .Some(gary_wm.config.FileIdentity { device: 1u64, inode: ino })
         } else { .None }
     }
 }
 
-test "config_watch multi-file debounce insets-only fast path and invariants" {
+test "config_watch wm.toml debounce reload and invariants" {
     provide { FakeWatchBackend, FakeWatchNamespace } {
         let t0 = gary_wm.core.Instant.from_nanos(1_000_000_000u64)
-        let st = MultiWatchState.start("/cfg/wm.toml", t0)
-        assert multi_watch_check_invariants(st).is_ok() && !multi_watch_is_stopped(st)
+        let st = ConfigWatchState.start("/cfg/wm.toml", t0)
+        assert config_watch_check_invariants(st).is_ok() && !config_watch_is_stopped(st)
 
         let t1 = t0.saturating_add(std.time.Duration { ns: 10_000_000i64 })
-        assert st.step(.Tokens { tokens: [gary_wm.macos.WatchToken { raw: 20u64 }], now: t1 }).is_none()
-        assert multi_watch_check_invariants(st).is_ok()
-        let t2 = t1.saturating_add(std.time.Duration { ns: 150_000_000i64 })
-        assert st.step(.Tick { now: t2 }) == .Some(.InsetsOnly) && multi_watch_check_invariants(st).is_ok()
+        assert !st.step(.Tokens { tokens: [gary_wm.macos.WatchToken { raw: 10u64 }], now: t1 })
+        assert config_watch_check_invariants(st).is_ok()
+        let t2 = t1.saturating_add(std.time.Duration { ns: 50_000_000i64 })
+        assert !st.step(.Tick { now: t2 })
+        let t3 = t1.saturating_add(std.time.Duration { ns: 150_000_000i64 })
+        assert st.step(.Tick { now: t3 }) && config_watch_check_invariants(st).is_ok()
 
-        let t3 = t2.saturating_add(std.time.Duration { ns: 10_000_000i64 })
-        assert st.step(.Tokens { tokens: [gary_wm.macos.WatchToken { raw: 10u64 }, gary_wm.macos.WatchToken { raw: 20u64 }], now: t3 }).is_none()
-        assert st.step(.Tick { now: t3.saturating_add(std.time.Duration { ns: 150_000_000i64 }) }) == .Some(.Full)
-        assert multi_watch_check_invariants(st).is_ok()
-        assert st.step(.Stop).is_none() && multi_watch_is_stopped(st) && multi_watch_check_invariants(st).is_ok()
+        assert !st.step(.Stop) && config_watch_is_stopped(st) && config_watch_check_invariants(st).is_ok()
     }
 }
 
@@ -490,7 +487,7 @@ priv fn poll_one_socket_cmd(
 }
 
 test "socket_bridge real Unix socket reply and subscribe streaming on TempDir" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, gary_wm.socket.ChmodSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let td = try { std.r#test.TempDir.new_in("/tmp", "g")? } catch { std.sys.IoError { .. } => { assert false; return } }
         let sock_path = std.path.join(td.path(), "s")
         let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)

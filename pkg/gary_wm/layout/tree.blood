@@ -42,12 +42,6 @@ pub struct Container {
     priv active: Active,
 }
 
-pub fn Node.windows(node: Node) -> Vec<gary_wm.types.WindowId> {
-    let out: Vec<gary_wm.types.WindowId> = []
-    node.collect_windows(mut out)
-    out
-}
-
 priv fn Node.collect_windows(node: Node, mut out: Vec<gary_wm.types.WindowId>) {
     match node {
         .Window(id) => out.push(id),
@@ -226,13 +220,6 @@ pub fn Container.child(c: Container, index: u64) -> Option<view Node> from { c }
         return .None
     }
     .Some(c.entries[index].node)
-}
-
-pub fn Container.ratio(c: Container, index: u64) -> Option<f64> {
-    if index >= c.entries.len() {
-        return .None
-    }
-    .Some(c.entries[index].ratio)
 }
 
 priv fn Container.set_raw_active(mut c: Container, raw: u64) {

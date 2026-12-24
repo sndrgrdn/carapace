@@ -1,6 +1,5 @@
 namespace gary_wm.core
 
-pub const INACTIVITY_TIMEOUT: std.time.Duration = std.time.Duration { ns: 250_000_000 }
 pub const INACTIVITY_TIMEOUT_MS: u64 = 250
 pub const ENGAGE_THRESHOLD: f64 = 0.015
 pub const PER_FINGER_MIN_SHARE: f64 = 0.25
@@ -150,7 +149,6 @@ pub fn SwipeRecognizer.set_interactive(mut rec: SwipeRecognizer, interactive: bo
 
 @inline(always) pub fn SwipeRecognizer.is_interactive(rec: SwipeRecognizer) -> bool { rec.config.interactive }
 @inline(always) pub fn SwipeRecognizer.is_idle(rec: SwipeRecognizer) -> bool { rec.devices.is_empty() }
-@inline(always) pub fn SwipeRecognizer.timer(rec: SwipeRecognizer) -> SwipeTimer { rec.timer_state }
 
 priv fn last_frame_of(st: SwipeState) -> u64 {
     match st {
@@ -216,13 +214,19 @@ pub fn SwipeRecognizer.check_timer_invariants(rec: SwipeRecognizer, tokens: Toke
 }
 
 priv fn check_tracks(dev: SwipeDeviceId, touches: TrackSet, started_at_ms: u64, last_frame_ms: u64) -> Result<(), gary_wm.types.InvariantViolation> {
-    check_inv(touches.len > 0 && touches.len <= MAX_TRACKED_TOUCHES, "SwipeRecognizer", "device $dev touch count out of bounds")?
-    check_inv(last_frame_ms >= started_at_ms, "SwipeRecognizer", "device $dev last_frame_ms < started_at_ms")?
+    if !(touches.len > 0 && touches.len <= MAX_TRACKED_TOUCHES) {
+        return .Err(gary_wm.types.InvariantViolation.new("SwipeRecognizer", "device $dev touch count out of bounds"))
+    }
+    if last_frame_ms < started_at_ms {
+        return .Err(gary_wm.types.InvariantViolation.new("SwipeRecognizer", "device $dev last_frame_ms < started_at_ms"))
+    }
     for i in 0..touches.len {
         let t = touches.slots[i]
-        check_inv(t.start_x >= 0.0 && t.start_x <= 1.0 && t.start_y >= 0.0 && t.start_y <= 1.0
-            && t.last_x >= 0.0 && t.last_x <= 1.0 && t.last_y >= 0.0 && t.last_y <= 1.0,
-            "SwipeRecognizer", "device $dev touch ${t.id} out of [0,1] bounds")?
+        if !(t.start_x >= 0.0 && t.start_x <= 1.0 && t.start_y >= 0.0 && t.start_y <= 1.0
+            && t.last_x >= 0.0 && t.last_x <= 1.0 && t.last_y >= 0.0 && t.last_y <= 1.0)
+        {
+            return .Err(gary_wm.types.InvariantViolation.new("SwipeRecognizer", "device $dev touch ${t.id} out of [0,1] bounds"))
+        }
     }
     .Ok(())
 }

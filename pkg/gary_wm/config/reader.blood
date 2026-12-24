@@ -193,7 +193,6 @@ priv struct TableReader {
     priv src: str,
     priv path: str,
     priv nfc_path: str,
-    priv schema: str,
     priv line: Option<u64>,
     priv entries: Vec<toml.Entry>,
     priv used: std.SecureMap<str, bool>,
@@ -204,7 +203,6 @@ priv fn table_root(move src: str, move root_entries: Vec<toml.Entry>) -> TableRe
         src: move src,
         path: "",
         nfc_path: "",
-        schema: "",
         line: .None,
         entries: move root_entries,
         used: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY)),
@@ -215,7 +213,6 @@ priv fn TableReader.child(
     parent: TableReader,
     move path: str,
     move nfc_path: str,
-    move schema: str,
     line: Option<u64>,
     move entries: Vec<toml.Entry>,
 ) -> TableReader {
@@ -223,7 +220,6 @@ priv fn TableReader.child(
         src: parent.src.clone(),
         path: move path,
         nfc_path: move nfc_path,
-        schema: move schema,
         line: line,
         entries: move entries,
         used: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY)),
@@ -474,7 +470,7 @@ priv fn table_sub_if_table(
 ) -> Option<TableReader> fails { Error } {
     let .Some(idx) = t.find_index(key) else { return .None }
     match t.entries[idx].value {
-        .Table { .. } => table_sub(mut t, spans, key, false)?,
+        .Table { .. } => table_sub(mut t, spans, key)?,
         _ => .None,
     }
 }
@@ -483,16 +479,13 @@ priv fn table_sub(
     mut t: TableReader,
     spans: SpanIndex,
     key: str,
-    named: bool,
 ) -> Option<TableReader> fails { Error } {
     let .Some(idx) = t.take_index(key) else { return .None }
     let p: str = join_dotted(t.path, key)
     let np: str = join_dotted(t.nfc_path, gary_wm.types.nfc(key))
     let l: Option<u64> = t.key_line(spans, key)
-    let schema_seg: str = if named { "*" } else { key }
-    let sc: str = join_dotted(t.schema, schema_seg)
     match t.entries[idx].value {
-        .Table { entries } => .Some(t.child(move p, move np, move sc, l, entries.clone())),
+        .Table { entries } => .Some(t.child(move p, move np, l, entries.clone())),
         _ => fail Error.at(move p, "expected a table").on_line(l),
     }
 }
@@ -505,7 +498,6 @@ priv fn table_tables(
     let .Some(idx) = t.take_index(key) else { return .None }
     let base: str = join_dotted(t.path, key)
     let nfc_base: str = join_dotted(t.nfc_path, gary_wm.types.nfc(key))
-    let sc: str = join_dotted(t.schema, key)
     match t.entries[idx].value {
         .Array { items } => {
             let out: Vec<TableReader> = Vec.with_capacity(items.len())
@@ -518,7 +510,7 @@ priv fn table_tables(
                 }
                 match items[i] {
                     .Table { entries } => {
-                        out.push(t.child(move p, move np, sc.clone(), l, entries.clone()))
+                        out.push(t.child(move p, move np, l, entries.clone()))
                     }
                     _ => fail Error.at(move p, "expected a table").on_line(l),
                 }
@@ -532,9 +524,7 @@ priv fn table_tables(
 priv fn table_done(
     t: TableReader,
     spans: SpanIndex,
-    mut warnings: Vec<Warning>,
-) -> bool fails { Error } {
-    let warned: bool = false
+) fails { Error } {
     let order: Vec<u64> = t.sorted_entry_indices(spans)
     for i in 0u64..order.len() {
         let key: str = t.entries[order[i]].key
@@ -543,13 +533,6 @@ priv fn table_done(
         }
         let p: str = join_dotted(t.path, key)
         let l: Option<u64> = t.key_line(spans, key)
-        match removed_msg(t.schema, key) {
-            .Some(m) => {
-                warned = true
-                warnings.push(Warning.at(move p, m).on_line(l))
-            }
-            .None => fail Error.at(move p, "unknown key").on_line(l),
-        }
+        fail Error.at(move p, "unknown key").on_line(l)
     }
-    warned
 }

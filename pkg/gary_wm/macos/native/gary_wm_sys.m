@@ -466,7 +466,7 @@ int32_t gary_wm_mac_append_stream_to(uint8_t stream_kind, const uint8_t *path_pt
     if (path == NULL) {
         return EINVAL;
     }
-    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
     free(path);
     if (fd < 0) {
         return errno;

@@ -407,7 +407,6 @@ typedef struct {
     uint8_t kind;
     uint8_t bool_val;
     double num_val;
-    uint64_t el_handle;
     char *str_val;
     size_t str_len;
 } AxMultiSlot;
@@ -423,11 +422,7 @@ static void ax_decode_cftype_into_slot(CFTypeRef val, AxMultiSlot *slot) {
         return;
     }
     CFTypeID tid = CFGetTypeID(val);
-    if (tid == AXUIElementGetTypeID()) {
-        CFRetain(val);
-        slot->kind = 4u;
-        slot->el_handle = (uint64_t)(uintptr_t)val;
-    } else if (tid == CFStringGetTypeID()) {
+    if (tid == CFStringGetTypeID()) {
         @autoreleasepool {
             NSString *ns = (__bridge NSString *)val;
             NSData *data = [ns dataUsingEncoding:NSUTF8StringEncoding];
@@ -468,9 +463,6 @@ void gary_wm_mac_ax_multi_free(uint64_t snap_handle) {
     for (uint32_t i = 0u; i < snap->len; i++) {
         if (snap->slots[i].str_val != NULL) {
             free(snap->slots[i].str_val);
-        }
-        if (snap->slots[i].el_handle != 0u) {
-            CFRelease((CFTypeRef)(uintptr_t)snap->slots[i].el_handle);
         }
     }
     free(snap->slots);
@@ -580,14 +572,12 @@ uint8_t gary_wm_mac_ax_multi_get(
     uint64_t str_cap,
     uint64_t *out_str_len,
     uint8_t *out_bool,
-    double *out_num,
-    uint64_t *out_el
+    double *out_num
 ) {
     if (out_kind) *out_kind = 0u;
     if (out_str_len) *out_str_len = 0u;
     if (out_bool) *out_bool = 0u;
     if (out_num) *out_num = 0.0;
-    if (out_el) *out_el = 0u;
     if (snap_handle == 0u) return 0u;
     AxMultiSnap *snap = (AxMultiSnap *)(uintptr_t)snap_handle;
     if (index >= snap->len) return 0u;
@@ -599,8 +589,6 @@ uint8_t gary_wm_mac_ax_multi_get(
         *out_bool = slot->bool_val;
     } else if (slot->kind == 3u && out_num != NULL) {
         *out_num = slot->num_val;
-    } else if (slot->kind == 4u && out_el != NULL) {
-        *out_el = 0u;
     }
     return 1u;
 }
