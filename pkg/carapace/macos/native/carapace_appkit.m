@@ -1749,7 +1749,6 @@ void carapace_mac_onboarding_show(
         NSColor *arterial = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1.0];
         NSColor *venous = [NSColor colorWithSRGBRed:0.55 green:0.04 blue:0.09 alpha:0.55];
         NSColor *bone = [NSColor colorWithSRGBRed:0.91 green:0.89 blue:0.86 alpha:1.0];
-        NSColor *catalog = [NSColor colorWithSRGBRed:0.45 green:0.43 blue:0.41 alpha:0.75];
 
         if (h->window_retained == NULL) {
             handler = [[CarapaceUiOnboardingHandler alloc] init];
@@ -1786,9 +1785,6 @@ void carapace_mac_onboarding_show(
         );
         NSFont *kinky_manifesto = carapace_font_or_fallback(
             @"OpenMonoKinky-Regular", 12.5, [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular]
-        );
-        NSFont *kinky_meta = carapace_font_or_fallback(
-            @"OpenMonoKinky-Regular", 9.5, [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightRegular]
         );
         NSFont *brand_small = carapace_font_or_fallback(
             @"OpenMono-Bold", 10.5, [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightBold]
@@ -1832,8 +1828,21 @@ void carapace_mac_onboarding_show(
 
         NSImageView *relic_view = [[NSImageView alloc] initWithFrame:NSZeroRect];
         relic_view.translatesAutoresizingMaskIntoConstraints = NO;
+        relic_view.wantsLayer = YES;
         relic_view.image = carapace_load_relic_image();
         relic_view.imageScaling = NSImageScaleProportionallyUpOrDown;
+        CAGradientLayer *relic_mask = [CAGradientLayer layer];
+        relic_mask.type = kCAGradientLayerRadial;
+        relic_mask.colors = @[
+            (id)[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0].CGColor,
+            (id)[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0].CGColor,
+            (id)[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.0].CGColor,
+        ];
+        relic_mask.locations = @[@0.0, @0.72, @1.0];
+        relic_mask.startPoint = CGPointMake(0.5, 0.5);
+        relic_mask.endPoint = CGPointMake(1.0, 1.0);
+        relic_mask.frame = CGRectMake(0.0, 0.0, 222.0, 222.0);
+        relic_view.layer.mask = relic_mask;
         [left_stage addSubview:relic_view];
 
         [NSLayoutConstraint activateConstraints:@[
@@ -1850,10 +1859,6 @@ void carapace_mac_onboarding_show(
         ]];
 
         // Right stage: exact carapace-logo-still.png lockup + permission plate + custom CTA.
-        NSTextField *micro_tag = [NSTextField labelWithString:@"CARAPACE // MACOS TILING EXOSKELETON // ZERO UNSAFE"];
-        micro_tag.font = kinky_meta;
-        micro_tag.textColor = catalog;
-
         NSView *wordmark = carapace_make_wordmark();
 
         NSView *rule = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1874,6 +1879,7 @@ void carapace_mac_onboarding_show(
         manifesto_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         manifesto_row.alignment = NSLayoutAttributeCenterY;
         manifesto_row.spacing = 6.0;
+        [manifesto_row setCustomSpacing:2.0 afterView:blood_pill];
 
         // Recessed obsidian permission plate with 2pt arterial left accent bar.
         NSView *plate = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1929,7 +1935,7 @@ void carapace_mac_onboarding_show(
         btn_row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         btn_row.spacing = 10.0;
 
-        // Live arterial scanline + waiting footer.
+        // Live arterial scanline.
         NSView *scan_track = [[NSView alloc] initWithFrame:NSZeroRect];
         scan_track.wantsLayer = YES;
         scan_track.layer.backgroundColor = [NSColor colorWithSRGBRed:0.14 green:0.06 blue:0.07 alpha:1.0].CGColor;
@@ -1952,32 +1958,23 @@ void carapace_mac_onboarding_show(
             [scanner addAnimation:sweep forKey:@"carapace_scan"];
         }
 
-        NSTextField *status_lbl = [NSTextField labelWithString:@"waiting for grant // resumes automatically"];
-        status_lbl.font = kinky_meta;
-        status_lbl.textColor = catalog;
-
-        NSStackView *footer_col = [NSStackView stackViewWithViews:@[scan_track, status_lbl]];
-        footer_col.orientation = NSUserInterfaceLayoutOrientationVertical;
-        footer_col.alignment = NSLayoutAttributeLeading;
-        footer_col.spacing = 6.0;
-
         NSStackView *right_col = [NSStackView stackViewWithViews:@[
-            micro_tag, wordmark, rule, manifesto_row, plate, btn_row, footer_col
+            wordmark, rule, manifesto_row, plate, btn_row, scan_track
         ]];
         right_col.orientation = NSUserInterfaceLayoutOrientationVertical;
         right_col.alignment = NSLayoutAttributeLeading;
         right_col.spacing = 12.0;
-        [right_col setCustomSpacing:2.0 afterView:micro_tag];
         [right_col setCustomSpacing:10.0 afterView:wordmark];
         [right_col setCustomSpacing:14.0 afterView:manifesto_row];
-        [right_col setCustomSpacing:14.0 afterView:plate];
+        [right_col setCustomSpacing:16.0 afterView:plate];
+        [right_col setCustomSpacing:16.0 afterView:btn_row];
 
         NSStackView *split = [NSStackView stackViewWithViews:@[left_stage, right_col]];
         split.translatesAutoresizingMaskIntoConstraints = NO;
         split.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         split.alignment = NSLayoutAttributeCenterY;
         split.spacing = 28.0;
-        split.edgeInsets = NSEdgeInsetsMake(32.0, 26.0, 28.0, 28.0);
+        split.edgeInsets = NSEdgeInsetsMake(34.0, 26.0, 32.0, 28.0);
         [root addSubview:split];
 
         [NSLayoutConstraint activateConstraints:@[
