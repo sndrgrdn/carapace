@@ -169,11 +169,6 @@ priv fn build_span_index(src: [u8], doc: toml.CstDoc) -> SpanIndex {
     idx
 }
 
-priv enum IntOrString {
-    Int { value: i64 },
-    Str { value: str },
-}
-
 priv struct ParsedDoc {
     priv spans: SpanIndex,
     priv root_entries: Vec<toml.Entry>,
@@ -430,20 +425,6 @@ priv fn table_string(mut t: TableReader, spans: SpanIndex, key: str) -> Option<s
     match t.entries[idx].value {
         .Str { v } => .Some(v.clone()),
         _ => fail table_expected(t, spans, key, idx, "a string"),
-    }
-}
-
-priv fn table_int_or_string(
-    mut t: TableReader,
-    spans: SpanIndex,
-    key: str,
-    expected: str,
-) -> Option<IntOrString> fails { Error } {
-    let .Some(idx) = t.take_index(key) else { return .None }
-    match t.entries[idx].value {
-        .Int { v } => .Some(.Int { value: v }),
-        .Str { v } => .Some(.Str { value: v.clone() }),
-        _ => fail table_expected(t, spans, key, idx, expected),
     }
 }
 

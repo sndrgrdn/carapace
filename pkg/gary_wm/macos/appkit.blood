@@ -446,6 +446,7 @@ pub enum WorkspaceNotification {
     AppTerminated,
     ActiveSpaceChanged,
     ScreenParametersChanged,
+    DesktopWallpaperChanged,
 }
 
 @derive(std.Copy, std.Eq, std.Show)
@@ -634,6 +635,7 @@ pub fn WorkspaceObserver.pop(o: WorkspaceObserver) -> Option<(WorkspaceNotificat
         4u32 => .AppTerminated,
         5u32 => .ActiveSpaceChanged,
         6u32 => .ScreenParametersChanged,
+        7u32 => .DesktopWallpaperChanged,
         _ => return .None,
     }
     .Some((notif, gary_wm.types.Pid.new(pid)))

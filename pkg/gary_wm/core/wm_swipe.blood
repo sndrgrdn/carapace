@@ -83,37 +83,27 @@ pub fn Wm.swipe_check_pre_commit_done(mut wm: Wm, mut fx: Vec<Effect>) needs { O
     }
 }
 
+pub fn Wm.swipe_invalidate_wallpapers(mut wm: Wm, clear_slide_snapshots: bool, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.swipe_interactive_available() { return }
+    fx.push(.ClearSwipeWallpapers)
+    if clear_slide_snapshots && wm.config.swipe.wallpaper == .Slide {
+        wm.swipe_clear_snapshots(mut fx)
+    }
+    wm.swipe_capture_wallpapers(mut fx)
+}
+
 pub fn Wm.swipe_capture_wallpapers(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     if !wm.swipe_interactive_available() { return }
     for display in wm.displays.displays() {
-        let viewport = swipe_viewport(display.frame, effective_visible_area(display, wm.config.gary_insets))
+        let viewport = swipe_viewport(display.frame, display.visible_area)
         if !(viewport.width() > 0.0 && viewport.height() > 0.0) { continue }
-        let static_opt: Option<(u64, str)> = match wm.gary_wallpaper {
-            .Some(wp) => {
-                let p = wp.static_path_for(display.id, display.uuid.as_str())
-                if !p.is_empty() { .Some((wp.generation, move p)) } else { .None }
-            }
-            .None => .None,
-        }
-        match move static_opt {
-            .Some((gen, path)) => {
-                let loaded = wm.loaded_wallpaper_gen.get_view(display.uuid) is .Some(prev) && prev.0 == gen && prev.1 == path
-                if !loaded {
-                    wm.loaded_wallpaper_gen.insert(display.uuid.clone(), (gen, path.clone()))
-                    fx.push(.LoadWallpaperImage { display: display.uuid.clone(), path: move path, generation: gen })
-                }
-            }
-            .None => {
-                let _ = wm.loaded_wallpaper_gen.remove(display.uuid)
-                fx.push(.CaptureWallpaper {
-                    display: display.uuid.clone(),
-                    display_id: display.id,
-                    display_frame: display.frame,
-                    viewport: viewport,
-                    scale: display.backing_scale,
-                })
-            }
-        }
+        fx.push(.CaptureWallpaper {
+            display: display.uuid.clone(),
+            display_id: display.id,
+            display_frame: display.frame,
+            viewport: viewport,
+            scale: display.backing_scale,
+        })
     }
 }
 
@@ -165,7 +155,7 @@ priv fn Wm.build_swipe_session(mut wm: Wm, mut fx: Vec<Effect>) -> Option<SwipeS
     let assigned = wm.virtual_ws.workspaces_on(display.uuid)
     let origin = wm.active_workspace_on(display.uuid)?
     let pos = for i in 0..assigned.len() { if assigned[i] == origin { break Option.Some(i) } } else { Option.None }?
-    let viewport = swipe_viewport(display.frame, effective_visible_area(display, wm.config.gary_insets))
+    let viewport = swipe_viewport(display.frame, display.visible_area)
     if !(viewport.width() > 0.0 && viewport.height() > 0.0) { return .None }
     .Some(SwipeSession {
         display: display.uuid.clone(),

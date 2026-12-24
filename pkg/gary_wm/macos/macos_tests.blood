@@ -537,12 +537,14 @@ priv fn assert_no_image(move opt: Option<CapturedImage>) needs { MacOverlays, st
     }
 }
 
-test "load_image_file decodes valid PNG and rejects invalid paths" {
+test "load_image_file decodes valid PNG and rejects invalid paths and directories" {
     provide { std.sys.Host, MacBridges } {
         assert_no_image(load_image_file(""))
         assert_no_image(load_image_file("/nonexistent/gary-wm-missing-wallpaper.png"))
 
         let tmp_dir: str = temp_directory()
+        assert_no_image(load_image_file(tmp_dir))
+
         let pid_now: u64 = uptime_nanos()
         let bad_path: str = std.path.join(tmp_dir, "gary-wm-bad-img-${pid_now}.png")
         let good_path: str = std.path.join(tmp_dir, "gary-wm-good-img-${pid_now}.png")
@@ -570,6 +572,27 @@ test "load_image_file decodes valid PNG and rejects invalid paths" {
         match load_image_file(good_path) {
             .Some(img) => { assert img.raw_handle() != 0u64; img.close() }
             .None => assert false,
+        }
+    }
+}
+
+test "load_desktop_wallpaper handles invalid displays, probes active screens safely, and workspace observer tears down cleanly" {
+    provide { std.sys.Host, MacBridges } {
+        assert_no_image(load_desktop_wallpaper(0u32))
+        assert_no_image(load_desktop_wallpaper(0xFFFF_FFFFu32))
+
+        for scr in screens() {
+            if scr.display_number is .Some(did) {
+                if load_desktop_wallpaper(did) is .Some(img) {
+                    assert img.raw_handle() != 0u64
+                    img.close()
+                }
+            }
+        }
+
+        if WorkspaceObserver.new() is .Some(obs) {
+            let _ = obs.pop()
+            obs.close()
         }
     }
 }

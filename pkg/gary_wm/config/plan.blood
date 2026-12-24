@@ -81,16 +81,6 @@ pub fn Gaps.applying(g: Gaps, p: GapsPatch) -> Gaps {
     }
 }
 
-priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
-    if b > 0i64 && a > std.i64.MAX - b {
-        std.i64.MAX
-    } else if b < 0i64 && a < std.i64.MIN - b {
-        std.i64.MIN
-    } else {
-        a + b
-    }
-}
-
 priv fn read_pts(
     mut t: TableReader,
     spans: SpanIndex,
@@ -102,32 +92,6 @@ priv fn read_pts(
         let s: str = ""
         std.text.push_i64(mut s, v)
         table_warn(t, spans, mut warnings, key, "should be 0 or more; still read as ${s}", .Some(Fix.new(move s, "0")))
-    }
-    .Some(v)
-}
-
-priv fn read_top_pts(
-    mut t: TableReader,
-    spans: SpanIndex,
-    mut warnings: Vec<Warning>,
-    key: str,
-) -> Option<i64> fails { Error } {
-    let exp: str = "an integer, 'gary-bar', 'gary-bar+<n>' or 'gary-bar-<n>'"
-    let (v, is_int): (i64, bool) = match table_int_or_string(mut t, spans, key, exp)? {
-        .None => return .None,
-        .Some(.Int { value }) => (value, true),
-        .Some(.Str { value }) => {
-            let .Some(offset) = parse_gary_bar_expr(value) else {
-                fail table_err(t, spans, key, "'${value}' is not valid: expected ${exp}")
-            }
-            (saturating_add_i64(DEFAULT_BAR_HEIGHT, offset), false)
-        }
-    }
-    if v < 0i64 {
-        let s: str = ""
-        std.text.push_i64(mut s, v)
-        let fix: Option<Fix> = if is_int { .Some(Fix.new(s.clone(), "0")) } else { .None }
-        table_warn(t, spans, mut warnings, key, "should be 0 or more; still read as ${s}", move fix)
     }
     .Some(v)
 }
@@ -147,7 +111,7 @@ priv fn read_gaps_patch(
         p.vertical = .Some(v)
     }
     if table_sub_if_table(mut t, spans, "outer")? is .Some(sub) {
-        p.top = read_top_pts(mut sub, spans, mut warnings, "top")?
+        p.top = read_pts(mut sub, spans, mut warnings, "top")?
         p.bottom = read_pts(mut sub, spans, mut warnings, "bottom")?
         p.left = read_pts(mut sub, spans, mut warnings, "left")?
         p.right = read_pts(mut sub, spans, mut warnings, "right")?

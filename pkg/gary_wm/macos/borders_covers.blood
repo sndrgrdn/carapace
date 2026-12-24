@@ -66,6 +66,7 @@ pub extern service MacOverlays {
     fn capture_request_access() -> u8 = "gary_wm_mac_capture_request_access"
     fn capture_image_release(handle: u64) = "gary_wm_mac_capture_image_release"
     fn load_image_file(path: [u8]) -> u64 = "gary_wm_mac_load_image_file"
+    fn load_desktop_wallpaper(display_id: u32) -> u64 = "gary_wm_mac_load_desktop_wallpaper"
     fn capture_pop_result(mut out_token: u64, mut out_image: u64) -> u8 = "gary_wm_mac_capture_pop_result"
     fn capture_rect_async(
         token: u64,

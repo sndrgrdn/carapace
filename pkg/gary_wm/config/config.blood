@@ -377,8 +377,6 @@ pub struct Config {
     pub lone_window_width: Option<WindowWidth>,
     pub accordion: Accordion,
     pub gaps: Gaps,
-    pub gary_insets: GaryInsets,
-    pub gary_palette: GaryPalette,
     pub displays: Vec<DisplayOverride>,
     pub borders: Borders,
     pub border_specs: ThemeTable,
@@ -412,8 +410,6 @@ pub fn Config.default() -> Config {
         lone_window_width: .None,
         accordion: Accordion.default(),
         gaps: Gaps.default(),
-        gary_insets: GaryInsets.default(),
-        gary_palette: GaryPalette.default(),
         displays: [],
         borders: Borders.default(),
         border_specs: ThemeTable.default(),
@@ -474,7 +470,6 @@ pub fn Config.requires_retrack(c: Config, prev: Config) -> bool {
 
 pub fn Config.requires_refit(c: Config, prev: Config) -> bool {
     c.gaps != prev.gaps
-        || c.gary_insets != prev.gary_insets
         || c.displays != prev.displays
 }
 

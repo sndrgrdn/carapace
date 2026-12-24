@@ -617,6 +617,57 @@ void gary_wm_mac_capture_image_release(uint64_t handle) {
     CGImageRelease((CGImageRef)(uintptr_t)handle);
 }
 
+static uint64_t load_image_from_file_url(NSURL *url, bool reject_multi_frame) {
+    if (url == nil || !url.isFileURL) {
+        return 0u;
+    }
+    NSURL *resolved = [url URLByResolvingSymlinksInPath];
+    if (resolved == nil || !resolved.isFileURL) {
+        return 0u;
+    }
+    NSString *path = resolved.path;
+    if (path == nil || path.length == 0u) {
+        return 0u;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL is_dir = NO;
+    if (![fm fileExistsAtPath:path isDirectory:&is_dir] || is_dir) {
+        return 0u;
+    }
+    if (![fm isReadableFileAtPath:path]) {
+        return 0u;
+    }
+    NSNumber *is_regular = nil;
+    if (![resolved getResourceValue:&is_regular forKey:NSURLIsRegularFileKey error:nil] ||
+        is_regular == nil || !is_regular.boolValue) {
+        return 0u;
+    }
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)resolved, NULL);
+    if (src == NULL) {
+        return 0u;
+    }
+    size_t count = CGImageSourceGetCount(src);
+    if (count == 0u || (reject_multi_frame && count != 1u)) {
+        CFRelease(src);
+        return 0u;
+    }
+    NSDictionary *opts = @{
+        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+        (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+        (__bridge id)kCGImageSourceShouldCacheImmediately : @YES,
+        (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @3840,
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0u, (__bridge CFDictionaryRef)opts);
+    if (img == NULL) {
+        img = CGImageSourceCreateImageAtIndex(src, 0u, NULL);
+    }
+    CFRelease(src);
+    if (img == NULL) {
+        return 0u;
+    }
+    return (uint64_t)(uintptr_t)img;
+}
+
 uint64_t gary_wm_mac_load_image_file(const uint8_t *path_ptr, uint64_t path_len) {
     if (path_ptr == NULL || path_len == 0u || path_len > 65536u) {
         return 0u;
@@ -630,28 +681,28 @@ uint64_t gary_wm_mac_load_image_file(const uint8_t *path_ptr, uint64_t path_len)
         }
         NSString *expanded = [raw stringByExpandingTildeInPath];
         NSURL *url = [NSURL fileURLWithPath:expanded];
-        if (url == nil) {
+        return load_image_from_file_url(url, false);
+    }
+}
+
+uint64_t gary_wm_mac_load_desktop_wallpaper(uint32_t display_id) {
+    if (display_id == 0u) {
+        return 0u;
+    }
+    @autoreleasepool {
+        NSScreen *target = nil;
+        for (NSScreen *scr in [NSScreen screens]) {
+            id num = scr.deviceDescription[@"NSScreenNumber"];
+            if ([num isKindOfClass:[NSNumber class]] && [(NSNumber *)num unsignedIntValue] == display_id) {
+                target = scr;
+                break;
+            }
+        }
+        if (target == nil) {
             return 0u;
         }
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
-        if (src == NULL) {
-            return 0u;
-        }
-        NSDictionary *opts = @{
-            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
-            (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
-            (__bridge id)kCGImageSourceShouldCacheImmediately : @YES,
-            (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @3840,
-        };
-        CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0u, (__bridge CFDictionaryRef)opts);
-        if (img == NULL) {
-            img = CGImageSourceCreateImageAtIndex(src, 0u, NULL);
-        }
-        CFRelease(src);
-        if (img == NULL) {
-            return 0u;
-        }
-        return (uint64_t)(uintptr_t)img;
+        NSURL *url = [[NSWorkspace sharedWorkspace] desktopImageURLForScreen:target];
+        return load_image_from_file_url(url, true);
     }
 }
 

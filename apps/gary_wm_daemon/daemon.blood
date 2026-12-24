@@ -186,19 +186,6 @@ priv fn launch_daemon(
     let display_link = gary_wm.macos.DisplayLinkSession.new()
     let cfg_watch: Option<ConfigWatchSource> = try { .Some(ConfigWatchSource.start(paths.config)?) } catch { gary_wm.macos.OsError { .. } => .None }
 
-    let gary_bus_path = default_garyd_socket_path()
-    let bus_stop = std.sync.Atomic.new(false)
-    let bus_out_ch: std.sync.Channel<BusOutMsg> = std.sync.Channel.unbounded()
-    let bus_wake_handoff: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1u64)
-    let bus_wake_pair: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair_nonblocking()?) } catch { std.os.Errno { .. } => .None }
-    let bus_wake_tx: Option<std.os.Fd> = match move bus_wake_pair {
-        .Some((rx, tx)) => match bus_wake_handoff.try_send(move rx) {
-            .Ok(()) => .Some(move tx),
-            .Err(.Full { item }) | .Err(.Closed { item }) => { std.os.close_quiet(move item); std.os.close_quiet(move tx); .None }
-        },
-        .None => .None,
-    }
-
     let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)
     let raw_req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
     let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
@@ -231,7 +218,6 @@ priv fn launch_daemon(
         let ax_task = fork { run_ax_worker(ax_ch, worker_out_ch, shared_writes, shared_resp) }
         let focus_task = fork { run_focus_worker(focus_ch, worker_out_ch, focus_gen, shared_resp, shared_breaker) }
         let io_task = fork { run_io_worker(io_ch, worker_out_ch) }
-        let gary_bus_task = fork { run_gary_bus_worker(gary_bus_path.clone(), bus_stop, worker_out_ch, bus_out_ch, bus_wake_handoff) }
 
         let socket_opt: Option<SocketBridge> = match ready_ch.recv_timeout(2_000_000_000u64) {
             .Ok(ready) => { let sb = SocketBridge.from_ready(move ready); sb.open(); .Some(move sb) }
@@ -257,9 +243,6 @@ priv fn launch_daemon(
         let swipe_comp = SwipeCompositor.new()
         let passes = gary_wm.frames.LatestPasses.new()
         let cmd_tokens = gary_wm.core.Tokens.new()
-        let last_bus_workspaces: Option<Vec<gary_wm.config.GaryBusWorkspaceEntry>> = .None
-        let last_bus_focus: Option<gary_wm.config.GaryBusFocusInfo> = .None
-        let sent_initial_bus_focus = false
 
         let events: Vec<gary_wm.core.Event> = [.Launched(move launch)]
         let running = true
@@ -315,6 +298,7 @@ priv fn launch_daemon(
                         (.AppTerminated, .Some(p)) => events.push(.AppTerminated(p)),
                         (.ActiveSpaceChanged, _) => events.push(.ActiveSpaceChanged),
                         (.ScreenParametersChanged, _) => events.push(.ScreenParametersChanged),
+                        (.DesktopWallpaperChanged, _) => events.push(.DesktopWallpaperChanged),
                         _ => {}
                     }
                 }
@@ -357,7 +341,6 @@ priv fn launch_daemon(
             while worker_out_ch.try_recv() is .Ok(wmsg) {
                 match move wmsg {
                     .Completed(comp) => events.push(.Completed(move comp)),
-                    .Event(ev) => events.push(move ev),
                     .Warning(msg) => write_log_line(gary_wm.core.LogLine.plain(.Warning, move msg)),
                     .ActivateApp(pid) => { let _ = gary_wm.macos.activate_app(pid) }
                 }
@@ -391,7 +374,7 @@ priv fn launch_daemon(
                         .CaptureWallpaper { display, display_id, display_frame, viewport, scale } => {
                             swipe_comp.capture_wallpaper(display, display_id, display_frame, viewport, scale)
                         }
-                        .LoadWallpaperImage { display, path, generation } => swipe_comp.load_wallpaper_image(display, path, generation),
+                        .ClearSwipeWallpapers => swipe_comp.clear_wallpapers(),
                         .ClearSwipeSnapshots => swipe_comp.clear_workspace_snapshots(),
                         .RequestScreenCaptureAccess => { let _ = gary_wm.macos.request_screen_capture_access() }
                         .WatchWindows(ids) => gary_wm.macos.Connection.main_connection().watch_windows(ids),
@@ -409,24 +392,6 @@ priv fn launch_daemon(
                             }
                         }
                         .Notice(n) => {
-                            if n.event == .Workspaces && n.fields.get_view("workspaces") is .Some(.Workspaces(items)) {
-                                let entries: Vec<gary_wm.config.GaryBusWorkspaceEntry> = Vec.with_capacity(items.len())
-                                for item in items {
-                                    entries.push(gary_wm.config.GaryBusWorkspaceEntry {
-                                        id: item.id.clone(), monitor: item.monitor.clone(),
-                                        focused: item.focused, visible: item.visible, occupied: item.occupied,
-                                    })
-                                }
-                                let changed = match last_bus_workspaces {
-                                    .Some(prev) => prev != entries,
-                                    .None => true,
-                                }
-                                if changed {
-                                    last_bus_workspaces = .Some(entries.clone())
-                                    let _ = bus_out_ch.try_send(.UpdateWorkspaces(move entries))
-                                    if bus_wake_tx is .Some(wtx) { notify_bus_wake(wtx) }
-                                }
-                            }
                             if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
                                 sb.publish(n)
                                 if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
@@ -477,21 +442,9 @@ priv fn launch_daemon(
                         },
                     }
                 }
-                if running && core.lifecycle == .Running {
-                    let cur_focus = core.focused_bus_info()
-                    if !sent_initial_bus_focus || cur_focus != last_bus_focus {
-                        sent_initial_bus_focus = true
-                        last_bus_focus = cur_focus.clone()
-                        let _ = bus_out_ch.try_send(.UpdateFocus(move cur_focus))
-                        if bus_wake_tx is .Some(wtx) { notify_bus_wake(wtx) }
-                    }
-                }
             }
         }
 
-        bus_stop.store(true, .Relaxed)
-        std.sync.Channel.close(bus_out_ch)
-        if bus_wake_tx is .Some(wtx) { notify_bus_wake(wtx) }
         std.sync.Channel.close(raw_req_ch)
         std.sync.Channel.close(frame_ch0); std.sync.Channel.close(frame_ch1)
         std.sync.Channel.close(frame_ch2); std.sync.Channel.close(frame_ch3)
@@ -512,11 +465,8 @@ priv fn launch_daemon(
         if move app_delegate is .Some(dg) { dg.close() }
         socket_task.join(); socket_wake_task.join()
         frame_task0.join(); frame_task1.join(); frame_task2.join(); frame_task3.join()
-        ax_task.join(); focus_task.join(); io_task.join(); gary_bus_task.join()
+        ax_task.join(); focus_task.join(); io_task.join()
     }
-    if move bus_wake_tx is .Some(wtx) { std.os.close_quiet(move wtx) }
-    std.sync.Channel.close_drain(move bus_wake_handoff, { move fd => std.os.close_quiet(move fd) })
-    std.sync.Channel.release(move bus_out_ch)
     let _ = std.sync.Mutex.into_inner(move shared_writes)
     let _ = std.sync.Mutex.into_inner(move shared_resp)
     let _ = std.sync.Mutex.into_inner(move shared_breaker)

@@ -426,7 +426,7 @@ test "240hz interactions: animated layout, borders, resize, workspace switch, an
     assert swipe_settled
 }
 
-test "swipe wallpaper fixed vs slide modes and garyd wallpaper generation caching" {
+test "swipe wallpaper fixed vs slide modes and native wallpaper invalidation" {
     let d = Driver.new(WorldConfig.default())
     d.world.screen_capture_authorized = true
     d.world.apply(.WriteConfig("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'fixed'\n"))
@@ -435,111 +435,84 @@ test "swipe wallpaper fixed vs slide modes and garyd wallpaper generation cachin
     let _ = d.settle_ms(200)
     assert d.wm.config.swipe.wallpaper == .Fixed
 
-    let fixed_fx = d.step_wm(.ScreenParametersChanged)
+    let fixed_screen_fx = d.step_wm(.ScreenParametersChanged)
+    let saw_fixed_clear_wp = false
     let saw_fixed_capture = false
-    for eff in fixed_fx {
+    let saw_fixed_clear_snaps = false
+    for eff in fixed_screen_fx {
+        if eff is .ClearSwipeWallpapers { saw_fixed_clear_wp = true }
         if eff is .CaptureWallpaper { .. } { saw_fixed_capture = true }
-        assert !(eff is .LoadWallpaperImage { .. })
+        if eff is .ClearSwipeSnapshots { saw_fixed_clear_snaps = true }
     }
-    assert saw_fixed_capture
+    assert saw_fixed_clear_wp && saw_fixed_capture && !saw_fixed_clear_snaps
+
+    let wp_change_fixed = d.step_wm(.DesktopWallpaperChanged)
+    let saw_wp_clear = false
+    let saw_wp_recapture = false
+    for eff in wp_change_fixed {
+        if eff is .ClearSwipeWallpapers { saw_wp_clear = true }
+        if eff is .CaptureWallpaper { .. } { saw_wp_recapture = true }
+    }
+    assert saw_wp_clear && saw_wp_recapture
+
+    let space_change_fixed = d.step_wm(.ActiveSpaceChanged)
+    let saw_space_clear = false
+    let saw_space_recapture = false
+    for eff in space_change_fixed {
+        if eff is .ClearSwipeWallpapers { saw_space_clear = true }
+        if eff is .CaptureWallpaper { .. } { saw_space_recapture = true }
+    }
+    assert saw_space_clear && saw_space_recapture
 
     let slide_cfg = gary_wm.config.Config.parse("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
-    let slide_no_garyd_fx = d.step_wm(.ConfigChanged(.Ok(slide_cfg)))
-    let saw_capture_fallback = false
+    let slide_fx = d.step_wm(.ConfigChanged(.Ok(slide_cfg)))
+    let saw_slide_capture = false
     let saw_clear_on_mode_switch = false
-    for eff in slide_no_garyd_fx {
-        if eff is .CaptureWallpaper { .. } { saw_capture_fallback = true }
+    for eff in slide_fx {
+        if eff is .CaptureWallpaper { .. } { saw_slide_capture = true }
         if eff is .ClearSwipeSnapshots { saw_clear_on_mode_switch = true }
-        assert !(eff is .LoadWallpaperImage { .. })
     }
-    assert saw_capture_fallback && saw_clear_on_mode_switch
+    assert saw_slide_capture && saw_clear_on_mode_switch
 
     let same_mode_cfg = gary_wm.config.Config.parse("workspaces = 4\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
     for eff in d.step_wm(.ConfigChanged(.Ok(same_mode_cfg))) {
         assert !(eff is .ClearSwipeSnapshots)
     }
 
-    let wp1 = gary_wm.config.GaryWallpaper { static_path: "/tmp/wall-default.png", video_path: .None, fit: .Fill, displays: std.OrderedMap.new(), generation: 1u64 }
-    let wp1_fx = d.step_wm(.GaryWallpaper(wp1.clone()))
-    let loaded_paths: Vec<(str, u64)> = []
-    for eff in wp1_fx {
-        assert !(eff is .CaptureWallpaper { .. })
-        if eff is .LoadWallpaperImage { path, generation, .. } { loaded_paths.push((path.clone(), generation)) }
+    let wp_change_slide = d.step_wm(.DesktopWallpaperChanged)
+    let saw_slide_wp_clear = false
+    let saw_slide_snaps_clear = false
+    let saw_slide_wp_recapture = false
+    for eff in wp_change_slide {
+        if eff is .ClearSwipeWallpapers { saw_slide_wp_clear = true }
+        if eff is .ClearSwipeSnapshots { saw_slide_snaps_clear = true }
+        if eff is .CaptureWallpaper { .. } { saw_slide_wp_recapture = true }
     }
-    assert loaded_paths.len() == 1u64 && loaded_paths[0u64].0 == "/tmp/wall-default.png" && loaded_paths[0u64].1 == 1u64
-
-    for eff in d.step_wm(.ScreenParametersChanged) {
-        assert !(eff is .LoadWallpaperImage { .. }) && !(eff is .CaptureWallpaper { .. })
-    }
-
-    let wp2 = gary_wm.config.GaryWallpaper { static_path: "/tmp/wall-next.png", video_path: .None, fit: .Fill, displays: std.OrderedMap.new(), generation: 2u64 }
-    let saw_gen2 = false
-    for eff in d.step_wm(.GaryWallpaper(wp2)) {
-        if eff is .LoadWallpaperImage { path, generation, .. } && path == "/tmp/wall-next.png" && generation == 2u64 { saw_gen2 = true }
-    }
-    assert saw_gen2
-
-    let saw_fallback_after_disc = false
-    for eff in d.step_wm(.GaryBusDisconnected) {
-        if eff is .CaptureWallpaper { .. } { saw_fallback_after_disc = true }
-    }
-    assert saw_fallback_after_disc
+    assert saw_slide_wp_clear && saw_slide_snaps_clear && saw_slide_wp_recapture
 
     let back_fixed_cfg = gary_wm.config.Config.parse("workspaces = 4\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'fixed'\n")?
     let saw_clear_back_fixed = false
     for eff in d.step_wm(.ConfigChanged(.Ok(back_fixed_cfg))) {
         if eff is .ClearSwipeSnapshots { saw_clear_back_fixed = true }
     }
-    assert saw_clear_back_fixed
-
-    let ins_map: std.OrderedMap<str, gary_wm.config.ScreenInsets> = std.OrderedMap.new()
-    ins_map.insert("*", gary_wm.config.ScreenInsets { top: 40i64, bottom: 0i64, left: 0i64, right: 0i64 })
-    let saw_clear_on_insets = false
-    for eff in d.step_wm(.GaryInsets(gary_wm.config.GaryInsets { pid: .None, displays: move ins_map })) {
-        if eff is .ClearSwipeSnapshots { saw_clear_on_insets = true }
-    }
-    assert saw_clear_on_insets
-
-    let saw_fixed_disc_capture = false
-    let saw_fixed_disc_clear = false
-    for eff in d.step_wm(.GaryBusDisconnected) {
-        if eff is .CaptureWallpaper { .. } { saw_fixed_disc_capture = true }
-        if eff is .ClearSwipeSnapshots { saw_fixed_disc_clear = true }
-    }
-    assert saw_fixed_disc_capture && saw_fixed_disc_clear && d.wm.check_invariants().is_ok()
+    assert saw_clear_back_fixed && d.wm.check_invariants().is_ok()
 }
 
-test "garyd bus theme and insets survive wm.toml reload and reset on disconnect" {
+test "standalone border colors and themes apply and reload cleanly" {
     let d = Driver.new(WorldConfig.default())
-    d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n[borders]\nactive-color = 'gary:accent'\n"))
+    d.world.apply(.WriteConfig("workspaces = 2\n[animations]\nenabled = false\n[borders]\nactive-color = '#7aa2f7/0.5'\ninactive-color = '#565f89'\n"))
     d.world.apply(.GrantAccessibility)
     let _ = d.launch()
     assert d.settle_ms(200) is .Ok(())
 
-    let live_accent = gary_wm.config.Color.rgb(0.9, 0.2, 0.3)
-    let colors: std.OrderedMap<str, gary_wm.config.Color> = std.OrderedMap.new()
-    colors.insert("accent", live_accent)
-    let live_pal = gary_wm.config.GaryPalette { mode: .Dark, colors: move colors }
-    let disp_insets: std.OrderedMap<str, gary_wm.config.ScreenInsets> = std.OrderedMap.new()
-    disp_insets.insert("*", gary_wm.config.ScreenInsets { top: 38i64, bottom: 0i64, left: 0i64, right: 0i64 })
-    let live_ins = gary_wm.config.GaryInsets { pid: .None, displays: move disp_insets }
+    let base_hex = gary_wm.config.Color.from_hex("#7aa2f7") catch { gary_wm.config.Error { .. } => gary_wm.config.Color.rgb(0.0, 0.0, 0.0) }
+    assert d.wm.look().active_color == gary_wm.config.Color { red: base_hex.red, green: base_hex.green, blue: base_hex.blue, alpha: 0.5 }
 
-    let _ = d.step_wm(.GaryTheme { palette: live_pal.clone(), preview: false })
-    let _ = d.step_wm(.GaryInsets(live_ins.clone()))
-    assert d.wm.config.gary_palette == live_pal
-    assert d.wm.config.gary_insets == live_ins
-    assert d.wm.look().active_color == live_accent
-
-    let reloaded = gary_wm.config.Config.parse("workspaces = 3\n[animations]\nenabled = false\n[borders]\nactive-color = 'gary:accent'\n")?
+    let reloaded = gary_wm.config.Config.parse("workspaces = 3\n[animations]\nenabled = false\n[borders]\nactive-color = '#ff0088cc'\n")?
     let _ = d.step_wm(.ConfigChanged(.Ok(move reloaded)))
     assert d.wm.config.workspaces.get() == 3u64
-    assert d.wm.config.gary_palette == live_pal
-    assert d.wm.config.gary_insets == live_ins
-    assert d.wm.look().active_color == live_accent
-
-    let _ = d.step_wm(.GaryBusDisconnected)
-    assert d.wm.config.gary_palette == gary_wm.config.GaryPalette.default()
-    assert d.wm.config.gary_insets == gary_wm.config.GaryInsets.default()
+    let reloaded_hex = gary_wm.config.Color.from_hex("#ff0088cc") catch { gary_wm.config.Error { .. } => gary_wm.config.Color.rgb(0.0, 0.0, 0.0) }
+    assert d.wm.look().active_color == reloaded_hex
     assert d.wm.check_invariants().is_ok()
 }
 

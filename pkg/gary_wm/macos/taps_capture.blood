@@ -460,6 +460,18 @@ pub fn load_image_file(path: str) -> Option<CapturedImage> needs { MacOverlays }
     }
 }
 
+pub fn load_desktop_wallpaper(display_id: u32) -> Option<CapturedImage> needs { MacOverlays } {
+    if display_id == 0u32 {
+        return .None
+    }
+    let h: u64 = MacOverlays.load_desktop_wallpaper(display_id)
+    if h == 0u64 {
+        .None
+    } else {
+        .Some(CapturedImage { handle: h })
+    }
+}
+
 pub fn screen_capture_authorized() -> bool needs { MacOverlays } {
     MacOverlays.capture_authorized() != 0u8
 }

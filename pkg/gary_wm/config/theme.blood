@@ -2,70 +2,78 @@ namespace gary_wm.config
 
 priv const ACCENT_TOKEN: str = "accent"
 
-@derive(std.Eq, std.Ord, std.Hash)
-pub struct GaryKey {
-    priv value: str,
+priv fn all_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() {
+        return false
+    }
+    for i in 0u64..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    true
 }
 
-pub const GaryKey.MAX_LEN: u64 = 48u64
-
-pub fn GaryKey.new(key: str) -> Option<GaryKey> {
-    if key.is_empty() || key.len() > GaryKey.MAX_LEN || !is_palette_key(key) {
+pub fn parse_opacity(w: str) -> Option<f64> {
+    let u: view str = if w.starts_with("-") { w[1u64..w.len()] } else { w }
+    let (hi, lo): (view str, view str) = match gary_wm.types.split_once_byte(u, '.') {
+        .Some((h, l)) => (h, l),
+        .None => (u, "0"),
+    }
+    if !all_ascii_digits(hi) || !all_ascii_digits(lo) {
         return .None
     }
-    .Some(GaryKey { value: key.clone() })
-}
-
-pub fn GaryKey.as_str(k: GaryKey) -> view str {
-    k.value
-}
-
-impl std.Show for GaryKey {
-    fn show(x: GaryKey, mut s: str) {
-        s.push(x.value)
+    let res: Result<f64, std.Malformed> = try std.num.parse_f64(w)
+    match res {
+        .Ok(a) => if !std.f64.is_nan(a) && a >= 0.0 && a <= 1.0 { .Some(a + 0.0) } else { .None },
+        .Err(_) => .None,
     }
 }
 
-@derive(std.Eq)
+@derive(std.Copy, std.Eq)
 pub enum ColorSpec {
     Fixed { color: Color },
     Accent { alpha: f64 },
-    Gary { key: GaryKey, alpha: Option<f64> },
 }
 
-priv fn with_alpha(color: Color, alpha: Option<f64>) -> Color {
-    match alpha {
-        .Some(a) => Color {
-            red: color.red,
-            green: color.green,
-            blue: color.blue,
-            alpha: a,
-        },
-        .None => color,
-    }
-}
+priv const COLOR_SPEC_EXPECTED: str = "expected '#rrggbb', '#rrggbbaa', '#rrggbb/<opacity>', 'accent' or 'accent/<opacity>'"
 
 pub fn ColorSpec.parse(text: str) -> ColorSpec fails { Error } {
-    if parse_gary_color(text)? is .Some(r) {
-        let .Some(key) = GaryKey.new(r.key) else {
-            fail Error.new("'$text' is not a Gary palette colour, expected 'gary:<key>' or 'gary:<key>/<opacity>'")
-        }
-        return .Gary {
-            key: move key,
-            alpha: r.alpha,
-        }
-    }
     if text.starts_with("#") {
-        let c: Color = Color.from_hex(text) catch {
-            Error { .. } => fail Error.new("'$text' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+        match gary_wm.types.split_once_byte(text, '/') {
+            .Some((hex_part, opacity_part)) => {
+                if hex_part.len() != 7u64 {
+                    fail Error.new("'$text' is not a colour, $COLOR_SPEC_EXPECTED")
+                }
+                let c: Color = Color.from_hex(hex_part) catch {
+                    Error { .. } => fail Error.new("'$text' is not a colour, $COLOR_SPEC_EXPECTED")
+                }
+                let .Some(alpha) = parse_opacity(opacity_part) else {
+                    fail Error.new("'$text' is not a colour: opacity must be a number from 0 to 1")
+                }
+                return .Fixed {
+                    color: Color {
+                        red: c.red,
+                        green: c.green,
+                        blue: c.blue,
+                        alpha: alpha,
+                    },
+                }
+            }
+            .None => {
+                let c: Color = Color.from_hex(text) catch {
+                    Error { .. } => fail Error.new("'$text' is not a colour, $COLOR_SPEC_EXPECTED")
+                }
+                return .Fixed { color: c }
+            }
         }
-        return .Fixed { color: c }
     }
     if text == ACCENT_TOKEN {
         return .Accent { alpha: 1.0 }
     }
     if !text.starts_with("accent/") {
-        fail Error.new("'$text' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+        fail Error.new("'$text' is not a colour, $COLOR_SPEC_EXPECTED")
     }
     let w: view str = text[7u64..text.len()]
     let .Some(alpha) = parse_opacity(w) else {
@@ -74,18 +82,14 @@ pub fn ColorSpec.parse(text: str) -> ColorSpec fails { Error } {
     .Accent { alpha: alpha }
 }
 
-pub fn ColorSpec.resolve_with(spec: ColorSpec, accent: Color, palette: GaryPalette) -> Option<Color> {
+pub fn ColorSpec.resolve(spec: ColorSpec, accent: Color) -> Color {
     match spec {
-        .Fixed { color } => .Some(color),
-        .Accent { alpha } => .Some(Color {
+        .Fixed { color } => color,
+        .Accent { alpha } => Color {
             red: accent.red,
             green: accent.green,
             blue: accent.blue,
             alpha: alpha,
-        }),
-        .Gary { key, alpha } => match palette.color(key.as_str()) {
-            .Some(c) => .Some(with_alpha(c, alpha)),
-            .None => .None,
         },
     }
 }
@@ -99,14 +103,6 @@ impl std.Show for ColorSpec {
                 if alpha != 1.0 {
                     s.push("/")
                     s.push(format_alpha(alpha))
-                }
-            }
-            .Gary { key, alpha } => {
-                s.push("gary:")
-                s.push(key.as_str())
-                if alpha is .Some(a) {
-                    s.push("/")
-                    s.push(format_alpha(a))
                 }
             }
         }
@@ -153,7 +149,7 @@ impl std.Show for ThemeKey {
     }
 }
 
-@derive(std.Eq)
+@derive(std.Copy, std.Eq)
 pub enum ThemeSetting {
     ActiveColor { spec: ColorSpec },
     InactiveColor { spec: ColorSpec },
@@ -229,11 +225,11 @@ pub fn ThemeTable.default() -> ThemeTable {
 pub fn ThemeTable.get(t: ThemeTable, key: ThemeKey) -> Option<ThemeSetting> {
     match key {
         .ActiveColor => match t.active_color {
-            .Some(spec) => .Some(.ActiveColor { spec: spec.clone() }),
+            .Some(spec) => .Some(.ActiveColor { spec: spec }),
             .None => .None,
         },
         .InactiveColor => match t.inactive_color {
-            .Some(spec) => .Some(.InactiveColor { spec: spec.clone() }),
+            .Some(spec) => .Some(.InactiveColor { spec: spec }),
             .None => .None,
         },
         .Width => match t.width {
@@ -323,13 +319,6 @@ priv fn read_border_color(
     match move spec {
         .Fixed { color } => (.Some(color), .None),
         .Accent { alpha } => (.None, .Some(.Accent { alpha: alpha })),
-        .Gary { key: gary_key, alpha } => {
-            let fallback: Option<Color> = match GaryPalette.default().color(gary_key.as_str()) {
-                .Some(c) => .Some(with_alpha(c, alpha)),
-                .None => .None,
-            }
-            (fallback, .Some(.Gary { key: move gary_key, alpha: alpha }))
-        }
     }
 }
 

@@ -12,8 +12,6 @@ pub fn Wm.apply_config(
     match move load {
         .Ok(cfg) => {
             let next_cfg = move cfg
-            next_cfg.gary_palette = wm.config.gary_palette.clone()
-            next_cfg.gary_insets = wm.config.gary_insets.clone()
             let started = wm.lifecycle.started()
             let unchanged = started && wm.config_error.is_none() && next_cfg == wm.config
             let previous = std.mem.replace(mut wm.config, move next_cfg)
@@ -60,102 +58,6 @@ pub fn Wm.apply_config(
     let enabled = wm.enablement.is_enabled()
     wm.propagate_enabled(enabled, mut fx)
     warnings
-}
-
-priv fn Wm.set_gary_palette(
-    mut wm: Wm,
-    move palette: gary_wm.config.GaryPalette,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    if wm.config.gary_palette == palette {
-        return
-    }
-    wm.config.gary_palette = move palette
-    let ev = wm.theme_config()
-    let _ = wm.theme_step(move ev, mut fx)
-}
-
-priv fn Wm.set_gary_insets(
-    mut wm: Wm,
-    move insets: gary_wm.config.GaryInsets,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    if wm.config.gary_insets == insets {
-        return
-    }
-    let previous = wm.config.clone()
-    wm.config.gary_insets = move insets
-    if wm.lifecycle.started() {
-        let _ = wm.coord_update_config(previous, mut fx)
-        wm.swipe_clear_snapshots(mut fx)
-    }
-}
-
-pub fn Wm.apply_gary_theme(
-    mut wm: Wm,
-    move palette: gary_wm.config.GaryPalette,
-    _preview: bool,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    wm.set_gary_palette(move palette, mut fx)
-}
-
-pub fn Wm.apply_gary_insets(
-    mut wm: Wm,
-    move insets: gary_wm.config.GaryInsets,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    wm.set_gary_insets(move insets, mut fx)
-}
-
-pub fn Wm.apply_gary_wallpaper(
-    mut wm: Wm,
-    move wallpaper: gary_wm.config.GaryWallpaper,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    if wm.gary_wallpaper is .Some(prev) {
-        if prev == wallpaper {
-            return
-        }
-    }
-    wm.gary_wallpaper = .Some(move wallpaper)
-    if wm.lifecycle.started() {
-        wm.swipe_capture_wallpapers(mut fx)
-    }
-}
-
-pub fn Wm.handle_gary_bus_disconnected(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    wm.gary_wallpaper = .None
-    wm.loaded_wallpaper_gen = std.OrderedMap.new()
-    wm.set_gary_palette(gary_wm.config.GaryPalette.default(), mut fx)
-    wm.set_gary_insets(gary_wm.config.GaryInsets.default(), mut fx)
-    if wm.lifecycle.started() {
-        wm.swipe_capture_wallpapers(mut fx)
-    }
-}
-
-pub fn Wm.focused_bus_info(wm: Wm) -> Option<gary_wm.config.GaryBusFocusInfo> {
-    let .Some(wid) = wm.focus.last else { return .None }
-    let .Some(w) = wm.coordinator.table.windows.get_view(wid) else { return .None }
-    let ws: str = match wm.virtual_ws.workspace_of(wid) {
-        .Some(n) => "${n.get()}",
-        .None => "",
-    }
-    let app_name: str = match w.app_name {
-        .Some(n) => n.clone(),
-        .None => "",
-    }
-    let bundle_id: str = match w.bundle_id {
-        .Some(b) => b.clone(),
-        .None => "",
-    }
-    .Some(gary_wm.config.GaryBusFocusInfo {
-        window_id: wid.get(),
-        workspace: move ws,
-        app_name: move app_name,
-        bundle_id: move bundle_id,
-        title: "",
-    })
 }
 
 pub fn Wm.start_reload(mut wm: Wm, move to: ReplyTo, mut fx: Vec<Effect>) {
@@ -238,7 +140,6 @@ pub fn Wm.theme_config(wm: Wm) -> ThemeEvent {
         base: wm.config.border_specs.clone(),
         themes: wm.config.themes.clone(),
         selection: wm.config.theme.clone(),
-        gary_palette: wm.config.gary_palette.clone(),
     })
 }
 

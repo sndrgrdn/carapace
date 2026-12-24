@@ -380,8 +380,19 @@ test "border width edge cases, color specs, and diagnostic errors" {
     let r_err: Result<ColorSpec, Error> = try ColorSpec.parse("red")
     assert r_err is .Err(_)
     if r_err is .Err(e) {
-        assert e.message == "'red' is not a colour, expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'"
+        assert e.message == "'red' is not a colour, expected '#rrggbb', '#rrggbbaa', '#rrggbb/<opacity>', 'accent' or 'accent/<opacity>'"
     }
+    let hex_alpha: ColorSpec = ColorSpec.parse("#7aa2f7/0.5") catch {
+        Error { .. } => { assert false; .Accent { alpha: 1.0 } }
+    }
+    let exp_hex: Color = Color.from_hex("#7aa2f7") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
+    assert hex_alpha == .Fixed { color: Color { red: exp_hex.red, green: exp_hex.green, blue: exp_hex.blue, alpha: 0.5 } }
+    let hex_bad_alpha: Result<ColorSpec, Error> = try ColorSpec.parse("#7aa2f7/2")
+    if hex_bad_alpha is .Err(e) {
+        assert e.message == "'#7aa2f7/2' is not a colour: opacity must be a number from 0 to 1"
+    }
+    let gary_rejected: Result<ColorSpec, Error> = try ColorSpec.parse("gary:accent")
+    assert gary_rejected is .Err(_)
     let o_err: Result<ColorSpec, Error> = try ColorSpec.parse("accent/2")
     if o_err is .Err(e) {
         assert e.message == "'accent/2' is not a colour: the accent's opacity must be a number from 0 to 1"
@@ -436,7 +447,7 @@ test "border width edge cases, color specs, and diagnostic errors" {
     }
 }
 
-test "unknown keys, unicode whitespace, and gary integration" {
+test "unknown keys, unicode whitespace, and standalone color specs" {
     let unknown_cases: [str; 5] = [
         "follow-space-order = 'yes'\n",
         "[scrolling]\nx = 1\n",
@@ -472,7 +483,7 @@ test "unknown keys, unicode whitespace, and gary integration" {
     assert default_config_staged_path(cfg_path) == "/Users/test/.config/gary/.wm.toml.gary-wm-default"
     files.insert(
         cfg_path.clone(),
-        "[gaps]\nouter = { top = 'gary-bar+8', bottom = 8, left = 8, right = 8 }\n[display.dell]\ngaps.outer.top = 'gary-bar'\n[borders]\nactive-color = 'gary:accent'\ninactive-color = 'gary:muted/0.5'\n[themes.short]\nactive-color = 'gary:short'\n",
+        "[gaps]\nouter = { top = 40, bottom = 8, left = 8, right = 8 }\n[display.dell]\ngaps.outer.top = 32\n[borders]\nactive-color = '#7aa2f7'\ninactive-color = '#565f89/0.5'\n[themes.short]\nactive-color = '#7aa2f7/0.8'\n",
     )
     let loaded: Config = provide { MemConfigSourceLayer(files) } {
         Config.load(cfg_path) catch {
@@ -480,25 +491,21 @@ test "unknown keys, unicode whitespace, and gary integration" {
         }
     }
     let dell: Monitor = Monitor.new("DELL U2720Q", false, 2u64)
-    assert loaded.gaps.outer.top == DEFAULT_BAR_HEIGHT + 8i64
-    assert loaded.gaps_for(dell).outer.top == DEFAULT_BAR_HEIGHT
-    let .Some(ac_exp) = GaryPalette.default().color("accent") else { assert false; return }
+    assert loaded.gaps.outer.top == 40i64
+    assert loaded.gaps_for(dell).outer.top == 32i64
+    let ac_exp: Color = Color.from_hex("#7aa2f7") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
     assert loaded.borders.active_color == ac_exp
-    let .Some(ic_base) = GaryPalette.default().color("muted") else { assert false; return }
+    let ic_base: Color = Color.from_hex("#565f89") catch { Error { .. } => Color.rgb(0.0, 0.0, 0.0) }
     assert loaded.borders.inactive_color == Color { red: ic_base.red, green: ic_base.green, blue: ic_base.blue, alpha: 0.5 }
     let .Some(short_theme) = ThemeName.new("short") else { assert false; return }
     let .Some(short_tbl) = loaded.themes.get_view(short_theme) else { assert false; return }
-    let .Some(short_key) = GaryKey.new("short") else { assert false; return }
-    assert short_tbl.active_color == .Some(.Gary { key: move short_key, alpha: .None })
+    assert short_tbl.active_color == .Some(.Fixed { color: Color { red: ac_exp.red, green: ac_exp.green, blue: ac_exp.blue, alpha: 0.8 } })
     assert loaded.warnings.is_empty()
 
-    let custom_cfg: Config = parse_ok("[borders]\nactive-color = 'gary:custom_key'\n")
-    let .Some(custom_key) = GaryKey.new("custom_key") else { assert false; return }
-    assert custom_cfg.border_specs.active_color == .Some(.Gary { key: move custom_key, alpha: .None })
-    let _ = parse_err("[borders]\nactive-color = 'gary:'\n")
-    let _ = parse_err("[borders]\nactive-color = 'gary:accent/2'\n")
-    let _ = parse_err("[gaps]\nouter.top = 'gary-bar+x'\n")
-    assert parse_ok("[gaps]\nouter.top = 'gary-bar-40'\n").gaps.outer.top == -8i64
+    let _ = parse_err("[borders]\nactive-color = 'gary:accent'\n")
+    let _ = parse_err("[borders]\nactive-color = '#7aa2f7/2'\n")
+    let _ = parse_err("[borders]\nactive-color = '#7aa2f7ff/0.5'\n")
+    let _ = parse_err("[gaps]\nouter.top = 'gary-bar'\n")
 }
 
 test "keys, combos, workspace plan, swipe, and diff predicates" {
@@ -630,188 +637,6 @@ test "keys, combos, workspace plan, swipe, and diff predicates" {
     }
 }
 
-test "gary color specs and display insets lookup" {
-    let empty = GaryInsets.default()
-    assert empty.pid.is_none() && empty.is_empty()
-    assert empty.for_display(1u32, "UUID-1") == ScreenInsets.ZERO
-
-    let displays: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.new()
-    displays.insert("cg-0", ScreenInsets { top: 14i64, bottom: 0i64, left: 0i64, right: 0i64 })
-    displays.insert("UUID-A", ScreenInsets { top: 0i64, bottom: 18i64, left: 0i64, right: 0i64 })
-    displays.insert("*", ScreenInsets { top: 0i64, bottom: 0i64, left: 6i64, right: 0i64 })
-    let insets = GaryInsets { pid: .Some(77u32), displays: move displays }
-    assert insets.for_display(0u32, "UUID-A").top == 14i64
-    assert insets.for_display(9u32, "UUID-A").bottom == 18i64
-    assert insets.for_display(9u32, "UUID-OTHER").left == 6i64
-    assert insets.for_display(9u32, "").left == 6i64
-
-    let spec: ColorSpec = ColorSpec.parse("gary:accent/0.67") catch {
-        Error { .. } => { assert false; .Accent { alpha: 1.0 } }
-    }
-    assert std.text.show(spec) == "gary:accent/0.67"
-    let bare: ColorSpec = ColorSpec.parse("gary:muted") catch {
-        Error { .. } => { assert false; .Accent { alpha: 1.0 } }
-    }
-    assert std.text.show(bare) == "gary:muted"
-    let neg_zero: ColorSpec = ColorSpec.parse("gary:accent/-0") catch {
-        Error { .. } => { assert false; .Accent { alpha: 1.0 } }
-    }
-    assert std.text.show(neg_zero) == "gary:accent/0"
-    assert GaryKey.new("").is_none()
-    assert GaryKey.new("bad key").is_none()
-    assert GaryKey.new("a_valid-key123").is_some()
-}
-
-priv fn test_push_f64s(mut buf: std.bytes.Bytes, vals: [f64]) {
-    for v in vals { buf.push_u64_le(std.f64.to_bits(v)) }
-}
-
-priv fn test_build_frame(tag: u8, body: [u8]) -> Vec<u8> {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + body.len())
-    buf.push_u32_le((2u64 + body.len()).to_u32())
-    buf.push_byte(WIRE_VERSION)
-    buf.push_byte(tag)
-    buf.push_bytes(body)
-    buf.into_vec()
-}
-
-test "gary_bus binary codec, streaming decoder, and reconnect state machine" {
-    let hello: Vec<u8> = encode_hello("gary-wm")
-    assert std.bytes.load_u32_le(hello, 0u64) == 13u32 && hello[4u64] == WIRE_VERSION
-    assert hello[5u64] == TAG_REQ_HELLO && std.bytes.load_u32_le(hello, 6u64) == 7u32
-
-    let sub: Vec<u8> = encode_subscribe_wm()
-    assert std.bytes.load_u32_le(sub, 0u64) == 10u32 && sub[4u64] == WIRE_VERSION && sub[5u64] == TAG_REQ_SET_SUBSCRIPTIONS
-    assert std.bytes.load_u32_le(sub, 6u64) == 4u32 && sub[10u64] == TOPIC_THEME && sub[11u64] == TOPIC_DISPLAYS
-    assert sub[12u64] == TOPIC_INSETS && sub[13u64] == TOPIC_WALLPAPER
-
-    let ws_frame: Vec<u8> = encode_update_workspaces([
-        GaryBusWorkspaceEntry { id: "1", monitor: "1", focused: true, visible: true, occupied: true },
-        GaryBusWorkspaceEntry { id: "2", monitor: "1", focused: false, visible: false, occupied: false },
-    ])
-    assert ws_frame[4u64] == WIRE_VERSION && ws_frame[5u64] == TAG_REQ_UPDATE_WORKSPACES && std.bytes.load_u32_le(ws_frame, 6u64) == 2u32
-
-    let focus_none: Vec<u8> = encode_update_focus(.None)
-    assert focus_none.len() == 7u64 && focus_none[5u64] == TAG_REQ_UPDATE_FOCUS && focus_none[6u64] == 0u8
-    let focus_some: Vec<u8> = encode_update_focus(.Some(GaryBusFocusInfo {
-        window_id: 42u32, workspace: "1", app_name: "Ghostty", bundle_id: "com.mitchellh.ghostty", title: "shell",
-    }))
-    assert focus_some[4u64] == WIRE_VERSION && focus_some[5u64] == TAG_REQ_UPDATE_FOCUS && focus_some[6u64] == 1u8
-    assert std.bytes.load_u32_le(focus_some, 7u64) == 42u32
-
-    let welcome_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    welcome_body.push_u64_le(7u64)
-    let welcome_frame: Vec<u8> = test_build_frame(TAG_MSG_WELCOME, welcome_body.view_of())
-    assert decode_bus_message(welcome_frame)? == .Welcome { client: 7u64 }
-
-    let pong_frame: Vec<u8> = test_build_frame(TAG_MSG_PONG, [])
-    assert decode_bus_message(pong_frame)? == .Pong
-
-    let err_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    write_str_view(mut err_body, "bad request")
-    assert decode_bus_message(test_build_frame(TAG_MSG_ERROR, err_body.view_of()))? == .Error { message: "bad request" }
-
-    let theme_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    theme_body.push_byte(0u8)
-    theme_body.push_u32_le(2u32)
-    write_str_view(mut theme_body, "background")
-    test_push_f64s(mut theme_body, [0.1, 0.1, 0.15, 1.0])
-    write_str_view(mut theme_body, "accent")
-    test_push_f64s(mut theme_body, [0.5, 0.6, 0.95, 1.0])
-    write_str_view(mut theme_body, "SF Pro")
-    test_push_f64s(mut theme_body, [13.0, 15.0, 2.0, 12.0, 12.0, 6.0, 14.0, 32.0, 10.0])
-    theme_body.push_byte(1u8)
-    test_push_f64s(mut theme_body, [0.28])
-    theme_body.push_byte(1u8)
-    match decode_bus_message(test_build_frame(TAG_MSG_THEME, theme_body.view_of()))? {
-        .Theme { palette, preview } => assert preview && palette.mode is .Dark && palette.colors.contains("accent"),
-        _ => assert false,
-    }
-
-    let insets_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    insets_body.push_u32_le(2u32)
-    write_str_view(mut insets_body, "cg-1")
-    test_push_f64s(mut insets_body, [32.0, 0.0, 0.0, 0.0])
-    write_str_view(mut insets_body, "cg-2")
-    test_push_f64s(mut insets_body, [0.0, 0.0, 0.0, 0.0])
-    match decode_bus_message(test_build_frame(TAG_MSG_INSETS, insets_body.view_of()))? {
-        .Insets { insets } => assert insets.displays.len() == 1u64 && insets.for_display(1u32, "").top == 32i64,
-        _ => assert false,
-    }
-
-    let disp_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    disp_body.push_u32_le(1u32)
-    write_str_view(mut disp_body, "cg-1")
-    disp_body.push_u64_le(0u64)
-    test_push_f64s(mut disp_body, [0.0, 0.0, 1728.0, 1117.0, 32.0])
-    disp_body.push_byte(1u8)
-    test_push_f64s(mut disp_body, [760.0, 968.0])
-    disp_body.push_u32_le(120u32)
-    match decode_bus_message(test_build_frame(TAG_MSG_DISPLAYS, disp_body.view_of()))? {
-        .Displays { displays } => assert displays.len() == 1u64 && displays[0].id == "cg-1" && displays[0].refresh_rate == 120u32 && displays[0].notch == .Some((760.0, 968.0)),
-        _ => assert false,
-    }
-
-    let wp_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    write_str_view(mut wp_body, "/tmp/default.png")
-    wp_body.push_byte(1u8)
-    write_str_view(mut wp_body, "/tmp/loop.mp4")
-    wp_body.push_byte(0u8)
-    wp_body.push_u32_le(1u32)
-    write_str_view(mut wp_body, "cg-2")
-    write_str_view(mut wp_body, "/tmp/second.png")
-    wp_body.push_bytes([0u8, 1u8, 1u8])
-    wp_body.push_u64_le(9u64)
-    match decode_bus_message(test_build_frame(TAG_MSG_WALLPAPER, wp_body.view_of()))? {
-        .Wallpaper { static_path, video_path, fit, displays, generation } => {
-            assert static_path == "/tmp/default.png" && video_path == .Some("/tmp/loop.mp4") && fit == .Fill && generation == 9u64
-            let wp = GaryWallpaper { static_path: static_path, video_path: video_path, fit: fit, displays: displays, generation: generation }
-            assert wp.static_path_for(2u32, "uuid-2") == "/tmp/second.png" && wp.static_path_for(1u32, "uuid-1") == "/tmp/default.png"
-        }
-        _ => assert false,
-    }
-
-    let action_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    write_str_view(mut action_body, "gary-launcher:toggle")
-    assert decode_bus_message(test_build_frame(TAG_MSG_ACTION, action_body.view_of()))? == .Ignored
-
-    let dec: GaryBusDecoder = GaryBusDecoder.new()
-    assert dec.check_invariants().is_ok() && dec.push_bytes(welcome_frame[0u64..5u64]).is_ok() && dec.next_frame() == .Ok(.None)
-    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
-    combined.push_bytes(welcome_frame[5u64..welcome_frame.len()])
-    combined.push_bytes(pong_frame)
-    assert dec.push_bytes(combined.view_of()).is_ok()
-    assert dec.next_frame() == .Ok(.Some(welcome_frame.clone())) && dec.next_frame() == .Ok(.Some(pong_frame.clone()))
-    assert dec.next_frame() == .Ok(.None) && dec.buffered_len() == 0u64 && dec.check_invariants().is_ok()
-
-    let bad_len_dec: GaryBusDecoder = GaryBusDecoder.new()
-    assert bad_len_dec.push_bytes([1u8, 0u8, 0u8, 0u8]).is_ok() && bad_len_dec.next_frame() == .Err(.FrameTooShort)
-    assert bad_len_dec.is_failed() && bad_len_dec.check_invariants().is_ok()
-    bad_len_dec.reset()
-    assert !bad_len_dec.is_failed()
-
-    let bad_ver: Vec<u8> = pong_frame.clone()
-    bad_ver[4u64] = 99u8
-    let bad_ver_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(bad_ver)
-    assert bad_ver_res == .Err(.UnsupportedVersion)
-    let bad_tag_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(test_build_frame(0xFEu8, []))
-    assert bad_tag_res == .Err(.UnknownTag)
-    let trailing: Vec<u8> = pong_frame.clone()
-    trailing.push(0u8)
-    let trailing_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(trailing)
-    assert trailing_res == .Err(.TrailingBytes)
-
-    let sm: GaryBusReconnect = GaryBusReconnect.new()
-    assert sm.check_invariants().is_ok()
-    assert sm.step(.ConnectFailed) == [.WaitBackoff { backoff_ms: 100u64 }] && sm.check_invariants().is_ok()
-    assert sm.step(.BackoffElapsed) == [.AttemptConnect]
-    assert sm.step(.ConnectFailed) == [.WaitBackoff { backoff_ms: 200u64 }]
-    assert sm.step(.Connected { client: 3u64 }).is_empty() && sm.state() == .Connected { client: 3u64 }
-    assert sm.step(.Disconnected) == [.NotifyDisconnected, .WaitBackoff { backoff_ms: 100u64 }]
-    assert sm.step(.Connected { client: 4u64 }).is_empty()
-    assert sm.step(.Stop) == [.NotifyDisconnected, .Shutdown] && sm.state() is .Stopped && sm.step(.BackoffElapsed).is_empty()
-}
-
 test "config watcher fake filesystem lifecycle" {
     let cfg: str = "/tmp/w/conf/wm.toml"
     let fs: FakeFilesystem = FakeFilesystem.new()
@@ -856,136 +681,6 @@ test "config watcher fake filesystem lifecycle" {
     assert tick_driver(mut d2).len() == 1u64
     d2.step(.Stop)
     assert d2.watcher.watches().is_empty()
-}
-
-@derive(std.Copy, std.Eq, std.Hash, std.Show)
-priv enum BusMutant {
-    Clean,
-    ZeroBackoff,
-    UncappedBackoff,
-}
-
-@derive(std.Copy, std.Eq)
-priv struct BusModel {
-    priv max_attempts: u32,
-    priv mutant: BusMutant,
-}
-
-impl verify.Model<GaryBusReconnect, BusLinkEvent> for BusModel {
-    fn init(_m: BusModel, mut out: Vec<GaryBusReconnect>) {
-        out.push(GaryBusReconnect.new())
-    }
-    fn actions(m: BusModel, s: GaryBusReconnect, mut out: Vec<BusLinkEvent>) {
-        match s.state() {
-            .Stopped => {}
-            .Connecting { attempt } => {
-                out.push(.Connected { client: 1u64 })
-                if attempt < m.max_attempts {
-                    out.push(.ConnectFailed)
-                }
-                out.push(.Stop)
-            }
-            .Connected { .. } => {
-                out.push(.Disconnected)
-                out.push(.Stop)
-            }
-            .Reconnecting { .. } => {
-                out.push(.BackoffElapsed)
-                out.push(.Connected { client: 2u64 })
-                out.push(.Stop)
-            }
-        }
-    }
-    fn step(m: BusModel, s: GaryBusReconnect, a: BusLinkEvent) -> Option<GaryBusReconnect> {
-        let next: GaryBusReconnect = s
-        let _ = next.step(a)
-        match m.mutant {
-            .Clean => .Some(next),
-            .ZeroBackoff => match next.state() {
-                .Reconnecting { attempt, .. } => .Some(GaryBusReconnect {
-                    state_value: .Reconnecting { attempt: attempt, backoff_ms: 0u64 },
-                }),
-                _ => .Some(next),
-            },
-            .UncappedBackoff => match next.state() {
-                .Reconnecting { attempt, .. } if attempt >= 2u32 => .Some(GaryBusReconnect {
-                    state_value: .Reconnecting { attempt: attempt, backoff_ms: MAX_BUS_BACKOFF_MS + 1u64 },
-                }),
-                _ => .Some(next),
-            },
-        }
-    }
-    fn check(_m: BusModel, s: GaryBusReconnect, mut broken: Vec<verify.FailureId>) {
-        if s.check_invariants().is_err() {
-            broken.push(verify.FailureId.invariant("bus_invariant", .Custom("invariant")))
-        }
-    }
-}
-
-impl verify.Named<BusLinkEvent> for BusModel {
-    fn action_name(_m: BusModel, a: BusLinkEvent) -> str {
-        match a {
-            .Connected { .. } => "Connected",
-            .ConnectFailed => "ConnectFailed",
-            .Disconnected => "Disconnected",
-            .BackoffElapsed => "BackoffElapsed",
-            .Stop => "Stop",
-        }
-    }
-}
-
-test "verify GaryBusReconnect exhaustive model and mutation gates" {
-    let sp = verify.spec(BusModel { max_attempts: 8u32, mutant: .Clean })
-    let space = sp.explore(verify.ExploreOptions {
-        name: "gary_bus_reconnect",
-        max_states: .Some(512u64),
-        max_depth: .Some(32u64),
-        deadlock: false,
-    })
-
-    let rt: verify.ReachTracker = verify.ReachTracker.new()
-    rt.expect(.Reachable, "connecting")
-    rt.expect(.Reachable, "connected")
-    rt.expect(.Reachable, "reconnecting")
-    rt.expect(.Reachable, "capped_backoff")
-    rt.expect(.Reachable, "stopped")
-    for idx in 0u64..space.states_len() {
-        let opt_s: Option<GaryBusReconnect> = space.get_cloned(idx)
-        let .Some(s) = opt_s else { continue }
-        match s.state() {
-            .Connecting { .. } => rt.reachable("connecting"),
-            .Connected { .. } => rt.reachable("connected"),
-            .Reconnecting { backoff_ms, .. } => {
-                rt.reachable("reconnecting")
-                if backoff_ms == MAX_BUS_BACKOFF_MS {
-                    rt.reachable("capped_backoff")
-                }
-            }
-            .Stopped => rt.reachable("stopped"),
-        }
-    }
-    rt.assert_all()
-
-    let zero_proof: verify.Proof<BusLinkEvent> = verify.spec<BusModel, GaryBusReconnect, BusLinkEvent>(
-        BusModel { max_attempts: 4u32, mutant: .ZeroBackoff },
-    )
-        .try_explore(verify.ExploreOptions { name: "zero_backoff", max_states: .Some(128u64) })
-        .verdict
-    let uncapped_proof: verify.Proof<BusLinkEvent> = verify.spec<BusModel, GaryBusReconnect, BusLinkEvent>(
-        BusModel { max_attempts: 4u32, mutant: .UncappedBackoff },
-    )
-        .try_explore(verify.ExploreOptions { name: "uncapped_backoff", max_states: .Some(128u64) })
-        .verdict
-    verify.assert_all_break([
-        verify.breaks("zero_backoff", zero_proof, verify.BreakOptions {
-            op: .Some("bus_invariant"),
-            kind: .Some(.Custom("invariant")),
-        }),
-        verify.breaks("uncapped_backoff", uncapped_proof, verify.BreakOptions {
-            op: .Some("bus_invariant"),
-            kind: .Some(.Custom("invariant")),
-        }),
-    ])
 }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
@@ -1267,66 +962,8 @@ priv fn hot_key_lookup_budget() -> u16 {
     if m.contains(Modifiers.ALT) { k.code() } else { 0u16 }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn hot_bus_backoff_budget() -> u64 {
-    bus_backoff_for_attempt(3u32) + bus_backoff_for_attempt(10u32)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn hot_insets_lookup_budget(insets: GaryInsets) -> i64 {
-    let a: ScreenInsets = insets.for_display(1u32, "UUID-1")
-    let b: ScreenInsets = insets.for_display(99u32, "UUID-2")
-    a.top + b.bottom
-}
-
 test "hot path zero heap allocation budgets" {
     assert hot_key_lookup_budget() == 0x4Cu16
-    assert hot_bus_backoff_budget() == 5800u64
-    let displays: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.new()
-    displays.insert("cg-1", ScreenInsets { top: 32i64, bottom: 0i64, left: 0i64, right: 0i64 })
-    displays.insert("UUID-2", ScreenInsets { top: 0i64, bottom: 16i64, left: 0i64, right: 0i64 })
-    let insets = GaryInsets { pid: .None, displays: move displays }
-    assert hot_insets_lookup_budget(insets) == 48i64
-}
-
-test "GaryBusDecoder pipelined multi-frame cursor and compaction invariants" {
-    let dec: GaryBusDecoder = GaryBusDecoder.new()
-    let expected: Vec<Vec<u8>> = []
-    let batch: std.bytes.Bytes = std.bytes.Bytes.new()
-    let count: u64 = 64u64
-    for i in 0u64..count {
-        let body: std.bytes.Bytes = std.bytes.Bytes.new()
-        body.push_u64_le(i + 1u64)
-        let frame: Vec<u8> = test_build_frame(TAG_MSG_WELCOME, body.view_of())
-        batch.push_bytes(frame.view_of())
-        expected.push(move frame)
-    }
-    let total_bytes: u64 = batch.len()
-    assert dec.push_bytes(batch.view_of()).is_ok()
-    assert dec.buffered_len() == total_bytes && dec.check_invariants().is_ok()
-
-    let remaining: u64 = total_bytes
-    for i in 0u64..count {
-        let exp: Vec<u8> = expected[i]
-        let got = dec.next_frame()
-        assert got == .Ok(.Some(exp.clone()))
-        remaining -= exp.len()
-        assert dec.buffered_len() == remaining && dec.check_invariants().is_ok()
-    }
-    assert dec.next_frame() == .Ok(.None) && dec.buffered_len() == 0u64 && dec.check_invariants().is_ok()
-
-    let partial_frame: Vec<u8> = expected[0u64]
-    let split_at: u64 = 5u64
-    let first_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
-    first_chunk.push_bytes(expected[1u64].view_of())
-    first_chunk.push_bytes(expected[2u64].view_of())
-    first_chunk.push_bytes(partial_frame[0u64..split_at])
-    assert dec.push_bytes(first_chunk.view_of()).is_ok()
-    assert dec.next_frame() == .Ok(.Some(expected[1u64].clone())) && dec.check_invariants().is_ok()
-    assert dec.push_bytes(partial_frame[split_at..partial_frame.len()]).is_ok() && dec.check_invariants().is_ok()
-    assert dec.next_frame() == .Ok(.Some(expected[2u64].clone()))
-    assert dec.next_frame() == .Ok(.Some(partial_frame.clone()))
-    assert dec.next_frame() == .Ok(.None) && dec.buffered_len() == 0u64 && dec.check_invariants().is_ok()
 }
 
 test "Config.parse rejects NFC-colliding duplicate keys" {

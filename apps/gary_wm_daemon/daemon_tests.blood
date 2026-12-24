@@ -615,101 +615,7 @@ test "track4 async multi-lane pass tracker merges real learned minimums" {
         && filters_from_bindings(gary_wm.core.Bindings.from_config(cfg)) == [gary_wm.macos.HotkeyFilter { keycode: 0x13u32, mod_mask: HOTKEY_MOD_MASK, mod_value: gary_wm.core.EventFlags.ALTERNATE }]
 }
 
-priv fn daemon_test_push_str(mut buf: std.bytes.Bytes, s: view str) {
-    let raw: [u8] = s
-    buf.push_u32_le(raw.len().to_u32())
-    buf.push_bytes(raw)
-}
-
-priv fn daemon_test_frame(tag: u8, body: [u8]) -> Vec<u8> {
-    let buf = std.bytes.Bytes.with_capacity(6u64 + body.len())
-    buf.push_u32_le((2u64 + body.len()).to_u32()); buf.push_byte(gary_wm.config.WIRE_VERSION); buf.push_byte(tag); buf.push_bytes(body)
-    buf.into_vec()
-}
-
-priv fn daemon_test_accept_retry(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.os.Libc } {
-    for _ in 0u64..16u64 {
-        let retry = false
-        let accepted: Option<std.os.Fd> = try { .Some(std.os.unix_accept(listener)?) } catch { std.os.Errno { code } => { if code == std.os.EINTR || code == std.os.EINVAL { retry = true }; .None } }
-        if move accepted is .Some(fd) { return .Some(move fd) }
-        if !retry { return .None }
-    }
-    .None
-}
-
-priv fn daemon_test_read_frames(fd: std.os.Fd, mut dec: gary_wm.config.GaryBusDecoder, want: u64) -> Vec<Vec<u8>> needs { std.os.Libc } {
-    let out: Vec<Vec<u8>> = []
-    let buf: [u8; 4096] = [0u8; 4096]
-    while out.len() < want {
-        while dec.next_frame() is .Ok(.Some(f)) { out.push(move f); if out.len() >= want { return out } }
-        let n_res: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut buf)?) } catch { e => .Err(e) }
-        match n_res {
-            .Ok(0u64) => break,
-            .Ok(n) => if dec.push_bytes(buf[0u64..n]).is_err() { break },
-            .Err(e) if e.code == std.os.EINTR => continue,
-            .Err(_) => break,
-        }
-    }
-    out
-}
-
-test "gary_bus binary socket round-trip, wallpaper delivery, outbound updates, and framing recovery" {
-    provide { std.sys.Host, std.os.Libc, gary_wm.macos.MacBridges } {
-        let sock_path: str = "/tmp/gwm-bus-test-${gary_wm.macos.uptime_nanos()}.sock"
-        let _ = try std.sys.Fs.remove(sock_path)
-        let listener = std.os.unix_listen(sock_path, 8i32)?
-        defer { let _ = try std.sys.Fs.remove(sock_path) }
-
-        let src = GaryBusSource.new(sock_path.clone())
-        let (evs, warns): (Vec<gary_wm.core.Event>, Vec<str>) = ([], [])
-        src.poll(1_000_000_000u64, mut evs, mut warns)
-        assert evs.is_empty() && warns.is_empty()
-
-        let peer_opt = daemon_test_accept_retry(listener)
-        assert peer_opt.is_some()
-        if move peer_opt is .Some(peer) {
-            let srv_dec = gary_wm.config.GaryBusDecoder.new()
-            let init_frames = daemon_test_read_frames(peer, mut srv_dec, 2u64)
-            assert init_frames == [gary_wm.config.encode_hello("gary-wm"), gary_wm.config.encode_subscribe_wm()]
-
-            let wb = std.bytes.Bytes.new(); wb.push_u64_le(11u64)
-            let welcome_frame = daemon_test_frame(gary_wm.config.TAG_MSG_WELCOME, wb.view_of())
-
-            let wp_body = std.bytes.Bytes.new()
-            daemon_test_push_str(mut wp_body, "/tmp/wall-main.png"); wp_body.push_byte(0u8); wp_body.push_byte(0u8); wp_body.push_u32_le(1u32)
-            daemon_test_push_str(mut wp_body, "cg-2"); daemon_test_push_str(mut wp_body, "/tmp/wall-ext.png"); wp_body.push_byte(0u8); wp_body.push_byte(0u8); wp_body.push_u64_le(5u64)
-            let wp_frame = daemon_test_frame(gary_wm.config.TAG_MSG_WALLPAPER, wp_body.view_of())
-
-            let ib = std.bytes.Bytes.new(); ib.push_u32_le(1u32); daemon_test_push_str(mut ib, "cg-1")
-            for v in [32.0f64, 0.0, 0.0, 0.0] { ib.push_u64_le(std.f64.to_bits(v)) }
-            let insets_frame = daemon_test_frame(gary_wm.config.TAG_MSG_INSETS, ib.view_of())
-
-            assert send_fd(peer, welcome_frame, false) && send_fd(peer, wp_frame[0u64..7u64], false)
-            src.poll(1_010_000_000u64, mut evs, mut warns)
-            assert evs.is_empty()
-            assert send_fd(peer, wp_frame[7u64..wp_frame.len()], false) && send_fd(peer, insets_frame, false)
-            src.poll(1_020_000_000u64, mut evs, mut warns)
-            assert warns.is_empty() && evs.len() == 2u64
-            assert evs[0u64] is .GaryWallpaper(wp) && wp.generation == 5u64 && wp.static_path_for(1u32, "") == "/tmp/wall-main.png" && wp.static_path_for(2u32, "") == "/tmp/wall-ext.png"
-            assert evs[1u64] is .GaryInsets(_)
-
-            let ws_entries = [gary_wm.config.GaryBusWorkspaceEntry { id: "1", monitor: "1", focused: true, visible: true, occupied: true }]
-            let focus_info = gary_wm.config.GaryBusFocusInfo { window_id: 99u32, workspace: "1", app_name: "Ghostty", bundle_id: "com.mitchellh.ghostty", title: "" }
-            src.send_workspaces(ws_entries); src.send_focus(.Some(focus_info.clone()))
-            assert daemon_test_read_frames(peer, mut srv_dec, 2u64) == [gary_wm.config.encode_update_workspaces(ws_entries), gary_wm.config.encode_update_focus(.Some(focus_info))]
-
-            evs.clear(); warns.clear()
-            assert send_fd(peer, [1u8, 0u8, 0u8, 0u8], false)
-            src.poll(1_030_000_000u64, mut evs, mut warns)
-            assert !warns.is_empty() && evs == [.GaryBusDisconnected]
-            std.os.close_quiet(move peer)
-        }
-        src.close()
-        std.os.close_quiet(move listener)
-    }
-}
-
-test "SwipeCompositor evicts stale wallpaper on load failure and clears workspace snapshots" {
+test "SwipeCompositor caches, invalidates wallpapers, falls back on missing desktop image, and clears workspace snapshots" {
     provide { std.sys.Host, gary_wm.macos.MacBridges } {
         let tmp_dir: str = gary_wm.macos.temp_directory()
         let stamp: u64 = gary_wm.macos.uptime_nanos()
@@ -736,13 +642,34 @@ test "SwipeCompositor evicts stale wallpaper on load failure and clears workspac
             pending: std.OrderedMap.new(),
             next_token: 1u64,
             workspace_gen: 0u64,
+            wallpaper_gen: 0u64,
         }
         let disp = gary_wm.core.DisplayUuid.new("DISP-TEST")
 
-        comp.load_wallpaper_image(disp, img_path, 1u64)
+        match move gary_wm.macos.load_image_file(img_path) {
+            .Some(img) => store_wallpaper_capture(mut comp.wallpapers, disp, move img),
+            .None => assert false,
+        }
         assert lookup_wallpaper_handle(comp, disp) != 0u64
 
-        comp.load_wallpaper_image(disp, "/nonexistent/gary-wm-missing-theme.png", 2u64)
+        // Fallback path when desktop wallpaper cannot be loaded (invalid display ID 0):
+        // evicts stale wallpaper and queues async ScreenCaptureKit fallback.
+        let frame = gary_wm.types.Rect.new(0.0, 0.0, 1440.0, 900.0)
+        comp.capture_wallpaper(disp, 0u32, frame, frame, 2.0)
+        assert lookup_wallpaper_handle(comp, disp) == 0u64
+        assert comp.pending.len() == 1u64
+        let poll_evs: Vec<gary_wm.core.Event> = []
+        comp.poll(mut poll_evs)
+        assert comp.pending.is_empty()
+
+        // clear_wallpapers bumps wallpaper_gen and evicts cached wallpapers.
+        match move gary_wm.macos.load_image_file(img_path) {
+            .Some(img) => store_wallpaper_capture(mut comp.wallpapers, disp, move img),
+            .None => assert false,
+        }
+        let before_wp_gen = comp.wallpaper_gen
+        comp.clear_wallpapers()
+        assert comp.wallpaper_gen == before_wp_gen + 1u64
         assert lookup_wallpaper_handle(comp, disp) == 0u64
 
         match move gary_wm.macos.load_image_file(img_path) {

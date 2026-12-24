@@ -313,7 +313,7 @@ pub fn Wm.ensure_workspace_tree(mut wm: Wm, ws_num: gary_wm.config.WorkspaceNumb
     if wm.display_suspended(d.uuid) || !wm.config.default_tiling { return .None }
     if !wm.coordinator.workspaces.contains(ws_num) {
         let cfg = wm.config
-        let spec = gary_wm.layout.WorkspaceSpec.new(area_of_with_insets(d, Settings.dock().autohide, cfg.gary_insets))
+        let spec = gary_wm.layout.WorkspaceSpec.new(area_of(d, Settings.dock().autohide))
             .with_gaps(gaps_on(cfg, wm.displays, d))
             .with_accordion_padding(cfg.accordion.padding.to_f64())
             .with_auto_orient_accordions(cfg.accordion.orientation == .Auto)
@@ -349,7 +349,7 @@ priv fn Wm.coord_configure_workspaces(mut wm: Wm, mut fx: Vec<Effect>) {
 }
 
 pub fn Wm.coord_fit_workspace(mut wm: Wm, ws_num: gary_wm.config.WorkspaceNumber, d: DisplayInfo, autohide: bool, mut fx: Vec<Effect>) needs { Observe } {
-    let bounds = area_of_with_insets(d, autohide, wm.config.gary_insets)
+    let bounds = area_of(d, autohide)
     let gaps = gaps_on(wm.config, wm.displays, d)
     if wm.coordinator.workspaces.get_view(ws_num) is .Some(w) && (w.bounds() != bounds || w.gaps() != gaps) {
         for err in wm.coordinator.fit_workspace_bounds_and_gaps(ws_num, bounds, gaps) { coord_refused(mut fx, "fit", ws_num, err) }

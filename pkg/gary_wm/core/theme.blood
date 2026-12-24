@@ -8,7 +8,6 @@ pub struct ThemeConfig {
     pub base: gary_wm.config.ThemeTable = gary_wm.config.ThemeTable.default(),
     pub themes: gary_wm.config.Themes = gary_wm.config.Themes.default(),
     pub selection: gary_wm.config.ThemeSelection = gary_wm.config.ThemeSelection.default(),
-    pub gary_palette: gary_wm.config.GaryPalette = gary_wm.config.GaryPalette.default(),
 }
 
 @derive(std.Eq)
@@ -135,20 +134,6 @@ pub fn ReportedTheme.new(r: ResolvedTheme, a: AppearanceSample) -> ReportedTheme
     }
 }
 
-priv fn resolve_color(
-    key: gary_wm.config.ThemeKey,
-    spec: gary_wm.config.ColorSpec,
-    accent: gary_wm.config.Color,
-    palette: gary_wm.config.GaryPalette,
-    mut warnings: Vec<str>,
-) -> gary_wm.config.Color {
-    if spec.resolve_with(accent, palette) is .Some(color) { return color }
-    if spec is .Gary { key: gary_key, .. } {
-        warnings.push("theme: Gary palette has no '${gary_key.as_str()}' for ${key.name()}; using system accent")
-    }
-    accent
-}
-
 priv fn lookup_theme(
     themes: gary_wm.config.Themes,
     name: Option<gary_wm.config.ThemeName>,
@@ -158,47 +143,37 @@ priv fn lookup_theme(
     .Some((n.clone(), t.to_owned()))
 }
 
-priv fn resolve_with_warnings(
-    cfg: ThemeConfig,
-    a: AppearanceSample,
-    pinned: Option<gary_wm.config.ThemeName>,
-    overrides: gary_wm.config.ThemeTable,
-) -> (ResolvedTheme, Vec<str>) {
-    let pinned_t = lookup_theme(cfg.themes, pinned)
-    let selected_t = lookup_theme(cfg.themes, cfg.selection.for_appearance(gary_wm.config.Appearance {
-        dark: a.dark,
-        increase_contrast: a.increase_contrast,
-    }))
-    let r = ResolvedTheme.plain(cfg.borders)
-    let warnings: Vec<str> = []
-    r.name = if pinned_t is .Some(p) { .Some(p.0.clone()) } else if selected_t is .Some(p) { .Some(p.0.clone()) } else { .None }
-    for key in gary_wm.config.ThemeKey.ALL {
-        let found: Option<(ThemeSource, gary_wm.config.ThemeSetting)> =
-            if overrides.get(key) is .Some(s) { .Some((.Override, move s)) }
-            else if pinned_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Pinned(p.0.clone()), move s)) }
-            else if selected_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Appearance(p.0.clone()), move s)) }
-            else if cfg.base.get(key) is .Some(s) { .Some((.Borders, move s)) }
-            else { .None }
-        if found is .Some((src, setting)) {
-            set_theme_source(mut r.sources, key, move src)
-            match move setting {
-                .ActiveColor(c) => { r.active_color = resolve_color(key, c, a.accent, cfg.gary_palette, mut warnings) }
-                .InactiveColor(c) => { r.inactive_color = resolve_color(key, c, a.accent, cfg.gary_palette, mut warnings) }
-                .Width(v) => { if gary_wm.config.BorderWidth.new(v.get()) is .Some(bw) { r.width = bw } }
-                .ActiveWidth(v) => { r.active_width = .Some(v) }
-            }
-        }
-    }
-    (move r, move warnings)
-}
-
 pub fn resolve_theme(
     config: ThemeConfig,
     a: AppearanceSample,
     pinned: Option<gary_wm.config.ThemeName>,
     overrides: gary_wm.config.ThemeTable,
 ) -> ResolvedTheme {
-    resolve_with_warnings(config, a, pinned, overrides).0
+    let pinned_t = lookup_theme(config.themes, pinned)
+    let selected_t = lookup_theme(config.themes, config.selection.for_appearance(gary_wm.config.Appearance {
+        dark: a.dark,
+        increase_contrast: a.increase_contrast,
+    }))
+    let r = ResolvedTheme.plain(config.borders)
+    r.name = if pinned_t is .Some(p) { .Some(p.0.clone()) } else if selected_t is .Some(p) { .Some(p.0.clone()) } else { .None }
+    for key in gary_wm.config.ThemeKey.ALL {
+        let found: Option<(ThemeSource, gary_wm.config.ThemeSetting)> =
+            if overrides.get(key) is .Some(s) { .Some((.Override, move s)) }
+            else if pinned_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Pinned(p.0.clone()), move s)) }
+            else if selected_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Appearance(p.0.clone()), move s)) }
+            else if config.base.get(key) is .Some(s) { .Some((.Borders, move s)) }
+            else { .None }
+        if found is .Some((src, setting)) {
+            set_theme_source(mut r.sources, key, move src)
+            match move setting {
+                .ActiveColor(c) => { r.active_color = c.resolve(a.accent) }
+                .InactiveColor(c) => { r.inactive_color = c.resolve(a.accent) }
+                .Width(v) => { if gary_wm.config.BorderWidth.new(v.get()) is .Some(bw) { r.width = bw } }
+                .ActiveWidth(v) => { r.active_width = .Some(v) }
+            }
+        }
+    }
+    move r
 }
 
 @derive(std.Eq, std.Show)
@@ -258,8 +233,7 @@ priv fn start_or_wait(move cfg: Option<ThemeConfig>, app: Option<AppearanceSampl
     match (move cfg, app) {
         (.Some(config), .Some(appearance)) => {
             let plain = ReportedTheme.new(ResolvedTheme.plain(config.borders), appearance)
-            let (resolved, warnings) = resolve_with_warnings(config, appearance, .None, gary_wm.config.ThemeTable.default())
-            for w in move warnings { out.warnings.push(move w) }
+            let resolved = resolve_theme(config, appearance, .None, gary_wm.config.ThemeTable.default())
             let now = ReportedTheme.new(resolved, appearance)
             if plain != now { out.change = .Some(ThemeChange { prev: move plain, now: move now, reason: .Config }) }
             .Running(Theming {
@@ -289,7 +263,6 @@ pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
         },
         .Running(cur) => {
             let reported = ReportedTheme.new(cur.resolved, cur.appearance)
-            let warn_palette = false
             let reason: ThemeReason = match move event {
                 .Shutdown => return out,
                 .Launched(s) | .Appearance(s) => {
@@ -308,11 +281,9 @@ pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
                         cur.pinned = move kept
                     }
                     cur.config = move c
-                    warn_palette = true
                     .Config
                 }
                 .Command(cmd) => {
-                    warn_palette = !(cmd is .Query)
                     out.reply = .Some(match move cmd {
                         .Pin(n) => match known_theme_name(cur.config.themes, n) {
                             .Some(k) => { cur.pinned = .Some(move k); .Ok("") }
@@ -336,9 +307,7 @@ pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
                     .Command
                 }
             }
-            let (resolved, warnings) = resolve_with_warnings(cur.config, cur.appearance, cur.pinned, cur.overrides)
-            if warn_palette { for w in move warnings { out.warnings.push(move w) } }
-            cur.resolved = move resolved
+            cur.resolved = resolve_theme(cur.config, cur.appearance, cur.pinned, cur.overrides)
             let now = ReportedTheme.new(cur.resolved, cur.appearance)
             if reported != now { out.change = .Some(ThemeChange { prev: move reported, now: move now, reason: reason }) }
             th = .Running(move cur)

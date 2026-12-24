@@ -163,11 +163,7 @@ pub enum Effect {
         viewport: gary_wm.types.Rect,
         scale: f64,
     },
-    LoadWallpaperImage {
-        display: DisplayUuid,
-        path: str,
-        generation: u64,
-    },
+    ClearSwipeWallpapers,
     ClearSwipeSnapshots,
     RequestScreenCaptureAccess,
     WatchWindows(Vec<gary_wm.types.WindowId>),

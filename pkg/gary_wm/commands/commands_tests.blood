@@ -169,41 +169,44 @@ test "oracle commands errors and config check" {
     assert fs[4].message.contains("unknown event 'nope'")
 }
 
-test "oracle theme set gary palette colors" {
-    let cmd: Command = parse_ok("theme set active-color gary:accent/0.67")
-    let .Some(gk) = gary_wm.config.GaryKey.new("accent") else {
-        assert false
-        return
+test "oracle theme set standalone colors" {
+    let cmd: Command = parse_ok("theme set active-color #7aa2f7/0.67")
+    let base_hex: gary_wm.config.Color = gary_wm.config.Color.from_hex("#7aa2f7") catch {
+        gary_wm.config.Error { .. } => gary_wm.config.Color.rgb(0.0, 0.0, 0.0)
     }
     let expected_cmd: Command = .Theme {
         command: .Set {
             setting: .ActiveColor {
-                spec: .Gary {
-                    key: move gk,
-                    alpha: .Some(0.67),
+                spec: .Fixed {
+                    color: gary_wm.config.Color {
+                        red: base_hex.red,
+                        green: base_hex.green,
+                        blue: base_hex.blue,
+                        alpha: 0.67,
+                    },
                 },
             },
         },
     }
     assert cmd == expected_cmd
-    assert std.text.show(cmd) == "theme set active-color gary:accent/0.67"
-    assert parse_ok(std.text.show(cmd)) == cmd
+    assert std.text.show(cmd) == "theme set active-color #7aa2f7ab"
+    assert parse_ok(std.text.show(cmd)) == parse_ok("theme set active-color #7aa2f7ab")
 
-    let muted: Command = parse_ok("theme set inactive-color gary:muted")
-    assert std.text.show(muted) == "theme set inactive-color gary:muted"
-    assert parse_ok(std.text.show(muted)) == muted
+    let accent: Command = parse_ok("theme set inactive-color accent/0.5")
+    assert std.text.show(accent) == "theme set inactive-color accent/0.5"
+    assert parse_ok(std.text.show(accent)) == accent
 
-    let neg_zero: Command = parse_ok("theme set active-color gary:accent/-0")
-    assert std.text.show(neg_zero) == "theme set active-color gary:accent/0"
+    let neg_zero: Command = parse_ok("theme set active-color accent/-0")
+    assert std.text.show(neg_zero) == "theme set active-color accent/0"
     assert parse_ok(std.text.show(neg_zero)) == neg_zero
 
-    assert std.text.show(parse_err("theme set active-color gary:")).contains("Gary palette colour")
-    assert std.text.show(parse_err("theme set active-color gary:accent/2")).contains("opacity must be a number from 0 to 1")
-    assert std.text.show(parse_err("theme set active-color red")).contains("expected '#rrggbb', '#rrggbbaa', 'accent' or 'accent/<opacity>'")
+    assert std.text.show(parse_err("theme set active-color gary:accent")).contains("expected '#rrggbb', '#rrggbbaa', '#rrggbb/<opacity>', 'accent' or 'accent/<opacity>'")
+    assert std.text.show(parse_err("theme set active-color #7aa2f7/2")).contains("opacity must be a number from 0 to 1")
+    assert std.text.show(parse_err("theme set active-color red")).contains("expected '#rrggbb', '#rrggbbaa', '#rrggbb/<opacity>', 'accent' or 'accent/<opacity>'")
     assert std.text.show(parse_err("theme set active-color accent/2")).contains("the accent's opacity must be a number from 0 to 1")
 
     let cfg: gary_wm.config.Config = gary_wm.config.Config.parse(
-        "[bindings]\nalt-t = 'theme set active-color gary:accent/0.67'\n[hooks]\ntheme-changed = 'theme set inactive-color gary:muted'\n",
+        "[bindings]\nalt-t = 'theme set active-color #7aa2f7/0.67'\n[hooks]\ntheme-changed = 'theme set inactive-color #565f89'\n",
     ) catch {
         gary_wm.config.Error { .. } => {
             assert false
