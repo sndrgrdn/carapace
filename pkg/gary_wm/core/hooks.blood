@@ -11,9 +11,7 @@ pub struct HookRun {
     pub env: std.OrderedMap<str, str>,
 }
 
-pub fn Notice.of(run: HookRun) -> Notice {
-    Notice.from_variables(run.event, run.env)
-}
+pub fn Notice.of(run: HookRun) -> Notice { Notice.from_variables(run.event, run.env) }
 
 @derive(std.Eq, std.Show)
 pub struct HooksStarted {
@@ -30,20 +28,12 @@ pub struct Hooks {
     pub state: Option<HooksStarted>,
 }
 
-pub fn Hooks.new() -> Hooks {
-    Hooks { state: .None }
-}
-
+pub fn Hooks.new() -> Hooks { Hooks { state: .None } }
 @inline(always)
-pub fn Hooks.started(h: Hooks) -> bool {
-    h.state.is_some()
-}
+pub fn Hooks.started(h: Hooks) -> bool { h.state.is_some() }
 
 pub fn theme_look_pairs(now: ReportedTheme) -> [(str, str, str); 7] {
-    let theme_str: str = match now.theme {
-        .Some(n) => n.as_str().to_owned(),
-        .None => "",
-    }
+    let theme_str: str = match now.theme { .Some(n) => n.as_str().to_owned(), .None => "" }
     [
         ("GARY_WM_THEME", "theme", move theme_str),
         ("GARY_WM_APPEARANCE", "appearance", now.appearance.clone()),
@@ -55,21 +45,6 @@ pub fn theme_look_pairs(now: ReportedTheme) -> [(str, str, str); 7] {
     ]
 }
 
-pub fn theme_variables(change: ThemeChange) -> std.OrderedMap<str, str> {
-    let vars: std.OrderedMap<str, str> = std.OrderedMap.new()
-    let pairs = theme_look_pairs(change.now)
-    for i in 0..pairs.len() {
-        vars.insert(pairs[i].0.clone(), pairs[i].2.clone())
-    }
-    let prev_theme: str = match change.prev.theme {
-        .Some(n) => n.as_str().to_owned(),
-        .None => "",
-    }
-    vars.insert("GARY_WM_PREV_THEME", move prev_theme)
-    vars.insert("GARY_WM_THEME_REASON", change.reason.name())
-    vars
-}
-
 pub fn trigger_run(
     triggers: gary_wm.config.Triggers,
     name: gary_wm.config.TriggerName,
@@ -77,13 +52,8 @@ pub fn trigger_run(
 ) -> HookRun {
     let env: std.OrderedMap<str, str> = std.OrderedMap.new()
     env.insert("GARY_WM_TRIGGER", name.as_str().to_owned())
-    for i in 0..pairs.len() {
-        env.insert(pairs[i].0.variable(), pairs[i].1.clone())
-    }
-    let cmds: Vec<str> = match triggers.get_view(name) {
-        .Some(v) => v.to_owned(),
-        .None => [],
-    }
+    for pair in pairs { env.insert(pair.0.variable(), pair.1.clone()) }
+    let cmds: Vec<str> = match triggers.get_view(name) { .Some(v) => v.to_owned(), .None => [] }
     HookRun { event: .Trigger, commands: move cmds, env: move env }
 }
 
@@ -96,36 +66,20 @@ pub fn Hooks.snapshot(
     let .Some(s) = h.state else { return [] }
     let order: Vec<gary_wm.commands.EventName> = []
     match events {
-        .All => {
-            for i in 0..gary_wm.commands.EventName.ALL.len() {
-                order.push(gary_wm.commands.EventName.ALL[i])
-            }
-        }
-        .Named(names) => {
-            let slice = names.as_slice()
-            for i in 0..slice.len() {
-                let e = slice[i]
-                if !order.contains(e) {
-                    order.push(e)
-                }
-            }
-        }
+        .All => { for e in gary_wm.commands.EventName.ALL { order.push(e) } }
+        .Named(names) => { for e in names.as_slice() { if !order.contains(e) { order.push(e) } } }
     }
     let out: Vec<Notice> = []
-    for oi in 0..order.len() {
-        let event = order[oi]
+    for event in order {
         match event {
             .WorkspaceChanged => {
                 for i in 0..displays.len() {
-                    let d = displays[i]
-                    if s.workspaces.get_cloned(d.uuid) is .Some(ws) {
+                    if s.workspaces.get_cloned(displays[i].uuid) is .Some(ws) {
                         out.push(Notice.from_pairs(event, [("workspace", move ws), ("display", "${i + 1}")]).initial())
                     }
                 }
             }
-            .FocusChanged => {
-                out.push(Notice.from_pairs(event, []).initial())
-            }
+            .FocusChanged => { out.push(Notice.from_pairs(event, []).initial()) }
             .FocusedDisplayChanged => {
                 if s.focused is .Some(u) {
                     for i in 0..displays.len() {
@@ -136,22 +90,15 @@ pub fn Hooks.snapshot(
                     }
                 }
             }
-            .DisplayChanged => {
-                out.push(Notice.from_pairs(event, [("displays", "${s.connected.len()}")]).initial())
-            }
+            .DisplayChanged => { out.push(Notice.from_pairs(event, [("displays", "${s.connected.len()}")]).initial()) }
             .ThemeChanged => {
                 if theme is .Some(now) {
-                    let pairs = theme_look_pairs(now)
                     let kv: Vec<(str, str)> = Vec.with_capacity(7)
-                    for i in 0..pairs.len() {
-                        kv.push((pairs[i].1.clone(), pairs[i].2.clone()))
-                    }
+                    for pair in theme_look_pairs(now) { kv.push((pair.1.clone(), pair.2.clone())) }
                     out.push(Notice.from_pairs(event, kv).initial())
                 }
             }
-            .Workspaces => {
-                out.push(Notice.workspaces(s.workspaces_snapshot).initial())
-            }
+            .Workspaces => { out.push(Notice.workspaces(s.workspaces_snapshot).initial()) }
             .Startup | .WorkspaceChanging | .Trigger => {}
         }
     }

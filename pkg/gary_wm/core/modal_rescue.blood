@@ -4,23 +4,15 @@ pub const RECENT_RESTORE_WINDOW: std.time.Duration = std.time.Duration { ns: 5_0
 pub const OFF_SCREEN_OVERLAP_TOLERANCE: f64 = 2.0
 
 @inline(always)
-pub fn is_candidate_layer(level: i32) -> bool {
-    level == 0 || level == 3 || level == 8
-}
+pub fn is_candidate_layer(level: i32) -> bool { level == 0 || level == 3 || level == 8 }
 
 priv fn is_finite_positive_rect(r: gary_wm.types.Rect) -> bool {
-    if r.is_null() {
-        return false
-    }
+    if r.is_null() { return false }
     let s = r.standardized()
-    s.origin.x.is_finite()
-        && s.origin.y.is_finite()
-        && s.size.width.is_finite()
-        && s.size.height.is_finite()
-        && s.size.width > 0.0
-        && s.size.height > 0.0
-        && s.max_x().is_finite()
-        && s.max_y().is_finite()
+    s.origin.x.is_finite() && s.origin.y.is_finite()
+        && s.size.width.is_finite() && s.size.height.is_finite()
+        && s.size.width > 0.0 && s.size.height > 0.0
+        && s.max_x().is_finite() && s.max_y().is_finite()
 }
 
 pub fn center_on(size: gary_wm.types.Size, area: gary_wm.types.Rect) -> gary_wm.types.Point {
@@ -35,30 +27,18 @@ pub fn center_on(size: gary_wm.types.Size, area: gary_wm.types.Rect) -> gary_wm.
 }
 
 pub fn is_offscreen_on_all_displays(frame: gary_wm.types.Rect, displays: [DisplayInfo]) -> bool {
-    if displays.is_empty() || !is_finite_positive_rect(frame) {
-        return false
-    }
+    if displays.is_empty() || !is_finite_positive_rect(frame) { return false }
     let f = frame.standardized()
     let center = gary_wm.types.Point.new(f.mid_x(), f.mid_y())
-    if !center.x.is_finite() || !center.y.is_finite() {
-        return false
-    }
+    if !center.x.is_finite() || !center.y.is_finite() { return false }
     let saw_valid_display = false
-    for i in 0..displays.len() {
-        let d = displays[i]
-        if !is_finite_positive_rect(d.frame) {
-            continue
-        }
+    for d in displays {
+        if !is_finite_positive_rect(d.frame) { continue }
         saw_valid_display = true
         let df = d.frame.standardized()
-        if df.contains_point(center) {
-            return false
-        }
+        if df.contains_point(center) { return false }
         let inter = f.intersection(df)
-        if !inter.is_empty()
-            && inter.width() > OFF_SCREEN_OVERLAP_TOLERANCE
-            && inter.height() > OFF_SCREEN_OVERLAP_TOLERANCE
-        {
+        if !inter.is_empty() && inter.width() > OFF_SCREEN_OVERLAP_TOLERANCE && inter.height() > OFF_SCREEN_OVERLAP_TOLERANCE {
             return false
         }
     }
@@ -67,38 +47,21 @@ pub fn is_offscreen_on_all_displays(frame: gary_wm.types.Rect, displays: [Displa
 
 @derive(std.Eq, std.Show)
 pub struct ModalRescue {
-    priv recent: std.OrderedMap<gary_wm.types.WindowId, Instant>,
-    priv last_now: Instant,
+    priv recent: std.OrderedMap<gary_wm.types.WindowId, Instant> = std.OrderedMap.new(),
+    priv last_now: Instant = Instant.ZERO,
 }
 
-pub fn ModalRescue.new() -> ModalRescue {
-    ModalRescue {
-        recent: std.OrderedMap.new(),
-        last_now: Instant.ZERO,
-    }
-}
+pub fn ModalRescue.new() -> ModalRescue { ModalRescue {} }
 
 pub fn ModalRescue.is_recent(mr: ModalRescue, window: gary_wm.types.WindowId, now: Instant) -> bool {
-    match mr.recent.get_cloned(window) {
-        .Some(at) => now.saturating_since(at) < RECENT_RESTORE_WINDOW,
-        .None => false,
-    }
+    match mr.recent.get_cloned(window) { .Some(at) => now.saturating_since(at) < RECENT_RESTORE_WINDOW, .None => false }
 }
 
-pub fn ModalRescue.recent_len(mr: ModalRescue) -> u64 {
-    mr.recent.len()
-}
-
-priv fn prune_recent(mut mr: ModalRescue, now: Instant) {
-    let stale: Vec<gary_wm.types.WindowId> = []
-    mr.recent.for_each { wid, at =>
-        if now.saturating_since(at) >= RECENT_RESTORE_WINDOW {
-            stale.push(wid)
-        }
-    }
-    for wid in stale {
-        let _ = mr.recent.remove(wid)
-    }
+priv fn advance_and_prune(mut mr: ModalRescue, now: Instant) -> Instant {
+    let t = if mr.last_now > now { mr.last_now } else { now }
+    mr.last_now = t
+    map_retain(mut mr.recent, { _wid, at => t.saturating_since(at) < RECENT_RESTORE_WINDOW })
+    t
 }
 
 pub fn ModalRescue.scan(
@@ -110,34 +73,22 @@ pub fn ModalRescue.scan(
     parked_windows: Set<gary_wm.types.WindowId>,
     listed: [ListedWindow],
 ) -> Vec<(gary_wm.types.Pid, gary_wm.types.WindowId, gary_wm.types.Point)> {
-    let t = if mr.last_now > now { mr.last_now } else { now }
-    mr.last_now = t
-    prune_recent(mut mr, t)
-    if parked_pids.is_empty() || !is_finite_positive_rect(active_display.visible_area) {
-        return []
-    }
+    let t = advance_and_prune(mut mr, now)
+    if parked_pids.is_empty() || !is_finite_positive_rect(active_display.visible_area) { return [] }
     let candidates: std.OrderedMap<gary_wm.types.WindowId, (gary_wm.types.Pid, gary_wm.types.Point)> = std.OrderedMap.new()
-    for i in 0..listed.len() {
-        let w = listed[i]
-        if !is_candidate_layer(w.level)
-            || !(w.alpha.is_finite() && w.alpha > 0.0)
-            || !parked_pids.contains(w.pid)
-            || parked_windows.contains(w.id)
-            || mr.is_recent(w.id, t)
-            || !is_offscreen_on_all_displays(w.frame, displays)
-        {
-            continue
-        }
+    for w in listed {
+        if !is_candidate_layer(w.level) || !(w.alpha.is_finite() && w.alpha > 0.0)
+            || !parked_pids.contains(w.pid) || parked_windows.contains(w.id)
+            || mr.is_recent(w.id, t) || !is_offscreen_on_all_displays(w.frame, displays)
+        { continue }
         if !candidates.contains(w.id) {
-            let pt = center_on(w.frame.standardized().size, active_display.visible_area)
-            candidates.insert(w.id, (w.pid, pt))
+            candidates.insert(w.id, (w.pid, center_on(w.frame.standardized().size, active_display.visible_area)))
         }
     }
     let keys = candidates.keys()
     keys.sort()
     let rescued: Vec<(gary_wm.types.Pid, gary_wm.types.WindowId, gary_wm.types.Point)> = Vec.with_capacity(keys.len())
-    for i in 0..keys.len() {
-        let wid = keys[i]
+    for wid in keys {
         if candidates.get_cloned(wid) is .Some(pair) {
             mr.recent.insert(wid, t)
             rescued.push((pair.0, wid, pair.1))
@@ -147,22 +98,17 @@ pub fn ModalRescue.scan(
 }
 
 pub fn ModalRescue.note_restored(mut mr: ModalRescue, now: Instant, window: gary_wm.types.WindowId) {
-    let t = if mr.last_now > now { mr.last_now } else { now }
-    mr.last_now = t
-    prune_recent(mut mr, t)
+    let t = advance_and_prune(mut mr, now)
     mr.recent.insert(window, t)
 }
 
 pub fn ModalRescue.window_closed(mut mr: ModalRescue, now: Instant, window: gary_wm.types.WindowId) {
-    let t = if mr.last_now > now { mr.last_now } else { now }
-    mr.last_now = t
-    prune_recent(mut mr, t)
+    let _ = advance_and_prune(mut mr, now)
     let _ = mr.recent.remove(window)
 }
 
 pub fn ModalRescue.clear(mut mr: ModalRescue, now: Instant) {
-    let t = if mr.last_now > now { mr.last_now } else { now }
-    mr.last_now = t
+    mr.last_now = if mr.last_now > now { mr.last_now } else { now }
     mr.recent.clear()
 }
 
@@ -171,15 +117,9 @@ pub fn ModalRescue.check_invariants(mr: ModalRescue) -> Result<(), gary_wm.types
     let last_now = mr.last_now
     mr.recent.for_each { window, at =>
         if err is .None {
-            if at > last_now {
-                err = .Some("window $window has recent timestamp $at after last_now $last_now")
-            } else if last_now.saturating_since(at) >= RECENT_RESTORE_WINDOW {
-                err = .Some("window $window expired recent guard was not pruned")
-            }
+            if at > last_now { err = .Some("window $window has recent timestamp $at after last_now $last_now") }
+            else if last_now.saturating_since(at) >= RECENT_RESTORE_WINDOW { err = .Some("window $window expired recent guard was not pruned") }
         }
     }
-    match move err {
-        .Some(msg) => .Err(gary_wm.types.InvariantViolation.new("ModalRescue", move msg)),
-        .None => .Ok(()),
-    }
+    match move err { .Some(msg) => .Err(gary_wm.types.InvariantViolation.new("ModalRescue", move msg)), .None => .Ok(()) }
 }

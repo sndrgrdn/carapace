@@ -24,14 +24,60 @@ priv enum FrameLaneMsg {
         priority: gary_wm.frames.DispatchPriority,
         progress: gary_wm.core.Progress,
     },
-    Step {
-        jobs: Vec<gary_wm.frames.FrameJob>,
-        priority: gary_wm.frames.DispatchPriority,
-    },
+    Step { jobs: Vec<gary_wm.frames.FrameJob>, priority: gary_wm.frames.DispatchPriority },
     ForgetPid(gary_wm.types.Pid),
     ForgetWindow(gary_wm.types.WindowId),
     ForgetMinimums,
     Cancel,
+}
+
+priv linear struct FrameLanes {
+    s0: std.sync.Sink<FrameLaneMsg>,
+    s1: std.sync.Sink<FrameLaneMsg>,
+    s2: std.sync.Sink<FrameLaneMsg>,
+    s3: std.sync.Sink<FrameLaneMsg>,
+}
+
+priv fn lanes_send_lane(lanes: view FrameLanes, idx: u64, move msg: FrameLaneMsg) {
+    let _ = match idx {
+        0u64 => lanes.s0.send(move msg).is_ok(),
+        1u64 => lanes.s1.send(move msg).is_ok(),
+        2u64 => lanes.s2.send(move msg).is_ok(),
+        _ => lanes.s3.send(move msg).is_ok(),
+    }
+}
+
+priv fn lanes_send_pid(lanes: view FrameLanes, pid: gary_wm.types.Pid, move msg: FrameLaneMsg) {
+    lanes_send_lane(lanes, lane_for_pid(pid), move msg)
+}
+
+priv fn lanes_broadcast_forget_window(lanes: view FrameLanes, w: gary_wm.types.WindowId) {
+    let _ = lanes.s0.send(.ForgetWindow(w)).is_ok()
+    let _ = lanes.s1.send(.ForgetWindow(w)).is_ok()
+    let _ = lanes.s2.send(.ForgetWindow(w)).is_ok()
+    let _ = lanes.s3.send(.ForgetWindow(w)).is_ok()
+}
+
+priv fn lanes_broadcast_forget_minimums(lanes: view FrameLanes) {
+    let _ = lanes.s0.send(.ForgetMinimums).is_ok()
+    let _ = lanes.s1.send(.ForgetMinimums).is_ok()
+    let _ = lanes.s2.send(.ForgetMinimums).is_ok()
+    let _ = lanes.s3.send(.ForgetMinimums).is_ok()
+}
+
+priv fn lanes_broadcast_cancel(lanes: view FrameLanes) {
+    let _ = lanes.s0.send(.Cancel).is_ok()
+    let _ = lanes.s1.send(.Cancel).is_ok()
+    let _ = lanes.s2.send(.Cancel).is_ok()
+    let _ = lanes.s3.send(.Cancel).is_ok()
+}
+
+priv fn lanes_release(move lanes: FrameLanes) {
+    let FrameLanes { s0, s1, s2, s3 } = move lanes
+    std.sync.Sink.release(move s0)
+    std.sync.Sink.release(move s1)
+    std.sync.Sink.release(move s2)
+    std.sync.Sink.release(move s3)
 }
 
 priv enum AxWorkerMsg {
@@ -64,10 +110,7 @@ priv struct RaiseJob {
 
 priv enum IoJob {
     File(gary_wm.core.FileRequest),
-    LoadConfig {
-        id: gary_wm.core.RequestId,
-        path: str,
-    },
+    LoadConfig { id: gary_wm.core.RequestId, path: str },
     Scan(gary_wm.core.ScanRequest),
 }
 
@@ -75,64 +118,36 @@ priv struct PassTracker {
     id: gary_wm.core.RequestId,
     pending_lanes: u64,
     windows: Vec<gary_wm.types.WindowId>,
-    results: Vec<gary_wm.frames.FrameResult>,
-    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
+    results: Vec<gary_wm.frames.FrameResult> = [],
+    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> = std.OrderedMap.new(),
 }
 
 priv fn lane_for_pid(pid: gary_wm.types.Pid) -> u64 {
     let raw = pid.get()
-    let non_neg: u64 = if raw >= 0i32 { raw.to_u64() } else { (0i32 - raw).to_u64() }
-    non_neg % FRAME_LANE_COUNT
+    (if raw >= 0i32 { raw.to_u64() } else { (0i32 - raw).to_u64() }) % FRAME_LANE_COUNT
 }
 
 priv fn build_spawn_path(exe_path: str, current_path: Option<str>) -> str {
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(exe_path)?)
-    } catch {
-        std.NotFound { .. } => .None
-    }
-    let exe_dir: str = match parent_opt {
-        .Some(p) if !p.is_empty() => "$p:",
-        _ => "",
-    }
-    let tail: str = match current_path {
-        .Some(p) if !p.is_empty() => p,
-        _ => DEFAULT_SYSTEM_PATH,
-    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(exe_path)?) } catch { std.NotFound { .. } => .None }
+    let exe_dir: str = match parent_opt { .Some(p) if !p.is_empty() => "$p:", _ => "" }
+    let tail: str = match current_path { .Some(p) if !p.is_empty() => p, _ => DEFAULT_SYSTEM_PATH }
     "$exe_dir$HOMEBREW_PATH_PREFIX$tail"
 }
 
-priv fn push_worker_msg(
-    out_ch: view std.sync.Channel<WorkerMsg>,
-    move msg: WorkerMsg,
-) needs { gary_wm.macos.MacSys } {
-    let _sent = match out_ch.try_send(move msg) {
-        .Ok(()) => true,
-        .Err(.Full { .. }) | .Err(.Closed { .. }) => false,
-    }
+priv fn push_worker_msg(out_ch: view std.sync.Channel<WorkerMsg>, move msg: WorkerMsg) needs { gary_wm.macos.MacSys } {
+    let _ = out_ch.try_send(move msg).is_ok()
     gary_wm.macos.wake_main_runloop()
 }
 
-priv fn run_socket_wake_relay(
-    raw_rx: view std.sync.Channel<SocketReq>,
-    out_ch: view std.sync.Channel<SocketReq>,
-) needs { gary_wm.macos.MacSys } {
+priv fn run_socket_wake_relay(raw_rx: view std.sync.Channel<SocketReq>, out_ch: view std.sync.Channel<SocketReq>) needs { gary_wm.macos.MacSys } {
     while true {
-        let req_res = try raw_rx.recv()
-        let req = match move req_res {
-            .Ok(r) => move r,
-            .Err(_) => break,
-        }
-        let sent = match out_ch.try_send(move req) {
-            .Ok(()) => true,
+        let .Ok(req) = move (try raw_rx.recv()) else { break }
+        match out_ch.try_send(move req) {
+            .Ok(()) => gary_wm.macos.wake_main_runloop(),
             .Err(.Full { item }) | .Err(.Closed { item }) => {
                 let SocketReq { client, .. } = move item
                 let _ = reply_and_close_client(move client, .Reply { reply: gary_wm.socket.Reply.error(gary_wm.socket.NO_REPLY) })
-                false
             }
-        }
-        if sent {
-            gary_wm.macos.wake_main_runloop()
         }
     }
 }
@@ -144,42 +159,25 @@ priv fn merge_lane_pass_completion(
     lane_minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
 ) -> Option<gary_wm.core.Completion> {
     let .Some(tr) = trackers.remove(token) else { return .None }
-    for r in lane_results {
-        tr.results.push(r.clone())
-    }
-    lane_minimums.for_each { wid, sz =>
-        tr.minimums.insert(wid, sz)
-    }
+    for r in lane_results { tr.results.push(r.clone()) }
+    lane_minimums.for_each { wid, sz => tr.minimums.insert(wid, sz) }
     if tr.pending_lanes > 1u64 {
-        tr.pending_lanes = tr.pending_lanes - 1u64
+        tr.pending_lanes -= 1u64
         trackers.insert(token, move tr)
         return .None
     }
-    let out_mins: Vec<(gary_wm.types.WindowId, Option<gary_wm.types.Size>)> =
-        Vec.with_capacity<(gary_wm.types.WindowId, Option<gary_wm.types.Size>)>(tr.windows.len())
-    for w in tr.windows {
-        out_mins.push((w, tr.minimums.get_cloned(w)))
-    }
-    .Some(.FramePass {
-        id: tr.id,
-        results: tr.results,
-        minimums: out_mins,
-    })
+    let out_mins: Vec<(gary_wm.types.WindowId, Option<gary_wm.types.Size>)> = Vec.with_capacity(tr.windows.len())
+    for w in tr.windows { out_mins.push((w, tr.minimums.get_cloned(w))) }
+    .Some(.FramePass { id: tr.id, results: tr.results, minimums: out_mins })
 }
 
 priv layer MacFrameClock: gary_wm.frames.FrameClock needs { gary_wm.macos.MacSys, std.sys.Clock } {
-    fn now() -> gary_wm.frames.Time {
-        current_frame_time()
-    }
-
+    fn now() -> gary_wm.frames.Time { current_frame_time() }
     fn wait_until(deadline: gary_wm.frames.Time) fails { gary_wm.frames.IoFault } {
         let now_ns = gary_wm.macos.uptime_nanos()
         let raw_ns = deadline.since_origin().ns
         let dl_ns: u64 = if raw_ns > 0i64 { raw_ns.to_u64() } else { 0u64 }
-        if dl_ns > now_ns {
-            let diff = dl_ns - now_ns
-            std.sys.Clock.sleep(std.time.Duration { ns: diff.to_i64() })
-        }
+        if dl_ns > now_ns { std.sys.Clock.sleep(std.time.Duration { ns: (dl_ns - now_ns).to_i64() }) }
     }
 }
 
@@ -198,114 +196,46 @@ priv layer MacFrameWindowIo(
     fn prepare(_pid: gary_wm.types.Pid) fails { gary_wm.frames.IoFault } {}
 
     fn before_batch(pid: gary_wm.types.Pid) fails { gary_wm.frames.IoFault } {
-        if !should_skip_shared(shared_resp, pid, current_frame_time()) {
+        let now = current_frame_time()
+        if !(shared_resp.with { r => r.should_skip(pid, now) }) {
             let local_resp = gary_wm.frames.Responsiveness.new()
-            lane_state.with { mut st =>
-                st.eui.begin_burst(pid, mut local_resp)
-            }
+            lane_state.with { mut st => st.eui.begin_burst(pid, mut local_resp) }
             if local_resp.should_skip(pid, current_frame_time()) {
-                shared_resp.with { mut resp =>
-                    record_enhanced_ui_timeout(mut resp, pid, current_frame_time(), gary_wm.frames.HANG_THRESHOLD)
-                }
+                shared_resp.with { mut resp => record_enhanced_ui_timeout(mut resp, pid, current_frame_time(), gary_wm.frames.HANG_THRESHOLD) }
             }
         }
     }
 
     fn after_batch(pid: gary_wm.types.Pid) fails { gary_wm.frames.IoFault } {
-        lane_state.with { mut st =>
-            st.eui.after_batch(pid)
-        }
+        lane_state.with { mut st => st.eui.after_batch(pid) }
     }
 
-    fn alive(pid: gary_wm.types.Pid) -> bool fails { gary_wm.frames.IoFault } {
-        gary_wm.macos.is_process_alive(pid)
-    }
-
+    fn alive(pid: gary_wm.types.Pid) -> bool fails { gary_wm.frames.IoFault } { gary_wm.macos.is_process_alive(pid) }
     fn read(job: gary_wm.frames.FrameJob) -> Option<gary_wm.types.Rect> fails { gary_wm.frames.IoFault } {
         gary_wm.macos.Connection.query().window_frame(job.id)
     }
 
-    fn write(
-        job: gary_wm.frames.FrameJob,
-        current: Option<gary_wm.types.Rect>,
-    ) -> gary_wm.frames.WriteOutcome fails { gary_wm.frames.IoFault } {
-        if cancel_gen.load(.SeqCst) != active_cancel_gen {
-            return .Skipped
-        }
+    fn write(job: gary_wm.frames.FrameJob, current: Option<gary_wm.types.Rect>) -> gary_wm.frames.WriteOutcome fails { gary_wm.frames.IoFault } {
+        if cancel_gen.load(.SeqCst) != active_cancel_gen { return .Skipped }
         let .Some(permit) = job.permit else { return .Skipped }
         let plan = gary_wm.frames.plan_frame_write_with_options(current, job.frame, job.write_options)
-        lane_state.with { mut st =>
-            execute_write_plan(
-                job,
-                permit,
-                plan.to_vec(),
-                true,
-                shared_writes,
-                mut st.cache,
-                shared_resp,
-            )
-        }
+        lane_state.with { mut st => execute_write_plan(job, permit, plan.to_vec(), true, shared_writes, mut st.cache, shared_resp) }
     }
 
     fn step_write(job: gary_wm.frames.FrameJob) fails { gary_wm.frames.IoFault } {
-        if cancel_gen.load(.SeqCst) != active_cancel_gen {
-            return
-        }
+        if cancel_gen.load(.SeqCst) != active_cancel_gen { return }
         let .Some(permit) = job.permit else { return }
-        if (shared_resp.with { r => r.is_slow(job.pid) }) {
-            return
-        }
-        let prev = gary_wm.macos.Connection.query().window_frame(job.id)
-        let ops_vec = step_write_ops(prev, job.frame).to_vec()
-        lane_state.with { mut st =>
-            let _ = execute_write_plan(
-                job,
-                permit,
-                ops_vec,
-                false,
-                shared_writes,
-                mut st.cache,
-                shared_resp,
-            )
-        }
+        if (shared_resp.with { r => r.is_slow(job.pid) }) { return }
+        let ops_vec = step_write_ops(gary_wm.macos.Connection.query().window_frame(job.id), job.frame).to_vec()
+        lane_state.with { mut st => let _ = execute_write_plan(job, permit, ops_vec, false, shared_writes, mut st.cache, shared_resp) }
     }
 
     fn move_window(job: gary_wm.frames.FrameJob) fails { gary_wm.frames.IoFault } {
-        if cancel_gen.load(.SeqCst) != active_cancel_gen {
-            return
-        }
+        if cancel_gen.load(.SeqCst) != active_cancel_gen { return }
         let .Some(permit) = job.permit else { return }
         let ops: [gary_wm.frames.WriteOp; 1] = [.Position(job.frame.origin)]
-        lane_state.with { mut st =>
-            let _ = execute_write_plan(
-                job,
-                permit,
-                ops,
-                true,
-                shared_writes,
-                mut st.cache,
-                shared_resp,
-            )
-        }
+        lane_state.with { mut st => let _ = execute_write_plan(job, permit, ops, true, shared_writes, mut st.cache, shared_resp) }
     }
-}
-
-priv fn complete_lane_pass_shared(
-    pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
-    token: u64,
-    lane_results: [gary_wm.frames.FrameResult],
-    lane_minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
-) -> Option<gary_wm.core.Completion> {
-    pass_trackers.with { mut map =>
-        merge_lane_pass_completion(mut map, token, lane_results, lane_minimums)
-    }
-}
-
-priv fn forget_pid_shared(
-    shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
-    pid: gary_wm.types.Pid,
-) {
-    shared_resp.with { mut r => r.forget_pid(pid) }
 }
 
 priv struct PendingLanePass {
@@ -331,55 +261,30 @@ priv fn handle_frame_lane_batch(
     for msg in move batch {
         match move msg {
             .Apply { token, id, jobs, priority, progress } => {
-                let lane_wins: Vec<gary_wm.types.WindowId> = Vec.with_capacity<gary_wm.types.WindowId>(jobs.len())
-                for j in jobs {
-                    lane_wins.push(j.id)
-                }
+                let lane_wins: Vec<gary_wm.types.WindowId> = Vec.with_capacity(jobs.len())
+                for j in jobs { lane_wins.push(j.id) }
                 let batch_id = sched.submit_with_priority(move jobs, priority)
-                pending.push(PendingLanePass {
-                    batch_id: batch_id,
-                    token: token,
-                    id: id,
-                    progress: progress,
-                    wins: move lane_wins,
-                })
+                pending.push(PendingLanePass { batch_id: batch_id, token: token, id: id, progress: progress, wins: move lane_wins })
                 needs_drain = true
             }
-            .Step { jobs, priority } => {
-                sched.step_with_priority(move jobs, priority)
-                needs_drain = true
-            }
+            .Step { jobs, priority } => { sched.step_with_priority(move jobs, priority); needs_drain = true }
             .ForgetPid(pid) => {
                 sched.forget_pid(pid)
-                lane_state.with { mut st =>
-                    st.cache.forget_pid(pid)
-                    st.eui.forget_pid(pid)
-                }
-                forget_pid_shared(shared_resp, pid)
+                lane_state.with { mut st => st.cache.forget_pid(pid); st.eui.forget_pid(pid) }
+                shared_resp.with { mut r => r.forget_pid(pid) }
             }
-            .ForgetWindow(w) => {
-                sched.forget(w)
-                lane_state.with { mut st => st.cache.forget_window(w) }
-            }
-            .ForgetMinimums => {
-                sched.forget_minimums()
-            }
-            .Cancel => {
-                sched.cancel()
-            }
+            .ForgetWindow(w) => { sched.forget(w); lane_state.with { mut st => st.cache.forget_window(w) } }
+            .ForgetMinimums => sched.forget_minimums(),
+            .Cancel => sched.cancel(),
         }
     }
     if needs_drain {
         let cur_cancel = cancel_gen.load(.SeqCst)
-        provide {
-            MacFrameWindowIo(lane_state, shared_writes, shared_resp, cancel_gen, cur_cancel),
-            MacFrameClock,
-        } {
+        provide { MacFrameWindowIo(lane_state, shared_writes, shared_resp, cancel_gen, cur_cancel), MacFrameClock } {
             sched.drain_all()
         }
-        let deliveries = sched.take_deliveries()
         let completed_by_batch: std.OrderedMap<u64, Vec<gary_wm.frames.FrameResult>> = std.OrderedMap.new()
-        for del in move deliveries {
+        for del in move sched.take_deliveries() {
             match move del {
                 .Progress { batch_id: b, results } => {
                     for p in pending {
@@ -388,23 +293,17 @@ priv fn handle_frame_lane_batch(
                         }
                     }
                 }
-                .Complete { batch_id: b, results } => {
-                    completed_by_batch.insert(b, move results)
-                }
+                .Complete { batch_id: b, results } => completed_by_batch.insert(b, move results),
             }
         }
         for p in move pending {
             let done_results = completed_by_batch.remove(p.batch_id) ?? []
             let lane_mins = sched.minimum_sizes_for(p.wins)
-            let final_comp = complete_lane_pass_shared(pass_trackers, p.token, done_results, lane_mins)
-            if move final_comp is .Some(comp) {
-                push_worker_msg(out_ch, .Completed(move comp))
-            }
+            let final_comp = pass_trackers.with { mut map => merge_lane_pass_completion(mut map, p.token, done_results, lane_mins) }
+            if move final_comp is .Some(comp) { push_worker_msg(out_ch, .Completed(move comp)) }
         }
     }
-    lane_state.with { mut st =>
-        let _ = st.eui.restore_due_now()
-    }
+    lane_state.with { mut st => let _ = st.eui.restore_due_now() }
 }
 
 priv fn run_frame_lane_worker(
@@ -417,10 +316,7 @@ priv fn run_frame_lane_worker(
 ) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys, EnhancedUiBackend, std.sys.Clock } {
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let sched = gary_wm.frames.FrameScheduler.new(gary_wm.frames.DEFAULT_SETTLE)
-    let lane_state = std.sync.Mutex.new(FrameLaneState {
-        cache: ElementCache.new(),
-        eui: EnhancedUiController.new(.Active),
-    })
+    let lane_state = std.sync.Mutex.new(FrameLaneState { cache: ElementCache.new(), eui: EnhancedUiController.new(.Active) })
 
     while true {
         let restore_delay: Option<u64> = lane_state.with { mut st =>
@@ -432,78 +328,45 @@ priv fn run_frame_lane_worker(
             let rt = rx.recv_timeout(delay_ns)
             match move rt {
                 .Ok(m) => batch.push(move m),
-                .Err(err) => {
-                    if err is .Timeout { continue } else { break }
-                }
+                .Err(err) => if err is .Timeout { continue } else { break },
             }
         } else {
             let msg_res = try rx.recv()
-            match move msg_res {
-                .Ok(m) => batch.push(move m),
-                .Err(_) => break,
-            }
+            match move msg_res { .Ok(m) => batch.push(move m), .Err(_) => break }
         }
-        while rx.try_recv() is .Ok(more) {
-            batch.push(move more)
-        }
-        handle_frame_lane_batch(
-            move batch,
-            mut sched,
-            lane_state,
-            out_ch,
-            shared_writes,
-            shared_resp,
-            pass_trackers,
-            cancel_gen,
-        )
+        while rx.try_recv() is .Ok(more) { batch.push(move more) }
+        handle_frame_lane_batch(move batch, mut sched, lane_state, out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
     }
 
-    let final_state = std.sync.Mutex.into_inner(move lane_state)
-    let FrameLaneState { cache, eui } = move final_state
+    let FrameLaneState { cache, eui } = move std.sync.Mutex.into_inner(move lane_state)
     eui.shutdown()
     cache.close()
 }
 
 priv struct LaneBuckets {
-    b0: Vec<gary_wm.frames.FrameJob>,
-    b1: Vec<gary_wm.frames.FrameJob>,
-    b2: Vec<gary_wm.frames.FrameJob>,
-    b3: Vec<gary_wm.frames.FrameJob>,
+    buckets: [Vec<gary_wm.frames.FrameJob>; 4],
     wins: Vec<gary_wm.types.WindowId>,
     active: u64,
 }
 
-priv fn partition_frame_jobs(
-    jobs: [gary_wm.frames.FrameJob],
-    default_permit: gary_wm.frames.Permit,
-) -> LaneBuckets {
-    let wins: Vec<gary_wm.types.WindowId> = Vec.with_capacity<gary_wm.types.WindowId>(jobs.len())
-    let b0: Vec<gary_wm.frames.FrameJob> = []
-    let b1: Vec<gary_wm.frames.FrameJob> = []
-    let b2: Vec<gary_wm.frames.FrameJob> = []
-    let b3: Vec<gary_wm.frames.FrameJob> = []
+priv fn partition_frame_jobs(jobs: [gary_wm.frames.FrameJob], default_permit: gary_wm.frames.Permit) -> LaneBuckets {
+    let wins: Vec<gary_wm.types.WindowId> = Vec.with_capacity(jobs.len())
+    let buckets: [Vec<gary_wm.frames.FrameJob>; 4] = [[], [], [], []]
     for job in jobs {
         wins.push(job.id)
-        let eff_job = gary_wm.frames.FrameJob {
+        let idx = lane_for_pid(job.pid)
+        buckets[idx].push(gary_wm.frames.FrameJob {
             pid: job.pid,
             id: job.id,
             frame: job.frame,
             permit: .Some(job.permit ?? default_permit),
             learn_minimums: job.learn_minimums,
             write_options: job.write_options,
-        }
-        match lane_for_pid(job.pid) {
-            0u64 => b0.push(eff_job),
-            1u64 => b1.push(eff_job),
-            2u64 => b2.push(eff_job),
-            _ => b3.push(eff_job),
-        }
+        })
     }
-    let active: u64 = (if b0.is_empty() { 0u64 } else { 1u64 })
-        + (if b1.is_empty() { 0u64 } else { 1u64 })
-        + (if b2.is_empty() { 0u64 } else { 1u64 })
-        + (if b3.is_empty() { 0u64 } else { 1u64 })
-    LaneBuckets { b0: move b0, b1: move b1, b2: move b2, b3: move b3, wins: move wins, active: active }
+    let active: u64 = 0u64
+    for i in 0u64..4u64 { if !buckets[i].is_empty() { active += 1u64 } }
+    LaneBuckets { buckets: move buckets, wins: move wins, active: active }
 }
 
 priv fn dispatch_frame_apply(
@@ -511,51 +374,39 @@ priv fn dispatch_frame_apply(
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
     pass_trackers: view std.sync.Mutex<std.OrderedMap<u64, PassTracker>>,
     mut next_pass_token: u64,
-    ch0: view std.sync.Channel<FrameLaneMsg>,
-    ch1: view std.sync.Channel<FrameLaneMsg>,
-    ch2: view std.sync.Channel<FrameLaneMsg>,
-    ch3: view std.sync.Channel<FrameLaneMsg>,
+    lanes: view FrameLanes,
     mut events: Vec<gary_wm.core.Event>,
 ) {
     if pass.jobs.is_empty() {
         events.push(.Completed(.FramePass { id: pass.id, results: [], minimums: [] }))
         return
     }
-    let priority = gary_wm.frames.DispatchPriority {
-        focus_first: pass.focus_first,
-        slow_pids: read_slow_pids(shared_resp),
-    }
-    let LaneBuckets { b0, b1, b2, b3, wins, active } = partition_frame_jobs(pass.jobs, pass.permit)
+    let priority = gary_wm.frames.DispatchPriority { focus_first: pass.focus_first, slow_pids: shared_resp.with { r => r.slow_pids() } }
+    let LaneBuckets { buckets, wins, active } = partition_frame_jobs(pass.jobs, pass.permit)
     let token = next_pass_token
     next_pass_token = sat_add_u64(next_pass_token, 1u64)
-    register_pass_tracker(pass_trackers, token, pass.id, active, move wins)
-    if !b0.is_empty() { let _ = ch0.try_send(.Apply { token: token, id: pass.id, jobs: move b0, priority: priority.clone(), progress: pass.progress }) }
-    if !b1.is_empty() { let _ = ch1.try_send(.Apply { token: token, id: pass.id, jobs: move b1, priority: priority.clone(), progress: pass.progress }) }
-    if !b2.is_empty() { let _ = ch2.try_send(.Apply { token: token, id: pass.id, jobs: move b2, priority: priority.clone(), progress: pass.progress }) }
-    if !b3.is_empty() { let _ = ch3.try_send(.Apply { token: token, id: pass.id, jobs: move b3, priority: priority, progress: pass.progress }) }
+    pass_trackers.with { mut map => map.insert(token, PassTracker { id: pass.id, pending_lanes: active, windows: move wins }) }
+    for i in 0u64..4u64 {
+        let jobs = std.mem.take(mut buckets[i])
+        if !jobs.is_empty() {
+            lanes_send_lane(lanes, i, .Apply { token: token, id: pass.id, jobs: move jobs, priority: priority.clone(), progress: pass.progress })
+        }
+    }
 }
 
 priv fn dispatch_frame_step(
     permit: gary_wm.frames.Permit,
     jobs: [gary_wm.frames.FrameJob],
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
-    ch0: view std.sync.Channel<FrameLaneMsg>,
-    ch1: view std.sync.Channel<FrameLaneMsg>,
-    ch2: view std.sync.Channel<FrameLaneMsg>,
-    ch3: view std.sync.Channel<FrameLaneMsg>,
+    lanes: view FrameLanes,
 ) {
-    if jobs.is_empty() {
-        return
+    if jobs.is_empty() { return }
+    let priority = gary_wm.frames.DispatchPriority { focus_first: .None, slow_pids: shared_resp.with { r => r.slow_pids() } }
+    let LaneBuckets { buckets, .. } = partition_frame_jobs(jobs, permit)
+    for i in 0u64..4u64 {
+        let lane_jobs = std.mem.take(mut buckets[i])
+        if !lane_jobs.is_empty() { lanes_send_lane(lanes, i, .Step { jobs: move lane_jobs, priority: priority.clone() }) }
     }
-    let priority = gary_wm.frames.DispatchPriority {
-        focus_first: .None,
-        slow_pids: read_slow_pids(shared_resp),
-    }
-    let LaneBuckets { b0, b1, b2, b3, .. } = partition_frame_jobs(jobs, permit)
-    if !b0.is_empty() { let _ = ch0.try_send(.Step { jobs: move b0, priority: priority.clone() }) }
-    if !b1.is_empty() { let _ = ch1.try_send(.Step { jobs: move b1, priority: priority.clone() }) }
-    if !b2.is_empty() { let _ = ch2.try_send(.Step { jobs: move b2, priority: priority.clone() }) }
-    if !b3.is_empty() { let _ = ch3.try_send(.Step { jobs: move b3, priority: priority }) }
 }
 
 priv fn run_ax_worker(
@@ -567,19 +418,10 @@ priv fn run_ax_worker(
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let cache = ElementCache.new()
     while true {
-        let msg_res = try rx.recv()
-        let msg = match move msg_res {
-            .Ok(m) => move m,
-            .Err(_) => break,
-        }
+        let .Ok(msg) = move (try rx.recv()) else { break }
         match move msg {
-            .Request(req) => {
-                let comp = execute_ax_request(req, mut cache, shared_resp)
-                push_worker_msg(out_ch, .Completed(move comp))
-            }
-            .Raise(job) => {
-                execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp)
-            }
+            .Request(req) => push_worker_msg(out_ch, .Completed(execute_ax_request(req, mut cache, shared_resp))),
+            .Raise(job) => execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp),
             .ForgetPid(pid) => cache.forget_pid(pid),
             .ForgetWindow(wid) => cache.forget_window(wid),
         }
@@ -597,41 +439,17 @@ priv fn run_focus_worker(
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
     let cache = ElementCache.new()
     while true {
-        let msg_res = try rx.recv()
-        let msg = match move msg_res {
-            .Ok(m) => move m,
-            .Err(_) => break,
-        }
+        let .Ok(msg) = move (try rx.recv()) else { break }
         let job = match move msg {
             .Job(j) => j,
-            .ForgetPid(pid) => {
-                cache.forget_pid(pid)
-                continue
-            }
-            .ForgetWindow(wid) => {
-                cache.forget_window(wid)
-                continue
-            }
+            .ForgetPid(pid) => { cache.forget_pid(pid); continue }
+            .ForgetWindow(wid) => { cache.forget_window(wid); continue }
         }
         let w_buf: Vec<str> = []
-        let outcome = execute_focus_window_async(
-            job.pid,
-            job.window,
-            job.same_app,
-            job.gen,
-            focus_gen,
-            mut cache,
-            shared_resp,
-            shared_breaker,
-            mut w_buf,
-        )
-        for m in move w_buf {
-            push_worker_msg(out_ch, .Warning(move m))
-        }
+        let outcome = execute_focus_window_async(job.pid, job.window, job.same_app, job.gen, focus_gen, mut cache, shared_resp, shared_breaker, mut w_buf)
+        for m in move w_buf { push_worker_msg(out_ch, .Warning(move m)) }
         match outcome {
-            .Done(err) => {
-                push_worker_msg(out_ch, .Completed(.Focused { id: job.id, error: err }))
-            }
+            .Done(err) => push_worker_msg(out_ch, .Completed(.Focused { id: job.id, error: err })),
             .NeedsMainThreadActivate(err) => {
                 push_worker_msg(out_ch, .ActivateApp(job.pid))
                 push_worker_msg(out_ch, .Completed(.Focused { id: job.id, error: err }))
@@ -641,35 +459,20 @@ priv fn run_focus_worker(
     cache.close()
 }
 
-priv fn run_io_worker(
-    rx: view std.sync.Channel<IoJob>,
-    out_ch: view std.sync.Channel<WorkerMsg>,
-) needs { std.sys.Fs, gary_wm.macos.MacSys } {
+priv fn run_io_worker(rx: view std.sync.Channel<IoJob>, out_ch: view std.sync.Channel<WorkerMsg>) needs { std.sys.Fs, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.Utility)
     while true {
-        let job_res = try rx.recv()
-        let job = match move job_res {
-            .Ok(j) => move j,
-            .Err(_) => break,
-        }
+        let .Ok(job) = move (try rx.recv()) else { break }
         let comp: gary_wm.core.Completion = match move job {
-            .File(freq) => {
-                let res = perform_file(freq.path, freq.op)
-                .File { id: freq.id, result: move res }
-            }
-            .LoadConfig { id, path } => {
-                .ConfigLoaded { id: id, result: load_config(path) }
-            }
+            .File(freq) => .File { id: freq.id, result: perform_file(freq.path, freq.op) },
+            .LoadConfig { id, path } => .ConfigLoaded { id: id, result: load_config(path) },
             .Scan(sreq) => execute_scan_request(sreq),
         }
         push_worker_msg(out_ch, .Completed(move comp))
     }
 }
 
-priv fn drain_bus_out_msgs(
-    bus_out_ch: view std.sync.Channel<BusOutMsg>,
-    mut src: GaryBusSource,
-) needs { std.os.Libc } {
+priv fn drain_bus_out_msgs(bus_out_ch: view std.sync.Channel<BusOutMsg>, mut src: GaryBusSource) needs { std.os.Libc } {
     while bus_out_ch.try_recv() is .Ok(out_msg) {
         match move out_msg {
             .UpdateWorkspaces(entries) => src.send_workspaces(entries),
@@ -686,38 +489,23 @@ priv fn run_gary_bus_worker(
     wake_handoff_ch: view std.sync.Channel<std.os.Fd>,
 ) needs { std.os.Libc, std.sys.Clock, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.Utility)
-    let wake_rx: Option<std.os.Fd> = match wake_handoff_ch.try_recv() {
-        .Ok(fd) => .Some(move fd),
-        .Err(_) => .None,
-    }
+    let wake_rx: Option<std.os.Fd> = match wake_handoff_ch.try_recv() { .Ok(fd) => .Some(move fd), .Err(_) => .None }
     let src = GaryBusSource.new(socket_path.clone())
     let evs: Vec<gary_wm.core.Event> = []
     let warns: Vec<str> = []
     while !stop_flag.load(.Relaxed) {
-        if wake_rx is .Some(wfd) {
-            drain_bus_wake(wfd)
-        }
+        if wake_rx is .Some(wfd) { drain_bus_wake(wfd) }
         drain_bus_out_msgs(bus_out_ch, mut src)
         evs.clear()
         warns.clear()
-        let now_ns = gary_wm.macos.uptime_nanos()
-        src.poll(now_ns, mut evs, mut warns)
-        let taken_evs = std.mem.take(mut evs)
-        for ev in move taken_evs {
-            push_worker_msg(out_ch, .Event(move ev))
-        }
-        let taken_warns = std.mem.take(mut warns)
-        for w in move taken_warns {
-            push_worker_msg(out_ch, .Warning(move w))
-        }
+        src.poll(gary_wm.macos.uptime_nanos(), mut evs, mut warns)
+        for ev in move std.mem.take(mut evs) { push_worker_msg(out_ch, .Event(move ev)) }
+        for w in move std.mem.take(mut warns) { push_worker_msg(out_ch, .Warning(move w)) }
         drain_bus_out_msgs(bus_out_ch, mut src)
         if !stop_flag.load(.Relaxed) {
-            let wake_borrowed: Option<std.os.BorrowedFd> = std.os.borrow_fd_opt(wake_rx)
-            src.wait_next(gary_wm.macos.uptime_nanos(), 1000i32, wake_borrowed)
+            src.wait_next(gary_wm.macos.uptime_nanos(), 1000i32, std.os.borrow_fd_opt(wake_rx))
         }
     }
     src.close()
-    if move wake_rx is .Some(wfd) {
-        std.os.close_quiet(move wfd)
-    }
+    if move wake_rx is .Some(wfd) { std.os.close_quiet(move wfd) }
 }

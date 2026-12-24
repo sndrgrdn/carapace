@@ -42,10 +42,10 @@ pub enum ParkAction {
 
 @derive(std.Show)
 pub struct ParkTable {
-    priv states: std.OrderedMap<gary_wm.types.WindowId, ParkState>,
-    priv last_truce: std.OrderedMap<gary_wm.types.WindowId, Instant>,
-    priv unhide_grace: Option<Instant>,
-    priv rev: u64,
+    priv states: std.OrderedMap<gary_wm.types.WindowId, ParkState> = std.OrderedMap.new(),
+    priv last_truce: std.OrderedMap<gary_wm.types.WindowId, Instant> = std.OrderedMap.new(),
+    priv unhide_grace: Option<Instant> = .None,
+    priv rev: u64 = 0,
 }
 
 impl std.Eq for ParkTable {
@@ -54,87 +54,43 @@ impl std.Eq for ParkTable {
     }
 }
 
-pub fn ParkTable.new() -> ParkTable {
-    ParkTable {
-        states: std.OrderedMap.new(),
-        last_truce: std.OrderedMap.new(),
-        unhide_grace: .None,
-        rev: 0,
-    }
-}
-
+pub fn ParkTable.new() -> ParkTable { ParkTable {} }
 @inline(always)
-pub fn ParkTable.revision(p: ParkTable) -> u64 {
-    p.rev
-}
-
+pub fn ParkTable.revision(p: ParkTable) -> u64 { p.rev }
 @overflow(wrap)
-priv fn bump_revision(mut p: ParkTable) {
-    p.rev = p.rev + 1
-}
+priv fn bump_revision(mut p: ParkTable) { p.rev = p.rev + 1 }
 
-pub fn ParkTable.state(p: ParkTable, window: gary_wm.types.WindowId) -> Option<view ParkState> from { p } {
-    p.states.get_view(window)
-}
+pub fn ParkTable.state(p: ParkTable, window: gary_wm.types.WindowId) -> Option<view ParkState> from { p } { p.states.get_view(window) }
 
 pub fn ParkTable.park_display(p: ParkTable, window: gary_wm.types.WindowId) -> Option<DisplayUuid> {
     match p.states.get_view(window) {
-        .Some(.Settling { display, .. }) => .Some(display.clone()),
-        .Some(.Parked { display, .. }) => .Some(display.clone()),
-        .Some(.Restoring { .. } | .RestoreStalled { .. } | .Exempt) | .None => .None,
+        .Some(.Settling { display, .. } | .Parked { display, .. }) => .Some(display.clone()),
+        _ => .None,
     }
 }
 
 pub fn ParkTable.restore_timer(p: ParkTable, window: gary_wm.types.WindowId) -> Option<Token> {
-    match p.states.get_view(window) {
-        .Some(.Restoring { retry_timer, .. }) => retry_timer,
-        .Some(.Settling { .. } | .Parked { .. } | .RestoreStalled { .. } | .Exempt) | .None => .None,
-    }
+    match p.states.get_view(window) { .Some(.Restoring { retry_timer, .. }) => retry_timer, _ => .None }
 }
 
 pub fn ParkTable.has_any_restore_timers(p: ParkTable) -> bool {
     let found = false
-    p.states.for_each { _wid, st =>
-        if st is .Restoring { retry_timer: .Some(_), .. } {
-            found = true
-        }
-    }
+    p.states.for_each { _wid, st => if st is .Restoring { retry_timer: .Some(_), .. } { found = true } }
     found
 }
 
-pub fn ParkTable.set_restore_timer(
-    mut p: ParkTable,
-    window: gary_wm.types.WindowId,
-    token: Token,
-) -> Option<Token> {
+priv fn swap_restore_timer(mut p: ParkTable, window: gary_wm.types.WindowId, next: Option<Token>) -> Option<Token> {
     match p.states.get_cloned(window) {
         .Some(.Restoring { target, started_at, retries, retry_timer }) => {
-            p.states.insert(window, .Restoring {
-                target: target,
-                started_at: started_at,
-                retries: retries,
-                retry_timer: .Some(token),
-            })
+            p.states.insert(window, .Restoring { target: target, started_at: started_at, retries: retries, retry_timer: next })
             retry_timer
         }
         _ => .None,
     }
 }
 
-pub fn ParkTable.clear_restore_timer(mut p: ParkTable, window: gary_wm.types.WindowId) -> Option<Token> {
-    match p.states.get_cloned(window) {
-        .Some(.Restoring { target, started_at, retries, retry_timer }) => {
-            p.states.insert(window, .Restoring {
-                target: target,
-                started_at: started_at,
-                retries: retries,
-                retry_timer: .None,
-            })
-            retry_timer
-        }
-        _ => .None,
-    }
-}
+pub fn ParkTable.set_restore_timer(mut p: ParkTable, window: gary_wm.types.WindowId, token: Token) -> Option<Token> { swap_restore_timer(mut p, window, .Some(token)) }
+pub fn ParkTable.clear_restore_timer(mut p: ParkTable, window: gary_wm.types.WindowId) -> Option<Token> { swap_restore_timer(mut p, window, .None) }
 
 pub fn ParkTable.take_all_restore_timers(mut p: ParkTable) -> Vec<(gary_wm.types.WindowId, Token)> {
     let taken: Vec<(gary_wm.types.WindowId, Token)> = []
@@ -148,59 +104,31 @@ pub fn ParkTable.take_all_restore_timers(mut p: ParkTable) -> Vec<(gary_wm.types
 }
 
 pub fn ParkTable.is_parked_or_settling(p: ParkTable, window: gary_wm.types.WindowId) -> bool {
-    match p.states.get_view(window) {
-        .Some(.Settling { .. } | .Parked { .. }) => true,
-        .Some(.Restoring { .. } | .RestoreStalled { .. } | .Exempt) | .None => false,
-    }
+    p.states.get_view(window) is .Some(.Settling { .. } | .Parked { .. })
 }
 
 pub fn ParkTable.is_restore_stalled(p: ParkTable, window: gary_wm.types.WindowId) -> bool {
-    match p.states.get_view(window) {
-        .Some(.RestoreStalled { .. }) => true,
-        _ => false,
-    }
+    p.states.get_view(window) is .Some(.RestoreStalled { .. })
+}
+
+pub fn ParkTable.is_exempt(p: ParkTable, window: gary_wm.types.WindowId) -> bool {
+    p.states.get_view(window) is .Some(.Exempt)
 }
 
 pub fn ParkTable.stalled_restores(p: ParkTable) -> Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> {
     let out: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
-    p.states.for_each { wid, st =>
-        if st is .RestoreStalled { target } {
-            out.push((wid, target))
-        }
-    }
+    p.states.for_each { wid, st => if st is .RestoreStalled { target } { out.push((wid, target)) } }
     out
 }
 
 pub fn ParkTable.restoring_windows(p: ParkTable) -> Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> {
     let out: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
-    p.states.for_each { wid, st =>
-        if st is .Restoring { target, .. } {
-            out.push((wid, target))
-        }
-    }
+    p.states.for_each { wid, st => if st is .Restoring { target, .. } { out.push((wid, target)) } }
     out
 }
 
-pub fn ParkTable.is_exempt(p: ParkTable, window: gary_wm.types.WindowId) -> bool {
-    match p.states.get_view(window) {
-        .Some(.Exempt) => true,
-        _ => false,
-    }
-}
-
-pub fn ParkTable.last_truce_at(p: ParkTable, window: gary_wm.types.WindowId) -> Option<Instant> {
-    p.last_truce.get_cloned(window)
-}
-
-pub fn ParkTable.unhide_grace_until(p: ParkTable) -> Option<Instant> {
-    p.unhide_grace
-}
-
 pub fn ParkTable.in_unhide_grace(p: ParkTable, now: Instant) -> bool {
-    match p.unhide_grace {
-        .Some(until) => now < until,
-        .None => false,
-    }
+    match p.unhide_grace { .Some(until) => now < until, .None => false }
 }
 
 pub fn ParkTable.tracked_windows(p: ParkTable) -> Vec<gary_wm.types.WindowId> {
@@ -212,21 +140,13 @@ pub fn ParkTable.tracked_windows(p: ParkTable) -> Vec<gary_wm.types.WindowId> {
 pub fn ParkTable.active_placements(p: ParkTable) -> Vec<(gary_wm.types.WindowId, ParkedPlacement)> {
     let out: Vec<(gary_wm.types.WindowId, ParkedPlacement)> = []
     p.states.for_each { wid, st =>
-        match st {
-            .Settling { planned, .. } | .Parked { planned, .. } => { out.push((wid, planned)) }
-            .Restoring { .. } | .RestoreStalled { .. } | .Exempt => {}
-        }
+        match st { .Settling { planned, .. } | .Parked { planned, .. } => out.push((wid, planned)), _ => {} }
     }
     out
 }
 
-pub fn ParkTable.len(p: ParkTable) -> u64 {
-    p.states.len()
-}
-
-pub fn ParkTable.is_empty(p: ParkTable) -> bool {
-    p.states.is_empty()
-}
+pub fn ParkTable.len(p: ParkTable) -> u64 { p.states.len() }
+pub fn ParkTable.is_empty(p: ParkTable) -> bool { p.states.is_empty() }
 
 pub fn ParkTable.step(mut p: ParkTable, now: Instant, move event: ParkEvent) -> Vec<ParkAction> {
     match move event {
@@ -235,44 +155,31 @@ pub fn ParkTable.step(mut p: ParkTable, now: Instant, move event: ParkEvent) -> 
         .RestoreTick { window, token } => on_restore_tick(mut p, now, window, token),
         .RetryStalled { window, target } => match p.states.get_cloned(window) {
             .Some(.RestoreStalled { target: prev }) => {
-                if prev != target {
-                    p.states.insert(window, .RestoreStalled { target: target })
-                    bump_revision(mut p)
-                }
+                if prev != target { p.states.insert(window, .RestoreStalled { target: target }); bump_revision(mut p) }
                 [.RetryRestore { window: window, target: target }]
             }
             _ => [],
         },
         .ClearRestoring => {
             let actions: Vec<ParkAction> = []
-            let to_remove: Vec<gary_wm.types.WindowId> = []
-            p.states.for_each { wid, st =>
+            let before = p.states.len()
+            map_retain(mut p.states, { wid, st =>
                 match st {
                     .Restoring { retry_timer, .. } => {
-                        if retry_timer is .Some(tok) {
-                            actions.push(.CancelRestoreTimer { window: wid, token: tok })
-                        }
-                        to_remove.push(wid)
+                        if retry_timer is .Some(tok) { actions.push(.CancelRestoreTimer { window: wid, token: tok }) }
+                        false
                     }
-                    .RestoreStalled { .. } => { to_remove.push(wid) }
-                    .Settling { .. } | .Parked { .. } | .Exempt => {}
+                    .RestoreStalled { .. } => false,
+                    .Settling { .. } | .Parked { .. } | .Exempt => true,
                 }
-            }
-            for wid in to_remove {
-                let _ = p.states.remove(wid)
-            }
-            if !to_remove.is_empty() {
-                bump_revision(mut p)
-            }
+            })
+            if p.states.len() != before { bump_revision(mut p) }
             actions
         }
         .ObservedFrame { window, frame, display } => on_observed_frame(mut p, now, window, frame, display),
         .AppUnhidden => {
             let deadline = now.saturating_add(UNHIDE_GRACE)
-            p.unhide_grace = match p.unhide_grace {
-                .Some(existing) => .Some(if existing > deadline { existing } else { deadline }),
-                .None => .Some(deadline),
-            }
+            p.unhide_grace = .Some(match p.unhide_grace { .Some(e) if e > deadline => e, _ => deadline })
             []
         }
         .WindowClosed(window) => {
@@ -290,45 +197,30 @@ pub fn ParkTable.step(mut p: ParkTable, now: Instant, move event: ParkEvent) -> 
             let changed = false
             p.states.for_each_mut { _wid, mut st =>
                 match st {
-                    .Settling { planned, display, parked_at, attempts } => {
-                        if attempts != 0 {
-                            st = .Settling { planned: planned, display: display.clone(), parked_at: parked_at, attempts: 0 }
-                            changed = true
-                        }
+                    .Settling { planned, display, parked_at, attempts } if attempts != 0 => {
+                        st = .Settling { planned: planned, display: display.clone(), parked_at: parked_at, attempts: 0 }
+                        changed = true
                     }
-                    .Parked { planned, display, attempts } => {
-                        if attempts != 0 {
-                            st = .Parked { planned: planned, display: display.clone(), attempts: 0 }
-                            changed = true
-                        }
+                    .Parked { planned, display, attempts } if attempts != 0 => {
+                        st = .Parked { planned: planned, display: display.clone(), attempts: 0 }
+                        changed = true
                     }
-                    .Restoring { .. } | .RestoreStalled { .. } | .Exempt => {}
+                    _ => {}
                 }
             }
-            if changed {
-                bump_revision(mut p)
-            }
+            if changed { bump_revision(mut p) }
             []
         }
     }
 }
 
-priv fn on_park_requested(
-    mut p: ParkTable,
-    now: Instant,
-    window: gary_wm.types.WindowId,
-    planned: ParkedPlacement,
-    move display: DisplayUuid,
-) -> Vec<ParkAction> {
+priv fn on_park_requested(mut p: ParkTable, now: Instant, window: gary_wm.types.WindowId, planned: ParkedPlacement, move display: DisplayUuid) -> Vec<ParkAction> {
     let actions: Vec<ParkAction> = []
     let attempts: u32 = match p.states.get_view(window) {
         .Some(.Exempt) => return actions,
-        .Some(.Settling { attempts, .. }) => attempts,
-        .Some(.Parked { attempts, .. }) => attempts,
+        .Some(.Settling { attempts, .. } | .Parked { attempts, .. }) => attempts,
         .Some(.Restoring { retry_timer, .. }) => {
-            if retry_timer is .Some(token) {
-                actions.push(.CancelRestoreTimer { window: window, token: token })
-            }
+            if retry_timer is .Some(token) { actions.push(.CancelRestoreTimer { window: window, token: token }) }
             0
         }
         .Some(.RestoreStalled { .. }) | .None => 0,
@@ -339,18 +231,11 @@ priv fn on_park_requested(
     actions
 }
 
-priv fn on_unpark_requested(
-    mut p: ParkTable,
-    now: Instant,
-    window: gary_wm.types.WindowId,
-    target: gary_wm.types.Rect,
-) -> Vec<ParkAction> {
+priv fn on_unpark_requested(mut p: ParkTable, now: Instant, window: gary_wm.types.WindowId, target: gary_wm.types.Rect) -> Vec<ParkAction> {
     let actions: Vec<ParkAction> = []
     match p.states.get_view(window) {
         .Some(.Exempt) => return actions,
-        .Some(.Restoring { retry_timer: .Some(token), .. }) => {
-            actions.push(.CancelRestoreTimer { window: window, token: token })
-        }
+        .Some(.Restoring { retry_timer: .Some(token), .. }) => actions.push(.CancelRestoreTimer { window: window, token: token }),
         _ => {}
     }
     p.states.insert(window, .Restoring { target: target, started_at: now, retries: 0, retry_timer: .None })
@@ -359,26 +244,12 @@ priv fn on_unpark_requested(
     actions
 }
 
-priv fn on_restore_tick(
-    mut p: ParkTable,
-    now: Instant,
-    window: gary_wm.types.WindowId,
-    token: Token,
-) -> Vec<ParkAction> {
-    let .Some(.Restoring { target, retries, retry_timer: .Some(armed), .. }) = p.states.get_cloned(window) else {
-        return []
-    }
-    if armed != token {
-        return []
-    }
+priv fn on_restore_tick(mut p: ParkTable, now: Instant, window: gary_wm.types.WindowId, token: Token) -> Vec<ParkAction> {
+    let .Some(.Restoring { target, retries, retry_timer: .Some(armed), .. }) = p.states.get_cloned(window) else { return [] }
+    if armed != token { return [] }
     bump_revision(mut p)
     if retries < RESTORE_MAX_RETRIES {
-        p.states.insert(window, .Restoring {
-            target: target,
-            started_at: now,
-            retries: retries + 1,
-            retry_timer: .None,
-        })
+        p.states.insert(window, .Restoring { target: target, started_at: now, retries: retries + 1, retry_timer: .None })
         [.RetryRestore { window: window, target: target }]
     } else {
         p.states.insert(window, .RestoreStalled { target: target })
@@ -386,16 +257,8 @@ priv fn on_restore_tick(
     }
 }
 
-priv fn on_observed_frame(
-    mut p: ParkTable,
-    now: Instant,
-    window: gary_wm.types.WindowId,
-    frame: gary_wm.types.Rect,
-    display: DisplayInfo,
-) -> Vec<ParkAction> {
-    let .Some(state) = p.states.get_cloned(window) else {
-        return []
-    }
+priv fn on_observed_frame(mut p: ParkTable, now: Instant, window: gary_wm.types.WindowId, frame: gary_wm.types.Rect, display: DisplayInfo) -> Vec<ParkAction> {
+    let .Some(state) = p.states.get_cloned(window) else { return [] }
     match move state {
         .Exempt => [],
         .Settling { planned, display: park_display, parked_at, attempts } => {
@@ -404,25 +267,18 @@ priv fn on_observed_frame(
                 bump_revision(mut p)
                 return []
             }
-            if now.saturating_since(parked_at) < PARK_SETTLE_GRACE || p.in_unhide_grace(now) {
-                return []
-            }
+            if now.saturating_since(parked_at) < PARK_SETTLE_GRACE || p.in_unhide_grace(now) { return [] }
             record_resistance(mut p, now, window, planned, move park_display, attempts)
         }
         .Parked { planned, display: park_display, attempts } => {
-            if is_parked_at(frame, planned, display) || p.in_unhide_grace(now) {
-                return []
-            }
+            if is_parked_at(frame, planned, display) || p.in_unhide_grace(now) { return [] }
             record_resistance(mut p, now, window, planned, move park_display, attempts)
         }
         .Restoring { target, retry_timer, .. } => {
             if !frame.is_null() && !target.is_null() && frame.is_close(target, RESTORE_CONFIRM_TOLERANCE) {
                 let _ = p.states.remove(window)
                 bump_revision(mut p)
-                return match retry_timer {
-                    .Some(token) => [.CancelRestoreTimer { window: window, token: token }],
-                    .None => [],
-                }
+                return match retry_timer { .Some(token) => [.CancelRestoreTimer { window: window, token: token }], .None => [] }
             }
             []
         }
@@ -436,27 +292,13 @@ priv fn on_observed_frame(
     }
 }
 
-priv fn record_resistance(
-    mut p: ParkTable,
-    now: Instant,
-    window: gary_wm.types.WindowId,
-    planned: ParkedPlacement,
-    move display: DisplayUuid,
-    attempts: u32,
-) -> Vec<ParkAction> {
+priv fn record_resistance(mut p: ParkTable, now: Instant, window: gary_wm.types.WindowId, planned: ParkedPlacement, move display: DisplayUuid, attempts: u32) -> Vec<ParkAction> {
     bump_revision(mut p)
     let next_attempts = attempts.saturating_add(1)
     if next_attempts >= REPARK_ATTEMPT_LIMIT {
-        let repeat_within_window = match p.last_truce.get_cloned(window) {
-            .Some(prev) => now >= prev && now.saturating_since(prev) <= EXEMPT_WINDOW,
-            .None => false,
-        }
+        let repeat = match p.last_truce.get_cloned(window) { .Some(prev) => now >= prev && now.saturating_since(prev) <= EXEMPT_WINDOW, .None => false }
         p.last_truce.insert(window, now)
-        if repeat_within_window {
-            p.states.insert(window, .Exempt)
-        } else {
-            let _ = p.states.remove(window)
-        }
+        if repeat { p.states.insert(window, .Exempt) } else { let _ = p.states.remove(window) }
         [.RehomeToVisible(window)]
     } else {
         p.states.insert(window, .Settling { planned: planned.clone(), display: move display, parked_at: now, attempts: next_attempts })
@@ -464,39 +306,22 @@ priv fn record_resistance(
     }
 }
 
-pub fn ParkTable.check_invariants(
-    p: ParkTable,
-    tokens: Tokens,
-) -> Result<(), gary_wm.types.InvariantViolation> {
+pub fn ParkTable.check_invariants(p: ParkTable, tokens: Tokens) -> Result<(), gary_wm.types.InvariantViolation> {
     let err: Option<str> = .None
     p.states.for_each { window, state =>
         if err is .None {
             match state {
-                .Settling { attempts, .. } | .Parked { attempts, .. } => {
-                    if attempts >= REPARK_ATTEMPT_LIMIT {
-                        err = .Some("window $window has attempts=$attempts >= REPARK_ATTEMPT_LIMIT ($REPARK_ATTEMPT_LIMIT)")
-                    }
+                .Settling { attempts, .. } | .Parked { attempts, .. } if attempts >= REPARK_ATTEMPT_LIMIT => {
+                    err = .Some("window $window has attempts=$attempts >= REPARK_ATTEMPT_LIMIT")
                 }
                 .Restoring { retries, retry_timer, .. } => {
-                    if retries > RESTORE_MAX_RETRIES {
-                        err = .Some("window $window has retries=$retries > RESTORE_MAX_RETRIES ($RESTORE_MAX_RETRIES)")
-                    } else if retry_timer is .Some(tok) {
-                        if !tokens.issued(tok) {
-                            err = .Some("window $window has unissued restore retry timer $tok")
-                        }
-                    }
+                    if retries > RESTORE_MAX_RETRIES { err = .Some("window $window has retries=$retries > RESTORE_MAX_RETRIES") }
+                    else if retry_timer is .Some(tok) && !tokens.issued(tok) { err = .Some("window $window has unissued restore retry timer $tok") }
                 }
-                .RestoreStalled { .. } => {}
-                .Exempt => {
-                    if !p.last_truce.contains(window) {
-                        err = .Some("exempt window $window is missing a truce timestamp")
-                    }
-                }
+                .Exempt if !p.last_truce.contains(window) => { err = .Some("exempt window $window is missing a truce timestamp") }
+                _ => {}
             }
         }
     }
-    match move err {
-        .Some(msg) => .Err(gary_wm.types.InvariantViolation.new("ParkTable", move msg)),
-        .None => .Ok(()),
-    }
+    match move err { .Some(msg) => .Err(gary_wm.types.InvariantViolation.new("ParkTable", move msg)), .None => .Ok(()) }
 }

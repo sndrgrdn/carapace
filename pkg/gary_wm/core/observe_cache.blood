@@ -1,550 +1,192 @@
 namespace gary_wm.core
 
-priv struct WsCacheState {
-    window_ids: Option<Result<Vec<gary_wm.types.WindowId>, ObserveError>>,
-    windows: std.OrderedMap<gary_wm.types.WindowId, Result<Option<WindowInfo>, ObserveError>>,
-    first_frame: Option<(gary_wm.types.WindowId, Result<Option<gary_wm.types.Rect>, ObserveError>)>,
-    window_frames: std.OrderedMap<gary_wm.types.WindowId, Result<Option<gary_wm.types.Rect>, ObserveError>>,
-    first_alpha: Option<(gary_wm.types.WindowId, Option<f64>)>,
-    window_alphas: std.OrderedMap<gary_wm.types.WindowId, Option<f64>>,
-    window_list_on_screen: Option<Result<Vec<ListedWindow>, ObserveError>>,
-    window_list_all: Option<Result<Vec<ListedWindow>, ObserveError>>,
-    space_windows_vis: std.OrderedMap<gary_wm.types.SpaceId, Result<Vec<gary_wm.types.WindowId>, ObserveError>>,
-    space_windows_min: std.OrderedMap<gary_wm.types.SpaceId, Result<Vec<gary_wm.types.WindowId>, ObserveError>>,
-    focused: Option<Option<gary_wm.types.WindowId>>,
-    desktop_roles: std.OrderedMap<str, Vec<gary_wm.types.WindowId>>,
+priv struct ObserveCacheState {
+    window_ids: Option<Result<Vec<gary_wm.types.WindowId>, ObserveError>> = .None,
+    windows: std.OrderedMap<gary_wm.types.WindowId, Result<Option<WindowInfo>, ObserveError>> = std.OrderedMap.new(),
+    window_frames: std.OrderedMap<gary_wm.types.WindowId, Result<Option<gary_wm.types.Rect>, ObserveError>> = std.OrderedMap.new(),
+    window_alphas: std.OrderedMap<gary_wm.types.WindowId, Option<f64>> = std.OrderedMap.new(),
+    window_list_on_screen: Option<Result<Vec<ListedWindow>, ObserveError>> = .None,
+    window_list_all: Option<Result<Vec<ListedWindow>, ObserveError>> = .None,
+    space_windows_vis: std.OrderedMap<gary_wm.types.SpaceId, Result<Vec<gary_wm.types.WindowId>, ObserveError>> = std.OrderedMap.new(),
+    space_windows_min: std.OrderedMap<gary_wm.types.SpaceId, Result<Vec<gary_wm.types.WindowId>, ObserveError>> = std.OrderedMap.new(),
+    focused: Option<Option<gary_wm.types.WindowId>> = .None,
+    desktop_roles: std.OrderedMap<str, Vec<gary_wm.types.WindowId>> = std.OrderedMap.new(),
+    displays: Option<Result<Vec<DisplayInfo>, ObserveError>> = .None,
+    sizes: Option<Vec<gary_wm.types.Size>> = .None,
+    refresh: Option<Option<std.time.Duration>> = .None,
+    asleep: Option<bool> = .None,
+    cursor: Option<gary_wm.types.Point> = .None,
+    left_down: Option<bool> = .None,
+    counters: Option<InputCounters> = .None,
+    frontmost: Option<Option<gary_wm.types.Pid>> = .None,
+    key_focus: Option<Option<gary_wm.types.Pid>> = .None,
+    apps: std.OrderedMap<gary_wm.types.Pid, Option<AppInfo>> = std.OrderedMap.new(),
+    dock_pid: Option<Option<gary_wm.types.Pid>> = .None,
+    running: std.OrderedMap<str, Vec<gary_wm.types.Pid>> = std.OrderedMap.new(),
+    own_pid: Option<gary_wm.types.Pid> = .None,
+    alive: std.OrderedMap<gary_wm.types.Pid, bool> = std.OrderedMap.new(),
+    dock: Option<DockSettings> = .None,
+    reduce_motion: Option<bool> = .None,
+    boot_uuid: Option<Option<str>> = .None,
+    locked: Option<bool> = .None,
+    capture_auth: Option<bool> = .None,
+    trusted: Option<bool> = .None,
+    kb: std.OrderedMap<gary_wm.types.Pid, AxAnswer<Option<gary_wm.types.WindowId>>> = std.OrderedMap.new(),
+    main: std.OrderedMap<gary_wm.types.Pid, AxAnswer<Option<gary_wm.types.WindowId>>> = std.OrderedMap.new(),
+    desktop: std.OrderedMap<gary_wm.types.Pid, bool> = std.OrderedMap.new(),
+    canary: Option<bool> = .None,
+    min_dis: std.OrderedMap<(gary_wm.types.Pid, gary_wm.types.WindowId), bool> = std.OrderedMap.new(),
+    modal: std.OrderedMap<(gary_wm.types.Pid, gary_wm.types.WindowId), bool> = std.OrderedMap.new(),
 }
 
-priv fn WsCacheState.new() -> WsCacheState {
-    WsCacheState {
-        window_ids: .None,
-        windows: std.OrderedMap.new(),
-        first_frame: .None,
-        window_frames: std.OrderedMap.new(),
-        first_alpha: .None,
-        window_alphas: std.OrderedMap.new(),
-        window_list_on_screen: .None,
-        window_list_all: .None,
-        space_windows_vis: std.OrderedMap.new(),
-        space_windows_min: std.OrderedMap.new(),
-        focused: .None,
-        desktop_roles: std.OrderedMap.new(),
-    }
+pub linear struct ObserveCache {
+    priv state: std.sync.Mutex<ObserveCacheState>,
 }
 
-pub layer CachedWindowServer(): WindowServer needs { WindowServer } {
-    let state: std.sync.Mutex<WsCacheState> = std.sync.Mutex.new(WsCacheState.new())
+pub fn ObserveCache.new() -> ObserveCache {
+    ObserveCache { state: std.sync.Mutex.new(ObserveCacheState {}) }
+}
 
+pub fn ObserveCache.close(move c: ObserveCache) {
+    let ObserveCache { state } = move c
+    let _ = state.into_inner()
+}
+
+priv fn unwrap_obs<T>(move r: Result<T, ObserveError>) -> T fails { ObserveError } {
+    match move r { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+priv fn cache_opt<T: std.Clone>(mut slot: Option<T>, fetch: () -> T) -> T {
+    if slot is .Some(v) { return v.clone() }
+    let val = fetch()
+    slot = .Some(val.clone())
+    move val
+}
+
+priv fn cache_map<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut map: std.OrderedMap<K, V>, key: K, fetch: () -> V) -> V {
+    if map.get_cloned(key) is .Some(v) { return move v }
+    let val = fetch()
+    map.insert(key.clone(), val.clone())
+    move val
+}
+
+pub layer CachedWindowServer(c: view ObserveCache): WindowServer needs { WindowServer } {
     fn window_ids() -> Vec<gary_wm.types.WindowId> fails { ObserveError } {
-        let hit = state.with { s => s.window_ids.clone() }
-        let res = match move hit {
-            .Some(v) => move v,
-            .None => {
-                let fetched = try WindowServer.window_ids()
-                state.with { s => s.window_ids = .Some(fetched.clone()) }
-                move fetched
-            }
-        }
-        match move res {
-            .Ok(v) => move v,
-            .Err(e) => fail e,
-        }
+        unwrap_obs(c.state.with { s => cache_opt(mut s.window_ids, { => try WindowServer.window_ids() }) })?
     }
-
     fn window(id: gary_wm.types.WindowId) -> Option<WindowInfo> fails { ObserveError } {
-        let hit = state.with { s => s.windows.get_cloned(id) }
-        let res = match move hit {
-            .Some(v) => move v,
-            .None => {
-                let fetched = try WindowServer.window(id)
-                state.with { s => s.windows.insert(id, fetched.clone()) }
-                move fetched
-            }
-        }
-        match move res {
-            .Ok(v) => move v,
-            .Err(e) => fail e,
-        }
+        unwrap_obs(c.state.with { s => cache_map(mut s.windows, id, { => try WindowServer.window(id) }) })?
     }
-
     fn windows_batch(ids: [gary_wm.types.WindowId]) -> std.OrderedMap<gary_wm.types.WindowId, WindowInfo> fails { ObserveError } {
-        let missing = state.with { s =>
-            let m: Vec<gary_wm.types.WindowId> = []
-            for i in 0..ids.len() {
-                let id = ids[i]
-                if !s.windows.contains(id) {
-                    m.push(id)
+        unwrap_obs(c.state.with { s =>
+            let missing: Vec<gary_wm.types.WindowId> = []
+            for id in ids { if !s.windows.contains(id) { missing.push(id) } }
+            if !missing.is_empty() {
+                let fetched = match try WindowServer.windows_batch(missing.view_of()) {
+                    .Ok(f) => move f,
+                    .Err(e) => return Result.Err(e),
                 }
+                for id in missing { s.windows.insert(id, .Ok(fetched.get_cloned(id))) }
             }
-            m
-        }
-        if !missing.is_empty() {
-            let fetched = WindowServer.windows_batch(missing.view_of())?
-            state.with { s =>
-                for i in 0..missing.len() {
-                    let id = missing[i]
-                    s.windows.insert(id, .Ok(fetched.get_cloned(id)))
-                }
-            }
-        }
-        let collected = state.with { s =>
             let out: std.OrderedMap<gary_wm.types.WindowId, WindowInfo> = std.OrderedMap.new()
-            let err: Option<ObserveError> = .None
-            for i in 0..ids.len() {
-                if err is .Some(_) { break }
-                let id = ids[i]
-                if s.windows.get_cloned(id) is .Some(res) {
-                    match move res {
+            for id in ids {
+                if s.windows.get_cloned(id) is .Some(r) {
+                    match move r {
                         .Ok(.Some(info)) => out.insert(id, move info),
                         .Ok(.None) => {}
-                        .Err(e) => { err = .Some(e) }
+                        .Err(e) => return Result.Err(e),
                     }
                 }
             }
-            (move out, err)
-        }
-        if collected.1 is .Some(e) {
-            fail e
-        }
-        collected.0
+            Result.Ok(move out)
+        })?
     }
-
     fn window_frame(id: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> fails { ObserveError } {
-        let hit: Option<Result<Option<gary_wm.types.Rect>, ObserveError>> = state.with { s =>
+        unwrap_obs(c.state.with { s =>
             if s.windows.get_view(id) is .Some(w_res) {
                 return match w_res {
-                    .Ok(.Some(info)) => Option.Some(Result.Ok(Option.Some(info.frame))),
-                    .Ok(.None) => Option.Some(Result.Ok(Option.None)),
-                    .Err(e) => Option.Some(Result.Err(e)),
+                    .Ok(.Some(info)) => Result.Ok(Option.Some(info.frame)),
+                    .Ok(.None) => Result.Ok(Option.None),
+                    .Err(e) => Result.Err(e),
                 }
             }
-            if s.first_frame is .Some(pair) {
-                if pair.0 == id {
-                    return Option.Some(pair.1)
-                }
-                return s.window_frames.get_cloned(id)
-            }
-            Option.None
-        }
-        let res = match hit {
-            .Some(v) => v,
-            .None => {
-                let fetched = try WindowServer.window_frame(id)
-                state.with { s =>
-                    if s.first_frame is .None {
-                        s.first_frame = .Some((id, fetched))
-                    } else {
-                        s.window_frames.insert(id, fetched)
-                    }
-                }
-                fetched
-            }
-        }
-        match res {
-            .Ok(r) => r,
-            .Err(e) => fail e,
-        }
+            cache_map(mut s.window_frames, id, { => try WindowServer.window_frame(id) })
+        })?
     }
-
     fn window_alpha(id: gary_wm.types.WindowId) -> Option<f64> {
-        let hit: Option<Option<f64>> = state.with { s =>
-            if s.first_alpha is .Some(pair) {
-                if pair.0 == id {
-                    return Option.Some(pair.1)
-                }
-                return s.window_alphas.get_cloned(id)
-            }
-            Option.None
-        }
-        if hit is .Some(v) {
-            return v
-        }
-        let val = WindowServer.window_alpha(id)
-        state.with { s =>
-            if s.first_alpha is .None {
-                s.first_alpha = .Some((id, val))
-            } else {
-                s.window_alphas.insert(id, val)
-            }
-        }
-        val
+        c.state.with { s => cache_map(mut s.window_alphas, id, { => WindowServer.window_alpha(id) }) }
     }
-
     fn window_list(scope: ListScope) -> Vec<ListedWindow> fails { ObserveError } {
-        let hit = state.with { s =>
+        unwrap_obs(c.state.with { s =>
             match scope {
-                .OnScreen => s.window_list_on_screen.clone(),
-                .All => s.window_list_all.clone(),
+                .OnScreen => cache_opt(mut s.window_list_on_screen, { => try WindowServer.window_list(.OnScreen) }),
+                .All => cache_opt(mut s.window_list_all, { => try WindowServer.window_list(.All) }),
             }
-        }
-        let res = match move hit {
-            .Some(v) => move v,
-            .None => {
-                let fetched = try WindowServer.window_list(scope)
-                state.with { s =>
-                    match scope {
-                        .OnScreen => { s.window_list_on_screen = .Some(fetched.clone()) }
-                        .All => { s.window_list_all = .Some(fetched.clone()) }
-                    }
-                }
-                move fetched
-            }
-        }
-        match move res {
-            .Ok(v) => move v,
-            .Err(e) => fail e,
-        }
+        })?
     }
-
     fn space_window_ids(space: gary_wm.types.SpaceId, include_minimized: bool) -> Vec<gary_wm.types.WindowId> fails { ObserveError } {
-        let hit = state.with { s =>
-            if include_minimized { s.space_windows_min.get_cloned(space) } else { s.space_windows_vis.get_cloned(space) }
-        }
-        let res = match move hit {
-            .Some(v) => move v,
-            .None => {
-                let fetched = try WindowServer.space_window_ids(space, include_minimized)
-                state.with { s =>
-                    if include_minimized {
-                        s.space_windows_min.insert(space, fetched.clone())
-                    } else {
-                        s.space_windows_vis.insert(space, fetched.clone())
-                    }
-                }
-                move fetched
+        unwrap_obs(c.state.with { s =>
+            if include_minimized {
+                cache_map(mut s.space_windows_min, space, { => try WindowServer.space_window_ids(space, true) })
+            } else {
+                cache_map(mut s.space_windows_vis, space, { => try WindowServer.space_window_ids(space, false) })
             }
-        }
-        match move res {
-            .Ok(v) => move v,
-            .Err(e) => fail e,
-        }
+        })?
     }
-
     fn focused_window() -> Option<gary_wm.types.WindowId> {
-        let hit = state.with { s => s.focused }
-        if hit is .Some(v) {
-            return v
-        }
-        let val = WindowServer.focused_window()
-        state.with { s => s.focused = .Some(val) }
-        val
+        c.state.with { s => cache_opt(mut s.focused, { => WindowServer.focused_window() }) }
     }
-
     fn desktop_role_windows(display_uuid: view str) -> Vec<gary_wm.types.WindowId> {
-        let key: str = display_uuid.to_owned()
-        let hit = state.with { s => s.desktop_roles.get_cloned(key) }
-        if hit is .Some(v) {
-            return v
-        }
-        let val = WindowServer.desktop_role_windows(display_uuid)
-        state.with { s => s.desktop_roles.insert(key.clone(), val.clone()) }
-        val
+        c.state.with { s => cache_map(mut s.desktop_roles, display_uuid.to_owned(), { => WindowServer.desktop_role_windows(display_uuid) }) }
     }
 }
 
-priv struct DisplaysCacheState {
-    displays: Option<Result<Vec<DisplayInfo>, ObserveError>>,
-    sizes: Option<Vec<gary_wm.types.Size>>,
-}
-
-priv fn DisplaysCacheState.new() -> DisplaysCacheState {
-    DisplaysCacheState { displays: .None, sizes: .None }
-}
-
-pub layer CachedDisplays(): Displays needs { Displays } {
-    let state: std.sync.Mutex<DisplaysCacheState> = std.sync.Mutex.new(DisplaysCacheState.new())
-    let refresh_cache: std.cell.Cell<Option<Option<std.time.Duration>>> = std.cell.Cell.new(.None)
-    let asleep_cache: std.cell.Cell<Option<bool>> = std.cell.Cell.new(.None)
-
+pub layer CachedDisplays(c: view ObserveCache): Displays needs { Displays } {
     fn displays() -> Vec<DisplayInfo> fails { ObserveError } {
-        let hit = state.with { s => s.displays.clone() }
-        let res = match move hit {
-            .Some(v) => move v,
-            .None => {
-                let fetched = try Displays.displays()
-                state.with { s => s.displays = .Some(fetched.clone()) }
-                move fetched
-            }
-        }
-        match move res {
-            .Ok(v) => move v,
-            .Err(e) => fail e,
-        }
+        unwrap_obs(c.state.with { s => cache_opt(mut s.displays, { => try Displays.displays() }) })?
     }
-
-    fn point_hits_dock(at: gary_wm.types.Point) -> bool {
-        Displays.point_hits_dock(at)
-    }
-
+    fn point_hits_dock(at: gary_wm.types.Point) -> bool { Displays.point_hits_dock(at) }
     fn screen_sizes() -> Vec<gary_wm.types.Size> {
-        let hit = state.with { s => s.sizes.clone() }
-        if hit is .Some(v) {
-            return v
-        }
-        let val = Displays.screen_sizes()
-        state.with { s => s.sizes = .Some(val.clone()) }
-        val
+        c.state.with { s => cache_opt(mut s.sizes, { => Displays.screen_sizes() }) }
     }
-
     fn screen_refresh_interval() -> Option<std.time.Duration> {
-        if refresh_cache.get() is .Some(v) {
-            return v
-        }
-        let val = Displays.screen_refresh_interval()
-        refresh_cache.set(.Some(val))
-        val
+        c.state.with { s => cache_opt(mut s.refresh, { => Displays.screen_refresh_interval() }) }
     }
-
     fn displays_asleep() -> bool {
-        if asleep_cache.get() is .Some(v) {
-            return v
-        }
-        let val = Displays.displays_asleep()
-        asleep_cache.set(.Some(val))
-        val
+        c.state.with { s => cache_opt(mut s.asleep, { => Displays.displays_asleep() }) }
     }
 }
 
-pub layer CachedPointer(): Pointer needs { Pointer } {
-    let cursor_cache: std.cell.Cell<Option<gary_wm.types.Point>> = std.cell.Cell.new(.None)
-    let button_cache: std.cell.Cell<Option<bool>> = std.cell.Cell.new(.None)
-    let counters_cache: std.cell.Cell<Option<InputCounters>> = std.cell.Cell.new(.None)
-
-    fn cursor() -> gary_wm.types.Point {
-        if cursor_cache.get() is .Some(v) { return v }
-        let val = Pointer.cursor()
-        cursor_cache.set(.Some(val))
-        val
-    }
-
-    fn left_button_down() -> bool {
-        if button_cache.get() is .Some(v) { return v }
-        let val = Pointer.left_button_down()
-        button_cache.set(.Some(val))
-        val
-    }
-
-    fn input_counters() -> InputCounters {
-        if counters_cache.get() is .Some(v) { return v }
-        let val = Pointer.input_counters()
-        counters_cache.set(.Some(val))
-        val
-    }
+pub layer CachedPointer(c: view ObserveCache): Pointer needs { Pointer } {
+    fn cursor() -> gary_wm.types.Point { c.state.with { s => cache_opt(mut s.cursor, { => Pointer.cursor() }) } }
+    fn left_button_down() -> bool { c.state.with { s => cache_opt(mut s.left_down, { => Pointer.left_button_down() }) } }
+    fn input_counters() -> InputCounters { c.state.with { s => cache_opt(mut s.counters, { => Pointer.input_counters() }) } }
 }
 
-priv struct AppsCacheState {
-    frontmost: Option<Option<gary_wm.types.Pid>>,
-    key_focus: Option<Option<gary_wm.types.Pid>>,
-    apps: std.OrderedMap<gary_wm.types.Pid, Option<AppInfo>>,
-    dock_pid: Option<Option<gary_wm.types.Pid>>,
-    running: std.OrderedMap<str, Vec<gary_wm.types.Pid>>,
-    own_pid: Option<gary_wm.types.Pid>,
-    alive: std.OrderedMap<gary_wm.types.Pid, bool>,
+pub layer CachedApps(c: view ObserveCache): Apps needs { Apps } {
+    fn frontmost() -> Option<gary_wm.types.Pid> { c.state.with { s => cache_opt(mut s.frontmost, { => Apps.frontmost() }) } }
+    fn key_focus_pid() -> Option<gary_wm.types.Pid> { c.state.with { s => cache_opt(mut s.key_focus, { => Apps.key_focus_pid() }) } }
+    fn app(pid: gary_wm.types.Pid) -> Option<AppInfo> { c.state.with { s => cache_map(mut s.apps, pid, { => Apps.app(pid) }) } }
+    fn dock_pid() -> Option<gary_wm.types.Pid> { c.state.with { s => cache_opt(mut s.dock_pid, { => Apps.dock_pid() }) } }
+    fn running_apps(bundle_id: view str) -> Vec<gary_wm.types.Pid> { c.state.with { s => cache_map(mut s.running, bundle_id.to_owned(), { => Apps.running_apps(bundle_id) }) } }
+    fn own_pid() -> gary_wm.types.Pid { c.state.with { s => cache_opt(mut s.own_pid, { => Apps.own_pid() }) } }
+    fn is_process_alive(pid: gary_wm.types.Pid) -> bool { c.state.with { s => cache_map(mut s.alive, pid, { => Apps.is_process_alive(pid) }) } }
 }
 
-pub layer CachedApps(): Apps needs { Apps } {
-    let state: std.sync.Mutex<AppsCacheState> = std.sync.Mutex.new(AppsCacheState {
-        frontmost: .None,
-        key_focus: .None,
-        apps: std.OrderedMap.new(),
-        dock_pid: .None,
-        running: std.OrderedMap.new(),
-        own_pid: .None,
-        alive: std.OrderedMap.new(),
-    })
-
-    fn frontmost() -> Option<gary_wm.types.Pid> {
-        let hit = state.with { s => s.frontmost }
-        if hit is .Some(v) { return v }
-        let val = Apps.frontmost()
-        state.with { s => s.frontmost = .Some(val) }
-        val
-    }
-
-    fn key_focus_pid() -> Option<gary_wm.types.Pid> {
-        let hit = state.with { s => s.key_focus }
-        if hit is .Some(v) { return v }
-        let val = Apps.key_focus_pid()
-        state.with { s => s.key_focus = .Some(val) }
-        val
-    }
-
-    fn app(pid: gary_wm.types.Pid) -> Option<AppInfo> {
-        let hit = state.with { s => s.apps.get_cloned(pid) }
-        if hit is .Some(v) { return v }
-        let val = Apps.app(pid)
-        state.with { s => s.apps.insert(pid, val.clone()) }
-        val
-    }
-
-    fn dock_pid() -> Option<gary_wm.types.Pid> {
-        let hit = state.with { s => s.dock_pid }
-        if hit is .Some(v) { return v }
-        let val = Apps.dock_pid()
-        state.with { s => s.dock_pid = .Some(val) }
-        val
-    }
-
-    fn running_apps(bundle_id: view str) -> Vec<gary_wm.types.Pid> {
-        let key: str = bundle_id.to_owned()
-        let hit = state.with { s => s.running.get_cloned(key) }
-        if hit is .Some(v) { return v }
-        let val = Apps.running_apps(bundle_id)
-        state.with { s => s.running.insert(key.clone(), val.clone()) }
-        val
-    }
-
-    fn own_pid() -> gary_wm.types.Pid {
-        let hit = state.with { s => s.own_pid }
-        if hit is .Some(v) { return v }
-        let val = Apps.own_pid()
-        state.with { s => s.own_pid = .Some(val) }
-        val
-    }
-
-    fn is_process_alive(pid: gary_wm.types.Pid) -> bool {
-        let hit = state.with { s => s.alive.get_cloned(pid) }
-        if hit is .Some(v) { return v }
-        let val = Apps.is_process_alive(pid)
-        state.with { s => s.alive.insert(pid, val) }
-        val
-    }
+pub layer CachedSettings(c: view ObserveCache): Settings needs { Settings } {
+    fn dock() -> DockSettings { c.state.with { s => cache_opt(mut s.dock, { => Settings.dock() }) } }
+    fn reduce_motion() -> bool { c.state.with { s => cache_opt(mut s.reduce_motion, { => Settings.reduce_motion() }) } }
+    fn boot_session_uuid() -> Option<str> { c.state.with { s => cache_opt(mut s.boot_uuid, { => Settings.boot_session_uuid() }) } }
+    fn is_screen_locked() -> bool { c.state.with { s => cache_opt(mut s.locked, { => Settings.is_screen_locked() }) } }
+    fn screen_capture_authorized() -> bool { c.state.with { s => cache_opt(mut s.capture_auth, { => Settings.screen_capture_authorized() }) } }
 }
 
-priv struct SettingsCacheState {
-    dock: Option<DockSettings>,
-    reduce_motion: Option<bool>,
-    boot_uuid: Option<Option<str>>,
-    locked: Option<bool>,
-    capture_auth: Option<bool>,
-}
-
-pub layer CachedSettings(): Settings needs { Settings } {
-    let state: std.sync.Mutex<SettingsCacheState> = std.sync.Mutex.new(SettingsCacheState {
-        dock: .None,
-        reduce_motion: .None,
-        boot_uuid: .None,
-        locked: .None,
-        capture_auth: .None,
-    })
-
-    fn dock() -> DockSettings {
-        let hit = state.with { s => s.dock }
-        if hit is .Some(v) { return v }
-        let val = Settings.dock()
-        state.with { s => s.dock = .Some(val) }
-        val
-    }
-
-    fn reduce_motion() -> bool {
-        let hit = state.with { s => s.reduce_motion }
-        if hit is .Some(v) { return v }
-        let val = Settings.reduce_motion()
-        state.with { s => s.reduce_motion = .Some(val) }
-        val
-    }
-
-    fn boot_session_uuid() -> Option<str> {
-        let hit = state.with { s => s.boot_uuid.clone() }
-        if hit is .Some(v) { return v }
-        let val = Settings.boot_session_uuid()
-        state.with { s => s.boot_uuid = .Some(val.clone()) }
-        val
-    }
-
-    fn is_screen_locked() -> bool {
-        let hit = state.with { s => s.locked }
-        if hit is .Some(v) { return v }
-        let val = Settings.is_screen_locked()
-        state.with { s => s.locked = .Some(val) }
-        val
-    }
-
-    fn screen_capture_authorized() -> bool {
-        let hit = state.with { s => s.capture_auth }
-        if hit is .Some(v) { return v }
-        let val = Settings.screen_capture_authorized()
-        state.with { s => s.capture_auth = .Some(val) }
-        val
-    }
-}
-
-priv struct AxCacheState {
-    trusted: Option<bool>,
-    kb: std.OrderedMap<gary_wm.types.Pid, AxAnswer<Option<gary_wm.types.WindowId>>>,
-    main: std.OrderedMap<gary_wm.types.Pid, AxAnswer<Option<gary_wm.types.WindowId>>>,
-    desktop: std.OrderedMap<gary_wm.types.Pid, bool>,
-    canary: Option<bool>,
-    min_dis: std.OrderedMap<(gary_wm.types.Pid, gary_wm.types.WindowId), bool>,
-    modal: std.OrderedMap<(gary_wm.types.Pid, gary_wm.types.WindowId), bool>,
-}
-
-pub layer CachedAxQuery(): AxQuery needs { AxQuery } {
-    let state: std.sync.Mutex<AxCacheState> = std.sync.Mutex.new(AxCacheState {
-        trusted: .None,
-        kb: std.OrderedMap.new(),
-        main: std.OrderedMap.new(),
-        desktop: std.OrderedMap.new(),
-        canary: .None,
-        min_dis: std.OrderedMap.new(),
-        modal: std.OrderedMap.new(),
-    })
-
-    fn trusted() -> bool {
-        let hit = state.with { s => s.trusted }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.trusted()
-        state.with { s => s.trusted = .Some(val) }
-        val
-    }
-
-    fn keyboard_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>> {
-        let hit = state.with { s => s.kb.get_cloned(pid) }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.keyboard_window(pid)
-        state.with { s => s.kb.insert(pid, val) }
-        val
-    }
-
-    fn main_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>> {
-        let hit = state.with { s => s.main.get_cloned(pid) }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.main_window(pid)
-        state.with { s => s.main.insert(pid, val) }
-        val
-    }
-
-    fn is_desktop_focused(pid: gary_wm.types.Pid) -> bool {
-        let hit = state.with { s => s.desktop.get_cloned(pid) }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.is_desktop_focused(pid)
-        state.with { s => s.desktop.insert(pid, val) }
-        val
-    }
-
-    fn ax_canary() -> bool {
-        let hit = state.with { s => s.canary }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.ax_canary()
-        state.with { s => s.canary = .Some(val) }
-        val
-    }
-
-    fn is_minimize_disabled(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool {
-        let key = (pid, w)
-        let hit = state.with { s => s.min_dis.get_cloned(key) }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.is_minimize_disabled(pid, w)
-        state.with { s => s.min_dis.insert(key, val) }
-        val
-    }
-
-    fn is_rescuable_modal(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool {
-        let key = (pid, w)
-        let hit = state.with { s => s.modal.get_cloned(key) }
-        if hit is .Some(v) { return v }
-        let val = AxQuery.is_rescuable_modal(pid, w)
-        state.with { s => s.modal.insert(key, val) }
-        val
-    }
+pub layer CachedAxQuery(c: view ObserveCache): AxQuery needs { AxQuery } {
+    fn trusted() -> bool { c.state.with { s => cache_opt(mut s.trusted, { => AxQuery.trusted() }) } }
+    fn keyboard_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>> { c.state.with { s => cache_map(mut s.kb, pid, { => AxQuery.keyboard_window(pid) }) } }
+    fn main_window(pid: gary_wm.types.Pid) -> AxAnswer<Option<gary_wm.types.WindowId>> { c.state.with { s => cache_map(mut s.main, pid, { => AxQuery.main_window(pid) }) } }
+    fn is_desktop_focused(pid: gary_wm.types.Pid) -> bool { c.state.with { s => cache_map(mut s.desktop, pid, { => AxQuery.is_desktop_focused(pid) }) } }
+    fn ax_canary() -> bool { c.state.with { s => cache_opt(mut s.canary, { => AxQuery.ax_canary() }) } }
+    fn is_minimize_disabled(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool { c.state.with { s => cache_map(mut s.min_dis, (pid, w), { => AxQuery.is_minimize_disabled(pid, w) }) } }
+    fn is_rescuable_modal(pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) -> bool { c.state.with { s => cache_map(mut s.modal, (pid, w), { => AxQuery.is_rescuable_modal(pid, w) }) } }
 }

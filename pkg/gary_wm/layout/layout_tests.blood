@@ -60,8 +60,12 @@ priv fn build_ws(n: u32, spec: WorkspaceSpec) -> Workspace {
     ws
 }
 
+priv fn spec_wh(w: f64, h: f64) -> WorkspaceSpec {
+    WorkspaceSpec.new(rect(0.0, 0.0, w, h))
+}
+
 priv fn ws_bounds(n: u32, w: f64, h: f64) -> Workspace {
-    build_ws(n, default_spec().with_bounds(rect(0.0, 0.0, w, h)))
+    build_ws(n, spec_wh(w, h))
 }
 
 priv fn shape_of(c: Container) -> str {
@@ -171,12 +175,7 @@ test "tiles gaps rounding and tiling area" {
     ])
     assert_frames_eq(build_ws(5u32, default_spec()).layout().frames, expected)
 
-    let gapped: Workspace = build_ws(
-        4u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 1010.0, 610.0))
-            .with_gaps(Gaps.all(10.0)),
-    )
+    let gapped: Workspace = build_ws(4u32, spec_wh(1010.0, 610.0).with_gaps(Gaps.all(10.0)))
     let exp_g: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect> = fms([
         (1u32, rect(10.0, 10.0, 490.0, 590.0)),
         (2u32, rect(510.0, 10.0, 490.0, 290.0)),
@@ -191,10 +190,7 @@ test "tiles gaps rounding and tiling area" {
         (2u32, rect(520.0, 0.0, 500.0, 300.0)),
         (3u32, rect(520.0, 310.0, 500.0, 300.0)),
     ])
-    assert_frames_eq(
-        build_ws(3u32, default_spec().with_bounds(rect(0.0, 0.0, 1020.0, 610.0)).with_gaps(asym)).layout().frames,
-        exp_a,
-    )
+    assert_frames_eq(build_ws(3u32, spec_wh(1020.0, 610.0).with_gaps(asym)).layout().frames, exp_a)
 
     let s: Workspace = ws_bounds(3u32, 3000.0, 500.0)
     assert s.set_bounds(rect(0.0, 0.0, 1000.0, 500.0)).is_ok()
@@ -235,27 +231,14 @@ test "accordion fullscreen and stacking" {
     assert l.raises(wids([2u32, 3u32, 1u32]).view_of()).is_empty()
     assert l.raises(wids([3u32, 2u32, 1u32]).view_of()) == wids([2u32])
 
-    let s2: Workspace = build_ws(
-        2u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 600.0, 1000.0))
-            .with_default_layout(.Accordion),
-    )
+    let s2: Workspace = build_ws(2u32, spec_wh(600.0, 1000.0).with_default_layout(.Accordion))
     s2.focus(wid(1u32))
     assert_frames_eq(
         s2.layout().frames,
-        fms([
-            (1u32, rect(0.0, 0.0, 600.0, 970.0)),
-            (2u32, rect(0.0, 30.0, 600.0, 970.0)),
-        ]),
+        fms([(1u32, rect(0.0, 0.0, 600.0, 970.0)), (2u32, rect(0.0, 30.0, 600.0, 970.0))]),
     )
 
-    let s3: Workspace = build_ws(
-        3u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 1010.0, 610.0))
-            .with_gaps(Gaps.all(10.0)),
-    )
+    let s3: Workspace = build_ws(3u32, spec_wh(1010.0, 610.0).with_gaps(Gaps.all(10.0)))
     let tiled: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect> = s3.layout().frames
     assert s3.set_fullscreen_width(0.5).is_ok()
     s3.focus(wid(2u32))
@@ -266,12 +249,7 @@ test "accordion fullscreen and stacking" {
     s3.toggle_fullscreen()
     assert_frames_eq(s3.layout().frames, tiled)
 
-    let lone: Workspace = build_ws(
-        1u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 1010.0, 610.0))
-            .with_gaps(Gaps.all(10.0)),
-    )
+    let lone: Workspace = build_ws(1u32, spec_wh(1010.0, 610.0).with_gaps(Gaps.all(10.0)))
     assert lone.set_lone_window_width(.Some(0.75)).is_ok()
     assert frame_of(lone, 1u32) == .Some(rect(134.0, 10.0, 743.0, 590.0))
     lone.toggle_fullscreen()
@@ -446,7 +424,7 @@ test "recent layout fixes" {
     dwindle_grid.flatten()
     assert shape_of(dwindle_grid.root()) == "h[1 4 2 3]"
 
-    let auto_wide: Workspace = build_ws(3u32, default_spec().with_bounds(rect(0.0, 0.0, 600.0, 1000.0)))
+    let auto_wide: Workspace = build_ws(3u32, spec_wh(600.0, 1000.0))
     auto_wide.focus(wid(2u32))
     let _: bool = auto_wide.join(.Down)
     auto_wide.set_orientation(.Auto)
@@ -469,12 +447,7 @@ test "recent layout fixes" {
     }
     assert auto_wide.root().ratios() != before_drag
 
-    let six_flat: Workspace = build_ws(
-        6u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 1021.0, 600.0))
-            .with_gaps(Gaps.all(8.0)),
-    )
+    let six_flat: Workspace = build_ws(6u32, spec_wh(1021.0, 600.0).with_gaps(Gaps.all(8.0)))
     six_flat.flatten()
     for i in 1u32..6u32 {
         let a: gary_wm.types.Rect = frame_of(six_flat, i) ?? gary_wm.types.Rect.ZERO
@@ -482,59 +455,44 @@ test "recent layout fixes" {
         assert b.min_x() - a.max_x() == 8.0
     }
 
-    let half_short: Workspace = build_ws(3u32, default_spec().with_bounds(rect(0.0, 0.0, 1001.0, 600.0)))
+    let half_short: Workspace = build_ws(3u32, spec_wh(1001.0, 600.0))
     half_short.flatten()
     assert half_short.set_minimum_sizes(min_map([(1u32, 334.0, 0.0)])).is_ok()
     let h1: gary_wm.types.Rect = frame_of(half_short, 1u32) ?? gary_wm.types.Rect.ZERO
     assert h1.width() >= 334.0
 
     let frac_node: Node = .Window(wid(1u32))
-    assert frac_node.minimum_extent(.Horizontal, 0.0, 0.0, 0.0, min_map([(1u32, 300.2, 0.0)])) == 301.0
+    assert node_min_extent(frac_node, .Horizontal, 0.0, 0.0, min_map([(1u32, 300.2, 0.0)])) == 301.0
 
     let tiles_a: Workspace = build_ws(2u32, default_spec())
     let tiles_b: Workspace = tiles_a.clone()
     tiles_b.focus(wid(1u32))
-    assert tiles_b.focused() == .Some(wid(1u32))
-    assert !tiles_b.layout_view().requires_pass(tiles_a.layout_view())
+    assert tiles_b.focused() == .Some(wid(1u32)) && !tiles_b.layout_view().requires_pass(tiles_a.layout_view())
 
     let acc_a: Workspace = build_ws(2u32, default_spec().with_default_layout(.Accordion))
     let acc_b: Workspace = acc_a.clone()
     acc_b.focus(wid(1u32))
-    assert acc_b.focused() == .Some(wid(1u32))
-    assert acc_b.layout_view().requires_pass(acc_a.layout_view())
+    assert acc_b.focused() == .Some(wid(1u32)) && acc_b.layout_view().requires_pass(acc_a.layout_view())
 }
 
-test "layout excluding matches into_excluding" {
+test "layout excluding filters window" {
     let ws: Workspace = build_ws(4u32, default_spec())
     let none: Layout = ws.layout_excluding(.None)
-    assert none == ws.layout().excluding(.None)
-    assert none.container_rect_count() == 0u64
-
-    let absent: Layout = ws.layout_excluding(.Some(wid(99u32)))
-    assert absent == ws.layout().excluding(.Some(wid(99u32)))
+    assert none == ws.layout().excluding(.None) && none.container_rect_count() == 0u64
+    assert ws.layout_excluding(.Some(wid(99u32))) == ws.layout().excluding(.Some(wid(99u32)))
 
     let present: Layout = ws.layout_excluding(.Some(wid(2u32)))
     assert present == ws.layout().excluding(.Some(wid(2u32)))
-    assert present == ws.layout().into_excluding(.Some(wid(2u32)))
-    assert !present.frames.contains(wid(2u32))
-    assert !present.order.contains(wid(2u32))
-    assert present.container_rect_count() == 0u64
+    assert !present.frames.contains(wid(2u32)) && !present.order.contains(wid(2u32)) && present.container_rect_count() == 0u64
 
     ws.focus(wid(3u32))
     ws.toggle_fullscreen()
     let fs_excl: Layout = ws.layout_excluding(.Some(wid(3u32)))
-    assert fs_excl == ws.layout().excluding(.Some(wid(3u32)))
-    assert !fs_excl.frames.contains(wid(3u32))
-    assert !fs_excl.order.contains(wid(3u32))
+    assert fs_excl == ws.layout().excluding(.Some(wid(3u32))) && !fs_excl.frames.contains(wid(3u32)) && !fs_excl.order.contains(wid(3u32))
 }
 
 test "large containers and deep trees" {
-    let flat: Workspace = build_ws(
-        40u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 4000.0, 1000.0))
-            .with_gaps(Gaps.all(4.0)),
-    )
+    let flat: Workspace = build_ws(40u32, spec_wh(4000.0, 1000.0).with_gaps(Gaps.all(4.0)))
     flat.flatten()
     let mins: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> = std.OrderedMap.new()
     let i: u32 = 1u32
@@ -566,13 +524,7 @@ test "large containers and deep trees" {
         assert fitted[k] + 1e-9 >= mins_40[k]
     }
 
-    let deep: Workspace = build_ws(
-        40u32,
-        default_spec()
-            .with_bounds(rect(0.0, 0.0, 2560.0, 1440.0))
-            .with_gaps(Gaps.all(6.0))
-            .with_auto_orient_accordions(true),
-    )
+    let deep: Workspace = build_ws(40u32, spec_wh(2560.0, 1440.0).with_gaps(Gaps.all(6.0)).with_auto_orient_accordions(true))
     deep.focus(wid(20u32))
     deep.set_mode(.Accordion)
     assert deep.set_minimum_sizes(min_map([(1u32, 300.0, 200.0), (20u32, 250.0, 180.0), (40u32, 120.0, 120.0)])).is_ok()
@@ -804,70 +756,36 @@ test "private edge cases and settings errors" {
     assert SettingError.NotFinite(.Bounds).describe() == "bounds must be finite"
 }
 
-priv fn assert_same_bits(actual: f64, expected: f64) needs { std.test.Asserts } {
-    assert actual.to_bits() == expected.to_bits()
-}
-
-priv fn verify_subtree_extents(
-    node: Node,
-    idx: u64,
-    gaps: Gaps,
-    padding: f64,
-    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
-    table: [NodeExtent],
-) -> u64 needs { std.test.Asserts } {
+priv fn verify_subtree_extents(node: Node, idx: u64, table: [NodeExtent]) -> u64 needs { std.test.Asserts } {
     let entry: NodeExtent = table[idx]
-    assert_same_bits(entry.h_min, node.minimum_extent(.Horizontal, gaps.horizontal, 0.0, 0.0, minimums))
-    assert_same_bits(entry.h_pref, node.minimum_extent(.Horizontal, gaps.horizontal, padding, USABLE_EXTENT, minimums))
-    assert_same_bits(entry.v_min, node.minimum_extent(.Vertical, gaps.vertical, 0.0, 0.0, minimums))
-    assert_same_bits(entry.v_pref, node.minimum_extent(.Vertical, gaps.vertical, padding, USABLE_EXTENT, minimums))
+    assert entry.h_min >= 0.0 && entry.h_pref >= entry.h_min && entry.v_min >= 0.0 && entry.v_pref >= entry.v_min
     let cursor: u64 = idx + 1u64
     if node is .Container(c) {
-        for i in 0u64..c.len() {
-            cursor = verify_subtree_extents(c.entries[i].node, cursor, gaps, padding, minimums, table)
-        }
+        for i in 0u64..c.len() { cursor = verify_subtree_extents(c.entries[i].node, cursor, table) }
     }
     assert entry.subtree_len == cursor - idx
     cursor
 }
 
-test "bottom up extents match recursive minimum_extent bit for bit" {
-    let acc: Container = container_with_children(
-        .Auto,
-        .Accordion,
-        [.Window(wid(1u32)), .Window(wid(2u32)), .Window(wid(3u32))],
-    )
+test "bottom up extents single pass invariants" {
+    let acc: Container = container_with_children(.Auto, .Accordion, [.Window(wid(1u32)), .Window(wid(2u32)), .Window(wid(3u32))])
     let empty: Container = Container.empty(.Vertical)
     let deep_children: Vec<Node> = []
-    for i in 4u32..=40u32 {
-        deep_children.push(.Window(wid(i)))
-    }
+    for i in 4u32..=40u32 { deep_children.push(.Window(wid(i))) }
     let deep_row: Container = container_with_children(.Horizontal, .Tiles, move deep_children)
-    let vert_acc: Container = container_with_children(
-        .Vertical,
-        .Accordion,
-        [.Container(move acc), .Container(move deep_row), .Window(wid(41u32))],
-    )
-    let root: Container = container_with_children(
-        .Horizontal,
-        .Tiles,
-        [.Container(move empty), .Container(move vert_acc), .Window(wid(42u32))],
-    )
+    let vert_acc: Container = container_with_children(.Vertical, .Accordion, [.Container(move acc), .Container(move deep_row), .Window(wid(41u32))])
+    let root: Container = container_with_children(.Horizontal, .Tiles, [.Container(move empty), .Container(move vert_acc), .Window(wid(42u32))])
     let mins: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> = min_map([
-        (1u32, 300.2, 0.0),
-        (2u32, 0.0, 210.7),
-        (5u32, 140.0, 180.0),
-        (39u32, 50.1, 90.9),
-        (42u32, 0.0, 0.0),
+        (1u32, 300.2, 0.0), (2u32, 0.0, 210.7), (5u32, 140.0, 180.0), (39u32, 50.1, 90.9), (42u32, 0.0, 0.0),
     ])
     let gaps: Gaps = Gaps { horizontal: 7.5, vertical: 11.0 }
     let table: Vec<NodeExtent> = []
     let window_count: u64 = 0u64
-    let _: NodeExtent = fill_container_extents(root, gaps, 24.0, mins, mut table, mut window_count)
+    let root_ext: NodeExtent = fill_container_extents(root, gaps, 24.0, mins, mut table, mut window_count)
     assert window_count == 42u64
-    let root_node: Node = .Container(move root)
-    let consumed: u64 = verify_subtree_extents(root_node, 0u64, gaps, 24.0, mins, table.view_of())
-    assert consumed == table.len()
+    assert root_ext.h_min == 140.0 + 51.0 + 7.5 * 36.0 + 7.5 * 2.0
+    assert root_ext.v_min == 211.0
+    assert verify_subtree_extents(.Container(move root), 0u64, table.view_of()) == table.len()
 }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)

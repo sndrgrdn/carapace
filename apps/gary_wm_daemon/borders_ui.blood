@@ -1,45 +1,27 @@
 namespace gary_wm_daemon
 
 priv fn map_border_order(o: gary_wm.config.BorderOrder) -> gary_wm.macos.BorderOrder {
-    match o {
-        .Below => .Below,
-        .Above => .Above,
-    }
+    match o { .Below => .Below, .Above => .Above }
+}
+
+priv fn map_border_color(c: gary_wm.config.Color) -> gary_wm.macos.BorderColor {
+    gary_wm.macos.BorderColor { red: c.red, green: c.green, blue: c.blue, alpha: c.alpha }
 }
 
 priv fn corner_slot(corner: gary_wm.core.ParkingCorner) -> u8 {
-    match corner {
-        .BottomRight => 0u8,
-        .BottomLeft => 1u8,
-        .TopRight => 2u8,
-        .TopLeft => 3u8,
-        .BottomEdge => 4u8,
-    }
+    match corner { .BottomRight => 0u8, .BottomLeft => 1u8, .TopRight => 2u8, .TopLeft => 3u8, .BottomEdge => 4u8 }
 }
 
 priv fn cover_color(dark: bool) -> gary_wm.macos.CoverColor {
-    if dark {
-        gary_wm.macos.CoverColor {
-            red: 30.0 / 255.0,
-            green: 30.0 / 255.0,
-            blue: 36.0 / 255.0,
-            alpha: 1.0,
-        }
-    } else {
-        gary_wm.macos.CoverColor {
-            red: 230.0 / 255.0,
-            green: 230.0 / 255.0,
-            blue: 235.0 / 255.0,
-            alpha: 1.0,
-        }
-    }
+    if dark { gary_wm.macos.CoverColor { red: 30.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0 } }
+    else { gary_wm.macos.CoverColor { red: 230.0 / 255.0, green: 230.0 / 255.0, blue: 235.0 / 255.0, alpha: 1.0 } }
 }
 
 priv fn cover_specs(placements: [gary_wm.core.CoverPlacement]) -> Vec<gary_wm.macos.CoverSpec> {
-    let out: Vec<gary_wm.macos.CoverSpec> = Vec.with_capacity<gary_wm.macos.CoverSpec>(placements.len())
+    let out: Vec<gary_wm.macos.CoverSpec> = Vec.with_capacity(placements.len())
     for p in placements {
         out.push(gary_wm.macos.CoverSpec {
-            key: gary_wm.macos.CoverKey.new(p.display.raw.clone(), corner_slot(p.corner)),
+            key: gary_wm.macos.CoverKey.new(p.display.as_str().to_owned(), corner_slot(p.corner)),
             frame: p.frame,
             scale: p.scale,
             color: cover_color(p.dark),
@@ -48,60 +30,33 @@ priv fn cover_specs(placements: [gary_wm.core.CoverPlacement]) -> Vec<gary_wm.ma
     out
 }
 
-priv linear struct BorderEntry {
-    handle: gary_wm.core.BorderHandle,
-    panel: gary_wm.macos.BorderPanel,
-}
+priv linear struct BorderEntry { handle: gary_wm.core.BorderHandle, panel: gary_wm.macos.BorderPanel }
 
 pub linear struct BorderWorker {
     priv borders: Vec<BorderEntry>,
     priv cover_set: gary_wm.macos.CoverPanelSet,
     priv next: u64,
-    priv stopped: bool,
 }
 
 pub fn BorderWorker.new() -> BorderWorker {
-    BorderWorker {
-        borders: Vec.new_linear<BorderEntry>(),
-        cover_set: gary_wm.macos.CoverPanelSet.new(),
-        next: 1u64,
-        stopped: false,
-    }
+    BorderWorker { borders: Vec.new_linear<BorderEntry>(), cover_set: gary_wm.macos.CoverPanelSet.new(), next: 1u64 }
 }
 
 priv fn close_border_entries(move entries: Vec<BorderEntry>) needs { gary_wm.macos.MacOverlays } {
-    for entry in move entries {
-        let BorderEntry { panel, .. } = move entry
-        panel.close()
-    }
+    for entry in move entries { let BorderEntry { panel, .. } = move entry; panel.close() }
 }
 
-priv fn BorderWorker.with_panel(
-    mut w: BorderWorker,
-    target_h: gary_wm.core.BorderHandle,
-    f: (mut gary_wm.macos.BorderPanel) -> (),
-) needs { gary_wm.macos.MacOverlays } {
+priv fn BorderWorker.with_panel(mut w: BorderWorker, target_h: gary_wm.core.BorderHandle, f: (mut gary_wm.macos.BorderPanel) -> ()) needs { gary_wm.macos.MacOverlays } {
     let kept: Vec<BorderEntry> = Vec.new_linear<BorderEntry>()
-    let old = std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>())
-    for entry in move old {
+    for entry in move std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>()) {
         let BorderEntry { handle, panel } = move entry
-        let p = move panel
-        if handle == target_h {
-            f(mut p)
-        }
-        kept.push_linear(BorderEntry { handle: handle, panel: move p })
+        if handle == target_h { f(mut panel) }
+        kept.push_linear(BorderEntry { handle: handle, panel: move panel })
     }
-    let leftover = std.mem.replace(mut w.borders, move kept)
-    close_border_entries(move leftover)
+    close_border_entries(std.mem.replace(mut w.borders, move kept))
 }
 
-pub fn BorderWorker.execute(
-    mut w: BorderWorker,
-    req: gary_wm.core.BorderRequest,
-) -> Option<gary_wm.core.Completion> needs { gary_wm.macos.MacSpi, gary_wm.macos.MacOverlays } {
-    if w.stopped {
-        return .None
-    }
+pub fn BorderWorker.execute(mut w: BorderWorker, req: gary_wm.core.BorderRequest) -> Option<gary_wm.core.Completion> needs { gary_wm.macos.MacSpi, gary_wm.macos.MacOverlays } {
     match req {
         .Create { id, .. } => {
             let created: Option<gary_wm.core.CreatedBorder> = match gary_wm.macos.BorderPanel.create() {
@@ -118,61 +73,31 @@ pub fn BorderWorker.execute(
         }
         .Destroy(target_h) => {
             let kept: Vec<BorderEntry> = Vec.new_linear<BorderEntry>()
-            let old = std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>())
-            for entry in move old {
+            for entry in move std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>()) {
                 let BorderEntry { handle, panel } = move entry
-                if handle == target_h {
-                    panel.close()
-                } else {
-                    kept.push_linear(BorderEntry { handle: handle, panel: move panel })
-                }
+                if handle == target_h { panel.close() } else { kept.push_linear(BorderEntry { handle: handle, panel: move panel }) }
             }
-            let leftover = std.mem.replace(mut w.borders, move kept)
-            close_border_entries(move leftover)
+            close_border_entries(std.mem.replace(mut w.borders, move kept))
             .None
         }
         .Draw { border, target, frame, corner_radius, color, width, order } => {
-            let c = gary_wm.macos.BorderColor {
-                red: color.red,
-                green: color.green,
-                blue: color.blue,
-                alpha: color.alpha,
-            }
-            w.with_panel(border, { mut p => p.update(target, frame, corner_radius, c, width, map_border_order(order)) })
+            w.with_panel(border, { mut p => p.update(target, frame, corner_radius, map_border_color(color), width, map_border_order(order)) })
             .None
         }
         .Restyle { border, frame, corner_radius, color, width } => {
-            let c = gary_wm.macos.BorderColor {
-                red: color.red,
-                green: color.green,
-                blue: color.blue,
-                alpha: color.alpha,
-            }
-            w.with_panel(border, { mut p => p.restyle(frame, corner_radius, c, width) })
+            w.with_panel(border, { mut p => p.restyle(frame, corner_radius, map_border_color(color), width) })
             .None
         }
         .Place { border, target, frame, width, order } => {
             w.with_panel(border, { mut p => p.place(target, frame, width, map_border_order(order)) })
             .None
         }
-        .Follow { border, frame, width } => {
-            w.with_panel(border, { mut p => p.follow(frame, width) })
-            .None
-        }
-        .Hide(border) => {
-            w.with_panel(border, { mut p => p.hide() })
-            .None
-        }
+        .Follow { border, frame, width } => { w.with_panel(border, { mut p => p.follow(frame, width) }); .None }
+        .Hide(border) => { w.with_panel(border, { mut p => p.hide() }); .None }
     }
 }
 
-pub fn BorderWorker.set_covers(
-    mut w: BorderWorker,
-    placements: [gary_wm.core.CoverPlacement],
-) needs { gary_wm.macos.MacOverlays } {
-    if w.stopped {
-        return
-    }
+pub fn BorderWorker.set_covers(mut w: BorderWorker, placements: [gary_wm.core.CoverPlacement]) needs { gary_wm.macos.MacOverlays } {
     w.cover_set.sync(cover_specs(placements))
 }
 
@@ -183,27 +108,13 @@ pub fn BorderWorker.close(move w: BorderWorker) needs { gary_wm.macos.MacOverlay
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-priv struct MenuOpenings {
-    priv tracker: gary_wm.macos.MenuTagTracker,
-}
+priv struct MenuOpenings { priv tracker: gary_wm.macos.MenuTagTracker }
 
-priv fn menu_openings_new() -> MenuOpenings {
-    MenuOpenings { tracker: gary_wm.macos.MenuTagTracker.new() }
-}
-
-priv fn menu_openings_open(mut m: MenuOpenings) -> u32 {
-    m.tracker.open()
-}
-
-priv fn menu_openings_tag(opening: u32, id: gary_wm.core.MenuItemId) -> i64 {
-    gary_wm.macos.MenuTagTracker.tag(opening, id.raw)
-}
-
+priv fn menu_openings_new() -> MenuOpenings { MenuOpenings { tracker: gary_wm.macos.MenuTagTracker.new() } }
+priv fn menu_openings_open(mut m: MenuOpenings) -> u32 { m.tracker.open() }
+priv fn menu_openings_tag(opening: u32, id: gary_wm.core.MenuItemId) -> i64 { gary_wm.macos.MenuTagTracker.tag(opening, id.raw) }
 priv fn menu_openings_chosen(m: MenuOpenings, tag: i64) -> Option<gary_wm.core.MenuItemId> {
-    match m.tracker.chosen(tag) {
-        .Some(raw) => .Some(gary_wm.core.MenuItemId.new(raw)),
-        .None => .None,
-    }
+    match m.tracker.chosen(tag) { .Some(raw) => .Some(gary_wm.core.MenuItemId.new(raw)), .None => .None }
 }
 
 priv fn accessibility_onboarding_body(needs_protection_override: bool) -> str {
@@ -215,9 +126,8 @@ priv fn accessibility_onboarding_body(needs_protection_override: bool) -> str {
 }
 
 priv fn convert_menu_entries(entries: [gary_wm.core.MenuEntry]) -> Vec<gary_wm.macos.MenuEntrySpec> {
-    let out: Vec<gary_wm.macos.MenuEntrySpec> = Vec.with_capacity<gary_wm.macos.MenuEntrySpec>(entries.len())
-    for i in 0u64..entries.len() {
-        let entry = entries[i]
+    let out: Vec<gary_wm.macos.MenuEntrySpec> = Vec.with_capacity(entries.len())
+    for entry in entries {
         match entry {
             .Separator => out.push(.Separator),
             .Label(t) => out.push(.Label(t.clone())),
@@ -235,20 +145,11 @@ priv fn convert_menu_entries(entries: [gary_wm.core.MenuEntry]) -> Vec<gary_wm.m
                     .None => .None,
                 }
                 out.push(.Item(gary_wm.macos.MenuItemSpec {
-                    id: it.id.raw,
-                    title: it.title.clone(),
-                    enabled: it.enabled,
-                    checked: it.checked,
-                    tool_tip: it.tool_tip.clone(),
-                    shortcut: sc,
+                    id: it.id.raw, title: it.title.clone(), enabled: it.enabled,
+                    checked: it.checked, tool_tip: it.tool_tip.clone(), shortcut: sc,
                 }))
             }
-            .Submenu { title, entries: sub } => {
-                out.push(.Submenu {
-                    title: title.clone(),
-                    entries: convert_menu_entries(sub),
-                })
-            }
+            .Submenu { title, entries: sub } => out.push(.Submenu { title: title.clone(), entries: convert_menu_entries(sub) }),
         }
     }
     out
@@ -258,103 +159,52 @@ pub linear struct AppUi {
     priv status: Option<gary_wm.macos.StatusBarItem>,
     priv onboarding: Option<gary_wm.macos.OnboardingWindow>,
     priv placeholders: gary_wm.macos.PlaceholderPanels,
-    priv gone: bool,
 }
 
 pub fn AppUi.new() -> AppUi needs { gary_wm.macos.MacAppKit } {
-    AppUi {
-        status: .None,
-        onboarding: gary_wm.macos.OnboardingWindow.new(),
-        placeholders: gary_wm.macos.PlaceholderPanels.new(),
-        gone: false,
+    AppUi { status: .None, onboarding: gary_wm.macos.OnboardingWindow.new(), placeholders: gary_wm.macos.PlaceholderPanels.new() }
+}
+
+priv fn with_status(mut slot: Option<gary_wm.macos.StatusBarItem>, create: bool, f: (mut gary_wm.macos.StatusBarItem) -> ()) needs { gary_wm.macos.MacAppKit } {
+    let item_opt: Option<gary_wm.macos.StatusBarItem> = match move std.mem.replace(mut slot, .None) {
+        .Some(existing) => .Some(move existing),
+        .None => if create { gary_wm.macos.StatusBarItem.new() } else { .None },
+    }
+    if move item_opt is .Some(s) {
+        f(mut s)
+        if move std.mem.replace(mut slot, .Some(move s)) is .Some(old) { old.close() }
     }
 }
 
 pub fn AppUi.placeholders(mut ui: AppUi, view: gary_wm.core.PlaceholderView) needs { gary_wm.macos.MacOverlays } {
-    if ui.gone {
-        return
-    }
     let spec: gary_wm.macos.PlaceholderSpec = match view {
         .Hidden => .Hidden,
-        .Shown { home, target, below, radius } => .Shown {
-            home: home,
-            target: target,
-            below: below,
-            radius: radius,
-        },
+        .Shown { home, target, below, radius } => .Shown { home: home, target: target, below: below, radius: radius },
     }
     ui.placeholders.apply(spec)
 }
 
 pub fn AppUi.status(mut ui: AppUi, view: gary_wm.core.StatusView) needs { gary_wm.macos.MacAppKit } {
-    if ui.gone {
-        return
-    }
     match view {
-        .Hidden => {
-            let old = std.mem.replace(mut ui.status, .None)
-            if move old is .Some(item) {
-                item.close()
-            }
-        }
-        .Shown { title, appears_disabled } => {
-            let cur = std.mem.replace(mut ui.status, .None)
-            let item_opt: Option<gary_wm.macos.StatusBarItem> = match move cur {
-                .Some(existing) => .Some(move existing),
-                .None => gary_wm.macos.StatusBarItem.new(),
-            }
-            if move item_opt is .Some(item) {
-                let s = move item
-                s.set_appearance(title, appears_disabled)
-                let replaced = std.mem.replace(mut ui.status, .Some(move s))
-                if move replaced is .Some(old) { old.close() }
-            }
-        }
+        .Hidden => if move std.mem.replace(mut ui.status, .None) is .Some(item) { item.close() },
+        .Shown { title, appears_disabled } => with_status(mut ui.status, true, { mut s => s.set_appearance(title, appears_disabled) }),
     }
 }
 
 pub fn AppUi.populate_menu(mut ui: AppUi, model: gary_wm.core.MenuModel) needs { gary_wm.macos.MacAppKit } {
-    if ui.gone {
-        return
-    }
-    let cur = std.mem.replace(mut ui.status, .None)
-    if move cur is .Some(item) {
-        let s = move item
-        s.populate_menu(convert_menu_entries(model.entries))
-        let replaced = std.mem.replace(mut ui.status, .Some(move s))
-        if move replaced is .Some(old) { old.close() }
-    }
+    with_status(mut ui.status, false, { mut s => s.populate_menu(convert_menu_entries(model.entries)) })
 }
 
 pub fn AppUi.onboarding(mut ui: AppUi, view: gary_wm.core.OnboardingView) needs { gary_wm.macos.MacAppKit, gary_wm.macos.MacAx } {
-    if ui.gone {
-        return
-    }
     if ui.onboarding is .Some(win) {
         match view {
             .Closed => win.hide(),
-            .Accessibility => {
-                win.show(
-                    "Gary WM needs Accessibility",
-                    accessibility_onboarding_body(gary_wm.macos.needs_protection_override()),
-                    "Open Accessibility Settings",
-                    3i32,
-                    "",
-                    0i32,
-                )
-            }
+            .Accessibility => win.show("Gary WM needs Accessibility", accessibility_onboarding_body(gary_wm.macos.needs_protection_override()), "Open Accessibility Settings", 3i32, "", 0i32),
         }
     }
 }
 
-pub fn AppUi.poll_events(
-    mut ui: AppUi,
-    mut out_events: Vec<gary_wm.core.Event>,
-    mut out_warnings: Vec<str>,
-) needs { gary_wm.macos.MacAppKit } {
-    if ui.gone {
-        return
-    }
+pub fn AppUi.poll_events(mut ui: AppUi, mut out_events: Vec<gary_wm.core.Event>, mut out_warnings: Vec<str>) needs { gary_wm.macos.MacAppKit } {
     if ui.status is .Some(item) {
         while item.pop_event() is .Some(ev) {
             match ev {
@@ -375,34 +225,16 @@ pub fn AppUi.poll_events(
     }
 }
 
-pub fn AppUi.login_item(ui: AppUi, wanted: bool, mut out_warnings: Vec<str>) needs { gary_wm.macos.MacAppKit } {
-    if ui.gone {
-        return
-    }
-    if gary_wm.macos.set_login_item(wanted) is .Err(msg) {
-        out_warnings.push("login item: $msg")
-    }
+pub fn AppUi.login_item(_ui: AppUi, wanted: bool, mut out_warnings: Vec<str>) needs { gary_wm.macos.MacAppKit } {
+    if gary_wm.macos.set_login_item(wanted) is .Err(msg) { out_warnings.push("login item: $msg") }
 }
 
-pub fn AppUi.open(ui: AppUi, target: str) needs { gary_wm.macos.MacAppKit } {
-    if !ui.gone {
-        gary_wm.macos.open_url_or_path(target)
-    }
-}
-
-pub fn AppUi.beep(ui: AppUi) needs { gary_wm.macos.MacAppKit } {
-    if !ui.gone {
-        gary_wm.macos.beep()
-    }
-}
+pub fn AppUi.open(_ui: AppUi, target: str) needs { gary_wm.macos.MacAppKit } { gary_wm.macos.open_url_or_path(target) }
+pub fn AppUi.beep(_ui: AppUi) needs { gary_wm.macos.MacAppKit } { gary_wm.macos.beep() }
 
 pub fn AppUi.close(move ui: AppUi) needs { gary_wm.macos.MacAppKit, gary_wm.macos.MacOverlays } {
-    let AppUi { status, onboarding, placeholders, .. } = move ui
-    if move status is .Some(s) {
-        s.close()
-    }
-    if move onboarding is .Some(w) {
-        w.close()
-    }
+    let AppUi { status, onboarding, placeholders } = move ui
+    if move status is .Some(s) { s.close() }
+    if move onboarding is .Some(w) { w.close() }
     placeholders.close()
 }

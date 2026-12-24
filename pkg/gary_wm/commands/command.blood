@@ -1,137 +1,61 @@
 namespace gary_wm.commands
 
-@derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum DisplayTarget {
-    Prev,
-    Next,
+@inline(always)
+priv fn lookup_word<T: std.Copy>(table: [(T, str)], w: str) -> Option<T> {
+    for i in 0u64..table.len() {
+        if table[i].1 == w { return .Some(table[i].0) }
+    }
+    .None
 }
 
-pub const DisplayTarget.ALL: [DisplayTarget; 2] = [.Prev, .Next]
-
-pub fn DisplayTarget.as_str(t: DisplayTarget) -> str {
-    match t {
-        .Prev => "prev",
-        .Next => "next",
+@inline(always)
+priv fn lookup_str<T: std.Copy + std.Eq>(table: [(T, str)], v: T) -> str {
+    for i in 0u64..table.len() {
+        if table[i].0 == v { return table[i].1.clone() }
     }
+    ""
 }
 
-pub fn DisplayTarget.from_word(w: str) -> Option<DisplayTarget> {
-    match w {
-        "prev" => .Some(.Prev),
-        "next" => .Some(.Next),
-        _ => .None,
-    }
-}
-
-impl std.Show for DisplayTarget {
-    fn show(x: DisplayTarget, mut s: str) {
-        s.push(x.as_str())
-    }
+priv fn table_names<T: std.Copy>(table: [(T, str)]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(table.len())
+    for i in 0u64..table.len() { out.push(table[i].1.clone()) }
+    out
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum FocusBoundaries {
-    Workspace,
-    AllMonitorsOuterFrame,
-}
-
-pub const FocusBoundaries.ALL: [FocusBoundaries; 2] = [.Workspace, .AllMonitorsOuterFrame]
-
-pub fn FocusBoundaries.as_str(b: FocusBoundaries) -> str {
-    match b {
-        .Workspace => "workspace",
-        .AllMonitorsOuterFrame => "all-monitors-outer-frame",
-    }
-}
-
-pub fn FocusBoundaries.from_word(w: str) -> Option<FocusBoundaries> {
-    match w {
-        "workspace" => .Some(.Workspace),
-        "all-monitors-outer-frame" => .Some(.AllMonitorsOuterFrame),
-        _ => .None,
-    }
-}
-
-impl std.Show for FocusBoundaries {
-    fn show(x: FocusBoundaries, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+pub enum DisplayTarget { Prev, Next }
+priv const DISPLAY_TARGET_WORDS: [(DisplayTarget, str); 2] = [(.Prev, "prev"), (.Next, "next")]
+pub fn DisplayTarget.as_str(t: DisplayTarget) -> str { lookup_str(DISPLAY_TARGET_WORDS, t) }
+pub fn DisplayTarget.from_word(w: str) -> Option<DisplayTarget> { lookup_word(DISPLAY_TARGET_WORDS, w) }
+impl std.Show for DisplayTarget { fn show(x: DisplayTarget, mut s: str) { s.push(x.as_str()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum BoundariesAction {
-    Stop,
-    Fail,
-    WrapAroundTheWorkspace,
-    WrapAroundAllMonitors,
-}
+pub enum FocusBoundaries { Workspace, AllMonitorsOuterFrame }
+priv const FOCUS_BOUNDARIES_WORDS: [(FocusBoundaries, str); 2] = [(.Workspace, "workspace"), (.AllMonitorsOuterFrame, "all-monitors-outer-frame")]
+pub fn FocusBoundaries.as_str(b: FocusBoundaries) -> str { lookup_str(FOCUS_BOUNDARIES_WORDS, b) }
+pub fn FocusBoundaries.from_word(w: str) -> Option<FocusBoundaries> { lookup_word(FOCUS_BOUNDARIES_WORDS, w) }
+impl std.Show for FocusBoundaries { fn show(x: FocusBoundaries, mut s: str) { s.push(x.as_str()) } }
 
-pub const BoundariesAction.ALL: [BoundariesAction; 4] = [
-    .Stop,
-    .Fail,
-    .WrapAroundTheWorkspace,
-    .WrapAroundAllMonitors,
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub enum BoundariesAction { Stop, Fail, WrapAroundTheWorkspace, WrapAroundAllMonitors }
+priv const BOUNDARIES_ACTION_WORDS: [(BoundariesAction, str); 4] = [
+    (.Stop, "stop"), (.Fail, "fail"),
+    (.WrapAroundTheWorkspace, "wrap-around-the-workspace"), (.WrapAroundAllMonitors, "wrap-around-all-monitors"),
 ]
-
-pub fn BoundariesAction.as_str(a: BoundariesAction) -> str {
-    match a {
-        .Stop => "stop",
-        .Fail => "fail",
-        .WrapAroundTheWorkspace => "wrap-around-the-workspace",
-        .WrapAroundAllMonitors => "wrap-around-all-monitors",
-    }
-}
-
-pub fn BoundariesAction.from_word(w: str) -> Option<BoundariesAction> {
-    match w {
-        "stop" => .Some(.Stop),
-        "fail" => .Some(.Fail),
-        "wrap-around-the-workspace" => .Some(.WrapAroundTheWorkspace),
-        "wrap-around-all-monitors" => .Some(.WrapAroundAllMonitors),
-        _ => .None,
-    }
-}
-
-impl std.Show for BoundariesAction {
-    fn show(x: BoundariesAction, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+pub fn BoundariesAction.as_str(a: BoundariesAction) -> str { lookup_str(BOUNDARIES_ACTION_WORDS, a) }
+pub fn BoundariesAction.from_word(w: str) -> Option<BoundariesAction> { lookup_word(BOUNDARIES_ACTION_WORDS, w) }
+impl std.Show for BoundariesAction { fn show(x: BoundariesAction, mut s: str) { s.push(x.as_str()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum WorkspaceEdgeAction {
-    Stop,
-    Fail,
-    WrapAroundTheWorkspace,
-}
-
-pub const WorkspaceEdgeAction.ALL: [WorkspaceEdgeAction; 3] = [
-    .Stop,
-    .Fail,
-    .WrapAroundTheWorkspace,
+pub enum WorkspaceEdgeAction { Stop, Fail, WrapAroundTheWorkspace }
+priv const WORKSPACE_EDGE_WORDS: [(WorkspaceEdgeAction, str); 3] = [
+    (.Stop, "stop"), (.Fail, "fail"), (.WrapAroundTheWorkspace, "wrap-around-the-workspace"),
 ]
-
-pub fn WorkspaceEdgeAction.as_str(a: WorkspaceEdgeAction) -> str {
-    match a {
-        .Stop => "stop",
-        .Fail => "fail",
-        .WrapAroundTheWorkspace => "wrap-around-the-workspace",
-    }
-}
-
+pub fn WorkspaceEdgeAction.as_str(a: WorkspaceEdgeAction) -> str { lookup_str(WORKSPACE_EDGE_WORDS, a) }
 pub fn WorkspaceEdgeAction.to_boundaries_action(a: WorkspaceEdgeAction) -> BoundariesAction {
-    match a {
-        .Stop => .Stop,
-        .Fail => .Fail,
-        .WrapAroundTheWorkspace => .WrapAroundTheWorkspace,
-    }
+    match a { .Stop => .Stop, .Fail => .Fail, .WrapAroundTheWorkspace => .WrapAroundTheWorkspace }
 }
-
-impl std.Show for WorkspaceEdgeAction {
-    fn show(x: WorkspaceEdgeAction, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+impl std.Show for WorkspaceEdgeAction { fn show(x: WorkspaceEdgeAction, mut s: str) { s.push(x.as_str()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
 pub enum FocusEdge {
@@ -156,189 +80,56 @@ pub fn FocusEdge.new(b: FocusBoundaries, a: BoundariesAction) -> Option<FocusEdg
 
 @inline(always)
 pub fn FocusEdge.boundaries(e: FocusEdge) -> FocusBoundaries {
-    match e {
-        .Workspace { .. } => .Workspace,
-        .AllMonitorsOuterFrame { .. } => .AllMonitorsOuterFrame,
-    }
+    match e { .Workspace { .. } => .Workspace, .AllMonitorsOuterFrame { .. } => .AllMonitorsOuterFrame }
 }
 
 @inline(always)
 pub fn FocusEdge.action(e: FocusEdge) -> BoundariesAction {
-    match e {
-        .Workspace { action } => action.to_boundaries_action(),
-        .AllMonitorsOuterFrame { action } => action,
-    }
+    match e { .Workspace { action } => action.to_boundaries_action(), .AllMonitorsOuterFrame { action } => action }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum MonitorTarget {
-    Left,
-    Right,
-    Up,
-    Down,
-    Next,
-    Prev,
-}
-
-pub const MonitorTarget.ALL: [MonitorTarget; 6] = [
-    .Left,
-    .Right,
-    .Up,
-    .Down,
-    .Next,
-    .Prev,
+pub enum MonitorTarget { Left, Right, Up, Down, Next, Prev }
+priv const MONITOR_TARGET_WORDS: [(MonitorTarget, str); 6] = [
+    (.Left, "left"), (.Right, "right"), (.Up, "up"), (.Down, "down"), (.Next, "next"), (.Prev, "prev"),
 ]
-
-pub fn MonitorTarget.as_str(t: MonitorTarget) -> str {
-    match t {
-        .Left => "left",
-        .Right => "right",
-        .Up => "up",
-        .Down => "down",
-        .Next => "next",
-        .Prev => "prev",
-    }
-}
-
-pub fn MonitorTarget.from_word(w: str) -> Option<MonitorTarget> {
-    match w {
-        "left" => .Some(.Left),
-        "right" => .Some(.Right),
-        "up" => .Some(.Up),
-        "down" => .Some(.Down),
-        "next" => .Some(.Next),
-        "prev" => .Some(.Prev),
-        _ => .None,
-    }
-}
+pub fn MonitorTarget.as_str(t: MonitorTarget) -> str { lookup_str(MONITOR_TARGET_WORDS, t) }
+pub fn MonitorTarget.from_word(w: str) -> Option<MonitorTarget> { lookup_word(MONITOR_TARGET_WORDS, w) }
 
 @inline(always)
 pub fn MonitorTarget.direction(t: MonitorTarget) -> Option<gary_wm.types.Direction> {
-    match t {
-        .Left => .Some(.Left),
-        .Right => .Some(.Right),
-        .Up => .Some(.Up),
-        .Down => .Some(.Down),
-        .Next | .Prev => .None,
-    }
+    match t { .Left => .Some(.Left), .Right => .Some(.Right), .Up => .Some(.Up), .Down => .Some(.Down), .Next | .Prev => .None }
 }
-
-impl std.Show for MonitorTarget {
-    fn show(x: MonitorTarget, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+impl std.Show for MonitorTarget { fn show(x: MonitorTarget, mut s: str) { s.push(x.as_str()) } }
 
 pub fn direction_from_word(w: str) -> Option<gary_wm.types.Direction> {
-    match MonitorTarget.from_word(w) {
-        .Some(t) => t.direction(),
-        .None => .None,
-    }
+    match MonitorTarget.from_word(w) { .Some(t) => t.direction(), .None => .None }
 }
 
 @inline(always)
 pub fn direction_word(d: gary_wm.types.Direction) -> str {
-    match d {
-        .Left => "left",
-        .Right => "right",
-        .Up => "up",
-        .Down => "down",
-    }
+    match d { .Left => "left", .Right => "right", .Up => "up", .Down => "down" }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum ResizeDimension {
-    Smart,
-    Width,
-    Height,
-}
-
-pub const ResizeDimension.ALL: [ResizeDimension; 3] = [.Smart, .Width, .Height]
-
-pub fn ResizeDimension.as_str(d: ResizeDimension) -> str {
-    match d {
-        .Smart => "smart",
-        .Width => "width",
-        .Height => "height",
-    }
-}
-
-pub fn ResizeDimension.from_word(w: str) -> Option<ResizeDimension> {
-    match w {
-        "smart" => .Some(.Smart),
-        "width" => .Some(.Width),
-        "height" => .Some(.Height),
-        _ => .None,
-    }
-}
-
-impl std.Show for ResizeDimension {
-    fn show(x: ResizeDimension, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+pub enum ResizeDimension { Smart, Width, Height }
+priv const RESIZE_DIM_WORDS: [(ResizeDimension, str); 3] = [(.Smart, "smart"), (.Width, "width"), (.Height, "height")]
+pub fn ResizeDimension.as_str(d: ResizeDimension) -> str { lookup_str(RESIZE_DIM_WORDS, d) }
+pub fn ResizeDimension.from_word(w: str) -> Option<ResizeDimension> { lookup_word(RESIZE_DIM_WORDS, w) }
+impl std.Show for ResizeDimension { fn show(x: ResizeDimension, mut s: str) { s.push(x.as_str()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
 pub enum LayoutName {
-    Tiles,
-    Accordion,
-    Horizontal,
-    Vertical,
-    Auto,
-    HTiles,
-    VTiles,
-    HAccordion,
-    VAccordion,
-    Floating,
-    Tiling,
+    Tiles, Accordion, Horizontal, Vertical, Auto,
+    HTiles, VTiles, HAccordion, VAccordion, Floating, Tiling,
 }
-
-pub const LayoutName.ALL: [LayoutName; 11] = [
-    .Tiles,
-    .Accordion,
-    .Horizontal,
-    .Vertical,
-    .Auto,
-    .HTiles,
-    .VTiles,
-    .HAccordion,
-    .VAccordion,
-    .Floating,
-    .Tiling,
+priv const LAYOUT_NAME_WORDS: [(LayoutName, str); 11] = [
+    (.Tiles, "tiles"), (.Accordion, "accordion"), (.Horizontal, "horizontal"), (.Vertical, "vertical"),
+    (.Auto, "auto"), (.HTiles, "h_tiles"), (.VTiles, "v_tiles"), (.HAccordion, "h_accordion"),
+    (.VAccordion, "v_accordion"), (.Floating, "floating"), (.Tiling, "tiling"),
 ]
-
-pub fn LayoutName.as_str(l: LayoutName) -> str {
-    match l {
-        .Tiles => "tiles",
-        .Accordion => "accordion",
-        .Horizontal => "horizontal",
-        .Vertical => "vertical",
-        .Auto => "auto",
-        .HTiles => "h_tiles",
-        .VTiles => "v_tiles",
-        .HAccordion => "h_accordion",
-        .VAccordion => "v_accordion",
-        .Floating => "floating",
-        .Tiling => "tiling",
-    }
-}
-
-pub fn LayoutName.from_word(w: str) -> Option<LayoutName> {
-    match w {
-        "tiles" => .Some(.Tiles),
-        "accordion" => .Some(.Accordion),
-        "horizontal" => .Some(.Horizontal),
-        "vertical" => .Some(.Vertical),
-        "auto" => .Some(.Auto),
-        "h_tiles" => .Some(.HTiles),
-        "v_tiles" => .Some(.VTiles),
-        "h_accordion" => .Some(.HAccordion),
-        "v_accordion" => .Some(.VAccordion),
-        "floating" => .Some(.Floating),
-        "tiling" => .Some(.Tiling),
-        _ => .None,
-    }
-}
+pub fn LayoutName.as_str(l: LayoutName) -> str { lookup_str(LAYOUT_NAME_WORDS, l) }
+pub fn LayoutName.from_word(w: str) -> Option<LayoutName> { lookup_word(LAYOUT_NAME_WORDS, w) }
 
 @inline(always)
 pub fn LayoutName.mode(l: LayoutName) -> Option<gary_wm.types.LayoutMode> {
@@ -366,307 +157,146 @@ pub fn LayoutName.describing(
 ) -> Vec<LayoutName> {
     let is_h: bool = orientation == .Horizontal || (orientation == .Auto && auto == .Horizontal)
     let out: Vec<LayoutName> = match mode {
-        .Tiles => if is_h {
-            [.Tiles, .Horizontal, .HTiles]
-        } else {
-            [.Tiles, .Vertical, .VTiles]
-        },
-        .Accordion => if is_h {
-            [.Accordion, .Horizontal, .HAccordion]
-        } else {
-            [.Accordion, .Vertical, .VAccordion]
-        },
+        .Tiles => if is_h { [.Tiles, .Horizontal, .HTiles] } else { [.Tiles, .Vertical, .VTiles] },
+        .Accordion => if is_h { [.Accordion, .Horizontal, .HAccordion] } else { [.Accordion, .Vertical, .VAccordion] },
     }
-    if orientation == .Auto {
-        out.push(.Auto)
-    }
+    if orientation == .Auto { out.push(.Auto) }
     out
 }
 
-impl std.Show for LayoutName {
-    fn show(x: LayoutName, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+impl std.Show for LayoutName { fn show(x: LayoutName, mut s: str) { s.push(x.as_str()) } }
 
 pub fn next_layout<T: std.Copy + std.Eq>(names: gary_wm.config.NonEmpty<T>, current: [T]) -> T {
     let slice: [T] = names.as_slice()
-    let len: u64 = slice.len()
-    let found: Option<u64> = .None
-    let i: u64 = len
+    let i: u64 = slice.len()
     while i > 0u64 {
         i -= 1u64
-        let candidate: T = slice[i]
         for j in 0u64..current.len() {
-            if current[j] == candidate {
-                found = .Some(i)
-                break
-            }
-        }
-        if found.is_some() {
-            break
+            if current[j] == slice[i] { return slice[(i + 1u64) % slice.len()] }
         }
     }
-    match found {
-        .Some(idx) => slice[(idx + 1u64) % len],
-        .None => slice[0],
-    }
+    slice[0]
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum Toggle {
-    On,
-    Off,
-    Toggle,
-}
-
-pub const Toggle.ALL: [Toggle; 3] = [.On, .Off, .Toggle]
-
-pub fn Toggle.as_str(t: Toggle) -> str {
-    match t {
-        .On => "on",
-        .Off => "off",
-        .Toggle => "toggle",
-    }
-}
-
-pub fn Toggle.from_word(w: str) -> Option<Toggle> {
-    match w {
-        "on" => .Some(.On),
-        "off" => .Some(.Off),
-        "toggle" => .Some(.Toggle),
-        _ => .None,
-    }
-}
-
-impl std.Show for Toggle {
-    fn show(x: Toggle, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+pub enum Toggle { On, Off, Toggle }
+priv const TOGGLE_WORDS: [(Toggle, str); 3] = [(.On, "on"), (.Off, "off"), (.Toggle, "toggle")]
+pub fn Toggle.as_str(t: Toggle) -> str { lookup_str(TOGGLE_WORDS, t) }
+pub fn Toggle.from_word(w: str) -> Option<Toggle> { lookup_word(TOGGLE_WORDS, w) }
+impl std.Show for Toggle { fn show(x: Toggle, mut s: str) { s.push(x.as_str()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
 pub enum EventName {
-    Startup,
-    WorkspaceChanging,
-    WorkspaceChanged,
-    FocusChanged,
-    FocusedDisplayChanged,
-    DisplayChanged,
-    ThemeChanged,
-    Trigger,
-    Workspaces,
+    Startup, WorkspaceChanging, WorkspaceChanged, FocusChanged,
+    FocusedDisplayChanged, DisplayChanged, ThemeChanged, Trigger, Workspaces,
 }
-
 pub const EventName.ALL: [EventName; 9] = [
-    .Startup,
-    .WorkspaceChanging,
-    .WorkspaceChanged,
-    .FocusChanged,
-    .FocusedDisplayChanged,
-    .DisplayChanged,
-    .ThemeChanged,
-    .Trigger,
-    .Workspaces,
+    .Startup, .WorkspaceChanging, .WorkspaceChanged, .FocusChanged,
+    .FocusedDisplayChanged, .DisplayChanged, .ThemeChanged, .Trigger, .Workspaces,
 ]
-
-pub fn EventName.as_str(e: EventName) -> str {
-    match e {
-        .Startup => "startup",
-        .WorkspaceChanging => "workspace-changing",
-        .WorkspaceChanged => "workspace-changed",
-        .FocusChanged => "focus-changed",
-        .FocusedDisplayChanged => "focused-display-changed",
-        .DisplayChanged => "display-changed",
-        .ThemeChanged => "theme-changed",
-        .Trigger => "trigger",
-        .Workspaces => "workspaces",
-    }
-}
-
-pub fn EventName.from_word(w: str) -> Option<EventName> {
-    match w {
-        "startup" => .Some(.Startup),
-        "workspace-changing" => .Some(.WorkspaceChanging),
-        "workspace-changed" => .Some(.WorkspaceChanged),
-        "focus-changed" => .Some(.FocusChanged),
-        "focused-display-changed" => .Some(.FocusedDisplayChanged),
-        "display-changed" => .Some(.DisplayChanged),
-        "theme-changed" => .Some(.ThemeChanged),
-        "trigger" => .Some(.Trigger),
-        "workspaces" => .Some(.Workspaces),
-        _ => .None,
-    }
-}
-
-impl std.Show for EventName {
-    fn show(x: EventName, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+priv const EVENT_NAME_WORDS: [(EventName, str); 9] = [
+    (.Startup, "startup"), (.WorkspaceChanging, "workspace-changing"), (.WorkspaceChanged, "workspace-changed"),
+    (.FocusChanged, "focus-changed"), (.FocusedDisplayChanged, "focused-display-changed"),
+    (.DisplayChanged, "display-changed"), (.ThemeChanged, "theme-changed"), (.Trigger, "trigger"), (.Workspaces, "workspaces"),
+]
+pub fn EventName.as_str(e: EventName) -> str { lookup_str(EVENT_NAME_WORDS, e) }
+pub fn EventName.from_word(w: str) -> Option<EventName> { lookup_word(EVENT_NAME_WORDS, w) }
+impl std.Show for EventName { fn show(x: EventName, mut s: str) { s.push(x.as_str()) } }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum Follow {
-    Stay,
-    Follow,
-}
+pub enum Follow { Stay, Follow }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum Visibility {
-    Visible,
-    Hidden,
-}
+pub enum Visibility { Visible, Hidden }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum Occupancy {
-    Empty,
-    Occupied,
-}
+pub enum Occupancy { Empty, Occupied }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum DisplayFocus {
-    Focused,
-    Unfocused,
-}
+pub enum DisplayFocus { Focused, Unfocused }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub struct Ordinal {
-    priv value: i64,
-}
+pub struct Ordinal { priv value: i64 }
 
 pub const Ordinal.ONE: Ordinal = Ordinal { value: 1i64 }
 pub const Ordinal.MAX: Ordinal = Ordinal { value: std.i64.MAX }
 
 @inline(always)
 pub fn Ordinal.new(n: i64) -> Option<Ordinal> {
-    if n > 0i64 {
-        .Some(Ordinal { value: n })
-    } else {
-        .None
-    }
+    if n > 0i64 { .Some(Ordinal { value: n }) } else { .None }
 }
 
 @inline(always)
-pub fn Ordinal.get(o: Ordinal) -> i64 {
-    o.value
-}
+pub fn Ordinal.get(o: Ordinal) -> i64 { o.value }
 
 impl std.Show for Ordinal {
-    fn show(x: Ordinal, mut s: str) {
-        std.text.push_i64(mut s, x.value)
-    }
+    fn show(x: Ordinal, mut s: str) { std.text.push_i64(mut s, x.value) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum WorkspaceTarget {
-    Prev,
-    Next,
-    Number { ordinal: Ordinal },
-}
+pub enum WorkspaceTarget { Prev, Next, Number { ordinal: Ordinal } }
 
 pub fn WorkspaceTarget.from_word(w: str) -> Option<WorkspaceTarget> {
     match w {
         "prev" => .Some(.Prev),
         "next" => .Some(.Next),
-        _ => match parse_ordinal_opt(w) {
-            .Some(ord) => .Some(.Number { ordinal: ord }),
-            .None => .None,
-        },
+        _ => match parse_ordinal_opt(w) { .Some(ordinal) => .Some(.Number { ordinal }), .None => .None },
     }
 }
 
 impl std.Show for WorkspaceTarget {
     fn show(x: WorkspaceTarget, mut s: str) {
-        match x {
-            .Prev => s.push("prev"),
-            .Next => s.push("next"),
-            .Number { ordinal } => std.Show.show(ordinal, mut s),
-        }
+        match x { .Prev => s.push("prev"), .Next => s.push("next"), .Number { ordinal } => std.Show.show(ordinal, mut s) }
     }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum MonitorSpec {
-    Focused,
-    All,
-    Number { ordinal: Ordinal },
-}
+pub enum MonitorSpec { Focused, All, Number { ordinal: Ordinal } }
 
 pub fn MonitorSpec.from_word(w: str) -> Option<MonitorSpec> {
     match w {
         "focused" => .Some(.Focused),
         "all" => .Some(.All),
-        _ => match parse_ordinal_opt(w) {
-            .Some(ord) => .Some(.Number { ordinal: ord }),
-            .None => .None,
-        },
+        _ => match parse_ordinal_opt(w) { .Some(ordinal) => .Some(.Number { ordinal }), .None => .None },
     }
 }
 
 impl std.Show for MonitorSpec {
     fn show(x: MonitorSpec, mut s: str) {
-        match x {
-            .Focused => s.push("focused"),
-            .All => s.push("all"),
-            .Number { ordinal } => std.Show.show(ordinal, mut s),
-        }
+        match x { .Focused => s.push("focused"), .All => s.push("all"), .Number { ordinal } => std.Show.show(ordinal, mut s) }
     }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum WorkspaceSpec {
-    Focused,
-    Visible,
-    Number { ordinal: Ordinal },
-}
+pub enum WorkspaceSpec { Focused, Visible, Number { ordinal: Ordinal } }
 
 pub fn WorkspaceSpec.from_word(w: str) -> Option<WorkspaceSpec> {
     match w {
         "focused" => .Some(.Focused),
         "visible" => .Some(.Visible),
-        _ => match parse_ordinal_opt(w) {
-            .Some(ord) => .Some(.Number { ordinal: ord }),
-            .None => .None,
-        },
+        _ => match parse_ordinal_opt(w) { .Some(ordinal) => .Some(.Number { ordinal }), .None => .None },
     }
 }
 
 impl std.Show for WorkspaceSpec {
     fn show(x: WorkspaceSpec, mut s: str) {
-        match x {
-            .Focused => s.push("focused"),
-            .Visible => s.push("visible"),
-            .Number { ordinal } => std.Show.show(ordinal, mut s),
-        }
+        match x { .Focused => s.push("focused"), .Visible => s.push("visible"), .Number { ordinal } => std.Show.show(ordinal, mut s) }
     }
 }
 
 @derive(std.Eq, std.Ord, std.Hash)
-pub struct ShellCommand {
-    priv value: str,
-}
+pub struct ShellCommand { priv value: str }
 
 pub fn ShellCommand.new(move input: str) -> Option<ShellCommand> {
-    if input.is_empty() {
-        return .None
-    }
-    let d: std.text.Decoded = std.text.decode_char(input, 0u64)
-    if gary_wm.types.scalar_is_whitespace(d.c) {
+    if input.is_empty() || gary_wm.types.scalar_is_whitespace(std.text.decode_char(input, 0u64).c) {
         .None
     } else {
         .Some(ShellCommand { value: move input })
     }
 }
 
-pub fn ShellCommand.as_str(c: ShellCommand) -> view str {
-    c.value
-}
-
-impl std.Show for ShellCommand {
-    fn show(x: ShellCommand, mut s: str) {
-        s.push(x.value)
-    }
-}
+pub fn ShellCommand.as_str(c: ShellCommand) -> view str { c.value }
+impl std.Show for ShellCommand { fn show(x: ShellCommand, mut s: str) { s.push(x.value) } }
 
 @derive(std.Eq)
 pub enum ThemeCommand {
@@ -681,59 +311,37 @@ pub enum ThemeCommand {
 priv const JSON_FLAG: str = "--json"
 
 priv fn parse_theme_key_word(w: str) -> gary_wm.config.ThemeKey fails { ParseDetail } {
-    if gary_wm.config.ThemeKey.from_name(w) is .Some(k) {
-        return k
-    }
+    if gary_wm.config.ThemeKey.from_name(w) is .Some(k) { return k }
     let all: Vec<str> = Vec.with_capacity(4u64)
-    for i in 0u64..4u64 {
-        all.push(gary_wm.config.ThemeKey.ALL[i].name())
-    }
+    for k in gary_wm.config.ThemeKey.ALL { all.push(k.name()) }
     fail ParseDetail { message: expected_list("theme key", w, all.view_of()) }
 }
 
 priv fn parse_theme_command(args: [str]) -> Option<ThemeCommand> fails { ParseDetail } {
-    let n: u64 = args.len()
-    if n == 1u64 {
+    if args.len() == 1u64 {
         let a0: str = args[0]
-        if a0 == JSON_FLAG {
-            return .Some(.Query)
-        }
-        if a0 == gary_wm.config.ThemeName.AUTO {
-            return .Some(.Auto)
-        }
-        if a0 == "set" {
-            fail ParseDetail { message: "theme set needs a key and a value" }
-        }
-        if a0 == "unset" {
-            fail ParseDetail { message: "theme unset needs a key or --all" }
-        }
-        return match gary_wm.config.ThemeName.new(a0.clone()) {
-            .Some(name) => .Some(.Pin { name: move name }),
-            .None => .None,
-        }
+        if a0 == JSON_FLAG { return .Some(.Query) }
+        if a0 == gary_wm.config.ThemeName.AUTO { return .Some(.Auto) }
+        if a0 == "set" { fail ParseDetail { message: "theme set needs a key and a value" } }
+        if a0 == "unset" { fail ParseDetail { message: "theme unset needs a key or --all" } }
+        return match gary_wm.config.ThemeName.new(a0.clone()) { .Some(name) => .Some(.Pin { name: move name }), .None => .None }
     }
-    if n == 2u64 {
-        let a0: str = args[0]
-        let a1: str = args[1]
-        if a0 == "unset" {
-            if a1 == "--all" {
-                return .Some(.UnsetAll)
-            }
-            let k: gary_wm.config.ThemeKey = parse_theme_key_word(a1)?
-            return .Some(.Unset { key: k })
+    if args.len() == 2u64 {
+        if args[0] == "unset" {
+            if args[1] == "--all" { return .Some(.UnsetAll) }
+            return .Some(.Unset { key: parse_theme_key_word(args[1])? })
         }
-        if a0 == "set" {
-            let k: gary_wm.config.ThemeKey = parse_theme_key_word(a1)?
-            let kn: str = k.name()
+        if args[0] == "set" {
+            let kn: str = parse_theme_key_word(args[1])?.name()
             fail ParseDetail { message: "theme set $kn needs a value" }
         }
         return .None
     }
-    if n == 3u64 && args[0] == "set" {
+    if args.len() == 3u64 && args[0] == "set" {
         let k: gary_wm.config.ThemeKey = parse_theme_key_word(args[1])?
         let setting: gary_wm.config.ThemeSetting = k.parse(args[2]) catch {
             gary_wm.config.Error { path, message, line } => {
-                let err: gary_wm.config.Error = gary_wm.config.Error { path: path, message: message, line: line }
+                let err = gary_wm.config.Error { path, message, line }
                 fail ParseDetail { message: std.text.show(err) }
             }
         }
@@ -745,30 +353,17 @@ priv fn parse_theme_command(args: [str]) -> Option<ThemeCommand> fails { ParseDe
 impl std.Show for ThemeCommand {
     fn show(x: ThemeCommand, mut s: str) {
         match x {
-            .Pin { name } => {
-                s.push("theme ")
-                let q: str = quote(name.as_str())
-                s.push(q)
-            }
-            .Auto => {
-                s.push("theme ")
-                s.push(gary_wm.config.ThemeName.AUTO)
-            }
+            .Pin { name } => { s.push("theme "); s.push(quote(name.as_str())) }
+            .Auto => { s.push("theme "); s.push(gary_wm.config.ThemeName.AUTO) }
             .Set { setting } => {
                 s.push("theme set ")
                 std.Show.show(setting.key(), mut s)
                 s.push(" ")
                 s.push(quote(std.text.show(setting)))
             }
-            .Unset { key } => {
-                s.push("theme unset ")
-                std.Show.show(key, mut s)
-            }
+            .Unset { key } => { s.push("theme unset "); std.Show.show(key, mut s) }
             .UnsetAll => s.push("theme unset --all"),
-            .Query => {
-                s.push("theme ")
-                s.push(JSON_FLAG)
-            }
+            .Query => { s.push("theme "); s.push(JSON_FLAG) }
         }
     }
 }
@@ -783,12 +378,7 @@ pub fn Subscribed.covers(sub: Subscribed, event: EventName) -> bool {
     match sub {
         .All => true,
         .Named { events } => {
-            let slice: [EventName] = events.as_slice()
-            for i in 0u64..slice.len() {
-                if slice[i] == event {
-                    return true
-                }
-            }
+            for e in events.as_slice() { if e == event { return true } }
             false
         }
     }
@@ -804,8 +394,7 @@ priv fn parse_subscription(args: [str]) -> Subscription fails { ParseDetail } {
     let all: bool = false
     let send_initial: bool = true
     let evs: Vec<EventName> = []
-    for i in 0u64..args.len() {
-        let w: str = args[i]
+    for w in args {
         if w == "--all" {
             all = true
         } else if w == "--no-send-initial" {
@@ -815,26 +404,18 @@ priv fn parse_subscription(args: [str]) -> Subscription fails { ParseDetail } {
         } else if EventName.from_word(w) is .Some(ev) {
             evs.push(ev)
         } else {
-            let names: Vec<str> = Vec.with_capacity(9u64)
-            for j in 0u64..9u64 {
-                names.push(EventName.ALL[j].as_str())
-            }
+            let names: Vec<str> = table_names(EVENT_NAME_WORDS)
             fail ParseDetail { message: expected_list("event", w, names.view_of()) }
         }
     }
     let events: Subscribed = match gary_wm.config.NonEmpty.new(move evs) {
         .None => .All,
         .Some(ne) => {
-            if all {
-                fail ParseDetail { message: "--all and event names cannot be used together" }
-            }
+            if all { fail ParseDetail { message: "--all and event names cannot be used together" } }
             .Named { events: move ne }
         }
     }
-    Subscription {
-        events: move events,
-        send_initial: send_initial,
-    }
+    Subscription { events: move events, send_initial: send_initial }
 }
 
 @derive(std.Eq, std.Hash)
@@ -844,9 +425,7 @@ pub struct Trigger {
 }
 
 priv fn parse_trigger(args: [str]) -> Option<Trigger> fails { ParseDetail } {
-    if args.is_empty() {
-        return .None
-    }
+    if args.is_empty() { return .None }
     let raw_name: str = args[0]
     let .Some(name) = gary_wm.config.TriggerName.new(raw_name.clone()) else {
         fail ParseDetail { message: "'$raw_name': ${gary_wm.config.TriggerName.RULE}" }
@@ -862,16 +441,12 @@ priv fn parse_trigger(args: [str]) -> Option<Trigger> fails { ParseDetail } {
         }
         for j in 0u64..pairs.len() {
             if pairs[j].0.same_variable(k) {
-                let ks: view str = k.as_str()
-                fail ParseDetail { message: "'$ks' names the same variable as an earlier key" }
+                fail ParseDetail { message: "'${k.as_str()}' names the same variable as an earlier key" }
             }
         }
         pairs.push((move k, raw_v.to_owned()))
     }
-    .Some(Trigger {
-        name: move name,
-        pairs: move pairs,
-    })
+    .Some(Trigger { name: move name, pairs: move pairs })
 }
 
 @derive(std.Eq, std.Hash)
@@ -881,253 +456,75 @@ pub enum WorkspaceFilter {
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum WindowSelection {
-    Any,
-    Focused,
-}
+pub enum WindowSelection { Any, Focused }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
 pub enum WorkspaceVariable {
-    Workspace,
-    WorkspaceIsFocused,
-    WorkspaceIsVisible,
-    WorkspaceLayout,
-    MonitorId,
-    MonitorName,
-    MonitorIsMain,
+    Workspace, WorkspaceIsFocused, WorkspaceIsVisible, WorkspaceLayout,
+    MonitorId, MonitorName, MonitorIsMain,
 }
-
 pub const WorkspaceVariable.ALL: [WorkspaceVariable; 7] = [
-    .Workspace,
-    .WorkspaceIsFocused,
-    .WorkspaceIsVisible,
-    .WorkspaceLayout,
-    .MonitorId,
-    .MonitorName,
-    .MonitorIsMain,
+    .Workspace, .WorkspaceIsFocused, .WorkspaceIsVisible, .WorkspaceLayout,
+    .MonitorId, .MonitorName, .MonitorIsMain,
 ]
-
-pub fn WorkspaceVariable.as_str(v: WorkspaceVariable) -> str {
-    match v {
-        .Workspace => "workspace",
-        .WorkspaceIsFocused => "workspace-is-focused",
-        .WorkspaceIsVisible => "workspace-is-visible",
-        .WorkspaceLayout => "workspace-layout",
-        .MonitorId => "monitor-id",
-        .MonitorName => "monitor-name",
-        .MonitorIsMain => "monitor-is-main",
-    }
-}
-
-pub fn WorkspaceVariable.from_word(w: str) -> Option<WorkspaceVariable> {
-    match w {
-        "workspace" => .Some(.Workspace),
-        "workspace-is-focused" => .Some(.WorkspaceIsFocused),
-        "workspace-is-visible" => .Some(.WorkspaceIsVisible),
-        "workspace-layout" => .Some(.WorkspaceLayout),
-        "monitor-id" => .Some(.MonitorId),
-        "monitor-name" => .Some(.MonitorName),
-        "monitor-is-main" => .Some(.MonitorIsMain),
-        _ => .None,
-    }
-}
-
-pub fn WorkspaceVariable.to_window_variable(v: WorkspaceVariable) -> WindowVariable {
-    match v {
-        .Workspace => .Workspace,
-        .WorkspaceIsFocused => .WorkspaceIsFocused,
-        .WorkspaceIsVisible => .WorkspaceIsVisible,
-        .WorkspaceLayout => .WorkspaceLayout,
-        .MonitorId => .MonitorId,
-        .MonitorName => .MonitorName,
-        .MonitorIsMain => .MonitorIsMain,
-    }
-}
-
-impl std.Show for WorkspaceVariable {
-    fn show(x: WorkspaceVariable, mut s: str) {
-        s.push(x.as_str())
-    }
-}
-
+priv const WORKSPACE_VAR_WORDS: [(WorkspaceVariable, str); 7] = [
+    (.Workspace, "workspace"), (.WorkspaceIsFocused, "workspace-is-focused"),
+    (.WorkspaceIsVisible, "workspace-is-visible"), (.WorkspaceLayout, "workspace-layout"),
+    (.MonitorId, "monitor-id"), (.MonitorName, "monitor-name"), (.MonitorIsMain, "monitor-is-main"),
+]
+pub fn WorkspaceVariable.as_str(v: WorkspaceVariable) -> str { lookup_str(WORKSPACE_VAR_WORDS, v) }
+pub fn WorkspaceVariable.from_word(w: str) -> Option<WorkspaceVariable> { lookup_word(WORKSPACE_VAR_WORDS, w) }
+impl std.Show for WorkspaceVariable { fn show(x: WorkspaceVariable, mut s: str) { s.push(x.as_str()) } }
 impl Variable for WorkspaceVariable {
-    fn name(v: WorkspaceVariable) -> str {
-        v.as_str()
-    }
-    fn from_variable_name(name: view str) -> Option<WorkspaceVariable> {
-        WorkspaceVariable.from_word(name)
-    }
-    fn all_variable_names() -> Vec<str> {
-        let out: Vec<str> = Vec.with_capacity(7u64)
-        for i in 0u64..7u64 {
-            out.push(WorkspaceVariable.ALL[i].as_str())
-        }
-        out
-    }
+    fn name(v: WorkspaceVariable) -> str { v.as_str() }
+    fn from_variable_name(name: view str) -> Option<WorkspaceVariable> { WorkspaceVariable.from_word(name) }
+    fn all_variable_names() -> Vec<str> { table_names(WORKSPACE_VAR_WORDS) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
 pub enum WindowVariable {
-    WindowId,
-    WindowTitle,
-    WindowLayout,
-    WindowParentContainerLayout,
-    WindowIsFloating,
-    WindowIsFullscreen,
-    AppName,
-    AppBundleId,
-    AppPid,
-    Workspace,
-    WorkspaceIsFocused,
-    WorkspaceIsVisible,
-    WorkspaceLayout,
-    MonitorId,
-    MonitorName,
-    MonitorIsMain,
+    WindowId, WindowTitle, WindowLayout, WindowParentContainerLayout,
+    WindowIsFloating, WindowIsFullscreen, AppName, AppBundleId, AppPid,
+    Workspace, WorkspaceIsFocused, WorkspaceIsVisible, WorkspaceLayout,
+    MonitorId, MonitorName, MonitorIsMain,
 }
-
 pub const WindowVariable.ALL: [WindowVariable; 16] = [
-    .WindowId,
-    .WindowTitle,
-    .WindowLayout,
-    .WindowParentContainerLayout,
-    .WindowIsFloating,
-    .WindowIsFullscreen,
-    .AppName,
-    .AppBundleId,
-    .AppPid,
-    .Workspace,
-    .WorkspaceIsFocused,
-    .WorkspaceIsVisible,
-    .WorkspaceLayout,
-    .MonitorId,
-    .MonitorName,
-    .MonitorIsMain,
+    .WindowId, .WindowTitle, .WindowLayout, .WindowParentContainerLayout,
+    .WindowIsFloating, .WindowIsFullscreen, .AppName, .AppBundleId, .AppPid,
+    .Workspace, .WorkspaceIsFocused, .WorkspaceIsVisible, .WorkspaceLayout,
+    .MonitorId, .MonitorName, .MonitorIsMain,
 ]
-
-pub fn WindowVariable.as_str(v: WindowVariable) -> str {
-    match v {
-        .WindowId => "window-id",
-        .WindowTitle => "window-title",
-        .WindowLayout => "window-layout",
-        .WindowParentContainerLayout => "window-parent-container-layout",
-        .WindowIsFloating => "window-is-floating",
-        .WindowIsFullscreen => "window-is-fullscreen",
-        .AppName => "app-name",
-        .AppBundleId => "app-bundle-id",
-        .AppPid => "app-pid",
-        .Workspace => "workspace",
-        .WorkspaceIsFocused => "workspace-is-focused",
-        .WorkspaceIsVisible => "workspace-is-visible",
-        .WorkspaceLayout => "workspace-layout",
-        .MonitorId => "monitor-id",
-        .MonitorName => "monitor-name",
-        .MonitorIsMain => "monitor-is-main",
-    }
-}
-
-pub fn WindowVariable.from_word(w: str) -> Option<WindowVariable> {
-    match w {
-        "window-id" => .Some(.WindowId),
-        "window-title" => .Some(.WindowTitle),
-        "window-layout" => .Some(.WindowLayout),
-        "window-parent-container-layout" => .Some(.WindowParentContainerLayout),
-        "window-is-floating" => .Some(.WindowIsFloating),
-        "window-is-fullscreen" => .Some(.WindowIsFullscreen),
-        "app-name" => .Some(.AppName),
-        "app-bundle-id" => .Some(.AppBundleId),
-        "app-pid" => .Some(.AppPid),
-        "workspace" => .Some(.Workspace),
-        "workspace-is-focused" => .Some(.WorkspaceIsFocused),
-        "workspace-is-visible" => .Some(.WorkspaceIsVisible),
-        "workspace-layout" => .Some(.WorkspaceLayout),
-        "monitor-id" => .Some(.MonitorId),
-        "monitor-name" => .Some(.MonitorName),
-        "monitor-is-main" => .Some(.MonitorIsMain),
-        _ => .None,
-    }
-}
-
-impl std.Show for WindowVariable {
-    fn show(x: WindowVariable, mut s: str) {
-        s.push(x.as_str())
-    }
-}
-
+priv const WINDOW_VAR_WORDS: [(WindowVariable, str); 16] = [
+    (.WindowId, "window-id"), (.WindowTitle, "window-title"), (.WindowLayout, "window-layout"),
+    (.WindowParentContainerLayout, "window-parent-container-layout"),
+    (.WindowIsFloating, "window-is-floating"), (.WindowIsFullscreen, "window-is-fullscreen"),
+    (.AppName, "app-name"), (.AppBundleId, "app-bundle-id"), (.AppPid, "app-pid"),
+    (.Workspace, "workspace"), (.WorkspaceIsFocused, "workspace-is-focused"),
+    (.WorkspaceIsVisible, "workspace-is-visible"), (.WorkspaceLayout, "workspace-layout"),
+    (.MonitorId, "monitor-id"), (.MonitorName, "monitor-name"), (.MonitorIsMain, "monitor-is-main"),
+]
+pub fn WindowVariable.as_str(v: WindowVariable) -> str { lookup_str(WINDOW_VAR_WORDS, v) }
+pub fn WindowVariable.from_word(w: str) -> Option<WindowVariable> { lookup_word(WINDOW_VAR_WORDS, w) }
+impl std.Show for WindowVariable { fn show(x: WindowVariable, mut s: str) { s.push(x.as_str()) } }
 impl Variable for WindowVariable {
-    fn name(v: WindowVariable) -> str {
-        v.as_str()
-    }
-    fn from_variable_name(name: view str) -> Option<WindowVariable> {
-        WindowVariable.from_word(name)
-    }
-    fn all_variable_names() -> Vec<str> {
-        let out: Vec<str> = Vec.with_capacity(16u64)
-        for i in 0u64..16u64 {
-            out.push(WindowVariable.ALL[i].as_str())
-        }
-        out
-    }
+    fn name(v: WindowVariable) -> str { v.as_str() }
+    fn from_variable_name(name: view str) -> Option<WindowVariable> { WindowVariable.from_word(name) }
+    fn all_variable_names() -> Vec<str> { table_names(WINDOW_VAR_WORDS) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum MonitorVariable {
-    MonitorId,
-    MonitorName,
-    MonitorIsMain,
-}
-
-pub const MonitorVariable.ALL: [MonitorVariable; 3] = [
-    .MonitorId,
-    .MonitorName,
-    .MonitorIsMain,
+pub enum MonitorVariable { MonitorId, MonitorName, MonitorIsMain }
+pub const MonitorVariable.ALL: [MonitorVariable; 3] = [.MonitorId, .MonitorName, .MonitorIsMain]
+priv const MONITOR_VAR_WORDS: [(MonitorVariable, str); 3] = [
+    (.MonitorId, "monitor-id"), (.MonitorName, "monitor-name"), (.MonitorIsMain, "monitor-is-main"),
 ]
-
-pub fn MonitorVariable.as_str(v: MonitorVariable) -> str {
-    match v {
-        .MonitorId => "monitor-id",
-        .MonitorName => "monitor-name",
-        .MonitorIsMain => "monitor-is-main",
-    }
-}
-
-pub fn MonitorVariable.from_word(w: str) -> Option<MonitorVariable> {
-    match w {
-        "monitor-id" => .Some(.MonitorId),
-        "monitor-name" => .Some(.MonitorName),
-        "monitor-is-main" => .Some(.MonitorIsMain),
-        _ => .None,
-    }
-}
-
-pub fn MonitorVariable.to_workspace_variable(v: MonitorVariable) -> WorkspaceVariable {
-    match v {
-        .MonitorId => .MonitorId,
-        .MonitorName => .MonitorName,
-        .MonitorIsMain => .MonitorIsMain,
-    }
-}
-
-impl std.Show for MonitorVariable {
-    fn show(x: MonitorVariable, mut s: str) {
-        s.push(x.as_str())
-    }
-}
-
+pub fn MonitorVariable.as_str(v: MonitorVariable) -> str { lookup_str(MONITOR_VAR_WORDS, v) }
+pub fn MonitorVariable.from_word(w: str) -> Option<MonitorVariable> { lookup_word(MONITOR_VAR_WORDS, w) }
+impl std.Show for MonitorVariable { fn show(x: MonitorVariable, mut s: str) { s.push(x.as_str()) } }
 impl Variable for MonitorVariable {
-    fn name(v: MonitorVariable) -> str {
-        v.as_str()
-    }
-    fn from_variable_name(name: view str) -> Option<MonitorVariable> {
-        MonitorVariable.from_word(name)
-    }
-    fn all_variable_names() -> Vec<str> {
-        let out: Vec<str> = Vec.with_capacity(3u64)
-        for i in 0u64..3u64 {
-            out.push(MonitorVariable.ALL[i].as_str())
-        }
-        out
-    }
+    fn name(v: MonitorVariable) -> str { v.as_str() }
+    fn from_variable_name(name: view str) -> Option<MonitorVariable> { MonitorVariable.from_word(name) }
+    fn all_variable_names() -> Vec<str> { table_names(MONITOR_VAR_WORDS) }
 }
 
 @derive(std.Eq, std.Hash)
@@ -1173,42 +570,22 @@ pub struct MonitorQuery {
 }
 
 pub fn MonitorQuery.default() -> MonitorQuery {
-    MonitorQuery {
-        focus: .None,
-        format: Format.default_monitor(),
-    }
+    MonitorQuery { focus: .None, format: Format.default_monitor() }
 }
 
 @derive(std.Eq)
 pub enum Command {
     Workspace { target: WorkspaceTarget },
     WorkspaceBackAndForth,
-    MoveWindowToWorkspace {
-        target: WorkspaceTarget,
-        follow: Follow,
-        window: Option<gary_wm.types.WindowId>,
-    },
-    MoveWindowToDisplay {
-        target: DisplayTarget,
-        follow: Follow,
-        window: Option<gary_wm.types.WindowId>,
-    },
-    Focus {
-        direction: gary_wm.types.Direction,
-        edge: FocusEdge,
-    },
+    MoveWindowToWorkspace { target: WorkspaceTarget, follow: Follow, window: Option<gary_wm.types.WindowId> },
+    MoveWindowToDisplay { target: DisplayTarget, follow: Follow, window: Option<gary_wm.types.WindowId> },
+    Focus { direction: gary_wm.types.Direction, edge: FocusEdge },
     FocusMonitor { target: MonitorTarget },
     FocusMonitorNumber { ordinal: Ordinal },
     Move { direction: gary_wm.types.Direction },
     JoinWith { direction: gary_wm.types.Direction },
-    Resize {
-        dimension: ResizeDimension,
-        by: i64,
-    },
-    Layout {
-        names: gary_wm.config.NonEmpty<LayoutName>,
-        window: Option<gary_wm.types.WindowId>,
-    },
+    Resize { dimension: ResizeDimension, by: i64 },
+    Layout { names: gary_wm.config.NonEmpty<LayoutName>, window: Option<gary_wm.types.WindowId> },
     Fullscreen,
     Rotate { rotation: gary_wm.types.Rotation },
     FlattenWorkspaceTree,
@@ -1233,30 +610,11 @@ pub fn Command.window(cmd: Command) -> Option<gary_wm.types.WindowId> {
         .MoveWindowToWorkspace { window, .. }
         | .MoveWindowToDisplay { window, .. }
         | .Layout { window, .. } => window,
-        .Workspace { .. }
-        | .WorkspaceBackAndForth
-        | .Focus { .. }
-        | .FocusMonitor { .. }
-        | .FocusMonitorNumber { .. }
-        | .Move { .. }
-        | .JoinWith { .. }
-        | .Resize { .. }
-        | .Fullscreen
-        | .Rotate { .. }
-        | .FlattenWorkspaceTree
-        | .BalanceSizes
-        | .Retile
-        | .ClearMinimumSizes
-        | .ReloadConfig
-        | .Enable { .. }
-        | .ListWindows { .. }
-        | .ListWorkspaces { .. }
-        | .ListMonitors { .. }
-        | .DebugState
-        | .ExecAndForget { .. }
-        | .Theme { .. }
-        | .ListThemes { .. }
-        | .Subscribe { .. }
-        | .Trigger { .. } => .None,
+        .Workspace { .. } | .WorkspaceBackAndForth | .Focus { .. } | .FocusMonitor { .. }
+        | .FocusMonitorNumber { .. } | .Move { .. } | .JoinWith { .. } | .Resize { .. }
+        | .Fullscreen | .Rotate { .. } | .FlattenWorkspaceTree | .BalanceSizes | .Retile
+        | .ClearMinimumSizes | .ReloadConfig | .Enable { .. } | .ListWindows { .. }
+        | .ListWorkspaces { .. } | .ListMonitors { .. } | .DebugState | .ExecAndForget { .. }
+        | .Theme { .. } | .ListThemes { .. } | .Subscribe { .. } | .Trigger { .. } => .None,
     }
 }

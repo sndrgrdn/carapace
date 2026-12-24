@@ -3,15 +3,8 @@ namespace gary_wm_daemon
 priv const GARY_BUS_CLIENT_NAME: str = "gary-wm"
 
 priv fn default_garyd_socket_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("GARYD_SOCKET") is .Some(custom) {
-        if !custom.is_empty() {
-            return custom
-        }
-    }
-    let tmp = match std.sys.Env.var("TMPDIR") {
-        .Some(t) if !t.is_empty() => t,
-        _ => "/tmp",
-    }
+    if std.sys.Env.var("GARYD_SOCKET") is .Some(custom) && !custom.is_empty() { return custom }
+    let tmp = match std.sys.Env.var("TMPDIR") { .Some(t) if !t.is_empty() => t, _ => "/tmp" }
     std.path.join(tmp, "garyd.sock")
 }
 
@@ -28,7 +21,6 @@ pub linear struct GaryBusSource {
     priv last_displays: Option<Vec<gary_wm.config.GaryBusDisplay>>,
     priv last_workspaces_frame: Option<Vec<u8>>,
     priv last_focus_frame: Option<Vec<u8>>,
-    priv stopped: bool,
 }
 
 pub fn GaryBusSource.new(move socket_path: str) -> GaryBusSource {
@@ -40,90 +32,44 @@ pub fn GaryBusSource.new(move socket_path: str) -> GaryBusSource {
         last_displays: .None,
         last_workspaces_frame: .None,
         last_focus_frame: .None,
-        stopped: false,
     }
 }
 
-priv fn write_all_blocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc } {
+priv fn send_fd(fd: std.os.Fd, data: [u8], allow_eagain: bool) -> bool needs { std.os.Libc } {
     let sent: u64 = 0u64
     while sent < data.len() {
-        let res: Result<u64, std.os.Errno> = try {
-            .Ok(std.os.send(fd, data[sent..data.len()])?)
-        } catch {
-            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
-        }
+        let res: Result<u64, std.os.Errno> = try { .Ok(std.os.send(fd, data[sent..data.len()])?) } catch { e => .Err(e) }
         match res {
             .Ok(0u64) => return false,
             .Ok(n) => sent += n,
             .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(e) if allow_eagain && e.code == std.os.EAGAIN => return true,
             .Err(_) => return false,
         }
     }
     true
 }
 
-priv fn send_best_effort(fd: std.os.Fd, data: [u8]) -> bool needs { std.os.Libc } {
-    let sent: u64 = 0u64
-    while sent < data.len() {
-        let res: Result<u64, std.os.Errno> = try {
-            .Ok(std.os.send(fd, data[sent..data.len()])?)
-        } catch {
-            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
-        }
-        match res {
-            .Ok(0u64) => return false,
-            .Ok(n) => sent += n,
-            .Err(e) if e.code == std.os.EINTR => continue,
-            .Err(e) if e.code == std.os.EAGAIN => return true,
-            .Err(_) => return false,
-        }
-    }
-    true
-}
-
-priv fn try_connect_bus(
-    socket_path: str,
-    last_workspaces: Option<Vec<u8>>,
-    last_focus: Option<Vec<u8>>,
-) -> Option<std.os.Fd> needs { std.os.Libc } {
-    let fd_res: Result<std.os.Fd, std.os.Errno> = try {
-        .Ok(std.os.unix_connect(socket_path)?)
-    } catch {
-        std.os.Errno { code } => .Err(std.os.Errno { code: code }),
-    }
+priv fn try_connect_bus(socket_path: str, last_workspaces: Option<Vec<u8>>, last_focus: Option<Vec<u8>>) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_connect(socket_path)?) } catch { e => .Err(e) }
     let .Ok(fd) = move fd_res else { return .None }
     let _ = gary_wm.socket.set_nosigpipe(fd)
-    let hello: Vec<u8> = gary_wm.config.encode_hello(GARY_BUS_CLIENT_NAME)
-    if !write_all_blocking(fd, hello) {
+    if !send_fd(fd, gary_wm.config.encode_hello(GARY_BUS_CLIENT_NAME), false)
+        || !send_fd(fd, gary_wm.config.encode_subscribe_wm(), false)
+        || (try std.os.set_nonblocking(fd)).is_err()
+    {
         std.os.close_quiet(move fd)
         return .None
     }
-    let sub: Vec<u8> = gary_wm.config.encode_subscribe_wm()
-    if !write_all_blocking(fd, sub) {
-        std.os.close_quiet(move fd)
-        return .None
-    }
-    try {
-        std.os.set_nonblocking(fd)?
-    } catch {
-        std.os.Errno { .. } => {
-            std.os.close_quiet(move fd)
-            return .None
-        }
-    }
-    if last_workspaces is .Some(ws_frame) {
-        let _ = send_best_effort(fd, ws_frame)
-    }
-    if last_focus is .Some(focus_frame) {
-        let _ = send_best_effort(fd, focus_frame)
-    }
+    if last_workspaces is .Some(ws_frame) { let _ = send_fd(fd, ws_frame, true) }
+    if last_focus is .Some(focus_frame) { let _ = send_fd(fd, focus_frame, true) }
     .Some(move fd)
 }
 
 priv fn close_bus_conn(move c: BusConn) needs { std.os.Libc } {
     match move c {
-        .Disconnected => {}
         .Connected { fd, .. } => std.os.close_quiet(move fd),
+        .Disconnected => {}
     }
 }
 
@@ -135,11 +81,7 @@ priv fn notify_bus_wake(wake_fd: std.os.Fd) needs { std.os.Libc } {
 priv fn drain_bus_wake(wake_fd: std.os.Fd) needs { std.os.Libc } {
     let buf: [u8; 64] = [0u8; 64]
     loop {
-        let res: Result<u64, std.os.Errno> = try {
-            .Ok(std.os.recv(wake_fd, mut buf)?)
-        } catch {
-            std.os.Errno { code } => .Err(std.os.Errno { code: code }),
-        }
+        let res: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(wake_fd, mut buf)?) } catch { e => .Err(e) }
         match res {
             .Ok(0u64) => break,
             .Ok(_) => continue,
@@ -149,195 +91,114 @@ priv fn drain_bus_wake(wake_fd: std.os.Fd) needs { std.os.Libc } {
     }
 }
 
-pub fn GaryBusSource.send_workspaces(
-    mut src: GaryBusSource,
-    entries: [gary_wm.config.GaryBusWorkspaceEntry],
-) needs { std.os.Libc } {
-    let frame: Vec<u8> = gary_wm.config.encode_update_workspaces(entries)
+pub fn GaryBusSource.send_workspaces(mut src: GaryBusSource, entries: [gary_wm.config.GaryBusWorkspaceEntry]) needs { std.os.Libc } {
+    let frame = gary_wm.config.encode_update_workspaces(entries)
     src.last_workspaces_frame = .Some(frame.clone())
-    if src.conn is .Connected { fd, .. } {
-        let _ = send_best_effort(fd, frame)
-    }
+    if src.conn is .Connected { fd, .. } { let _ = send_fd(fd, frame, true) }
 }
 
-pub fn GaryBusSource.send_focus(
-    mut src: GaryBusSource,
-    focus: Option<gary_wm.config.GaryBusFocusInfo>,
-) needs { std.os.Libc } {
-    let frame: Vec<u8> = gary_wm.config.encode_update_focus(focus)
+pub fn GaryBusSource.send_focus(mut src: GaryBusSource, focus: Option<gary_wm.config.GaryBusFocusInfo>) needs { std.os.Libc } {
+    let frame = gary_wm.config.encode_update_focus(focus)
     src.last_focus_frame = .Some(frame.clone())
-    if src.conn is .Connected { fd, .. } {
-        let _ = send_best_effort(fd, frame)
-    }
+    if src.conn is .Connected { fd, .. } { let _ = send_fd(fd, frame, true) }
 }
 
-pub fn GaryBusSource.poll(
-    mut src: GaryBusSource,
-    now_ns: u64,
-    mut out_events: Vec<gary_wm.core.Event>,
-    mut out_warnings: Vec<str>,
-) needs { std.os.Libc } {
-    if src.stopped {
-        return
-    }
-    let conn = std.mem.replace(mut src.conn, .Disconnected)
-    let next_conn: BusConn = match move conn {
-        .Disconnected => {
-            if now_ns < src.next_attempt_ns {
-                .Disconnected
-            } else {
-                if src.next_attempt_ns > 0u64 {
-                    let _ = src.reconnect.step(.BackoffElapsed)
+pub fn GaryBusSource.poll(mut src: GaryBusSource, now_ns: u64, mut out_events: Vec<gary_wm.core.Event>, mut out_warnings: Vec<str>) needs { std.os.Libc } {
+    let next_conn: BusConn = match move std.mem.replace(mut src.conn, .Disconnected) {
+        .Disconnected => if now_ns < src.next_attempt_ns {
+            .Disconnected
+        } else {
+            if src.next_attempt_ns > 0u64 { let _ = src.reconnect.step(.BackoffElapsed) }
+            match try_connect_bus(src.socket_path, src.last_workspaces_frame, src.last_focus_frame) {
+                .Some(fd) => {
+                    let _ = src.reconnect.step(.Connected { client: 1u64 })
+                    src.last_displays = .None
+                    .Connected { fd: move fd, decoder: gary_wm.config.GaryBusDecoder.new() }
                 }
-                match try_connect_bus(src.socket_path, src.last_workspaces_frame, src.last_focus_frame) {
-                    .Some(fd) => {
-                        let _ = src.reconnect.step(.Connected { client: 1u64 })
-                        src.last_displays = .None
-                        .Connected { fd: move fd, decoder: gary_wm.config.GaryBusDecoder.new() }
+                .None => {
+                    for eff in src.reconnect.step(.ConnectFailed) {
+                        if eff is .WaitBackoff(delay_ms) { src.next_attempt_ns = sat_add_u64(now_ns, delay_ms * 1_000_000u64) }
                     }
-                    .None => {
-                        let fx = src.reconnect.step(.ConnectFailed)
-                        for eff in fx {
-                            if eff is .WaitBackoff(delay_ms) {
-                                src.next_attempt_ns = sat_add_u64(now_ns, delay_ms * 1_000_000u64)
-                            }
-                        }
-                        .Disconnected
-                    }
+                    .Disconnected
                 }
             }
-        }
+        },
         .Connected { fd, decoder } => {
-            let dec = move decoder
             let chunk: [u8; 4096] = [0u8; 4096]
             let disconnected = false
             loop {
-                let res: Result<u64, std.os.Errno> = try {
-                    .Ok(std.os.recv(fd, mut chunk)?)
-                } catch {
-                    std.os.Errno { code } => .Err(std.os.Errno { code: code }),
-                }
+                let res: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut chunk)?) } catch { e => .Err(e) }
                 match res {
-                    .Ok(0u64) => {
-                        disconnected = true
-                        break
-                    }
-                    .Ok(n) => {
-                        if dec.push_bytes(chunk[0u64..n]).is_err() {
-                            out_warnings.push("garyd bus: framing overflow")
-                            disconnected = true
-                            break
-                        }
-                    }
+                    .Ok(0u64) => { disconnected = true; break }
+                    .Ok(n) => if decoder.push_bytes(chunk[0u64..n]).is_err() {
+                        out_warnings.push("garyd bus: framing overflow"); disconnected = true; break
+                    },
                     .Err(e) if e.code == std.os.EAGAIN => break,
                     .Err(e) if e.code == std.os.EINTR => continue,
-                    .Err(_) => {
-                        disconnected = true
-                        break
-                    }
+                    .Err(_) => { disconnected = true; break }
                 }
             }
             while !disconnected {
-                match dec.next_frame() {
-                    .Ok(.Some(frame)) => {
-                        let parsed = try gary_wm.config.decode_bus_message(frame)
-                        match move parsed {
-                            .Ok(msg) => match move msg {
-                                .Theme { palette, preview } => {
-                                    out_events.push(.GaryTheme { palette: move palette, preview: preview })
-                                }
-                                .Insets { insets } => {
-                                    out_events.push(.GaryInsets(move insets))
-                                }
-                                .Displays { displays } => {
-                                    if src.last_displays is .Some(prev) {
-                                        if prev != displays {
-                                            out_events.push(.ScreenParametersChanged)
-                                        }
-                                    }
-                                    src.last_displays = .Some(move displays)
-                                }
-                                .Wallpaper { static_path, video_path, fit, displays, generation } => {
-                                    out_events.push(.GaryWallpaper(gary_wm.config.GaryWallpaper {
-                                        static_path: move static_path,
-                                        video_path: move video_path,
-                                        fit: fit,
-                                        displays: move displays,
-                                        generation: generation,
-                                    }))
-                                }
-                                .Error { message } => {
-                                    out_warnings.push("garyd bus: $message")
-                                }
-                                .Welcome { .. } | .Pong | .Ignored => {}
-                            }
-                            .Err(err) => {
-                                out_warnings.push("garyd bus: malformed message: ${std.text.show(err)}")
-                            }
+                match decoder.next_frame() {
+                    .Ok(.Some(frame)) => match move (try gary_wm.config.decode_bus_message(frame)) {
+                        .Ok(.Theme { palette, preview }) => out_events.push(.GaryTheme { palette: move palette, preview: preview }),
+                        .Ok(.Insets { insets }) => out_events.push(.GaryInsets(move insets)),
+                        .Ok(.Displays { displays }) => {
+                            if src.last_displays is .Some(prev) && prev != displays { out_events.push(.ScreenParametersChanged) }
+                            src.last_displays = .Some(move displays)
                         }
-                    }
+                        .Ok(.Wallpaper { static_path, video_path, fit, displays, generation }) => {
+                            out_events.push(.GaryWallpaper(gary_wm.config.GaryWallpaper {
+                                static_path: move static_path, video_path: move video_path,
+                                fit: fit, displays: move displays, generation: generation,
+                            }))
+                        }
+                        .Ok(.Error { message }) => out_warnings.push("garyd bus: $message"),
+                        .Ok(.Welcome { .. } | .Pong | .Ignored) => {}
+                        .Err(err) => out_warnings.push("garyd bus: malformed message: ${std.text.show(err)}"),
+                    },
                     .Ok(.None) => break,
-                    .Err(err) => {
-                        out_warnings.push("garyd bus: framing error: ${std.text.show(err)}")
-                        disconnected = true
-                    }
+                    .Err(err) => { out_warnings.push("garyd bus: framing error: ${std.text.show(err)}"); disconnected = true }
                 }
             }
             if disconnected {
                 std.os.close_quiet(move fd)
-                let fx = src.reconnect.step(.Disconnected)
-                for eff in fx {
+                for eff in src.reconnect.step(.Disconnected) {
                     match eff {
                         .NotifyDisconnected => out_events.push(.GaryBusDisconnected),
-                        .WaitBackoff(delay_ms) => {
-                            src.next_attempt_ns = sat_add_u64(now_ns, delay_ms * 1_000_000u64)
-                        }
+                        .WaitBackoff(delay_ms) => src.next_attempt_ns = sat_add_u64(now_ns, delay_ms * 1_000_000u64),
                         .AttemptConnect | .Shutdown => {}
                     }
                 }
                 .Disconnected
             } else {
-                .Connected { fd: move fd, decoder: move dec }
+                .Connected { fd: move fd, decoder: move decoder }
             }
         }
     }
-    let prev = std.mem.replace(mut src.conn, move next_conn)
-    close_bus_conn(move prev)
+    close_bus_conn(std.mem.replace(mut src.conn, move next_conn))
 }
 
-pub fn GaryBusSource.wait_next(
-    src: GaryBusSource,
-    now_ns: u64,
-    max_ms: i32,
-    wake_fd: Option<std.os.BorrowedFd>,
-) needs { std.os.Libc, std.sys.Clock } {
+pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32, wake_fd: Option<std.os.BorrowedFd>) needs { std.os.Libc, std.sys.Clock } {
     match src.conn {
         .Connected { fd, .. } => {
-            let batch: std.os.PollBatch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+            let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
             let count: u64 = 1u64
-            if wake_fd is .Some(wfd) {
-                batch.items[1u64] = std.os.PollFd.new(wfd, std.os.POLLIN)
-                count = 2u64
-            }
+            if wake_fd is .Some(wfd) { batch.items[1u64] = std.os.PollFd.new(wfd, std.os.POLLIN); count = 2u64 }
             let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), max_ms)? } catch { std.os.Errno { .. } => 0i32 }
         }
         .Disconnected => {
             let sleep_ms: i64 = if src.next_attempt_ns > now_ns {
-                let rem_ms: u64 = (src.next_attempt_ns - now_ns) / 1_000_000u64
+                let rem_ms = (src.next_attempt_ns - now_ns) / 1_000_000u64
                 let cap_ms: u64 = if max_ms > 0i32 { max_ms.to_u64() } else { 250u64 }
-                let clamped: u64 = if rem_ms < 50u64 { 50u64 } else if rem_ms > cap_ms { cap_ms } else { rem_ms }
-                clamped.to_i64()
-            } else {
-                50i64
-            }
+                (if rem_ms < 50u64 { 50u64 } else if rem_ms > cap_ms { cap_ms } else { rem_ms }).to_i64()
+            } else { 50i64 }
             match wake_fd {
                 .Some(wfd) => {
-                    let batch: std.os.PollBatch = std.os.poll_batch_fd(wfd, std.os.POLLIN)
+                    let batch = std.os.poll_batch_fd(wfd, std.os.POLLIN)
                     let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), sleep_ms.to_i32())? } catch { std.os.Errno { .. } => 0i32 }
                 }
-                .None => {
-                    std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
-                }
+                .None => std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 }),
             }
         }
     }

@@ -1,36 +1,13 @@
 namespace gary_wm.commands
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum Special {
-    RightPadding,
-    Newline,
-    Tab,
-}
+pub enum Special { RightPadding, Newline, Tab }
 
-pub const Special.ALL: [Special; 3] = [.RightPadding, .Newline, .Tab]
+priv const SPECIAL_WORDS: [(Special, str); 3] = [(.RightPadding, "right-padding"), (.Newline, "newline"), (.Tab, "tab")]
 
-pub fn Special.as_str(s: Special) -> str {
-    match s {
-        .RightPadding => "right-padding",
-        .Newline => "newline",
-        .Tab => "tab",
-    }
-}
-
-pub fn Special.from_word(w: str) -> Option<Special> {
-    match w {
-        "right-padding" => .Some(.RightPadding),
-        "newline" => .Some(.Newline),
-        "tab" => .Some(.Tab),
-        _ => .None,
-    }
-}
-
-impl std.Show for Special {
-    fn show(x: Special, mut s: str) {
-        s.push(x.as_str())
-    }
-}
+pub fn Special.as_str(s: Special) -> str { lookup_str(SPECIAL_WORDS, s) }
+pub fn Special.from_word(w: str) -> Option<Special> { lookup_word(SPECIAL_WORDS, w) }
+impl std.Show for Special { fn show(x: Special, mut s: str) { s.push(x.as_str()) } }
 
 pub trait Variable {
     fn name(v: Self) -> str from {}
@@ -54,10 +31,9 @@ pub fn Format.parse<V: Variable>(src: str) -> Format<V> fails { FormatError } {
     let parts: Vec<FormatPart<V>> = []
     let plain: std.bytes.Bytes = std.bytes.Bytes.new()
     let at: u64 = 0u64
-    let len: u64 = src.len()
     let bs: [u8] = src
-    while at < len {
-        if at + 1u64 < len && bs[at] == '%' && bs[at + 1u64] == '{' {
+    while at < src.len() {
+        if at + 1u64 < src.len() && bs[at] == '%' && bs[at + 1u64] == '{' {
             let name_start: u64 = at + 2u64
             let close_idx: u64 = src.find_from("}", name_start) catch {
                 NotFound { .. } => fail FormatError.new(src, "unclosed '%{' in format '$src'")
@@ -70,10 +46,7 @@ pub fn Format.parse<V: Variable>(src: str) -> Format<V> fails { FormatError } {
             } else {
                 let raw_names: Vec<str> = V.all_variable_names()
                 let all: Vec<str> = Vec.with_capacity(raw_names.len() + 3u64)
-                for i in 0u64..raw_names.len() {
-                    let vn: str = raw_names[i]
-                    all.push("%{$vn}")
-                }
+                for vn in raw_names { all.push("%{$vn}") }
                 all.push("%{newline}")
                 all.push("%{right-padding}")
                 all.push("%{tab}")
@@ -88,15 +61,11 @@ pub fn Format.parse<V: Variable>(src: str) -> Format<V> fails { FormatError } {
             at = close_idx + 1u64
         } else {
             let d: std.text.Decoded = std.text.decode_char(src, at)
-            let seg: view str = src[at..at + d.len]
-            plain.push_str(seg)
+            plain.push_str(src[at..at + d.len])
             at += d.len
         }
     }
-    if !plain.is_empty() {
-        let owned: str = plain.into_str_lossy()
-        parts.push(.Text { text: move owned })
-    }
+    if !plain.is_empty() { parts.push(.Text { text: plain.into_str_lossy() }) }
     Format { parts: move parts }
 }
 
@@ -112,27 +81,30 @@ priv fn format_columns<V: Variable + std.Copy>(vars: [V]) -> Format<V> {
     Format { parts: move parts }
 }
 
-pub fn Format.default_workspace() -> Format<WorkspaceVariable> {
-    format_columns([WorkspaceVariable.Workspace])
-}
-
-pub fn Format.default_window() -> Format<WindowVariable> {
-    format_columns([WindowVariable.WindowId, WindowVariable.AppName, WindowVariable.WindowTitle])
-}
-
-pub fn Format.default_monitor() -> Format<MonitorVariable> {
-    format_columns([MonitorVariable.MonitorId, MonitorVariable.MonitorName])
-}
+pub fn Format.default_workspace() -> Format<WorkspaceVariable> { format_columns([WorkspaceVariable.Workspace]) }
+pub fn Format.default_window() -> Format<WindowVariable> { format_columns([WindowVariable.WindowId, .AppName, .WindowTitle]) }
+pub fn Format.default_monitor() -> Format<MonitorVariable> { format_columns([MonitorVariable.MonitorId, .MonitorName]) }
 
 pub fn Format.uses<V: Variable + std.Eq>(fmt: Format<V>, variable: V) -> bool {
-    for i in 0u64..fmt.parts.len() {
-        if fmt.parts[i] is .Variable { variable: v } {
-            if v == variable {
-                return true
-            }
-        }
+    for p in fmt.parts {
+        if p is .Variable { variable: v } && v == variable { return true }
     }
     false
+}
+
+priv fn write_part<V: Variable + std.Copy>(
+    part: FormatPart<V>,
+    row: u64,
+    mut out: std.bytes.Bytes,
+    write_var: |u64, V, mut std.bytes.Bytes| -> (),
+) {
+    match part {
+        .Special { special: .RightPadding } => {}
+        .Text { text } => out.push_str(text),
+        .Special { special: .Newline } => out.push_byte('\n'),
+        .Special { special: .Tab } => out.push_byte('\t'),
+        .Variable { variable } => write_var(row, variable, mut out),
+    }
 }
 
 pub fn Format.render_with<V: Variable + std.Copy>(
@@ -140,26 +112,14 @@ pub fn Format.render_with<V: Variable + std.Copy>(
     row_count: u64,
     write_var: |u64, V, mut std.bytes.Bytes| -> (),
 ) -> str {
-    let has_pad: bool = for p in 0u64..fmt.parts.len() {
-        if fmt.parts[p] is .Special { special: .RightPadding } {
-            break true
-        }
+    let has_pad: bool = for p in fmt.parts {
+        if p is .Special { special: .RightPadding } { break true }
     } else { false }
     if !has_pad {
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(row_count * 48u64)
         for r in 0u64..row_count {
-            if r > 0u64 {
-                out.push_byte('\n')
-            }
-            for p in 0u64..fmt.parts.len() {
-                match fmt.parts[p] {
-                    .Special { special: .RightPadding } => {}
-                    .Text { text } => out.push_str(text),
-                    .Special { special: .Newline } => out.push_byte('\n'),
-                    .Special { special: .Tab } => out.push_byte('\t'),
-                    .Variable { variable } => write_var(r, variable, mut out),
-                }
-            }
+            if r > 0u64 { out.push_byte('\n') }
+            for p in 0u64..fmt.parts.len() { write_part(fmt.parts[p], r, mut out, write_var) }
         }
         return out.into_str_lossy()
     }
@@ -170,46 +130,31 @@ pub fn Format.render_with<V: Variable + std.Copy>(
         let cells: Vec<str> = []
         cur.clear()
         for p in 0u64..fmt.parts.len() {
-            match fmt.parts[p] {
-                .Special { special: .RightPadding } => {
-                    let cell: str = std.text.from_utf8_lossy(cur.view_of())
-                    cur.clear()
-                    cells.push(move cell)
-                }
-                .Text { text } => cur.push_str(text),
-                .Special { special: .Newline } => cur.push_byte('\n'),
-                .Special { special: .Tab } => cur.push_byte('\t'),
-                .Variable { variable } => write_var(r, variable, mut cur),
+            if fmt.parts[p] is .Special { special: .RightPadding } {
+                cells.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            } else {
+                write_part(fmt.parts[p], r, mut cur, write_var)
             }
         }
-        let last_cell: str = std.text.from_utf8_lossy(cur.view_of())
-        cells.push(move last_cell)
-        while widths.len() < cells.len() {
-            widths.push(0u64)
-        }
+        cells.push(std.text.from_utf8_lossy(cur.view_of()))
+        while widths.len() < cells.len() { widths.push(0u64) }
         for c in 0u64..cells.len() {
             let count: u64 = gary_wm.types.character_count(cells[c])
-            if count > widths[c] {
-                widths[c] = count
-            }
+            if count > widths[c] { widths[c] = count }
         }
         table.push(move cells)
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for r in 0u64..table.len() {
-        if r > 0u64 {
-            out.push_byte('\n')
-        }
+        if r > 0u64 { out.push_byte('\n') }
         let row_len: u64 = table[r].len()
         for c in 0u64..row_len {
             out.push_str(table[r][c])
             if c + 1u64 < row_len {
                 let count: u64 = gary_wm.types.character_count(table[r][c])
                 if widths[c] > count {
-                    let pad: u64 = widths[c] - count
-                    for _ in 0u64..pad {
-                        out.push_byte(' ')
-                    }
+                    for _ in 0u64..(widths[c] - count) { out.push_byte(' ') }
                 }
             }
         }
@@ -219,27 +164,17 @@ pub fn Format.render_with<V: Variable + std.Copy>(
 
 pub fn Format.render<V: Variable + std.Copy + std.Eq + std.Hash>(fmt: Format<V>, rows: [Map<V, str>]) -> str {
     fmt.render_with(rows.len(), { r, variable, mut buf =>
-        if rows[r].get_view(variable) is .Some(val) {
-            buf.push_str(val)
-        }
+        if rows[r].get_view(variable) is .Some(val) { buf.push_str(val) }
     })
 }
 
 impl<V: Variable> std.Show for Format<V> {
     fn show(x: Format<V>, mut s: str) {
-        for i in 0u64..x.parts.len() {
-            match x.parts[i] {
+        for p in x.parts {
+            match p {
                 .Text { text } => s.push(text),
-                .Variable { variable } => {
-                    s.push("%{")
-                    s.push(V.name(variable))
-                    s.push("}")
-                }
-                .Special { special } => {
-                    s.push("%{")
-                    s.push(special.as_str())
-                    s.push("}")
-                }
+                .Variable { variable } => { s.push("%{"); s.push(V.name(variable)); s.push("}") }
+                .Special { special } => { s.push("%{"); s.push(special.as_str()); s.push("}") }
             }
         }
     }

@@ -7,25 +7,10 @@ pub const WAKE_TOPOLOGY_SETTLE_POLL: std.time.Duration = std.time.Duration { ns:
 pub const WAKE_TOPOLOGY_REQUIRED_MATCHES: u8 = 2
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum SuspensionReason {
-    SystemSleep,
-    DisplaysAsleep,
-    SessionInactive,
-    ScreenLocked,
-}
-
-pub const SuspensionReason.ALL: [SuspensionReason; 4] = [
-    SuspensionReason.SystemSleep,
-    SuspensionReason.DisplaysAsleep,
-    SuspensionReason.SessionInactive,
-    SuspensionReason.ScreenLocked,
-]
+pub enum SuspensionReason { SystemSleep, DisplaysAsleep, SessionInactive, ScreenLocked }
 
 @derive(std.Copy, std.Eq)
-priv enum PowerSignal {
-    Suspend(SuspensionReason),
-    Resume(SuspensionReason),
-}
+priv enum PowerSignal { Suspend(SuspensionReason), Resume(SuspensionReason) }
 
 priv fn power_signal(event: PowerEvent) -> PowerSignal {
     match event {
@@ -41,48 +26,27 @@ priv fn power_signal(event: PowerEvent) -> PowerSignal {
 }
 
 priv fn canonical_f64(value: f64) -> f64 {
-    if value.is_nan() {
-        std.f64.NAN
-    } else if value == 0.0 {
-        0.0
-    } else {
-        value
-    }
+    if value.is_nan() { std.f64.NAN } else if value == 0.0 { 0.0 } else { value }
 }
 
 priv fn canonical_rect(rect: gary_wm.types.Rect) -> gary_wm.types.Rect {
     let s = rect.standardized()
-    gary_wm.types.Rect.new(
-        canonical_f64(s.origin.x),
-        canonical_f64(s.origin.y),
-        canonical_f64(s.size.width),
-        canonical_f64(s.size.height),
-    )
+    gary_wm.types.Rect.new(canonical_f64(s.origin.x), canonical_f64(s.origin.y), canonical_f64(s.size.width), canonical_f64(s.size.height))
 }
 
 priv fn cmp_f64_topo(a: f64, b: f64) -> Ordering {
-    if a.is_nan() && b.is_nan() {
-        .Equal
-    } else if a.is_nan() {
-        .Greater
-    } else if b.is_nan() {
-        .Less
-    } else if a < b {
-        .Less
-    } else if a > b {
-        .Greater
-    } else {
-        .Equal
-    }
+    if a.is_nan() && b.is_nan() { .Equal }
+    else if a.is_nan() { .Greater }
+    else if b.is_nan() { .Less }
+    else if a < b { .Less }
+    else if a > b { .Greater }
+    else { .Equal }
 }
 
 priv fn cmp_rect_topo(a: gary_wm.types.Rect, b: gary_wm.types.Rect) -> Ordering {
-    let c1 = cmp_f64_topo(a.origin.x, b.origin.x)
-    if c1 != .Equal { return c1 }
-    let c2 = cmp_f64_topo(a.origin.y, b.origin.y)
-    if c2 != .Equal { return c2 }
-    let c3 = cmp_f64_topo(a.size.width, b.size.width)
-    if c3 != .Equal { return c3 }
+    let c1 = cmp_f64_topo(a.origin.x, b.origin.x); if c1 != .Equal { return c1 }
+    let c2 = cmp_f64_topo(a.origin.y, b.origin.y); if c2 != .Equal { return c2 }
+    let c3 = cmp_f64_topo(a.size.width, b.size.width); if c3 != .Equal { return c3 }
     cmp_f64_topo(a.size.height, b.size.height)
 }
 
@@ -97,134 +61,69 @@ pub struct TopologyEntry {
 priv fn cmp_topo_entry(a: TopologyEntry, b: TopologyEntry) -> Ordering {
     if a.uuid < b.uuid { return .Less }
     if a.uuid > b.uuid { return .Greater }
-    let cf = cmp_rect_topo(a.frame, b.frame)
-    if cf != .Equal { return cf }
-    let cv = cmp_rect_topo(a.visible_area, b.visible_area)
-    if cv != .Equal { return cv }
+    let cf = cmp_rect_topo(a.frame, b.frame); if cf != .Equal { return cf }
+    let cv = cmp_rect_topo(a.visible_area, b.visible_area); if cv != .Equal { return cv }
     if !a.main && b.main { .Less } else if a.main && !b.main { .Greater } else { .Equal }
 }
 
 impl std.Eq for TopologyEntry {
-    fn eq(a: TopologyEntry, b: TopologyEntry) -> bool {
-        cmp_topo_entry(a, b) == .Equal
-    }
+    fn eq(a: TopologyEntry, b: TopologyEntry) -> bool { cmp_topo_entry(a, b) == .Equal }
 }
 
 @derive(std.Eq, std.Show)
-pub struct TopologySignature {
-    priv items: Vec<TopologyEntry>,
-}
+pub struct TopologySignature { priv items: Vec<TopologyEntry> }
 
 pub fn TopologySignature.from_displays(displays: [DisplayInfo]) -> TopologySignature {
     let items: Vec<TopologyEntry> = Vec.with_capacity(displays.len())
-    for i in 0..displays.len() {
-        let d = displays[i]
-        items.push(TopologyEntry {
-            uuid: d.uuid.clone(),
-            frame: canonical_rect(d.frame),
-            visible_area: canonical_rect(d.visible_area),
-            main: d.main,
-        })
+    for d in displays {
+        items.push(TopologyEntry { uuid: d.uuid.clone(), frame: canonical_rect(d.frame), visible_area: canonical_rect(d.visible_area), main: d.main })
     }
     items.sort_by { a, b => cmp_topo_entry(a, b) }
     TopologySignature { items: move items }
 }
 
-pub fn TopologySignature.entries(sig: TopologySignature) -> [TopologyEntry] from { sig } {
-    sig.items
-}
-
-pub fn TopologySignature.len(sig: TopologySignature) -> u64 {
-    sig.items.len()
-}
-
-pub fn TopologySignature.is_empty(sig: TopologySignature) -> bool {
-    sig.items.is_empty()
-}
+pub fn TopologySignature.entries(sig: TopologySignature) -> [TopologyEntry] from { sig } { sig.items }
+pub fn TopologySignature.len(sig: TopologySignature) -> u64 { sig.items.len() }
+pub fn TopologySignature.is_empty(sig: TopologySignature) -> bool { sig.items.is_empty() }
 
 @derive(std.Eq, std.Show)
 pub enum SleepWakePhase {
     Awake { grace_until: Option<Instant> },
     Suspended { reasons: Set<SuspensionReason> },
-    SettlingWake {
-        last_match: Option<(TopologySignature, u8)>,
-        ax_canary_passed: bool,
-        poll_timer: Option<Token>,
-    },
+    SettlingWake { last_match: Option<(TopologySignature, u8)>, ax_canary_passed: bool, poll_timer: Option<Token> },
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum SleepWakeAction {
-    SuspendLayout,
-    ArmWakePoll,
-    CancelWakePoll(Token),
-    ResumeAndReassertParked,
-}
+pub enum SleepWakeAction { SuspendLayout, ArmWakePoll, CancelWakePoll(Token), ResumeAndReassertParked }
 
 @derive(std.Eq, std.Show)
-pub struct SleepWake {
-    priv current_phase: SleepWakePhase,
-}
+pub struct SleepWake { priv current_phase: SleepWakePhase = .Awake { grace_until: .None } }
 
-pub fn SleepWake.new() -> SleepWake {
-    SleepWake { current_phase: .Awake { grace_until: .None } }
-}
-
-pub fn SleepWake.phase(sw: SleepWake) -> view SleepWakePhase from { sw } {
-    sw.current_phase
-}
+pub fn SleepWake.new() -> SleepWake { SleepWake {} }
+pub fn SleepWake.phase(sw: SleepWake) -> view SleepWakePhase from { sw } { sw.current_phase }
 
 pub fn SleepWake.poll_timer(sw: SleepWake) -> Option<Token> {
-    match sw.current_phase {
-        .SettlingWake { poll_timer, .. } => poll_timer,
-        .Awake { .. } | .Suspended { .. } => .None,
-    }
+    match sw.current_phase { .SettlingWake { poll_timer, .. } => poll_timer, _ => .None }
 }
 
-pub fn SleepWake.matches_poll_timer(sw: SleepWake, token: Token) -> bool {
-    sw.poll_timer() == .Some(token)
-}
+pub fn SleepWake.matches_poll_timer(sw: SleepWake, token: Token) -> bool { sw.poll_timer() == .Some(token) }
 
-pub fn SleepWake.set_poll_timer(mut sw: SleepWake, token: Token) -> Option<Token> {
-    let cur = std.mem.replace(mut sw.current_phase, .Awake { grace_until: .None })
-    match move cur {
+priv fn swap_poll_timer(mut sw: SleepWake, next: Option<Token>) -> Option<Token> {
+    match std.mem.replace(mut sw.current_phase, .Awake { grace_until: .None }) {
         .SettlingWake { last_match, ax_canary_passed, poll_timer } => {
-            sw.current_phase = .SettlingWake {
-                last_match: move last_match,
-                ax_canary_passed: ax_canary_passed,
-                poll_timer: .Some(token),
-            }
+            sw.current_phase = .SettlingWake { last_match: move last_match, ax_canary_passed: ax_canary_passed, poll_timer: next }
             poll_timer
         }
-        other => {
-            sw.current_phase = move other
-            .None
-        }
+        other => { sw.current_phase = move other; .None }
     }
 }
 
-pub fn SleepWake.take_poll_timer(mut sw: SleepWake) -> Option<Token> {
-    let cur = std.mem.replace(mut sw.current_phase, .Awake { grace_until: .None })
-    match move cur {
-        .SettlingWake { last_match, ax_canary_passed, poll_timer } => {
-            sw.current_phase = .SettlingWake {
-                last_match: move last_match,
-                ax_canary_passed: ax_canary_passed,
-                poll_timer: .None,
-            }
-            poll_timer
-        }
-        other => {
-            sw.current_phase = move other
-            .None
-        }
-    }
-}
+pub fn SleepWake.set_poll_timer(mut sw: SleepWake, token: Token) -> Option<Token> { swap_poll_timer(mut sw, .Some(token)) }
+pub fn SleepWake.take_poll_timer(mut sw: SleepWake) -> Option<Token> { swap_poll_timer(mut sw, .None) }
 
 pub fn SleepWake.step_power(mut sw: SleepWake, event: PowerEvent) -> Vec<SleepWakeAction> {
-    let signal = power_signal(event)
     let cur = std.mem.replace(mut sw.current_phase, .Awake { grace_until: .None })
-    match (move cur, signal) {
+    match (move cur, power_signal(event)) {
         (.Awake { .. }, .Suspend(reason)) => {
             let reasons: Set<SuspensionReason> = Set.new()
             reasons.insert(reason)
@@ -233,9 +132,7 @@ pub fn SleepWake.step_power(mut sw: SleepWake, event: PowerEvent) -> Vec<SleepWa
         }
         (.SettlingWake { poll_timer, .. }, .Suspend(reason)) => {
             let actions: Vec<SleepWakeAction> = Vec.with_capacity(2)
-            if poll_timer is .Some(tok) {
-                actions.push(.CancelWakePoll(tok))
-            }
+            if poll_timer is .Some(tok) { actions.push(.CancelWakePoll(tok)) }
             let reasons: Set<SuspensionReason> = Set.new()
             reasons.insert(reason)
             sw.current_phase = .Suspended { reasons: move reasons }
@@ -243,211 +140,109 @@ pub fn SleepWake.step_power(mut sw: SleepWake, event: PowerEvent) -> Vec<SleepWa
             actions
         }
         (.Suspended { reasons }, .Suspend(reason)) => {
-            let next_reasons = move reasons
-            next_reasons.insert(reason)
-            sw.current_phase = .Suspended { reasons: move next_reasons }
+            reasons.insert(reason)
+            sw.current_phase = .Suspended { reasons: move reasons }
             []
         }
         (.Suspended { reasons }, .Resume(reason)) => {
-            let next_reasons = move reasons
-            let _ = next_reasons.remove(reason)
-            if next_reasons.is_empty() {
+            let _ = reasons.remove(reason)
+            if reasons.is_empty() {
                 sw.current_phase = .SettlingWake { last_match: .None, ax_canary_passed: false, poll_timer: .None }
                 [.ArmWakePoll]
             } else {
-                sw.current_phase = .Suspended { reasons: move next_reasons }
+                sw.current_phase = .Suspended { reasons: move reasons }
                 []
             }
         }
-        (other, .Resume(_)) => {
-            sw.current_phase = move other
-            []
-        }
+        (other, .Resume(_)) => { sw.current_phase = move other; [] }
     }
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub struct WakeObservation {
-    pub displays_asleep: bool,
-    pub ax_canary_ok: bool,
-}
+pub struct WakeObservation { pub displays_asleep: bool, pub ax_canary_ok: bool }
 
-pub fn SleepWake.step_wake_observation(
-    mut sw: SleepWake,
-    now: Instant,
-    displays: [DisplayInfo],
-    obs: WakeObservation,
-) -> Vec<SleepWakeAction> {
-    let cur = std.mem.replace(mut sw.current_phase, .Awake { grace_until: .None })
-    match move cur {
+pub fn SleepWake.step_wake_observation(mut sw: SleepWake, now: Instant, displays: [DisplayInfo], obs: WakeObservation) -> Vec<SleepWakeAction> {
+    match std.mem.replace(mut sw.current_phase, .Awake { grace_until: .None }) {
         .SettlingWake { last_match, ax_canary_passed, poll_timer } => {
             if displays.is_empty() || obs.displays_asleep {
-                sw.current_phase = .SettlingWake {
-                    last_match: .None,
-                    ax_canary_passed: ax_canary_passed,
-                    poll_timer: poll_timer,
-                }
+                sw.current_phase = .SettlingWake { last_match: .None, ax_canary_passed: ax_canary_passed, poll_timer: poll_timer }
                 return [.ArmWakePoll]
             }
-            let sig = TopologySignature.from_displays(displays)
-            let next_count: u8 = 1
-            let next_sig = move sig
-            match move last_match {
-                .Some(pair) => {
-                    if pair.0 == next_sig {
-                        next_count = if pair.1 < std.u8.MAX { pair.1 + 1 } else { std.u8.MAX }
-                    }
-                }
-                .None => {}
+            let next_sig = TopologySignature.from_displays(displays)
+            let next_count: u8 = match move last_match {
+                .Some(pair) if pair.0 == next_sig => if pair.1 < std.u8.MAX { pair.1 + 1 } else { std.u8.MAX },
+                _ => 1,
             }
             let canary = ax_canary_passed || obs.ax_canary_ok
             if next_count >= WAKE_TOPOLOGY_REQUIRED_MATCHES && canary {
                 let actions: Vec<SleepWakeAction> = Vec.with_capacity(2)
-                if poll_timer is .Some(tok) {
-                    actions.push(.CancelWakePoll(tok))
-                }
+                if poll_timer is .Some(tok) { actions.push(.CancelWakePoll(tok)) }
                 sw.current_phase = .Awake { grace_until: .Some(now.saturating_add(INACCESSIBLE_GRACE)) }
                 actions.push(.ResumeAndReassertParked)
                 actions
             } else {
-                sw.current_phase = .SettlingWake {
-                    last_match: .Some((move next_sig, next_count)),
-                    ax_canary_passed: canary,
-                    poll_timer: poll_timer,
-                }
+                sw.current_phase = .SettlingWake { last_match: .Some((move next_sig, next_count)), ax_canary_passed: canary, poll_timer: poll_timer }
                 [.ArmWakePoll]
             }
         }
-        other => {
-            sw.current_phase = move other
-            []
-        }
+        other => { sw.current_phase = move other; [] }
     }
 }
 
 pub fn SleepWake.note_time_gap(mut sw: SleepWake, prev_wall: WallTime, now_wall: WallTime, now: Instant) {
-    let grace_micros = INACCESSIBLE_GRACE.ns / 1000
-    let gap_exceeds = now_wall > prev_wall && (now_wall.as_micros() - prev_wall.as_micros()) > grace_micros
-    if !gap_exceeds {
-        return
-    }
+    if !(now_wall > prev_wall && (now_wall.as_micros() - prev_wall.as_micros()) > INACCESSIBLE_GRACE.ns / 1000) { return }
     if sw.current_phase is .Awake { grace_until } {
         let target = now.saturating_add(INACCESSIBLE_GRACE)
-        let next = match grace_until {
-            .Some(existing) => if existing > target { existing } else { target },
-            .None => target,
-        }
+        let next = match grace_until { .Some(e) if e > target => e, _ => target }
         sw.current_phase = .Awake { grace_until: .Some(next) }
     }
 }
 
 @inline(always)
-pub fn SleepWake.is_layout_suspended(sw: SleepWake) -> bool {
-    match sw.current_phase {
-        .Awake { .. } => false,
-        .Suspended { .. } | .SettlingWake { .. } => true,
-    }
-}
+pub fn SleepWake.is_layout_suspended(sw: SleepWake) -> bool { !(sw.current_phase is .Awake { .. }) }
 
 pub fn SleepWake.retire_inaccessible_paused(sw: SleepWake, now: Instant) -> bool {
     match sw.current_phase {
-        .Awake { grace_until } => match grace_until {
-            .Some(until) => now < until,
-            .None => false,
-        },
+        .Awake { grace_until: .Some(until) } => now < until,
+        .Awake { grace_until: .None } => false,
         .Suspended { .. } | .SettlingWake { .. } => true,
     }
 }
 
-pub fn SleepWake.check_invariants(
-    sw: SleepWake,
-    tokens: Tokens,
-) -> Result<(), gary_wm.types.InvariantViolation> {
+pub fn SleepWake.check_invariants(sw: SleepWake, tokens: Tokens) -> Result<(), gary_wm.types.InvariantViolation> {
     match sw.current_phase {
         .Awake { .. } => .Ok(()),
-        .Suspended { reasons } => {
-            if reasons.is_empty() {
-                .Err(gary_wm.types.InvariantViolation.new("SleepWake", "Suspended phase has empty reasons"))
-            } else {
-                .Ok(())
-            }
-        }
+        .Suspended { reasons } => check_inv(!reasons.is_empty(), "SleepWake", "Suspended phase has empty reasons"),
         .SettlingWake { last_match, ax_canary_passed, poll_timer } => {
             if last_match is .Some(pair) {
-                if pair.0.is_empty() {
-                    return .Err(gary_wm.types.InvariantViolation.new(
-                        "SleepWake",
-                        "SettlingWake stored an empty TopologySignature",
-                    ))
-                }
-                if pair.1 == 0 {
-                    return .Err(gary_wm.types.InvariantViolation.new(
-                        "SleepWake",
-                        "SettlingWake stored zero match count",
-                    ))
-                }
-                if pair.1 >= WAKE_TOPOLOGY_REQUIRED_MATCHES && ax_canary_passed {
-                    return .Err(gary_wm.types.InvariantViolation.new(
-                        "SleepWake",
-                        "SettlingWake reached ${pair.1} matches with ax_canary_passed=true",
-                    ))
-                }
+                check_inv(!pair.0.is_empty(), "SleepWake", "SettlingWake stored an empty TopologySignature")?
+                check_inv(pair.1 > 0, "SleepWake", "SettlingWake stored zero match count")?
+                check_inv(!(pair.1 >= WAKE_TOPOLOGY_REQUIRED_MATCHES && ax_canary_passed), "SleepWake", "SettlingWake should have resumed")?
             }
-            if poll_timer is .Some(tok) {
-                if !tokens.issued(tok) {
-                    return .Err(gary_wm.types.InvariantViolation.new(
-                        "SleepWake",
-                        "SettlingWake has unissued poll_timer $tok",
-                    ))
-                }
-            }
+            if poll_timer is .Some(tok) { check_inv(tokens.issued(tok), "SleepWake", "SettlingWake has unissued poll_timer $tok")? }
             .Ok(())
         }
     }
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum LogoutState {
-    Normal,
-    BurstDetected { since: Instant },
-}
+pub enum LogoutState { Normal, BurstDetected { since: Instant } }
 
 @derive(std.Eq, std.Show)
 pub struct LogoutGuard {
-    priv recent_map: std.OrderedMap<gary_wm.types.Pid, Instant>,
-    priv current_state: LogoutState,
+    priv recent_map: std.OrderedMap<gary_wm.types.Pid, Instant> = std.OrderedMap.new(),
+    priv current_state: LogoutState = .Normal,
 }
 
-pub fn LogoutGuard.new() -> LogoutGuard {
-    LogoutGuard {
-        recent_map: std.OrderedMap.new(),
-        current_state: .Normal,
-    }
-}
-
+pub fn LogoutGuard.new() -> LogoutGuard { LogoutGuard {} }
 @inline(always)
-pub fn LogoutGuard.state(g: LogoutGuard) -> LogoutState {
-    g.current_state
-}
-
-pub fn LogoutGuard.recent(g: LogoutGuard) -> view std.OrderedMap<gary_wm.types.Pid, Instant> from { g } {
-    g.recent_map
-}
+pub fn LogoutGuard.state(g: LogoutGuard) -> LogoutState { g.current_state }
+pub fn LogoutGuard.recent(g: LogoutGuard) -> view std.OrderedMap<gary_wm.types.Pid, Instant> from { g } { g.recent_map }
 
 pub fn LogoutGuard.expire(mut g: LogoutGuard, now: Instant) {
-    let stale: Vec<gary_wm.types.Pid> = []
-    g.recent_map.for_each { pid, ts =>
-        if now.saturating_since(ts) >= LOGOUT_BURST_WINDOW {
-            stale.push(pid)
-        }
-    }
-    for pid in stale {
-        let _ = g.recent_map.remove(pid)
-    }
-    if g.current_state is .BurstDetected { since } {
-        if now.saturating_since(since) >= LOGOUT_BURST_WINDOW {
-            g.current_state = .Normal
-        }
+    map_retain(mut g.recent_map, { _pid, ts => now.saturating_since(ts) < LOGOUT_BURST_WINDOW })
+    if g.current_state is .BurstDetected { since } && now.saturating_since(since) >= LOGOUT_BURST_WINDOW {
+        g.current_state = .Normal
     }
 }
 
@@ -455,20 +250,14 @@ pub fn LogoutGuard.note_app_terminated(mut g: LogoutGuard, now: Instant, pid: ga
     g.expire(now)
     g.recent_map.insert(pid, now)
     if g.recent_map.len() >= LOGOUT_BURST_APPS {
-        let since = match g.current_state {
-            .Normal => now,
-            .BurstDetected { since } => if since > now { since } else { now },
-        }
+        let since = match g.current_state { .BurstDetected { since } if since > now => since, _ => now }
         g.current_state = .BurstDetected { since: since }
     }
     g.is_burst_active(now)
 }
 
 pub fn LogoutGuard.is_burst_active(g: LogoutGuard, now: Instant) -> bool {
-    match g.current_state {
-        .Normal => false,
-        .BurstDetected { since } => now.saturating_since(since) < LOGOUT_BURST_WINDOW,
-    }
+    match g.current_state { .Normal => false, .BurstDetected { since } => now.saturating_since(since) < LOGOUT_BURST_WINDOW }
 }
 
 pub fn LogoutGuard.reset(mut g: LogoutGuard) {
@@ -478,31 +267,11 @@ pub fn LogoutGuard.reset(mut g: LogoutGuard) {
 
 pub fn LogoutGuard.check_invariants(g: LogoutGuard) -> Result<(), gary_wm.types.InvariantViolation> {
     match g.current_state {
-        .Normal => {
-            if g.recent_map.len() >= LOGOUT_BURST_APPS {
-                .Err(gary_wm.types.InvariantViolation.new(
-                    "LogoutGuard",
-                    "Normal state has ${g.recent_map.len()} recent PIDs (threshold $LOGOUT_BURST_APPS)",
-                ))
-            } else {
-                .Ok(())
-            }
-        }
+        .Normal => check_inv(g.recent_map.len() < LOGOUT_BURST_APPS, "LogoutGuard", "Normal state has >= threshold recent PIDs"),
         .BurstDetected { since } => {
             let newer: u64 = 0
-            g.recent_map.for_each { _pid, ts =>
-                if ts > since {
-                    newer += 1
-                }
-            }
-            if newer >= LOGOUT_BURST_APPS {
-                .Err(gary_wm.types.InvariantViolation.new(
-                    "LogoutGuard",
-                    "BurstDetected has $newer recent PIDs strictly newer than since=$since",
-                ))
-            } else {
-                .Ok(())
-            }
+            g.recent_map.for_each { _pid, ts => if ts > since { newer += 1 } }
+            check_inv(newer < LOGOUT_BURST_APPS, "LogoutGuard", "BurstDetected has too many recent PIDs newer than since")
         }
     }
 }

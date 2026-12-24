@@ -17,10 +17,7 @@ pub const MODIFIER_FLAGS: [(u64, gary_wm.config.Modifiers); 4] = [
 ]
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum AppSwitcher {
-    Idle,
-    Showing,
-}
+pub enum AppSwitcher { Idle, Showing }
 
 pub fn Bindings.from_config(config: gary_wm.config.Config) -> Bindings {
     let entries: std.OrderedMap<KeyPress, gary_wm.config.NonEmpty<str>> = std.OrderedMap.new()
@@ -30,13 +27,8 @@ pub fn Bindings.from_config(config: gary_wm.config.Config) -> Bindings {
     Bindings { entries: move entries }
 }
 
-pub fn Bindings.get(b: Bindings, press: KeyPress) -> Option<gary_wm.config.NonEmpty<str>> {
-    b.entries.get_cloned(press)
-}
-
-pub fn Enabled.from_bool(on: bool) -> Enabled {
-    if on { .On } else { .Off }
-}
+pub fn Bindings.get(b: Bindings, press: KeyPress) -> Option<gary_wm.config.NonEmpty<str>> { b.entries.get_cloned(press) }
+pub fn Enabled.from_bool(on: bool) -> Enabled { if on { .On } else { .Off } }
 
 @derive(std.Copy, std.Eq, std.Show)
 pub enum KeyInput {
@@ -57,10 +49,7 @@ pub enum Decision {
 }
 
 pub fn Decision.verdict(d: Decision) -> Verdict {
-    match d {
-        .Swallow(_) => .Swallow,
-        .Pass | .CloseHint(_) | .AppSwitcherCommitted | .LeftMouseUp { .. } => .Pass,
-    }
+    match d { .Swallow(_) => .Swallow, _ => .Pass }
 }
 
 pub fn Decision.into_event(move d: Decision) -> Option<Event> {
@@ -75,34 +64,18 @@ pub fn Decision.into_event(move d: Decision) -> Option<Event> {
 
 @derive(std.Eq)
 pub struct Keymap {
-    priv bindings: Bindings,
-    priv enabled: Enabled,
-    priv switcher_state: AppSwitcher,
+    priv bindings: Bindings = Bindings.empty(),
+    priv enabled: Enabled = .On,
+    priv switcher_state: AppSwitcher = .Idle,
 }
 
-pub fn Keymap.new() -> Keymap {
-    Keymap {
-        bindings: Bindings.empty(),
-        enabled: .On,
-        switcher_state: .Idle,
-    }
-}
-
-@inline(always)
-pub fn Keymap.switcher(km: Keymap) -> AppSwitcher {
-    km.switcher_state
-}
+pub fn Keymap.new() -> Keymap { Keymap {} }
 
 priv fn match_key_event(km: Keymap, code: KeyCode, flags: EventFlags) -> Option<gary_wm.config.NonEmpty<str>> {
-    if km.enabled == .Off || code.raw < 0 || code.raw > std.u16.MAX.to_i64() {
-        return .None
-    }
+    if km.enabled == .Off || code.raw < 0 || code.raw > std.u16.MAX.to_i64() { return .None }
     let modifiers = gary_wm.config.Modifiers.NONE
-    for i in 0..MODIFIER_FLAGS.len() {
-        let pair = MODIFIER_FLAGS[i]
-        if flags.contains(pair.0) {
-            modifiers = modifiers.union(pair.1)
-        }
+    for pair in MODIFIER_FLAGS {
+        if flags.contains(pair.0) { modifiers = modifiers.union(pair.1) }
     }
     km.bindings.get(KeyPress { code: code.raw.to_u16(), modifiers: modifiers })
 }
@@ -126,46 +99,25 @@ pub fn close_hint_for(code: KeyCode, flags: EventFlags) -> Option<CloseHintKind>
 
 pub fn Keymap.decide(mut km: Keymap, input: KeyInput) -> Decision {
     match input {
-        .TapDisabled => {
+        .TapDisabled => { km.switcher_state = .Idle; .Pass }
+        .FlagsChanged { flags } => if km.switcher_state == .Showing && !flags.contains(EventFlags.COMMAND) {
             km.switcher_state = .Idle
-            .Pass
-        }
-        .FlagsChanged { flags } => {
-            if km.switcher_state == .Showing && !flags.contains(EventFlags.COMMAND) {
-                km.switcher_state = .Idle
-                .AppSwitcherCommitted
-            } else {
-                .Pass
-            }
-        }
-        .LeftMouseUp { at } => {
-            km.switcher_state = .Idle
-            .LeftMouseUp { at: at }
-        }
+            .AppSwitcherCommitted
+        } else { .Pass },
+        .LeftMouseUp { at } => { km.switcher_state = .Idle; .LeftMouseUp { at: at } }
         .KeyUp { .. } => .Pass,
         .KeyDown { code, flags, autorepeat } => match match_key_event(km, code, flags) {
             .Some(cmds) => .Swallow(move cmds),
             .None => {
-                if code == KeyCode.TAB
-                    && flags.contains(EventFlags.COMMAND)
-                    && !flags.contains(EventFlags.CONTROL)
-                    && !flags.contains(EventFlags.ALTERNATE)
-                {
+                if code == KeyCode.TAB && flags.contains(EventFlags.COMMAND) && !flags.contains(EventFlags.CONTROL) && !flags.contains(EventFlags.ALTERNATE) {
                     km.switcher_state = .Showing
                     .Pass
-                } else if km.switcher_state == .Showing
-                    && (code == KeyCode.ESCAPE || code == KeyCode.Q || code == KeyCode.H)
-                {
+                } else if km.switcher_state == .Showing && (code == KeyCode.ESCAPE || code == KeyCode.Q || code == KeyCode.H) {
                     km.switcher_state = .Idle
                     .Pass
                 } else if km.enabled == .On && !autorepeat {
-                    match close_hint_for(code, flags) {
-                        .Some(kind) => .CloseHint(kind),
-                        .None => .Pass,
-                    }
-                } else {
-                    .Pass
-                }
+                    match close_hint_for(code, flags) { .Some(kind) => .CloseHint(kind), .None => .Pass }
+                } else { .Pass }
             }
         },
     }
@@ -182,87 +134,45 @@ pub fn Keymap.check_invariants(km: Keymap) -> Result<(), gary_wm.types.Invariant
     let bad = false
     km.bindings.entries.for_each { press, _cmds =>
         if !bad {
-            let valid = for i in 0..gary_wm.config.Key.ALL.len() {
-                if gary_wm.config.Key.ALL[i].code() == press.code {
-                    break true
-                }
-            } else { false }
-            if !valid {
-                bad = true
-            }
+            let valid = for k in gary_wm.config.Key.ALL { if k.code() == press.code { break true } } else { false }
+            if !valid { bad = true }
         }
     }
-    if bad {
-        .Err(gary_wm.types.InvariantViolation.new("Keymap", "unknown key code in bindings"))
-    } else {
-        .Ok(())
-    }
+    check_inv(!bad, "Keymap", "unknown key code in bindings")
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum HotkeysEvent {
-    ConfigApplied,
-    Enabled(Enabled),
-    Refresh,
-    TapStarted { running: bool },
-}
+pub enum HotkeysEvent { ConfigApplied, Enabled(Enabled), Refresh, TapStarted { running: bool } }
 
 @derive(std.Copy, std.Eq, std.Show)
-priv enum HotkeyTap {
-    Absent(bool),
-    Requested(bool),
-    Running,
-}
+priv enum HotkeyTap { Absent(bool), Requested(bool), Running }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub struct Hotkeys {
-    priv tap: HotkeyTap,
-}
+pub struct Hotkeys { priv tap: HotkeyTap = .Absent(true) }
 
-pub fn Hotkeys.new() -> Hotkeys {
-    Hotkeys { tap: .Absent(true) }
-}
+pub fn Hotkeys.new() -> Hotkeys { Hotkeys {} }
 
 @inline(always)
 pub fn Hotkeys.active(hk: Hotkeys) -> bool {
-    match hk.tap {
-        .Absent(on) | .Requested(on) => on,
-        .Running => true,
-    }
+    match hk.tap { .Absent(on) | .Requested(on) => on, .Running => true }
 }
 
-pub fn Hotkeys.step(
-    mut hk: Hotkeys,
-    config: gary_wm.config.Config,
-    event: HotkeysEvent,
-) -> Vec<Effect> {
+pub fn Hotkeys.step(mut hk: Hotkeys, config: gary_wm.config.Config, event: HotkeysEvent) -> Vec<Effect> {
     match event {
         .ConfigApplied => [.Hotkeys(.Load(Bindings.from_config(config)))],
         .Enabled(e) => [.Hotkeys(.SetEnabled(e))],
         .Refresh => match hk.tap {
-            .Absent(on) => {
-                hk.tap = .Requested(on)
-                [.StartHotkeyTap]
-            }
+            .Absent(on) => { hk.tap = .Requested(on); [.StartHotkeyTap] }
             .Requested(_) | .Running => [],
         },
         .TapStarted { running } => {
             let was = hk.active()
             hk.tap = if running { .Running } else { .Absent(false) }
-            if was == running {
-                []
-            } else {
-                let msg = if running {
-                    "app: key bindings on"
-                } else {
-                    "app: key bindings off, could not create the keyboard event tap (Accessibility?)"
-                }
-                [.Log(LogLine.plain(.Info, msg))]
+            if was == running { [] } else {
+                [.Log(LogLine.plain(.Info, if running { "app: key bindings on" } else { "app: key bindings off, could not create the keyboard event tap (Accessibility?)" }))]
             }
         }
     }
 }
 
-pub fn Hotkeys.check_invariants(_hk: Hotkeys) -> Result<(), gary_wm.types.InvariantViolation> {
-    .Ok(())
-}
+pub fn Hotkeys.check_invariants(_hk: Hotkeys) -> Result<(), gary_wm.types.InvariantViolation> { .Ok(()) }

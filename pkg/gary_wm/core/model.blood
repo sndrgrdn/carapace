@@ -293,3 +293,42 @@ pub enum KeymapCommand {
     Load(Bindings),
     SetEnabled(Enabled),
 }
+
+priv fn with_opt<T: std.Storable, R>(mut slot: Option<T>, f: (mut T) -> R) -> Option<R> {
+    match std.mem.replace(mut slot, .None) {
+        .Some(v) => {
+            let out = f(mut v)
+            slot = .Some(move v)
+            .Some(move out)
+        }
+        .None => .None,
+    }
+}
+
+priv fn map_retain<K: std.Eq + std.Hash + std.Clone, V>(
+    mut map: std.OrderedMap<K, V>,
+    keep: (K, V) -> bool,
+) {
+    let stale: Vec<K> = []
+    map.for_each { k, v => if !keep(k, v) { stale.push(k.clone()) } }
+    for k in stale { let _ = map.remove(k) }
+}
+
+priv fn check_inv(cond: bool, machine: str, detail: str) -> Result<(), gary_wm.types.InvariantViolation> {
+    if cond { .Ok(()) } else { .Err(gary_wm.types.InvariantViolation.new(machine.clone(), detail.clone())) }
+}
+
+priv fn display_by_uuid(displays: [DisplayInfo], uuid: DisplayUuid) -> Option<DisplayInfo> {
+    for d in displays { if d.uuid == uuid { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn display_index_of(displays: [DisplayInfo], uuid: DisplayUuid) -> Option<u64> {
+    for i in 0..displays.len() { if displays[i].uuid == uuid { return .Some(i) } }
+    .None
+}
+
+priv fn on_any_display(displays: [DisplayInfo], frame: gary_wm.types.Rect) -> bool {
+    for d in displays { if rects_intersect(d.frame, frame) { return true } }
+    false
+}

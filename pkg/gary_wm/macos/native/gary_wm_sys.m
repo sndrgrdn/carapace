@@ -1,6 +1,4 @@
-#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
 #import <crt_externs.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -10,19 +8,15 @@
 #import <signal.h>
 #import <spawn.h>
 #import <stdatomic.h>
-#import <stdbool.h>
-#import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
-#import <string.h>
 #import <sys/event.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <sys/wait.h>
 #import <time.h>
 #import <unistd.h>
-
-extern void gary_wm_mac_wake_main_runloop(void);
+#import "gary_wm_native.h"
 
 static_assert(
     (POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP) == 16394,
@@ -200,27 +194,7 @@ typedef struct {
 } CgWindowSnapshot;
 
 static bool cf_to_i64(CFTypeRef v, int64_t *out) {
-    if (v == NULL || CFGetTypeID(v) != CFNumberGetTypeID()) {
-        return false;
-    }
-    CFNumberRef num = (CFNumberRef)v;
-    if (!CFNumberIsFloatType(num)) {
-        int64_t val = 0;
-        if (CFNumberGetValue(num, kCFNumberSInt64Type, &val)) {
-            *out = val;
-            return true;
-        }
-        return false;
-    }
-    double f = 0.0;
-    if (!CFNumberGetValue(num, kCFNumberDoubleType, &f)) {
-        return false;
-    }
-    if (f >= -9223372036854775808.0 && f < 9223372036854775808.0 && (double)(int64_t)f == f) {
-        *out = (int64_t)f;
-        return true;
-    }
-    return false;
+    return gary_wm_cf_to_i64(v, false, true, out);
 }
 
 uint64_t gary_wm_mac_window_list_snapshot(uint32_t options, uint32_t relative_window, uint8_t include_owner) {
@@ -441,23 +415,7 @@ uint8_t gary_wm_mac_process_name(int32_t pid, uint8_t *out_buf, uint64_t out_cap
         return 0u;
     }
     size_t slen = strnlen(buf, (size_t)(n > 64 ? 64 : n));
-    if (slen > out_cap) {
-        slen = (size_t)out_cap;
-        size_t i = slen;
-        while (i > 0u && (((uint8_t)buf[i - 1u]) & 0xC0u) == 0x80u) i--;
-        if (i > 0u) {
-            uint8_t lead = (uint8_t)buf[i - 1u];
-            size_t need = (lead & 0x80u) == 0u ? 1u
-                : (lead & 0xE0u) == 0xC0u ? 2u
-                : (lead & 0xF0u) == 0xE0u ? 3u
-                : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
-            if (need == 0u || (slen - (i - 1u)) < need) slen = i - 1u;
-        } else {
-            slen = 0u;
-        }
-    }
-    memcpy(out_buf, buf, slen);
-    *out_len = (uint64_t)slen;
+    *out_len = gary_wm_copy_utf8_bytes((const uint8_t *)buf, (uint64_t)slen, out_buf, out_cap);
     return 1u;
 }
 
@@ -673,6 +631,41 @@ int32_t gary_wm_mac_write_atomic_0600(
     return err;
 }
 
+static int spawn_with_stdio(const char *exe, char *const argv[], int stdin_fd, pid_t *out_pid) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    if (posix_spawn_file_actions_init(&actions) != 0) return errno;
+    if (posix_spawnattr_init(&attrs) != 0) {
+        int err = errno;
+        (void)posix_spawn_file_actions_destroy(&actions);
+        return err;
+    }
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    char ***envp_ptr = _NSGetEnviron();
+    char **envp = envp_ptr != NULL ? *envp_ptr : NULL;
+    int stdin_rc = stdin_fd >= 0
+        ? posix_spawn_file_actions_adddup2(&actions, stdin_fd, STDIN_FILENO)
+        : posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    pid_t child = -1;
+    int rc = EINVAL;
+    if (stdin_rc == 0 &&
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
+        posix_spawnattr_setsigmask(&attrs, &empty_mask) == 0 &&
+        posix_spawnattr_setflags(&attrs, (short)GARY_WM_SPAWN_FLAGS) == 0 &&
+        posix_spawnattr_setpgroup(&attrs, 0) == 0) {
+        rc = posix_spawn(&child, exe, &actions, &attrs, argv, envp);
+    }
+    (void)posix_spawnattr_destroy(&attrs);
+    (void)posix_spawn_file_actions_destroy(&actions);
+    if (rc == 0 && child > 0) {
+        *out_pid = child;
+        return 0;
+    }
+    return rc != 0 ? rc : EIO;
+}
+
 typedef struct {
     pid_t child_pid;
     int write_fd;
@@ -708,57 +701,17 @@ uint64_t gary_wm_mac_watchdog_spawn(
     (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 
-    posix_spawn_file_actions_t actions;
-    posix_spawnattr_t attrs;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        int err = errno;
-        close(fds[0]);
-        close(fds[1]);
-        free(exe_c);
-        free(journal_c);
-        if (out_err != NULL) *out_err = err;
-        return 0u;
-    }
-    if (posix_spawnattr_init(&attrs) != 0) {
-        int err = errno;
-        (void)posix_spawn_file_actions_destroy(&actions);
-        close(fds[0]);
-        close(fds[1]);
-        free(exe_c);
-        free(journal_c);
-        if (out_err != NULL) *out_err = err;
-        return 0u;
-    }
-
-    sigset_t empty_mask;
-    sigemptyset(&empty_mask);
     char flag_arg[] = "--recover-parked";
     char *argv[4] = { exe_c, flag_arg, journal_c, NULL };
-    char ***envp_ptr = _NSGetEnviron();
-    char **envp = envp_ptr != NULL ? *envp_ptr : NULL;
-
     pid_t child = -1;
-    int rc = 0;
-    if (posix_spawn_file_actions_adddup2(&actions, fds[0], STDIN_FILENO) == 0 &&
-        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
-        posix_spawnattr_setsigmask(&attrs, &empty_mask) == 0 &&
-        posix_spawnattr_setflags(&attrs, (short)GARY_WM_SPAWN_FLAGS) == 0 &&
-        posix_spawnattr_setpgroup(&attrs, 0) == 0) {
-        rc = posix_spawn(&child, exe_c, &actions, &attrs, argv, envp);
-    } else {
-        rc = EINVAL;
-    }
-
-    (void)posix_spawnattr_destroy(&attrs);
-    (void)posix_spawn_file_actions_destroy(&actions);
+    int rc = spawn_with_stdio(exe_c, argv, fds[0], &child);
     close(fds[0]);
     free(exe_c);
     free(journal_c);
 
-    if (rc != 0 || child <= 0) {
+    if (rc != 0) {
         close(fds[1]);
-        if (out_err != NULL) *out_err = rc != 0 ? rc : EIO;
+        if (out_err != NULL) *out_err = rc;
         return 0u;
     }
 
@@ -842,44 +795,16 @@ uint8_t gary_wm_mac_spawn_shell_command(
 ) {
     if (out_pid != NULL) *out_pid = -1;
     char *cmd_c = dup_cstr_slice(cmd_ptr, cmd_len);
-    if (cmd_c == NULL) {
-        return 0u;
-    }
-    posix_spawn_file_actions_t actions;
-    posix_spawnattr_t attrs;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        free(cmd_c);
-        return 0u;
-    }
-    if (posix_spawnattr_init(&attrs) != 0) {
-        (void)posix_spawn_file_actions_destroy(&actions);
-        free(cmd_c);
-        return 0u;
-    }
-    sigset_t empty_mask;
-    sigemptyset(&empty_mask);
+    if (cmd_c == NULL) return 0u;
     char sh_path[] = "/bin/sh";
     char flag_c[] = "-c";
     char *argv[4] = { sh_path, flag_c, cmd_c, NULL };
-    char ***envp_ptr = _NSGetEnviron();
-    char **envp = envp_ptr != NULL ? *envp_ptr : NULL;
     pid_t child = -1;
-    bool ok = false;
-    if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
-        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
-        posix_spawnattr_setsigmask(&attrs, &empty_mask) == 0 &&
-        posix_spawnattr_setflags(&attrs, (short)GARY_WM_SPAWN_FLAGS) == 0 &&
-        posix_spawnattr_setpgroup(&attrs, 0) == 0) {
-        if (posix_spawn(&child, sh_path, &actions, &attrs, argv, envp) == 0 && child > 0) {
-            if (out_pid != NULL) *out_pid = (int32_t)child;
-            ok = true;
-        }
-    }
-    (void)posix_spawnattr_destroy(&attrs);
-    (void)posix_spawn_file_actions_destroy(&actions);
+    int rc = spawn_with_stdio(sh_path, argv, -1, &child);
     free(cmd_c);
-    return ok ? 1u : 0u;
+    if (rc != 0) return 0u;
+    if (out_pid != NULL) *out_pid = (int32_t)child;
+    return 1u;
 }
 
 static os_unfair_lock g_sig_claims_lock = OS_UNFAIR_LOCK_INIT;
@@ -1395,16 +1320,4 @@ void gary_wm_mac_fs_watcher_destroy(uint64_t handle) {
     os_unfair_lock_unlock(&h->lock);
     close(h->kq);
     free(h);
-}
-
-int32_t gary_wm_mac_run_loop_run_for(double seconds, uint8_t return_after_source) {
-    CFRunLoopRunResult r = CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, return_after_source != 0u);
-    return (int32_t)r;
-}
-
-void gary_wm_mac_run_loop_wake_main(void) {
-    CFRunLoopRef rl = CFRunLoopGetMain();
-    if (rl != NULL) {
-        CFRunLoopWakeUp(rl);
-    }
 }

@@ -1,138 +1,54 @@
 namespace gary_wm.config
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum AccordionOrientation {
-    Auto,
-    Keep,
-}
-
-pub const AccordionOrientation.ALL: [AccordionOrientation; 2] = [.Auto, .Keep]
+pub enum AccordionOrientation { Auto, Keep }
 
 pub fn AccordionOrientation.name(o: AccordionOrientation) -> str {
-    match o {
-        .Auto => "auto",
-        .Keep => "keep",
-    }
+    match o { .Auto => "auto", .Keep => "keep" }
 }
 
 impl std.Show for AccordionOrientation {
-    fn show(x: AccordionOrientation, mut s: str) {
-        s.push(x.name())
-    }
+    fn show(x: AccordionOrientation, mut s: str) { s.push(x.name()) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum BorderOrder {
-    Below,
-    Above,
-}
-
-pub const BorderOrder.ALL: [BorderOrder; 2] = [.Below, .Above]
+pub enum BorderOrder { Below, Above }
 
 pub fn BorderOrder.name(o: BorderOrder) -> str {
-    match o {
-        .Below => "below",
-        .Above => "above",
-    }
+    match o { .Below => "below", .Above => "above" }
 }
 
 impl std.Show for BorderOrder {
-    fn show(x: BorderOrder, mut s: str) {
-        s.push(x.name())
-    }
+    fn show(x: BorderOrder, mut s: str) { s.push(x.name()) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum LayoutKind {
-    Tiles,
-    Dwindle,
-    Accordion,
-}
-
-pub const LayoutKind.ALL: [LayoutKind; 3] = [.Tiles, .Dwindle, .Accordion]
+pub enum LayoutKind { Tiles, Dwindle, Accordion }
 
 pub fn LayoutKind.name(k: LayoutKind) -> str {
-    match k {
-        .Tiles => "tiles",
-        .Dwindle => "dwindle",
-        .Accordion => "accordion",
-    }
+    match k { .Tiles => "tiles", .Dwindle => "dwindle", .Accordion => "accordion" }
 }
 
 impl std.Show for LayoutKind {
-    fn show(x: LayoutKind, mut s: str) {
-        s.push(x.name())
-    }
+    fn show(x: LayoutKind, mut s: str) { s.push(x.name()) }
 }
 
 priv const IGNORED_MSG: str = "no longer supported; ignored"
 priv const SKIPPED_RULE_MSG: str = "no longer supported; this rule is skipped"
 
 pub const REMOVED_KEYS: [str; 19] = [
-    "follow-space-order",
-    "workspace",
-    "scrolling",
-    "master",
-    "focus-follows-mouse",
-    "modifiers",
-    "mode",
-    "display.*.fullscreen-width",
-    "display.*.lone-window-width",
-    "borders.rules",
-    "drag.split-trigger",
-    "drag.split-delay-ms",
-    "hooks.mode-changed",
-    "rules.app-id-regex",
-    "rules.app-name",
-    "rules.title",
-    "rules.window-identifier",
-    "rules.exclude-window-identifier",
-    "rules.kind",
+    "follow-space-order", "workspace", "scrolling", "master", "focus-follows-mouse",
+    "modifiers", "mode", "display.*.fullscreen-width", "display.*.lone-window-width",
+    "borders.rules", "drag.split-trigger", "drag.split-delay-ms", "hooks.mode-changed",
+    "rules.app-id-regex", "rules.app-name", "rules.title", "rules.window-identifier",
+    "rules.exclude-window-identifier", "rules.kind",
 ]
 
 priv fn removed_msg(table: str, key: str) -> Option<str> {
-    if table.is_empty() {
-        if gary_wm.types.text_equal(key, "follow-space-order")
-            || gary_wm.types.text_equal(key, "workspace")
-            || gary_wm.types.text_equal(key, "scrolling")
-            || gary_wm.types.text_equal(key, "master")
-            || gary_wm.types.text_equal(key, "focus-follows-mouse")
-            || gary_wm.types.text_equal(key, "modifiers")
-            || gary_wm.types.text_equal(key, "mode")
-        {
-            return .Some(IGNORED_MSG)
-        }
-        return .None
-    }
-    if table == "display.*" {
-        if gary_wm.types.text_equal(key, "fullscreen-width")
-            || gary_wm.types.text_equal(key, "lone-window-width")
-        {
-            return .Some(IGNORED_MSG)
-        }
-        return .None
-    }
-    if table == "borders" && gary_wm.types.text_equal(key, "rules") {
-        return .Some(IGNORED_MSG)
-    }
-    if table == "drag"
-        && (gary_wm.types.text_equal(key, "split-trigger")
-            || gary_wm.types.text_equal(key, "split-delay-ms"))
-    {
-        return .Some(IGNORED_MSG)
-    }
-    if table == "hooks" && gary_wm.types.text_equal(key, "mode-changed") {
-        return .Some(IGNORED_MSG)
-    }
-    if table == "rules" {
-        if gary_wm.types.text_equal(key, "app-id-regex")
-            || gary_wm.types.text_equal(key, "app-name")
-            || gary_wm.types.text_equal(key, "title")
-            || gary_wm.types.text_equal(key, "window-identifier")
-            || gary_wm.types.text_equal(key, "exclude-window-identifier")
-            || gary_wm.types.text_equal(key, "kind")
-        {
-            return .Some(SKIPPED_RULE_MSG)
+    let full: str = if table.is_empty() { key.clone() } else { "$table.$key" }
+    for i in 0u64..REMOVED_KEYS.len() {
+        if gary_wm.types.text_equal(full, REMOVED_KEYS[i]) {
+            return .Some(if table == "rules" { SKIPPED_RULE_MSG } else { IGNORED_MSG })
         }
     }
     .None
@@ -289,40 +205,20 @@ pub fn Borders.style(b: Borders, app_id: Option<str>) -> Option<BorderStyle> {
     })
 }
 
-priv fn read_border_order(mut t: TableReader, spans: SpanIndex, key: str) -> Option<BorderOrder> fails { Error } {
+priv fn read_enum_word<T: std.Copy>(
+    mut t: TableReader,
+    spans: SpanIndex,
+    key: str,
+    choices: [(str, T)],
+    expected: str,
+) -> Option<T> fails { Error } {
     let .Some(raw) = table_string(mut t, spans, key)? else { return .None }
-    if gary_wm.types.text_equal("below", raw) {
-        return .Some(.Below)
+    for i in 0u64..choices.len() {
+        if gary_wm.types.text_equal(choices[i].0, raw) {
+            return .Some(choices[i].1)
+        }
     }
-    if gary_wm.types.text_equal("above", raw) {
-        return .Some(.Above)
-    }
-    fail table_err(t, spans, key, "'$raw' is not one of 'below', 'above'")
-}
-
-priv fn read_accordion_orientation(mut t: TableReader, spans: SpanIndex, key: str) -> Option<AccordionOrientation> fails { Error } {
-    let .Some(raw) = table_string(mut t, spans, key)? else { return .None }
-    if gary_wm.types.text_equal("auto", raw) {
-        return .Some(.Auto)
-    }
-    if gary_wm.types.text_equal("keep", raw) {
-        return .Some(.Keep)
-    }
-    fail table_err(t, spans, key, "'$raw' is not one of 'auto', 'keep'")
-}
-
-priv fn read_layout_kind(mut t: TableReader, spans: SpanIndex, key: str) -> Option<LayoutKind> fails { Error } {
-    let .Some(raw) = table_string(mut t, spans, key)? else { return .None }
-    if gary_wm.types.text_equal("tiles", raw) {
-        return .Some(.Tiles)
-    }
-    if gary_wm.types.text_equal("dwindle", raw) {
-        return .Some(.Dwindle)
-    }
-    if gary_wm.types.text_equal("accordion", raw) {
-        return .Some(.Accordion)
-    }
-    fail table_err(t, spans, key, "'$raw' is not one of 'tiles', 'dwindle', 'accordion'")
+    fail table_err(t, spans, key, "'$raw' is not one of $expected")
 }
 
 priv fn read_borders(
@@ -373,7 +269,7 @@ priv fn read_borders(
     if ic is .Some(c) {
         b.inactive_color = c
     }
-    if read_border_order(mut t, spans, "order")? is .Some(o) {
+    if read_enum_word(mut t, spans, "order", [("below", BorderOrder.Below), ("above", .Above)], "'below', 'above'")? is .Some(o) {
         b.order = o
     }
     if table_strings(mut t, spans, "exclude-apps", false)? is .Some(apps) {
@@ -445,17 +341,6 @@ pub fn Swipe.default() -> Swipe {
     }
 }
 
-priv fn read_swipe_wallpaper(mut t: TableReader, spans: SpanIndex, key: str) -> Option<SwipeWallpaper> fails { Error } {
-    let .Some(raw) = table_string(mut t, spans, key)? else { return .None }
-    if gary_wm.types.text_equal("fixed", raw) {
-        return .Some(.Fixed)
-    }
-    if gary_wm.types.text_equal("slide", raw) {
-        return .Some(.Slide)
-    }
-    fail table_err(t, spans, key, "'$raw' is not one of 'fixed', 'slide'")
-}
-
 priv fn read_swipe(
     mut t: TableReader,
     spans: SpanIndex,
@@ -464,9 +349,7 @@ priv fn read_swipe(
     let s: Swipe = Swipe.default()
     if table_bool(mut t, spans, "enabled")? is .Some(v) { s.enabled = v }
     if table_int(mut t, spans, "fingers")? is .Some(f) {
-        if f != 3i64 && f != 4i64 {
-            fail table_err(t, spans, "fingers", "must be 3 or 4")
-        }
+        if f != 3i64 && f != 4i64 { fail table_err(t, spans, "fingers", "must be 3 or 4") }
         s.fingers = f.to_u8()
     }
     if table_bool(mut t, spans, "natural")? is .Some(v) { s.natural = v }
@@ -479,7 +362,9 @@ priv fn read_swipe(
     if table_bool(mut t, spans, "wrap-around")? is .Some(v) { s.wrap_around = v }
     if table_bool(mut t, spans, "skip-empty")? is .Some(v) { s.skip_empty = v }
     if table_bool(mut t, spans, "animate")? is .Some(v) { s.animate = v }
-    if read_swipe_wallpaper(mut t, spans, "wallpaper")? is .Some(w) { s.wallpaper = w }
+    if read_enum_word(mut t, spans, "wallpaper", [("fixed", SwipeWallpaper.Fixed), ("slide", .Slide)], "'fixed', 'slide'")? is .Some(w) {
+        s.wallpaper = w
+    }
     let _ = table_done(t, spans, mut warnings)?
     s
 }
@@ -761,7 +646,9 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
         c.workspaces = wn
     }
     read_ws_displays(mut c, mut t, spans, mut warnings)?
-    if read_layout_kind(mut t, spans, "default-layout")? is .Some(v) { c.default_layout = v }
+    if read_enum_word(mut t, spans, "default-layout", [("tiles", LayoutKind.Tiles), ("dwindle", .Dwindle), ("accordion", .Accordion)], "'tiles', 'dwindle', 'accordion'")? is .Some(v) {
+        c.default_layout = v
+    }
     if table_bool(mut t, spans, "default-tiling")? is .Some(v) { c.default_tiling = v }
     if table_bool(mut t, spans, "follow-app-activation")? is .Some(v) { c.follow_app_activation = v }
     if table_bool(mut t, spans, "float-windows-without-fullscreen")? is .Some(v) {
@@ -779,7 +666,7 @@ pub fn Config.parse_with_gary(toml_text: str, env: GaryEnv) -> Config fails { Er
             std.text.push_i64(mut s, c.accordion.padding)
             table_warn(sub, spans, mut warnings, "padding", "should be 0 or more; still read as ${s}", .Some(Fix.new(move s, "0")))
         }
-        if read_accordion_orientation(mut sub, spans, "orientation")? is .Some(o) {
+        if read_enum_word(mut sub, spans, "orientation", [("auto", AccordionOrientation.Auto), ("keep", .Keep)], "'auto', 'keep'")? is .Some(o) {
             c.accordion.orientation = o
         }
         let _ = table_done(sub, spans, mut warnings)?

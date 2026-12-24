@@ -46,48 +46,21 @@ priv struct Settings {
     priv minimum_sizes: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
 }
 
-priv fn check_points(value: f64, setting: Setting) -> Result<(), SettingError> {
-    if !value.is_finite() {
-        .Err(SettingError.NotFinite(setting))
-    } else if value.abs() > MAX_POINTS {
-        .Err(SettingError.TooLarge { setting: setting, value: value })
-    } else {
-        .Ok(())
-    }
-}
-
-priv fn check_all_points(vals: [f64], setting: Setting) -> Result<(), SettingError> {
-    for i in 0u64..vals.len() {
-        match check_points(vals[i], setting) {
-            .Ok(()) => {},
-            .Err(e) => return .Err(e),
-        }
+priv fn validate_bound(vals: [f64], setting: Setting) -> Result<(), SettingError> {
+    for v in vals {
+        if !v.is_finite() { return .Err(.NotFinite(setting)) }
+        if v.abs() > MAX_POINTS { return .Err(.TooLarge { setting, value: v }) }
     }
     .Ok(())
 }
 
-priv fn check_share(value: f64, setting: Setting) -> Result<(), SettingError> {
-    if value >= MIN_SHARE && value <= 1.0 {
-        .Ok(())
-    } else {
-        .Err(SettingError.OutOfRange { setting: setting, value: value })
-    }
+priv fn validate_share(value: f64, setting: Setting) -> Result<(), SettingError> {
+    if value >= MIN_SHARE && value <= 1.0 { .Ok(()) } else { .Err(.OutOfRange { setting, value }) }
 }
 
-priv fn check_minimums(
-    sizes: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
-) -> Result<(), SettingError> {
-    let entries: Vec<(gary_wm.types.WindowId, gary_wm.types.Size)> = sizes.entries()
-    for i in 0u64..entries.len() {
-        let (id, s): (gary_wm.types.WindowId, gary_wm.types.Size) = entries[i]
-        match check_points(s.width, .MinimumSize(id)) {
-            .Ok(()) => {},
-            .Err(e) => return .Err(e),
-        }
-        match check_points(s.height, .MinimumSize(id)) {
-            .Ok(()) => {},
-            .Err(e) => return .Err(e),
-        }
+priv fn check_minimums(sizes: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>) -> Result<(), SettingError> {
+    for (id, s) in sizes.entries() {
+        if validate_bound([s.width, s.height], .MinimumSize(id)) is .Err(e) { return .Err(e) }
     }
     .Ok(())
 }
@@ -96,46 +69,23 @@ priv fn same_minimums(
     a: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
     b: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
 ) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let ae: Vec<(gary_wm.types.WindowId, gary_wm.types.Size)> = a.entries()
-    for i in 0u64..ae.len() {
-        let (ka, sa): (gary_wm.types.WindowId, gary_wm.types.Size) = ae[i]
+    if a.len() != b.len() { return false }
+    for (ka, sa) in a.entries() {
         match b.get_view(ka) {
-            .Some(sb) => {
-                if !same_f64(sa.width, sb.width) || !same_f64(sa.height, sb.height) {
-                    return false
-                }
-            },
-            .None => return false,
+            .Some(sb) if same_f64(sa.width, sb.width) && same_f64(sa.height, sb.height) => {},
+            _ => return false,
         }
     }
     true
 }
 
 priv fn Settings.check(s: Settings) -> Result<(), SettingError> {
-    match check_all_points(rect_fields(s.bounds), .Bounds) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    match check_all_points(s.gaps.values(), .Gaps) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    match check_points(s.accordion_padding, .AccordionPadding) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    match check_share(s.fullscreen_width, .FullscreenWidth) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
+    if validate_bound(rect_fields(s.bounds), .Bounds) is .Err(e) { return .Err(e) }
+    if validate_bound(s.gaps.values(), .Gaps) is .Err(e) { return .Err(e) }
+    if validate_bound([s.accordion_padding], .AccordionPadding) is .Err(e) { return .Err(e) }
+    if validate_share(s.fullscreen_width, .FullscreenWidth) is .Err(e) { return .Err(e) }
     if s.lone_window_width is .Some(w) {
-        match check_share(w, .LoneWindowWidth) {
-            .Ok(()) => {},
-            .Err(e) => return .Err(e),
-        }
+        if validate_share(w, .LoneWindowWidth) is .Err(e) { return .Err(e) }
     }
     check_minimums(s.minimum_sizes)
 }
@@ -168,39 +118,13 @@ pub struct WorkspaceSpec {
 }
 
 pub fn WorkspaceSpec.new(bounds: gary_wm.types.Rect) -> WorkspaceSpec {
-    WorkspaceSpec {
-        bounds: bounds,
-        gaps: Gaps.ZERO,
-        accordion_padding: 30.0,
-        auto_orient_accordions: false,
-        default_layout: .Tiles,
-    }
+    WorkspaceSpec { bounds, gaps: Gaps.ZERO, accordion_padding: 30.0, auto_orient_accordions: false, default_layout: .Tiles }
 }
 
-pub fn WorkspaceSpec.with_bounds(move spec: WorkspaceSpec, bounds: gary_wm.types.Rect) -> WorkspaceSpec {
-    spec.bounds = bounds
-    move spec
-}
-
-pub fn WorkspaceSpec.with_gaps(move spec: WorkspaceSpec, gaps: Gaps) -> WorkspaceSpec {
-    spec.gaps = gaps
-    move spec
-}
-
-pub fn WorkspaceSpec.with_accordion_padding(move spec: WorkspaceSpec, accordion_padding: f64) -> WorkspaceSpec {
-    spec.accordion_padding = accordion_padding
-    move spec
-}
-
-pub fn WorkspaceSpec.with_auto_orient_accordions(move spec: WorkspaceSpec, auto_orient_accordions: bool) -> WorkspaceSpec {
-    spec.auto_orient_accordions = auto_orient_accordions
-    move spec
-}
-
-pub fn WorkspaceSpec.with_default_layout(move spec: WorkspaceSpec, default_layout: gary_wm.types.LayoutMode) -> WorkspaceSpec {
-    spec.default_layout = default_layout
-    move spec
-}
+pub fn WorkspaceSpec.with_gaps(move spec: WorkspaceSpec, gaps: Gaps) -> WorkspaceSpec { spec.gaps = gaps; move spec }
+pub fn WorkspaceSpec.with_accordion_padding(move spec: WorkspaceSpec, accordion_padding: f64) -> WorkspaceSpec { spec.accordion_padding = accordion_padding; move spec }
+pub fn WorkspaceSpec.with_auto_orient_accordions(move spec: WorkspaceSpec, auto_orient_accordions: bool) -> WorkspaceSpec { spec.auto_orient_accordions = auto_orient_accordions; move spec }
+pub fn WorkspaceSpec.with_default_layout(move spec: WorkspaceSpec, default_layout: gary_wm.types.LayoutMode) -> WorkspaceSpec { spec.default_layout = default_layout; move spec }
 
 priv struct CachedLayouts {
     priv effective: Layout,
@@ -411,11 +335,6 @@ pub fn Workspace.root(ws: Workspace) -> view Container from { ws } {
 }
 
 @inline(always)
-pub fn Workspace.focus_state(ws: Workspace) -> Focus {
-    ws.focus
-}
-
-@inline(always)
 pub fn Workspace.focused(ws: Workspace) -> Option<gary_wm.types.WindowId> {
     ws.focus.window()
 }
@@ -482,69 +401,34 @@ pub fn Workspace.try_for_each_window<E>(
 }
 
 pub fn Workspace.set_bounds(mut ws: Workspace, b: gary_wm.types.Rect) -> Result<(), SettingError> {
-    match check_all_points(rect_fields(b), .Bounds) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    if same_rect(ws.settings.bounds, b) {
-        return .Ok(())
-    }
-    ws.settings.bounds = b
-    ws.refresh_cache()
+    if validate_bound(rect_fields(b), .Bounds) is .Err(e) { return .Err(e) }
+    if !same_rect(ws.settings.bounds, b) { ws.settings.bounds = b; ws.refresh_cache() }
     .Ok(())
 }
 
 pub fn Workspace.set_gaps(mut ws: Workspace, g: Gaps) -> Result<(), SettingError> {
-    match check_all_points(g.values(), .Gaps) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    if same_gaps(ws.settings.gaps, g) {
-        return .Ok(())
-    }
-    ws.settings.gaps = g
-    ws.refresh_cache()
+    if validate_bound(g.values(), .Gaps) is .Err(e) { return .Err(e) }
+    if !same_gaps(ws.settings.gaps, g) { ws.settings.gaps = g; ws.refresh_cache() }
     .Ok(())
 }
 
 pub fn Workspace.set_accordion_padding(mut ws: Workspace, p: f64) -> Result<(), SettingError> {
-    match check_points(p, .AccordionPadding) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    if same_f64(ws.settings.accordion_padding, p) {
-        return .Ok(())
-    }
-    ws.settings.accordion_padding = p
-    ws.refresh_cache()
+    if validate_bound([p], .AccordionPadding) is .Err(e) { return .Err(e) }
+    if !same_f64(ws.settings.accordion_padding, p) { ws.settings.accordion_padding = p; ws.refresh_cache() }
     .Ok(())
 }
 
 pub fn Workspace.set_fullscreen_width(mut ws: Workspace, w: f64) -> Result<(), SettingError> {
-    match check_share(w, .FullscreenWidth) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    if same_f64(ws.settings.fullscreen_width, w) {
-        return .Ok(())
-    }
-    ws.settings.fullscreen_width = w
-    ws.refresh_cache()
+    if validate_share(w, .FullscreenWidth) is .Err(e) { return .Err(e) }
+    if !same_f64(ws.settings.fullscreen_width, w) { ws.settings.fullscreen_width = w; ws.refresh_cache() }
     .Ok(())
 }
 
 pub fn Workspace.set_lone_window_width(mut ws: Workspace, w: Option<f64>) -> Result<(), SettingError> {
     if w is .Some(v) {
-        match check_share(v, .LoneWindowWidth) {
-            .Ok(()) => {},
-            .Err(e) => return .Err(e),
-        }
+        if validate_share(v, .LoneWindowWidth) is .Err(e) { return .Err(e) }
     }
-    if same_opt_f64(ws.settings.lone_window_width, w) {
-        return .Ok(())
-    }
-    ws.settings.lone_window_width = w
-    ws.refresh_cache()
+    if !same_opt_f64(ws.settings.lone_window_width, w) { ws.settings.lone_window_width = w; ws.refresh_cache() }
     .Ok(())
 }
 
@@ -552,24 +436,13 @@ pub fn Workspace.set_minimum_sizes(
     mut ws: Workspace,
     move m: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
 ) -> Result<(), SettingError> {
-    match check_minimums(m) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
-    }
-    if same_minimums(ws.settings.minimum_sizes, m) {
-        return .Ok(())
-    }
-    ws.settings.minimum_sizes = move m
-    ws.refresh_cache()
+    if check_minimums(m) is .Err(e) { return .Err(e) }
+    if !same_minimums(ws.settings.minimum_sizes, m) { ws.settings.minimum_sizes = move m; ws.refresh_cache() }
     .Ok(())
 }
 
 pub fn Workspace.set_auto_orient_accordions(mut ws: Workspace, a: bool) {
-    if ws.settings.auto_orient_accordions == a {
-        return
-    }
-    ws.settings.auto_orient_accordions = a
-    ws.refresh_cache()
+    if ws.settings.auto_orient_accordions != a { ws.settings.auto_orient_accordions = a; ws.refresh_cache() }
 }
 
 pub fn Workspace.contains(ws: Workspace, id: gary_wm.types.WindowId) -> bool {

@@ -6,26 +6,16 @@ priv fn Wm.frames_file(mut wm: Wm, file: str, move op: FileOp, mut fx: Vec<Effec
     id
 }
 
-priv fn Wm.frames_finish_running(mut wm: Wm, move r: RunningAnim, mut fx: Vec<Effect>) {
-    let run = move r
+priv fn Wm.frames_finish_running(mut wm: Wm, move run: RunningAnim, mut fx: Vec<Effect>) {
     let finished = take_arrived_finishes(run.entries, mut run.finishes)
-    if run.entries.is_empty() {
-        run.stop(mut fx)
-    } else {
-        wm.frames.running = .Some(move run)
-    }
-    for f in move finished {
-        wm.frames_write(move f, mut fx)
-    }
+    if run.entries.is_empty() { run.stop(mut fx) } else { wm.frames.running = .Some(move run) }
+    for f in move finished { wm.frames_write(move f, mut fx) }
 }
 
 pub fn Wm.frames_start(mut wm: Wm, mut fx: Vec<Effect>) {
-    if wm.frames.min_load != .Unstarted {
-        return
-    }
+    if wm.frames.min_load != .Unstarted { return }
     let _ = wm.frames_file(LEGACY_MINIMUMS_FILE, .Remove, mut fx)
-    let read = wm.frames_file(MINIMUMS_FILE, .Read, mut fx)
-    wm.frames.min_load = .Loading(read)
+    wm.frames.min_load = .Loading(wm.frames_file(MINIMUMS_FILE, .Read, mut fx))
 }
 
 pub fn Wm.frames_update_gate(mut wm: Wm, state: gary_wm.frames.WriteState, cancel: bool, mut fx: Vec<Effect>) {
@@ -33,20 +23,13 @@ pub fn Wm.frames_update_gate(mut wm: Wm, state: gary_wm.frames.WriteState, cance
         fx.push(.FrameGate(wm.frames.gate))
         fx.push(.Request(.Frames(.Cancel)))
     }
-    if cancel {
-        let cur = std.mem.replace(mut wm.frames.running, .None)
-        if move cur is .Some(r) {
-            let run = move r
-            run.stop(mut fx)
-        }
-    }
+    if cancel && std.mem.replace(mut wm.frames.running, .None) is .Some(run) { run.stop(mut fx) }
 }
 
 pub fn Wm.frames_config_changed(mut wm: Wm) {
     let r = wm.config.animations.duration.ms().to_f64() / 1000.0
     wm.frames.spring = gary_wm.frames.Spring.new(r, 0.9)
-    let t = 4.0 * r
-    wm.frames.timeout = if t > 1.0 { t } else { 1.0 }
+    wm.frames.timeout = if 4.0 * r > 1.0 { 4.0 * r } else { 1.0 }
 }
 
 pub fn Wm.frames_apply(
@@ -57,17 +40,10 @@ pub fn Wm.frames_apply(
     mut fx: Vec<Effect>,
 ) needs { Observe } {
     let workspace = write.workspace
-    let snapped = mode == .Snap
     let anim = wm.config.animations
-    if !(anim.enabled && anim.duration.ms() > 0 && !Settings.reduce_motion()) || snapped {
-        let cur = std.mem.replace(mut wm.frames.running, .None)
-        if move cur is .Some(r) {
-            let run = move r
-            let drop_e: Vec<gary_wm.types.WindowId> = []
-            run.entries.for_each { wid, e =>
-                if e.key == workspace { drop_e.push(wid) }
-            }
-            for wid in drop_e { let _ = run.entries.remove(wid) }
+    if !(anim.enabled && anim.duration.ms() > 0 && !Settings.reduce_motion()) || mode == .Snap {
+        if std.mem.replace(mut wm.frames.running, .None) is .Some(run) {
+            map_retain(mut run.entries, { _wid, e => e.key != workspace })
             let _ = run.finishes.remove(workspace)
             wm.frames_finish_running(move run, mut fx)
         }
@@ -77,64 +53,38 @@ pub fn Wm.frames_apply(
     if wm.frames.gate.permit() is .Some(permit) {
         let pass = wm.frames.latest.begin(write.layout.order.view_of())
         fx.push(.FramePasses(wm.frames.latest.clone()))
-        if raise_effect(write.layout, write.pids, write.front, pass, permit) is .Some(eff) {
-            fx.push(move eff)
-        }
+        if raise_effect(write.layout, write.pids, write.front, pass, permit) is .Some(eff) { fx.push(move eff) }
     }
-    let was_moving = match wm.frames.running {
-        .Some(r) => !r.entries.is_empty(),
-        .None => false,
-    }
-    let existing = std.mem.replace(mut wm.frames.running, .None)
+    let was_moving = match wm.frames.running { .Some(r) => !r.entries.is_empty(), .None => false }
     let entries: std.OrderedMap<gary_wm.types.WindowId, AnimEntry> = std.OrderedMap.new()
     let finishes: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite> = std.OrderedMap.new()
-    let existing_run: Option<RunningAnim> = match move existing {
+    let existing_run: Option<RunningAnim> = match std.mem.replace(mut wm.frames.running, .None) {
         .None => .None,
-        .Some(r) => {
-            let run = move r
+        .Some(run) => {
             entries = std.mem.replace(mut run.entries, std.OrderedMap.new())
             finishes = std.mem.replace(mut run.finishes, std.OrderedMap.new())
             .Some(move run)
         }
     }
-    let drop_e: Vec<gary_wm.types.WindowId> = []
-    entries.for_each { wid, e =>
-        if e.key == workspace && !write.layout.frames.contains(wid) {
-            drop_e.push(wid)
-        }
-    }
-    for wid in drop_e { let _ = entries.remove(wid) }
-
+    map_retain(mut entries, { wid, e => !(e.key == workspace && !write.layout.frames.contains(wid)) })
     write.layout.frames.for_each { wid, target =>
         let anim_target = wm.frames.reachable_target(wid, target)
-        if entries.get_cloned(wid) is .Some(e) {
-            let entry = move e
+        if entries.get_cloned(wid) is .Some(entry) {
             entry.anim.retarget(anim_target)
             entry.key = workspace
             entries.insert(wid, move entry)
-        } else if starts.get_cloned(wid) is .Some(start) {
-            if write.pids.get_cloned(wid) is .Some(pid) {
-                if !wm.frames.is_resting(wid, start, target) && !start.is_close(anim_target, 1.0) {
-                    entries.insert(
-                        wid,
-                        AnimEntry {
-                            anim: gary_wm.frames.FrameAnimation.new(start, anim_target),
-                            pid: pid,
-                            key: workspace,
-                            last: .None,
-                        },
-                    )
-                }
-            }
+        } else if starts.get_cloned(wid) is .Some(start)
+            && write.pids.get_cloned(wid) is .Some(pid)
+            && !wm.frames.is_resting(wid, start, target)
+            && !start.is_close(anim_target, 1.0)
+        {
+            entries.insert(wid, AnimEntry { anim: gary_wm.frames.FrameAnimation.new(start, anim_target), pid: pid, key: workspace, last: .None })
         }
     }
     finishes.insert(workspace, move write)
     let finished = take_arrived_finishes(entries, mut finishes)
     if entries.is_empty() {
-        if move existing_run is .Some(r) {
-            let run = move r
-            run.stop(mut fx)
-        }
+        if move existing_run is .Some(run) { run.stop(mut fx) }
     } else {
         let run = match move existing_run {
             .Some(r) => move r,
@@ -149,117 +99,71 @@ pub fn Wm.frames_apply(
         }
         run.entries = move entries
         run.finishes = move finishes
-        if !was_moving {
-            run.clock = gary_wm.frames.AnimationClock.new()
-        }
+        if !was_moving { run.clock = gary_wm.frames.AnimationClock.new() }
         wm.frames.running = .Some(move run)
     }
-    for f in move finished {
-        wm.frames_write(move f, mut fx)
-    }
-    if !was_moving {
-        if Displays.screen_refresh_interval() is .Some(interval) {
-            let dt_opt: Option<f64> = .None
-            let cur = std.mem.replace(mut wm.frames.running, .None)
-            if move cur is .Some(r) {
-                let run = move r
-                dt_opt = .Some(run.clock.advance(wm.now.as_secs_f64(), duration_secs_f64(interval)))
-                wm.frames.running = .Some(move run)
-            }
-            if dt_opt is .Some(dt) {
-                wm.frames_step_anim(dt, mut fx)
-            }
+    for f in move finished { wm.frames_write(move f, mut fx) }
+    if !was_moving && Displays.screen_refresh_interval() is .Some(interval) {
+        let now_s = wm.now.as_secs_f64()
+        let iv_s = duration_secs_f64(interval)
+        if with_opt(mut wm.frames.running, { mut run => run.clock.advance(now_s, iv_s) }) is .Some(dt) {
+            wm.frames_step_anim(dt, mut fx)
         }
     }
-    let cur2 = std.mem.replace(mut wm.frames.running, .None)
-    if move cur2 is .Some(r) {
-        let run = move r
-        run.run(wm.now)
-        wm.frames.running = .Some(move run)
-    }
+    let now = wm.now
+    let _ = with_opt(mut wm.frames.running, { mut run => run.run(now) })
     wm.sync_display_link(mut fx)
 }
 
-pub fn Wm.frames_display_frame(
-    mut wm: Wm,
-    ts: Instant,
-    dur: std.time.Duration,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    let dt_opt: Option<f64> = .None
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    if move cur is .Some(r) {
-        let run = move r
-        if run.link == .Started {
-            dt_opt = .Some(run.clock.advance(ts.as_secs_f64(), duration_secs_f64(dur)))
-        }
-        wm.frames.running = .Some(move run)
-    }
-    if dt_opt is .Some(dt) {
-        wm.frames_step_anim(dt, mut fx)
-    }
+pub fn Wm.frames_display_frame(mut wm: Wm, ts: Instant, dur: std.time.Duration, mut fx: Vec<Effect>) needs { Observe } {
+    let dt_opt = with_opt(mut wm.frames.running, { mut run =>
+        if run.link == .Started { Option.Some(run.clock.advance(ts.as_secs_f64(), duration_secs_f64(dur))) } else { Option.None }
+    })
+    if dt_opt is .Some(.Some(dt)) { wm.frames_step_anim(dt, mut fx) }
 }
 
 pub fn Wm.frames_screens_changed(mut wm: Wm, mut fx: Vec<Effect>) {
     wm.drop_display_link(mut fx)
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    if move cur is .Some(r) {
-        let run = move r
+    let now = wm.now
+    let _ = with_opt(mut wm.frames.running, { mut run =>
         run.link = .Idle
         run.clock = gary_wm.frames.AnimationClock.new()
-        if run.has_pass_in_flight() {
-            run.run(wm.now)
-        }
-        wm.frames.running = .Some(move run)
-    }
+        if run.has_pass_in_flight() { run.run(now) }
+    })
     wm.sync_display_link(mut fx)
 }
 
 pub fn Wm.frames_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
-    if id.kind != .AnimatorWatchdog {
-        return
-    }
-    let stalled = false
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    if move cur is .Some(r) {
-        let run = move r
-        if run.watchdog != id.token {
-            wm.frames.running = .Some(move run)
-            return
-        }
-        if run.has_pass_in_flight() && wm.now.saturating_since(run.last_step_at) <= ANIMATOR_STALL {
-            run.watchdog = arm_timer(mut wm.tokens, mut fx, .AnimatorWatchdog, ANIMATOR_WATCHDOG_PERIOD)
-            wm.frames.running = .Some(move run)
-            return
-        }
+    if id.kind != .AnimatorWatchdog { return }
+    let now = wm.now
+    let action = with_opt(mut wm.frames.running, { mut run =>
+        if run.watchdog != id.token { return 0u8 }
+        if run.has_pass_in_flight() && now.saturating_since(run.last_step_at) <= ANIMATOR_STALL { return 1u8 }
         run.link = .Idle
         run.clock = gary_wm.frames.AnimationClock.new()
-        stalled = true
-        wm.frames.running = .Some(move run)
-    }
-    if !stalled {
+        2u8
+    }) ?? 0u8
+    if action == 0u8 { return }
+    if action == 1u8 {
+        let tok = arm_timer(mut wm.tokens, mut fx, .AnimatorWatchdog, ANIMATOR_WATCHDOG_PERIOD)
+        let _ = with_opt(mut wm.frames.running, { mut run => run.watchdog = tok })
         return
     }
     wm.drop_display_link(mut fx)
-    let dt = wm.frames.timeout
-    wm.frames_step_anim(dt, mut fx)
-    let cur2 = std.mem.replace(mut wm.frames.running, .None)
-    if move cur2 is .Some(r) {
-        let run = move r
-        run.watchdog = arm_timer(mut wm.tokens, mut fx, .AnimatorWatchdog, ANIMATOR_WATCHDOG_PERIOD)
-        wm.frames.running = .Some(move run)
+    wm.frames_step_anim(wm.frames.timeout, mut fx)
+    if wm.frames.running.is_some() {
+        let tok = arm_timer(mut wm.tokens, mut fx, .AnimatorWatchdog, ANIMATOR_WATCHDOG_PERIOD)
+        let _ = with_opt(mut wm.frames.running, { mut run => run.watchdog = tok })
     }
     wm.sync_display_link(mut fx)
 }
 
 priv fn Wm.frames_step_anim(mut wm: Wm, dt: f64, mut fx: Vec<Effect>) needs { Observe } {
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    let Some(r) = cur else { return }
-    let run = move r
+    let Some(run) = std.mem.replace(mut wm.frames.running, .None) else { return }
     run.last_step_at = wm.now
     let steps: Vec<gary_wm.frames.FrameJob> = []
     let arrived: Vec<gary_wm.types.WindowId> = []
-    let updated_entries: std.OrderedMap<gary_wm.types.WindowId, AnimEntry> = std.OrderedMap.new()
+    let updated: std.OrderedMap<gary_wm.types.WindowId, AnimEntry> = std.OrderedMap.new()
     let spring = wm.frames.spring
     let timeout = wm.frames.timeout
     run.entries.for_each { wid, e =>
@@ -270,87 +174,45 @@ priv fn Wm.frames_step_anim(mut wm: Wm, dt: f64, mut fx: Vec<Effect>) needs { Ob
             entry.last = .Some(frame)
             steps.push(gary_wm.frames.FrameJob.new(entry.pid, wid, frame))
         }
-        if done {
-            arrived.push(wid)
-        } else {
-            updated_entries.insert(wid, move entry)
-        }
+        if done { arrived.push(wid) } else { updated.insert(wid, move entry) }
     }
-    run.entries = move updated_entries
-    let finished = if arrived.is_empty() {
-        []
-    } else {
-        take_arrived_finishes(run.entries, mut run.finishes)
+    run.entries = move updated
+    let finished = if arrived.is_empty() { [] } else { take_arrived_finishes(run.entries, mut run.finishes) }
+    if run.entries.is_empty() { run.stop(mut fx) } else { wm.frames.running = .Some(move run) }
+    if !steps.is_empty() && wm.frames.gate.permit() is .Some(permit) {
+        let jobs: Vec<gary_wm.frames.FrameJob> = Vec.with_capacity(steps.len())
+        for job in move steps { jobs.push(job.with_permit(permit).with_learn_minimums(false)) }
+        fx.push(.Request(.Frames(.Step { permit: permit, jobs: move jobs })))
     }
-    if run.entries.is_empty() {
-        run.stop(mut fx)
-    } else {
-        wm.frames.running = .Some(move run)
-    }
-    if !steps.is_empty() {
-        if wm.frames.gate.permit() is .Some(permit) {
-            let jobs: Vec<gary_wm.frames.FrameJob> = Vec.with_capacity(steps.len())
-            for job in move steps {
-                jobs.push(job.with_permit(permit).with_learn_minimums(false))
-            }
-            fx.push(.Request(.Frames(.Step { permit: permit, jobs: move jobs })))
-        }
-    }
-    for f in move finished {
-        wm.frames_write(move f, mut fx)
-    }
-    if !arrived.is_empty() {
-        wm.borders_arrived(arrived.view_of(), mut fx)
-    }
+    for f in move finished { wm.frames_write(move f, mut fx) }
+    if !arrived.is_empty() { wm.borders_arrived(arrived.view_of(), mut fx) }
 }
 
 pub fn Wm.frames_forget_workspace(mut wm: Wm, workspace: gary_wm.config.WorkspaceNumber, mut fx: Vec<Effect>) {
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    if move cur is .Some(r) {
-        let run = move r
+    if std.mem.replace(mut wm.frames.running, .None) is .Some(run) {
         let _ = run.finishes.remove(workspace)
-        let drop_e: Vec<gary_wm.types.WindowId> = []
-        run.entries.for_each { wid, e =>
-            if e.key == workspace { drop_e.push(wid) }
-        }
-        for wid in drop_e { let _ = run.entries.remove(wid) }
-        if run.entries.is_empty() && run.finishes.is_empty() {
-            run.stop(mut fx)
-        } else {
-            wm.frames.running = .Some(move run)
-        }
+        map_retain(mut run.entries, { _wid, e => e.key != workspace })
+        if run.entries.is_empty() && run.finishes.is_empty() { run.stop(mut fx) } else { wm.frames.running = .Some(move run) }
     }
 }
 
-priv fn strip_window_from_finishes(
-    mut finishes: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite>,
-    id: gary_wm.types.WindowId,
-    drop_empty: bool,
-) {
+priv fn strip_window_from_finishes(mut finishes: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite>, id: gary_wm.types.WindowId, drop_empty: bool) {
     let next_f: std.OrderedMap<gary_wm.config.WorkspaceNumber, PendingWrite> = std.OrderedMap.new()
     finishes.for_each { ws, f =>
         let pw = f.clone()
         let next_order: Vec<gary_wm.types.WindowId> = []
-        for i in 0..pw.layout.order.len() {
-            if pw.layout.order[i] != id { next_order.push(pw.layout.order[i]) }
-        }
+        for wid in pw.layout.order { if wid != id { next_order.push(wid) } }
         pw.layout.order = move next_order
         let _ = pw.layout.frames.remove(id)
         let _ = pw.pids.remove(id)
-        if pw.front == .Some(id) {
-            pw.front = .None
-        }
-        if !drop_empty || !pw.layout.order.is_empty() {
-            next_f.insert(ws, move pw)
-        }
+        if pw.front == .Some(id) { pw.front = .None }
+        if !drop_empty || !pw.layout.order.is_empty() { next_f.insert(ws, move pw) }
     }
     finishes = move next_f
 }
 
 pub fn Wm.frames_stop_window_anim(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) {
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    if move cur is .Some(r) {
-        let run = move r
+    if std.mem.replace(mut wm.frames.running, .None) is .Some(run) {
         let _ = run.entries.remove(id)
         strip_window_from_finishes(mut run.finishes, id, true)
         wm.frames_finish_running(move run, mut fx)
@@ -365,53 +227,34 @@ pub fn Wm.frames_forget_window(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: V
     let _ = wm.frames.skipped.remove(id)
     let _ = wm.frames.landed.remove(id)
     let _ = wm.frames.learned.remove(id)
-    let updated_if: std.OrderedMap<RequestId, InFlightPass> = std.OrderedMap.new()
-    wm.frames.in_flight.for_each { rid, p =>
-        let pass = p.clone()
-        let has_job = for i in 0..pass.jobs.len() {
-            if pass.jobs[i].id == id { break true }
-        } else {
-            false
-        }
-        if has_job {
-            let _ = pass.gone.insert(id)
-        }
-        updated_if.insert(rid, move pass)
+    wm.frames.in_flight.for_each_mut { _rid, mut pass =>
+        for j in pass.jobs { if j.id == id { let _ = pass.gone.insert(id); break } }
     }
-    wm.frames.in_flight = move updated_if
-    let cur = std.mem.replace(mut wm.frames.running, .None)
-    if move cur is .Some(r) {
-        let run = move r
+    let _ = with_opt(mut wm.frames.running, { mut run =>
         let _ = run.entries.remove(id)
         strip_window_from_finishes(mut run.finishes, id, false)
-        wm.frames.running = .Some(move run)
-    }
-    if known {
-        fx.push(.FramePasses(wm.frames.latest.clone()))
-    }
+    })
+    if known { fx.push(.FramePasses(wm.frames.latest.clone())) }
     fx.push(.Request(.Frames(.ForgetWindow(id))))
 }
 
 pub fn Wm.frames_forget_minimums(mut wm: Wm, mut fx: Vec<Effect>) {
-    wm.frames.learned = std.OrderedMap.new()
-    wm.frames.apps = std.OrderedMap.new()
+    wm.frames.learned.clear()
+    wm.frames.apps.clear()
     wm.frames.min_load = .Loaded
     fx.push(.Request(.Frames(.ForgetMinimums)))
     let _ = wm.frames_file(MINIMUMS_FILE, .Remove, mut fx)
 }
 
 pub fn Wm.frames_clear_topology_caches(mut wm: Wm, mut fx: Vec<Effect>) {
-    wm.frames.landed = std.OrderedMap.new()
-    wm.frames.learned = std.OrderedMap.new()
-    wm.frames.apps = std.OrderedMap.new()
+    wm.frames.landed.clear()
+    wm.frames.learned.clear()
+    wm.frames.apps.clear()
     fx.push(.Request(.Frames(.ForgetMinimums)))
 }
 
 priv fn Wm.frames_write(mut wm: Wm, move w: PendingWrite, mut fx: Vec<Effect>) {
-    if wm.enablement.is_enabled()
-        && !wm.sleep_wake.is_layout_suspended()
-        && wm.virtual_ws.is_workspace_visible(w.workspace)
-    {
+    if wm.enablement.is_enabled() && !wm.sleep_wake.is_layout_suspended() && wm.virtual_ws.is_workspace_visible(w.workspace) {
         let _ = wm.frames_submit(.Workspace(w.workspace), move w.layout, move w.pids, w.front, mut fx)
     }
 }
@@ -424,248 +267,122 @@ pub fn Wm.frames_submit(
     front: Option<gary_wm.types.WindowId>,
     mut fx: Vec<Effect>,
 ) -> Option<RequestId> {
-    let Some(permit) = wm.frames.gate.permit() else { return .None }
-    let display_max_y: Option<f64> = match kind {
-        .Workspace(ws_num) => match wm.workspace_display(ws_num) {
-            .Some(d) => .Some(d.frame.max_y()),
-            .None => .None,
-        },
+    let permit = wm.frames.gate.permit()?
+    let shrink: gary_wm.frames.ShrinkUndershoot = match kind {
+        .Workspace(ws_num) => match wm.workspace_display(ws_num) { .Some(d) => gary_wm.frames.ShrinkUndershoot.bottom_edge(d.frame.max_y()), .None => .None },
         .Parking | .Restore => .None,
-    }
-    let learn_minimums = kind != .Parking
-    let shrink: gary_wm.frames.ShrinkUndershoot = match display_max_y {
-        .Some(y) => gary_wm.frames.ShrinkUndershoot.bottom_edge(y),
-        .None => .None,
     }
     let write_options = gary_wm.frames.WritePlanOptions.new().with_shrink_undershoot(shrink)
     let jobs: Vec<gary_wm.frames.FrameJob> = []
-    for i in 0..layout.order.len() {
-        let wid = layout.order[i]
-        match (pids.get_cloned(wid), layout.frames.get_cloned(wid)) {
-            (.Some(pid), .Some(rect)) => {
-                jobs.push(
-                    gary_wm.frames.FrameJob.new(pid, wid, rect)
-                        .with_permit(permit)
-                        .with_learn_minimums(learn_minimums)
-                        .with_write_options(write_options),
-                )
-            }
-            _ => {}
+    for wid in layout.order {
+        if pids.get_cloned(wid) is .Some(pid) && layout.frames.get_cloned(wid) is .Some(rect) {
+            jobs.push(gary_wm.frames.FrameJob.new(pid, wid, rect).with_permit(permit).with_learn_minimums(kind != .Parking).with_write_options(write_options))
         }
     }
     let pass = wm.frames.latest.begin(layout.order.view_of())
     let id = RequestId.new(wm.tokens.issue())
-    let progress: Progress = if kind == .Restore { .PerProcess } else { .Silent }
-    let focus_first: Option<gary_wm.types.Pid> = match front {
-        .Some(wid) => pids.get_cloned(wid),
-        .None => match wm.focus.last_focused() {
-            .Some(wid) => pids.get_cloned(wid),
-            .None => .None,
-        },
-    }
+    let focus_wid: Option<gary_wm.types.WindowId> = match front { .Some(w) => .Some(w), .None => wm.focus.last_focused() }
+    let focus_first: Option<gary_wm.types.Pid> = match focus_wid { .Some(wid) => pids.get_cloned(wid), .None => .None }
     fx.push(.FramePasses(wm.frames.latest.clone()))
-    wm.frames.in_flight.insert(
-        id,
-        InFlightPass {
-            kind: kind,
-            layout: move layout,
-            pids: move pids,
-            front: front,
-            permit: permit,
-            pass: pass,
-            jobs: jobs.clone(),
-            gone: Set.new(),
-        },
-    )
-    wm.req(
-        .Frames,
-        .Frames(.Apply(FramePass {
-            id: id,
-            permit: permit,
-            jobs: move jobs,
-            progress: progress,
-            focus_first: focus_first,
-        })),
-        mut fx,
-    )
+    wm.frames.in_flight.insert(id, InFlightPass {
+        kind: kind, layout: move layout, pids: move pids, front: front, permit: permit, pass: pass, jobs: jobs.clone(), gone: Set.new(),
+    })
+    wm.req(.Frames, .Frames(.Apply(FramePass {
+        id: id, permit: permit, jobs: move jobs, progress: if kind == .Restore { .PerProcess } else { .Silent }, focus_first: focus_first,
+    })), mut fx)
     .Some(id)
 }
 
 pub fn Wm.frames_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>) needs { Observe } {
     match move c {
         .FrameProgress { id, results } => {
-            let is_restore = match wm.frames.in_flight.get_view(id) {
-                .Some(p) => p.kind == .Restore,
-                .None => false,
-            }
-            if is_restore {
+            if wm.frames.in_flight.get_view(id) is .Some(p) && p.kind == .Restore {
                 wm.recovery_restored(id, move results, false, mut fx)
             }
         }
         .FramePass { id, results, minimums } => {
             let Some(pass) = wm.frames.in_flight.remove(id) else { return }
             if pass.kind != .Parking {
-                for i in 0..minimums.len() {
-                    let wid = minimums[i].0
-                    let size_opt = minimums[i].1
-                    if pass.gone.contains(wid) || !wm.coordinator.table.contains(wid) {
-                        continue
-                    }
-                    match size_opt {
-                        .Some(s) => wm.frames.learned.insert(wid, s),
-                        .None => { let _ = wm.frames.learned.remove(wid) }
-                    }
+                for (wid, size_opt) in minimums {
+                    if pass.gone.contains(wid) || !wm.coordinator.table.contains(wid) { continue }
+                    match size_opt { .Some(s) => wm.frames.learned.insert(wid, s), .None => { let _ = wm.frames.learned.remove(wid) } }
                 }
                 let changed = false
-                for i in 0..results.len() {
-                    let r = results[i]
-                    if r.retried() && !pass.gone.contains(r.job.id) && wm.coordinator.table.contains(r.job.id) {
-                        if wm.frames.learned.get_cloned(r.job.id) is .Some(min) {
-                            if Apps.app(r.job.pid) is .Some(a) {
-                                if a.bundle_id is .Some(b) {
-                                    if wm.frames.grow_min(b, min) {
-                                        changed = true
-                                    }
-                                }
-                            }
-                        }
+                for r in results {
+                    if pass.gone.contains(r.job.id) || !wm.coordinator.table.contains(r.job.id) { continue }
+                    if r.retried() && wm.frames.learned.get_cloned(r.job.id) is .Some(min)
+                        && Apps.app(r.job.pid) is .Some(a) && a.bundle_id is .Some(b) && wm.frames.grow_min(b, min)
+                    { changed = true }
+                    if r.got.is_some() { let _ = wm.frames.unreadable.remove(r.job.id) }
+                    else if r.written() && wm.frames.unreadable.insert(r.job.id) {
+                        fx.push(.Log(LogLine.stamped(.Info, "frames: wrote window ${r.job.id.get()} of pid ${r.job.pid.get()} but could not read it back, not retrying")))
                     }
                 }
-                if changed {
-                    wm.frames_save_minimums(mut fx)
-                }
-                for i in 0..results.len() {
-                    let r = results[i]
-                    if !pass.gone.contains(r.job.id) && wm.coordinator.table.contains(r.job.id) {
-                        if r.got.is_some() {
-                            let _ = wm.frames.unreadable.remove(r.job.id)
-                        } else if r.written() && wm.frames.unreadable.insert(r.job.id) {
-                            fx.push(.Log(LogLine.stamped(
-                                .Info,
-                                "frames: wrote window ${r.job.id.value} of pid ${r.job.pid.value} but could not read it back, not retrying",
-                            )))
-                        }
-                    }
-                }
+                if changed { wm.frames_save_minimums(mut fx) }
             }
             if pass.kind is .Workspace(_) {
                 let unread = gary_wm.frames.unreadable(results.view_of())
                 let live_pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid> = std.OrderedMap.new()
-                pass.pids.for_each { w, p =>
-                    if !unread.contains(w) && !pass.gone.contains(w) {
-                        live_pids.insert(w, p)
-                    }
-                }
-                if raise_effect(pass.layout, live_pids, pass.front, pass.pass, pass.permit) is .Some(eff) {
-                    fx.push(move eff)
-                }
+                pass.pids.for_each { w, p => if !unread.contains(w) && !pass.gone.contains(w) { live_pids.insert(w, p) } }
+                if raise_effect(pass.layout, live_pids, pass.front, pass.pass, pass.permit) is .Some(eff) { fx.push(move eff) }
             }
+            let active_gate = wm.enablement.is_enabled() && !wm.sleep_wake.is_layout_suspended() && wm.frames.gate.allows(pass.permit)
             match pass.kind {
                 .Restore => {
-                    for i in 0..results.len() {
-                        let r = results[i]
-                        if pass.gone.contains(r.job.id) || !wm.coordinator.table.contains(r.job.id) {
-                            continue
-                        }
-                        if r.got is .Some(got) {
+                    for r in results {
+                        if !pass.gone.contains(r.job.id) && wm.coordinator.table.contains(r.job.id) && r.got is .Some(got) {
                             wm.coordinator.table.note_observed_frame(r.job.id, got)
-                            if wm.park_table.state(r.job.id).is_some() {
-                                wm.park_observed_frame(r.job.id, got, mut fx)
-                            }
+                            if wm.park_table.state(r.job.id).is_some() { wm.park_observed_frame(r.job.id, got, mut fx) }
                         }
                     }
                     wm.recovery_restored(id, move results, true, mut fx)
                 }
-                .Parking => {
-                    if wm.enablement.is_enabled()
-                        && !wm.sleep_wake.is_layout_suspended()
-                        && wm.frames.gate.allows(pass.permit)
-                    {
-                        for i in 0..results.len() {
-                            let r = results[i]
-                            if pass.gone.contains(r.job.id) || !wm.coordinator.table.contains(r.job.id) {
-                                continue
-                            }
-                            if r.got is .Some(got) {
-                                if wm.frames.latest.is_latest(pass.pass, [r.job.id]) {
-                                    wm.coordinator.table.note_observed_frame(r.job.id, got)
-                                    wm.park_observed_frame(r.job.id, got, mut fx)
-                                }
-                            }
+                .Parking => if active_gate {
+                    for r in results {
+                        if !pass.gone.contains(r.job.id) && wm.coordinator.table.contains(r.job.id)
+                            && r.got is .Some(got) && wm.frames.latest.is_latest(pass.pass, [r.job.id])
+                        {
+                            wm.coordinator.table.note_observed_frame(r.job.id, got)
+                            wm.park_observed_frame(r.job.id, got, mut fx)
                         }
                     }
-                }
-                .Workspace(ws_num) => {
-                    if wm.enablement.is_enabled()
-                        && !wm.sleep_wake.is_layout_suspended()
-                        && wm.frames.gate.allows(pass.permit)
-                    {
-                        for i in 0..results.len() {
-                            let r = results[i]
-                            if pass.gone.contains(r.job.id) || !wm.coordinator.table.contains(r.job.id) {
-                                continue
-                            }
-                            let is_latest = wm.frames.latest.is_latest(pass.pass, [r.job.id])
-                            if r.written() || r.matched() {
-                                let _ = wm.frames.skipped.remove(r.job.id)
-                            }
-                            if r.got is .Some(g) {
-                                if wm.frames.is_resting(r.job.id, g, r.job.frame) {
-                                    let _ = wm.frames.recovery.remove(r.job.id)
-                                }
-                                if is_latest {
-                                    wm.coordinator.table.note_observed_frame(r.job.id, g)
-                                }
-                                if r.written() || r.matched() {
-                                    if is_latest {
-                                        wm.frames.landed.insert(r.job.id, (r.job.frame, g))
-                                    }
-                                    let _ = wm.frames.skipped.remove(r.job.id)
-                                } else if is_latest {
-                                    let _ = wm.frames.landed.remove(r.job.id)
-                                    if wm.frames.skipped.insert(r.job.id) {
-                                        fx.push(.Log(LogLine.stamped(
-                                            .Info,
-                                            "frames: window ${r.job.id.value} of pid ${r.job.pid.value} skipped during write; will retry",
-                                        )))
-                                    }
-                                }
-                                if wm.park_table.state(r.job.id).is_some() && is_latest {
-                                    wm.park_observed_frame(r.job.id, g, mut fx)
-                                }
+                },
+                .Workspace(ws_num) => if active_gate {
+                    for r in results {
+                        if pass.gone.contains(r.job.id) || !wm.coordinator.table.contains(r.job.id) { continue }
+                        let is_latest = wm.frames.latest.is_latest(pass.pass, [r.job.id])
+                        let ok_write = r.written() || r.matched()
+                        if ok_write { let _ = wm.frames.skipped.remove(r.job.id) }
+                        if r.got is .Some(g) {
+                            if wm.frames.is_resting(r.job.id, g, r.job.frame) { let _ = wm.frames.recovery.remove(r.job.id) }
+                            if is_latest { wm.coordinator.table.note_observed_frame(r.job.id, g) }
+                            if ok_write {
+                                if is_latest { wm.frames.landed.insert(r.job.id, (r.job.frame, g)) }
                             } else if is_latest {
                                 let _ = wm.frames.landed.remove(r.job.id)
-                                if !r.written() {
-                                    let _ = wm.frames.skipped.insert(r.job.id)
+                                if wm.frames.skipped.insert(r.job.id) {
+                                    fx.push(.Log(LogLine.stamped(.Info, "frames: window ${r.job.id.get()} of pid ${r.job.pid.get()} skipped during write; will retry")))
                                 }
                             }
-                        }
-                        if wm.coordinator.workspaces.get_view(ws_num) is .Some(ws) {
-                            let sizes = wm.workspace_minimum_sizes(ws)
-                            let _ = wm.coordinator.set_workspace_minimum_sizes(ws_num, move sizes)
-                        }
-                        if wm.config.animations.enabled {
-                            let arrived: Vec<gary_wm.types.WindowId> = []
-                            for i in 0..pass.layout.order.len() {
-                                let wid = pass.layout.order[i]
-                                if !pass.gone.contains(wid) {
-                                    arrived.push(wid)
-                                }
-                            }
-                            if !arrived.is_empty() {
-                                wm.borders_arrived(arrived.view_of(), mut fx)
-                            }
+                            if wm.park_table.state(r.job.id).is_some() && is_latest { wm.park_observed_frame(r.job.id, g, mut fx) }
+                        } else if is_latest {
+                            let _ = wm.frames.landed.remove(r.job.id)
+                            if !r.written() { let _ = wm.frames.skipped.insert(r.job.id) }
                         }
                     }
-                }
+                    if wm.coordinator.workspaces.get_view(ws_num) is .Some(ws) {
+                        let sizes = wm.workspace_minimum_sizes(ws)
+                        let _ = wm.coordinator.set_workspace_minimum_sizes(ws_num, move sizes)
+                    }
+                    if wm.config.animations.enabled {
+                        let arrived: Vec<gary_wm.types.WindowId> = []
+                        for wid in pass.layout.order { if !pass.gone.contains(wid) { arrived.push(wid) } }
+                        if !arrived.is_empty() { wm.borders_arrived(arrived.view_of(), mut fx) }
+                    }
+                },
             }
-            let gone_items = pass.gone.items_view()
-            for i in 0..gone_items.len() {
-                let w = gone_items[i]
-                let same_or_absent = match wm.coordinator.table.get(w) {
-                    .None => true,
-                    .Some(win) => pass.pids.get_cloned(w) == .Some(win.pid),
-                }
+            for w in pass.gone.items_view() {
+                let same_or_absent = match wm.coordinator.table.get(w) { .None => true, .Some(win) => pass.pids.get_cloned(w) == .Some(win.pid) }
                 if same_or_absent {
                     let _ = wm.frames.landed.remove(w)
                     let _ = wm.frames.learned.remove(w)
@@ -677,20 +394,11 @@ pub fn Wm.frames_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>) 
         .File { id, result } => {
             if wm.frames.min_load == .Loading(id) {
                 wm.frames.min_load = .Loaded
-                let loaded = match move result {
-                    .Ok(.Contents(b)) => decode_minimums(b.view_of()),
-                    _ => std.OrderedMap.new(),
-                }
+                let loaded = match move result { .Ok(.Contents(b)) => decode_minimums(b.view_of()), _ => std.OrderedMap.new() }
                 let old = std.mem.replace(mut wm.frames.apps, move loaded)
                 let changed = false
-                old.for_each { app, size =>
-                    if wm.frames.grow_min(app.clone(), size) {
-                        changed = true
-                    }
-                }
-                if changed {
-                    wm.frames_save_minimums(mut fx)
-                }
+                old.for_each { app, size => if wm.frames.grow_min(app.clone(), size) { changed = true } }
+                if changed { wm.frames_save_minimums(mut fx) }
             }
         }
         _ => {}
@@ -698,59 +406,34 @@ pub fn Wm.frames_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>) 
 }
 
 priv fn Wm.frames_save_minimums(mut wm: Wm, mut fx: Vec<Effect>) {
-    if wm.frames.min_load == .Loaded {
-        if encode_minimums(wm.frames.apps) is .Some(b) {
-            let _ = wm.frames_file(MINIMUMS_FILE, .Write(move b), mut fx)
-        }
+    if wm.frames.min_load == .Loaded && encode_minimums(wm.frames.apps) is .Some(b) {
+        let _ = wm.frames_file(MINIMUMS_FILE, .Write(move b), mut fx)
     }
 }
 
 pub fn Wm.probe_skipped_frames(mut wm: Wm) {
-    if !wm.tiling().is_on() || wm.layout_paused() || wm.frames.skipped.is_empty() {
-        return
-    }
+    if !wm.tiling().is_on() || wm.layout_paused() || wm.frames.skipped.is_empty() { return }
     let skipped = std.mem.replace(mut wm.frames.skipped, Set.new())
-    let items = skipped.items_view()
-    for i in 0..items.len() {
-        let wid = items[i]
-        if wm.park_table.state(wid).is_some() {
-            continue
-        }
-        let ws_opt: Option<gary_wm.config.WorkspaceNumber> = match wm.coordinator.placement(wid) {
-            .Some(p) if !p.floating => p.workspace,
-            _ => .None,
-        }
-        if ws_opt is .Some(ws) {
-            if wm.virtual_ws.is_workspace_visible(ws) {
-                wm.coordinator.mark_flush(ws, .Snap)
-            } else {
-                let _ = wm.frames.skipped.insert(wid)
-            }
+    for wid in skipped.items_view() {
+        if wm.park_table.state(wid).is_some() { continue }
+        if wm.coordinator.placement(wid) is .Some(p) && !p.floating && p.workspace is .Some(ws) {
+            if wm.virtual_ws.is_workspace_visible(ws) { wm.coordinator.mark_flush(ws, .Snap) }
+            else { let _ = wm.frames.skipped.insert(wid) }
         }
     }
 }
 
-pub fn Wm.workspace_minimum_sizes(
-    wm: Wm,
-    ws: view gary_wm.layout.Workspace,
-) -> std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> {
+pub fn Wm.workspace_minimum_sizes(wm: Wm, ws: view gary_wm.layout.Workspace) -> std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> {
     let out: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> = std.OrderedMap.new()
-    let wins = ws.windows()
-    for i in 0..wins.len() {
-        let id = wins[i]
+    for id in ws.windows() {
         let sz_opt: Option<gary_wm.types.Size> = match wm.frames.learned.get_cloned(id) {
             .Some(s) => .Some(s),
             .None => match wm.coordinator.table.get(id) {
-                .Some(w) => match w.bundle_id {
-                    .Some(b) => wm.frames.apps.get_cloned(b),
-                    .None => .None,
-                },
+                .Some(w) => match w.bundle_id { .Some(b) => wm.frames.apps.get_cloned(b), .None => .None },
                 .None => .None,
             },
         }
-        if sz_opt is .Some(s) {
-            out.insert(id, s)
-        }
+        if sz_opt is .Some(s) { out.insert(id, s) }
     }
     out
 }
@@ -762,78 +445,58 @@ priv fn Wm.recovery_file_at(mut wm: Wm, move path: str, move op: FileOp, mut fx:
 }
 
 priv fn Wm.recovery_file(mut wm: Wm, move op: FileOp, mut fx: Vec<Effect>) -> RequestId {
-    let path = wm.recovery.path.clone()
-    wm.recovery_file_at(move path, move op, mut fx)
+    wm.recovery_file_at(wm.recovery.path.clone(), move op, mut fx)
 }
 
 pub fn Wm.recovery_cancel_pending_save(mut wm: Wm, mut fx: Vec<Effect>) {
-    if wm.recovery.save is .Some(tok) {
-        wm.recovery.save = .None
-        cancel_timer(mut fx, .JournalSave, tok)
-    }
+    if wm.recovery.save is .Some(tok) { wm.recovery.save = .None; cancel_timer(mut fx, .JournalSave, tok) }
 }
 
 priv fn Wm.recovery_record_entries(mut wm: Wm) -> bool {
-    let rec = std.mem.replace(mut wm.recovery, Recovery.new("", WallTime.EPOCH))
-    let changed = rec.record_entries_into(wm.coordinator.table, { w => wm.park_table.is_parked_or_settling(w) })
-    wm.recovery = move rec
-    changed
+    let table = wm.coordinator.table
+    let pt = wm.park_table
+    wm.recovery.record_entries_into(table, { w => pt.is_parked_or_settling(w) })
 }
 
 priv fn Wm.recovery_record_with_timer(mut wm: Wm, mut fx: Vec<Effect>) {
-    let rec = std.mem.replace(mut wm.recovery, Recovery.new("", WallTime.EPOCH))
-    let toks = std.mem.replace(mut wm.tokens, Tokens.new())
-    rec.record_into(wm.coordinator.table, { w => wm.park_table.is_parked_or_settling(w) }, mut toks, mut fx)
-    wm.tokens = move toks
-    wm.recovery = move rec
+    let table = wm.coordinator.table
+    let pt = wm.park_table
+    wm.recovery.record_into(table, { w => pt.is_parked_or_settling(w) }, mut wm.tokens, mut fx)
 }
 
 pub fn Wm.recovery_resume_after_logout_burst(mut wm: Wm, mut fx: Vec<Effect>) {
-    if !(wm.recovery.phase is .Started(.Recording)) {
-        return
-    }
+    if !(wm.recovery.phase is .Started(.Recording)) { return }
     let _ = wm.recovery_record_entries()
-    if wm.recovery.save.is_none() {
-        wm.recovery.save = .Some(arm_timer(mut wm.tokens, mut fx, .JournalSave, JOURNAL_SAVE_DELAY))
-    }
+    if wm.recovery.save.is_none() { wm.recovery.save = .Some(arm_timer(mut wm.tokens, mut fx, .JournalSave, JOURNAL_SAVE_DELAY)) }
 }
 
 priv fn Wm.recovery_save(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    if wm.logout_guard.is_burst_active(wm.now) {
-        return
-    }
+    if wm.logout_guard.is_burst_active(wm.now) { return }
     let op: FileOp = if wm.recovery.entries.is_empty() {
         .Remove
     } else {
         let windows: Vec<JournalEntry> = []
         wm.recovery.entries.for_each { wid, e =>
             let out = e.clone()
-            if wm.virtual_ws.workspace_of(wid) is .Some(ws) {
-                out.workspace = .Some(ws)
-            }
+            if wm.virtual_ws.workspace_of(wid) is .Some(ws) { out.workspace = .Some(ws) }
             windows.push(move out)
         }
         let active_workspaces: std.OrderedMap<str, gary_wm.config.WorkspaceNumber> = std.OrderedMap.new()
         wm.virtual_ws.displays().for_each { uuid, state =>
-            if state.active() is .Some(ws) {
-                active_workspaces.insert(uuid.raw.clone(), ws)
-            }
+            if state.active() is .Some(ws) { active_workspaces.insert(uuid.raw.clone(), ws) }
         }
-        let file = JournalFile {
-            pid: Apps.own_pid().value,
+        let Some(b) = encode_journal(JournalFile {
+            pid: Apps.own_pid().get(),
             launched: wm.recovery.launched,
             boot_session_uuid: Settings.boot_session_uuid(),
             active_workspaces: move active_workspaces,
             windows: move windows,
-        }
-        let Some(b) = encode_journal(file) else { return }
+        }) else { return }
         .Write(move b)
     }
     let is_write = op is .Write(_)
     let id = wm.recovery_file(move op, mut fx)
-    if is_write {
-        let _ = wm.recovery.pending_writes.insert(id)
-    }
+    if is_write { let _ = wm.recovery.pending_writes.insert(id) }
 }
 
 pub fn Wm.recovery_mark_dirty(mut wm: Wm, mut fx: Vec<Effect>) {
@@ -847,26 +510,15 @@ pub fn Wm.recovery_mark_dirty(mut wm: Wm, mut fx: Vec<Effect>) {
 }
 
 pub fn Wm.recovery_flush_before_park(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    if !(wm.recovery.phase is .Started(.Recording)) || wm.logout_guard.is_burst_active(wm.now) {
-        return
-    }
+    if !(wm.recovery.phase is .Started(.Recording)) || wm.logout_guard.is_burst_active(wm.now) { return }
     let changed = wm.recovery_record_entries()
-    let had_pending = if wm.recovery.save is .Some(tok) {
-        wm.recovery.save = .None
-        cancel_timer(mut fx, .JournalSave, tok)
-        true
-    } else {
-        false
-    }
-    if changed || had_pending {
-        wm.recovery_save(mut fx)
-    }
+    let had_pending = if wm.recovery.save is .Some(tok) { wm.recovery.save = .None; cancel_timer(mut fx, .JournalSave, tok); true } else { false }
+    if changed || had_pending { wm.recovery_save(mut fx) }
 }
 
 pub fn Wm.recovery_start(mut wm: Wm, mut fx: Vec<Effect>) {
     let .Unstarted(mode) = wm.recovery.phase else { return }
-    let read = wm.recovery_file(.Read, mut fx)
-    wm.recovery.phase = .Loading { read: read, mode: mode }
+    wm.recovery.phase = .Loading { read: wm.recovery_file(.Read, mut fx), mode: mode }
 }
 
 pub fn Wm.recovery_resume(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
@@ -877,13 +529,8 @@ pub fn Wm.recovery_resume(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
         .LoadingForRestore { read, mode } => .LoadingForRestore { read: read, mode: mode },
     }
     let moved: Set<gary_wm.types.WindowId> = Set.new()
-    let failed_ids_set = wm.recovery.failed.ids()
-    let failed_ids = failed_ids_set.items_view()
-    for i in 0..failed_ids.len() {
-        let id = failed_ids[i]
-        if wm.recovery.failed.moved_by_hand(id, observe_window_position(id)) {
-            let _ = moved.insert(id)
-        }
+    for id in wm.recovery.failed.ids().items_view() {
+        if wm.recovery.failed.moved_by_hand(id, observe_window_position(id)) { let _ = moved.insert(id) }
     }
     let _ = wm.recovery.drop_entries { id, _e => !moved.contains(id) }
     wm.recovery.failed.clear()
@@ -891,45 +538,25 @@ pub fn Wm.recovery_resume(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
 }
 
 pub fn Wm.recovery_window_changed(mut wm: Wm, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) {
-    if wm.park_table.is_parked_or_settling(id) || wm.logout_guard.is_burst_active(wm.now) {
-        return
-    }
-    if !(wm.recovery.phase is .Started(.Recording)) {
-        return
-    }
-    if wm.coordinator.table.get(id) is .Some(w) {
-        if w.is_normal() {
-            let expected = (w.id.value, w.pid.value, JournalDate.from_wall(w.first_seen_wall))
-            let same = match wm.recovery.entries.get_view(id) {
-                .Some(e) => e.identity() == expected,
-                .None => false,
-            }
-            if !same {
-                wm.recovery_record_with_timer(mut fx)
-            }
+    if wm.park_table.is_parked_or_settling(id) || wm.logout_guard.is_burst_active(wm.now) || !(wm.recovery.phase is .Started(.Recording)) { return }
+    if wm.coordinator.table.get(id) is .Some(w) && w.is_normal() {
+        let expected = (w.id.get(), w.pid.get(), JournalDate.from_wall(w.first_seen_wall))
+        if !(wm.recovery.entries.get_view(id) is .Some(e) && e.identity() == expected) {
+            wm.recovery_record_with_timer(mut fx)
         }
     }
 }
 
 pub fn Wm.recovery_record(mut wm: Wm, mut fx: Vec<Effect>) {
-    if wm.logout_guard.is_burst_active(wm.now) {
-        return
-    }
-    wm.recovery_record_with_timer(mut fx)
+    if !wm.logout_guard.is_burst_active(wm.now) { wm.recovery_record_with_timer(mut fx) }
 }
 
 pub fn Wm.recovery_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
     if id.kind == .JournalSave && wm.recovery.save == .Some(id.token) {
         wm.recovery.save = .None
         wm.recovery_save(mut fx)
-    } else if id.kind == .RestorePoll {
-        let matches = match wm.recovery.restore {
-            .Writing { deadline, .. } => deadline == id.token,
-            _ => false,
-        }
-        if matches {
-            wm.restore_after_write(mut fx)
-        }
+    } else if id.kind == .RestorePoll && wm.recovery.restore is .Writing { deadline, .. } && deadline == id.token {
+        wm.restore_after_write(mut fx)
     }
 }
 
@@ -945,9 +572,7 @@ pub fn Wm.recovery_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>
         }
         return
     }
-    if wm.recovery.loading() != .Some(id) {
-        return
-    }
+    if wm.recovery.loading() != .Some(id) { return }
     let (mode, restore): (RecoveryMode, bool) = match wm.recovery.phase {
         .Loading { mode, .. } => (mode, false),
         .LoadingForRestore { mode, .. } => (mode, true),
@@ -959,132 +584,77 @@ pub fn Wm.recovery_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>
             .Some(j) => .Some(move j),
             .None => {
                 if !b.is_empty() {
-                    let corrupt_path = corrupt_journal_path(wm.recovery.path)
-                    let wid = wm.recovery_file_at(move corrupt_path, .Write(b.clone()), mut fx)
+                    let wid = wm.recovery_file_at(corrupt_journal_path(wm.recovery.path), .Write(b.clone()), mut fx)
                     let _ = wm.recovery.pending_writes.insert(wid)
                 }
                 match salvage_journal(b.view_of()) {
                     .Some(j) => {
-                        fx.push(log_effect(
-                            .Warning,
-                            "recovery: journal was corrupt; salvaged ${j.windows.len()} entries and quarantined raw file",
-                        ))
+                        fx.push(log_effect(.Warning, "recovery: journal was corrupt; salvaged ${j.windows.len()} entries and quarantined raw file"))
                         .Some(move j)
                     }
                     .None => {
-                        if !b.is_empty() {
-                            fx.push(log_effect(.Warning, "recovery: journal was corrupt and unparseable; quarantined raw file"))
-                        }
+                        if !b.is_empty() { fx.push(log_effect(.Warning, "recovery: journal was corrupt and unparseable; quarantined raw file")) }
                         .None
                     }
                 }
             }
         }
-        let cur_boot = Settings.boot_session_uuid()
-        if move decoded is .Some(j) {
-            if j.pid != Apps.own_pid().value {
-                if !boot_session_matches(j.boot_session_uuid, cur_boot) {
-                    fx.push(log_effect(.Info, "recovery: ignoring stale journal from a previous boot session"))
-                } else {
-                    let max_ws = wm.config.workspaces.value
-                    let switched_displays: Vec<DisplayUuid> = []
-                    j.active_workspaces.for_each { disp_str, saved_ws =>
-                        let uuid = DisplayUuid.new(disp_str.clone())
-                        if saved_ws.value <= max_ws
-                            && wm.virtual_ws.display_of(saved_ws) == .Some(uuid)
-                            && !wm.display_suspended(uuid)
-                            && wm.active_workspace_on(uuid) != .Some(saved_ws)
-                        {
-                            let sw_ok = wm.try_switch_workspace(saved_ws)
-                            if sw_ok {
-                                let already = for i in 0..switched_displays.len() {
-                                    if switched_displays[i] == uuid { break true }
-                                } else {
-                                    false
-                                }
-                                if !already { switched_displays.push(move uuid) }
-                            }
-                        }
-                    }
-                    let disps = wm.displays.displays()
-                    let loaded_ids: Vec<gary_wm.types.WindowId> = []
-                    let restored_ws: Vec<(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)> = []
-                    for entry in move j.windows {
-                        let e = move entry
-                        let Some(wid) = e.window() else { continue }
-                        let Some(w) = wm.coordinator.table.get(wid) else { continue }
-                        let launched = if w.pid.value == e.pid {
-                            match Apps.app(w.pid) {
-                                .Some(a) => match a.launched {
-                                    .Some(l) => JournalDate.from_wall(l),
-                                    .None => JournalDate.DISTANT_PAST,
-                                },
-                                .None => JournalDate.DISTANT_PAST,
-                            }
-                        } else {
-                            JournalDate.DISTANT_PAST
-                        }
-                        if w.pid.value != e.pid
-                            || w.bundle_id != e.bundle_id
-                            || launched.raw.is_nan()
-                            || e.first_seen.raw.is_nan()
-                            || launched.raw > e.first_seen.raw
-                        {
-                            fx.push(log_effect(.Warning, "recovery: window ${e.id} is now another window, not restoring it"))
-                            continue
-                        }
-                        e.first_seen = JournalDate.from_wall(w.first_seen_wall)
-                        if e.workspace is .Some(saved_ws) {
-                            if saved_ws.value <= max_ws && wm.virtual_ws.display_of(saved_ws).is_some() {
-                                restored_ws.push((w.id, saved_ws))
-                            }
-                        }
-                        if !e.frame.is_null() {
-                            let on_any = for i in 0..disps.len() {
-                                if rects_intersect(disps[i].frame, e.frame) { break true }
-                            } else {
-                                false
-                            }
-                            if on_any && !wm.pre_park_frames.contains(w.id) {
-                                wm.pre_park_frames.insert(w.id, e.frame)
-                            }
-                        }
-                        loaded_ids.push(w.id)
-                        wm.recovery.entries.insert(w.id, move e)
-                        let _ = wm.recovery.carried.insert(w.id)
-                    }
-                    for pair in move restored_ws {
-                        let wid = pair.0
-                        let saved_ws = pair.1
-                        let old_ws = wm.virtual_ws.workspace_of(wid)
-                        wm.virtual_ws.assign_window(wid, saved_ws)
-                        if wm.coordinator.tracked.get_cloned(wid) is .Some(.Tiling(.Tiled { workspace, departing, tabs })) {
-                            if workspace != saved_ws {
-                                wm.migrate_tiled_window(wid, workspace, saved_ws, departing, tabs, true, mut fx)
-                                if old_ws is .Some(old) {
-                                    wm.coordinator.mark_flush(old, .Animate)
-                                }
-                            }
-                        }
-                        wm.borders_mark_window(wid)
-                    }
-                    for wid in loaded_ids {
-                        if wm.virtual_ws.is_window_visible(wid) && !wm.park_table.is_parked_or_settling(wid) {
-                            let _ = wm.pre_park_frames.remove(wid)
-                        }
-                    }
-                    if !switched_displays.is_empty() {
-                        let single: Option<DisplayUuid> = if switched_displays.len() == 1 { .Some(switched_displays[0].clone()) } else { .None }
-                        wm.follow_own_switch_on(move single, mut fx)
-                        wm.borders_workspaces_changed(mut fx)
-                        wm.ui_refresh(mut fx)
-                    }
-                    fx.push(log_effect(
-                        .Info,
-                        "recovery: ${wm.recovery.carried.len()} windows from the previous session (pid ${j.pid}) can be restored",
-                    ))
-                    wm.recovery_save(mut fx)
+        if move decoded is .Some(j) && j.pid != Apps.own_pid().get() {
+            if !boot_session_matches(j.boot_session_uuid, Settings.boot_session_uuid()) {
+                fx.push(log_effect(.Info, "recovery: ignoring stale journal from a previous boot session"))
+            } else {
+                let max_ws = wm.config.workspaces.get()
+                let switched: Vec<DisplayUuid> = []
+                j.active_workspaces.for_each { disp_str, saved_ws =>
+                    let uuid = DisplayUuid.new(disp_str.clone())
+                    if saved_ws.get() <= max_ws && wm.virtual_ws.display_of(saved_ws) == .Some(uuid)
+                        && !wm.display_suspended(uuid) && wm.active_workspace_on(uuid) != .Some(saved_ws)
+                        && wm.try_switch_workspace(saved_ws) && !switched.contains(uuid)
+                    { switched.push(move uuid) }
                 }
+                let disps = wm.displays.displays()
+                let loaded_ids: Vec<gary_wm.types.WindowId> = []
+                let restored_ws: Vec<(gary_wm.types.WindowId, gary_wm.config.WorkspaceNumber)> = []
+                for e in move j.windows {
+                    let Some(wid) = e.window() else { continue }
+                    let Some(w) = wm.coordinator.table.get(wid) else { continue }
+                    let launched = if w.pid.get() == e.pid && Apps.app(w.pid) is .Some(a) && a.launched is .Some(l) {
+                        JournalDate.from_wall(l)
+                    } else { JournalDate.DISTANT_PAST }
+                    if w.pid.get() != e.pid || w.bundle_id != e.bundle_id || launched.raw.is_nan() || e.first_seen.raw.is_nan() || launched.raw > e.first_seen.raw {
+                        fx.push(log_effect(.Warning, "recovery: window ${e.id} is now another window, not restoring it"))
+                        continue
+                    }
+                    e.first_seen = JournalDate.from_wall(w.first_seen_wall)
+                    if e.workspace is .Some(saved_ws) && saved_ws.get() <= max_ws && wm.virtual_ws.display_of(saved_ws).is_some() {
+                        restored_ws.push((w.id, saved_ws))
+                    }
+                    if !e.frame.is_null() && on_any_display(disps, e.frame) && !wm.pre_park_frames.contains(w.id) {
+                        wm.pre_park_frames.insert(w.id, e.frame)
+                    }
+                    loaded_ids.push(w.id)
+                    wm.recovery.entries.insert(w.id, move e)
+                    let _ = wm.recovery.carried.insert(w.id)
+                }
+                for (wid, saved_ws) in move restored_ws {
+                    let old_ws = wm.virtual_ws.workspace_of(wid)
+                    wm.virtual_ws.assign_window(wid, saved_ws)
+                    if wm.coordinator.tracked.get_cloned(wid) is .Some(.Tiling(.Tiled { workspace, departing, tabs })) && workspace != saved_ws {
+                        wm.migrate_tiled_window(wid, workspace, saved_ws, departing, tabs, true, mut fx)
+                        if old_ws is .Some(old) { wm.coordinator.mark_flush(old, .Animate) }
+                    }
+                    wm.borders_mark_window(wid)
+                }
+                for wid in loaded_ids {
+                    if wm.virtual_ws.is_window_visible(wid) && !wm.park_table.is_parked_or_settling(wid) { let _ = wm.pre_park_frames.remove(wid) }
+                }
+                if !switched.is_empty() {
+                    wm.follow_own_switch_on(if switched.len() == 1 { .Some(switched[0].clone()) } else { .None }, mut fx)
+                    wm.borders_workspaces_changed(mut fx)
+                    wm.ui_refresh(mut fx)
+                }
+                fx.push(log_effect(.Info, "recovery: ${wm.recovery.carried.len()} windows from the previous session (pid ${j.pid}) can be restored"))
+                wm.recovery_save(mut fx)
             }
         }
     }
@@ -1095,153 +665,77 @@ pub fn Wm.recovery_completed(mut wm: Wm, move c: Completion, mut fx: Vec<Effect>
             wm.park_hidden_workspaces(mut fx)
         }
     }
-    if restore {
-        wm.recovery_restore(mut fx)
-    }
+    if restore { wm.recovery_restore(mut fx) }
 }
 
 priv fn is_stranded_frame(frame: gary_wm.types.Rect, displays: [DisplayInfo]) -> bool {
-    if is_offscreen_on_all_displays(frame, displays) {
+    if is_offscreen_on_all_displays(frame, displays) { return true }
+    for d in displays { if is_parked_at(frame, plan_park(frame.size, d, displays), d) { return true } }
+    false
+}
+
+priv fn Wm.patch_stranded_journal_entry(mut wm: Wm, wid: gary_wm.types.WindowId, target: gary_wm.types.Rect, displays: [DisplayInfo]) -> bool {
+    if wm.recovery.entries.get_cloned(wid) is .Some(entry) && is_stranded_frame(entry.frame, displays) {
+        entry.frame = target
+        wm.recovery.entries.insert(wid, move entry)
         return true
-    }
-    for i in 0..displays.len() {
-        let d = displays[i]
-        let plan = plan_park(frame.size, d, displays)
-        if is_parked_at(frame, plan, d) {
-            return true
-        }
     }
     false
 }
 
 priv fn Wm.rescue_stranded_parked_windows(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    let live_ids: Vec<gary_wm.types.WindowId> = []
-    wm.coordinator.table.windows.for_each { wid, _w => live_ids.push(wid) }
+    let live_ids = wm.coordinator.table.windows.keys()
     wm.rescue_stranded_windows(live_ids.view_of(), mut fx)
 }
 
 pub fn Wm.rescue_stranded_windows(mut wm: Wm, ids: [gary_wm.types.WindowId], mut fx: Vec<Effect>) needs { Observe } {
-    if !wm.tiling().is_on() || wm.layout_paused() {
-        return
-    }
+    if !wm.tiling().is_on() || wm.layout_paused() { return }
     let displays_slice = wm.displays.displays()
-    if displays_slice.is_empty() {
-        return
-    }
+    if displays_slice.is_empty() { return }
     let displays: Vec<DisplayInfo> = Vec.with_capacity(displays_slice.len())
-    for i in 0..displays_slice.len() {
-        displays.push(displays_slice[i].clone())
-    }
+    for d in displays_slice { displays.push(d.clone()) }
     let fallback = main_or_first_display(displays.view_of())
     let rescue_jobs: Vec<(gary_wm.types.WindowId, gary_wm.types.Rect)> = []
     let journal_dirty = false
-    for i in 0..ids.len() {
-        let wid = ids[i]
+    for wid in ids {
         let Some(w) = wm.coordinator.table.get(wid) else { continue }
-        let w_space = w.space
-        let w_frame = w.frame
-        if !w.is_normal()
-            || wm.is_excluded_native_space(w_space)
-            || wm.is_sticky_or_pip(w)
-            || wm.park_table.state(wid).is_some()
-        {
+        if !w.is_normal() || wm.is_excluded_native_space(w.space) || wm.is_sticky_or_pip(w) || wm.park_table.state(wid).is_some() { continue }
+        if wm.virtual_ws.workspace_of(wid) is .Some(ws) && !wm.virtual_ws.is_workspace_visible(ws) { continue }
+        if !is_stranded_frame(w.frame, displays.view_of()) { continue }
+        let ws_disp: Option<DisplayInfo> = match wm.virtual_ws.workspace_of(wid) { .Some(ws) => wm.workspace_display(ws), .None => .None }
+        let disp: Option<DisplayInfo> = match ws_disp { .Some(d) => .Some(d), .None => fallback }
+        if disp is .Some(d) && wm.display_suspended(d.uuid) { continue }
+        if wm.coordinator.workspace_of(wid) is .Some(ws) && wm.virtual_ws.is_workspace_visible(ws) {
+            let rescued_frame: Option<gary_wm.types.Rect> = match wm.coordinator.workspace_layout_frame(ws, wid) {
+                .Some(r) => .Some(r),
+                .None => match disp { .Some(d) => .Some(clamp_to_display(w.frame, d.visible_area)), .None => .None },
+            }
+            if rescued_frame is .Some(rf) && wm.patch_stranded_journal_entry(wid, rf, displays.view_of()) { journal_dirty = true }
+            wm.coordinator.mark_flush(ws, .Snap)
+            fx.push(log_effect(.Info, "recovery: auto-rescued stranded tiled window ${wid.get()}"))
             continue
-        }
-        if wm.virtual_ws.workspace_of(wid) is .Some(ws) {
-            if !wm.virtual_ws.is_workspace_visible(ws) {
-                continue
-            }
-        }
-        if !is_stranded_frame(w_frame, displays.view_of()) {
-            continue
-        }
-        let ws_disp: Option<DisplayInfo> = match wm.virtual_ws.workspace_of(wid) {
-            .Some(ws) => wm.workspace_display(ws),
-            .None => .None,
-        }
-        let disp: Option<view DisplayInfo> = match ws_disp {
-            .Some(d) => .Some(d),
-            .None => match fallback {
-                .Some(fb) => .Some(fb),
-                .None => .None,
-            },
-        }
-        if disp is .Some(d) {
-            if wm.display_suspended(d.uuid) {
-                continue
-            }
-        }
-        if wm.coordinator.workspace_of(wid) is .Some(ws) {
-            if wm.virtual_ws.is_workspace_visible(ws) {
-                let rescued_frame: Option<gary_wm.types.Rect> = match wm.coordinator.workspace_layout_frame(ws, wid) {
-                    .Some(r) => .Some(r),
-                    .None => match disp {
-                        .Some(d) => .Some(clamp_to_display(w_frame, d.visible_area)),
-                        .None => .None,
-                    },
-                }
-                if rescued_frame is .Some(rescued) {
-                    if wm.recovery.entries.get_cloned(wid) is .Some(entry) {
-                        if is_stranded_frame(entry.frame, displays.view_of()) {
-                            let updated = move entry
-                            updated.frame = rescued
-                            wm.recovery.entries.insert(wid, move updated)
-                            journal_dirty = true
-                        }
-                    }
-                }
-                wm.coordinator.mark_flush(ws, .Snap)
-                fx.push(log_effect(.Info, "recovery: auto-rescued stranded tiled window ${wid.value}"))
-                continue
-            }
         }
         let Some(d) = disp else { continue }
-        let target: gary_wm.types.Rect = match wm.recovery.entries.get_view(wid) {
-            .Some(e) => {
-                if !e.frame.is_null() && !is_stranded_frame(e.frame, displays.view_of()) {
-                    let on_any = for j in 0..displays.len() {
-                        if rects_intersect(displays[j].frame, e.frame) { break true }
-                    } else {
-                        false
-                    }
-                    if on_any { e.frame } else { clamp_to_display(w_frame, d.visible_area) }
-                } else {
-                    clamp_to_display(w_frame, d.visible_area)
-                }
-            }
-            .None => clamp_to_display(w_frame, d.visible_area),
+        let target = match wm.recovery.entries.get_view(wid) {
+            .Some(e) => if !e.frame.is_null() && !is_stranded_frame(e.frame, displays.view_of()) && on_any_display(displays.view_of(), e.frame) {
+                e.frame
+            } else {
+                clamp_to_display(w.frame, d.visible_area)
+            },
+            .None => clamp_to_display(w.frame, d.visible_area),
         }
-        if wm.recovery.entries.get_cloned(wid) is .Some(entry) {
-            if is_stranded_frame(entry.frame, displays.view_of()) {
-                let updated = move entry
-                updated.frame = target
-                wm.recovery.entries.insert(wid, move updated)
-                journal_dirty = true
-            }
-        }
+        if wm.patch_stranded_journal_entry(wid, target, displays.view_of()) { journal_dirty = true }
         rescue_jobs.push((wid, target))
-        fx.push(log_effect(.Info, "recovery: auto-rescued stranded off-screen window ${wid.value}"))
+        fx.push(log_effect(.Info, "recovery: auto-rescued stranded off-screen window ${wid.get()}"))
     }
-    if journal_dirty {
-        wm.recovery_mark_dirty(mut fx)
-    }
-    if !rescue_jobs.is_empty() {
-        wm.submit_park_jobs(move rescue_jobs, mut fx)
-    }
+    if journal_dirty { wm.recovery_mark_dirty(mut fx) }
+    if !rescue_jobs.is_empty() { wm.submit_park_jobs(move rescue_jobs, mut fx) }
 }
 
-pub fn Wm.recovery_restore(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    wm.recovery_restore_with_reply(.None, mut fx)
-}
+pub fn Wm.recovery_restore(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } { wm.recovery_restore_with_reply(.None, mut fx) }
 
-pub fn Wm.recovery_restore_with_reply(
-    mut wm: Wm,
-    move reply_to: Option<ReplyTo>,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    if !(wm.recovery.restore is .Idle || wm.recovery.restore is .AwaitingJournal) {
-        return
-    }
+pub fn Wm.recovery_restore_with_reply(mut wm: Wm, move reply_to: Option<ReplyTo>, mut fx: Vec<Effect>) needs { Observe } {
+    if !(wm.recovery.restore is .Idle || wm.recovery.restore is .AwaitingJournal) { return }
     match wm.recovery.phase {
         .Unstarted(_) => { wm.recovery.phase = .Unstarted(.Paused) }
         .Started(_) => { wm.recovery.phase = .Started(.Paused) }
@@ -1257,8 +751,7 @@ pub fn Wm.recovery_restore_with_reply(
         || !wm.park_table.restoring_windows().is_empty()
         || !wm.park_table.stalled_restores().is_empty()
     if !(wm.recovery.phase is .Started(_)) || (wm.recovery.entries.is_empty() && !has_parked) {
-        let actions = wm.park_table.step(wm.now, .ClearRestoring)
-        park_cancel_emitted_timers(actions.view_of(), mut fx)
+        park_cancel_emitted_timers(wm.park_table.step(wm.now, .ClearRestoring).view_of(), mut fx)
         wm.recovery.restore = .Finished("nothing to restore")
         return
     }
@@ -1266,47 +759,28 @@ pub fn Wm.recovery_restore_with_reply(
     let problems: std.OrderedMap<gary_wm.types.WindowId, gary_wm.frames.RestoreProblem> = std.OrderedMap.new()
     let live: Vec<JournalEntry> = []
     wm.recovery.entries.for_each { id, e =>
-        let matches_live = match wm.coordinator.table.get(id) {
-            .Some(w) => (w.id.value, w.pid.value, JournalDate.from_wall(w.first_seen_wall)) == e.identity(),
-            .None => false,
-        }
+        let matches_live = wm.coordinator.table.get(id) is .Some(w)
+            && (w.id.get(), w.pid.get(), JournalDate.from_wall(w.first_seen_wall)) == e.identity()
         if !matches_live {
             problems.insert(id, .Closed)
         } else {
             let cur_pos = observe_window_position(id)
             if cur_pos != gary_wm.frames.WindowPosition.new(e.frame) {
-                if wm.recovery.failed.moved_by_hand(id, cur_pos) {
-                    problems.insert(id, .MovedByHand)
-                } else {
-                    let on_any = for i in 0..displays.len() {
-                        if rects_intersect(displays[i].frame, e.frame) { break true }
-                    } else {
-                        false
-                    }
-                    if !on_any {
-                        problems.insert(id, .DisplayGone)
-                    } else {
-                        live.push(e.clone())
-                    }
-                }
+                if wm.recovery.failed.moved_by_hand(id, cur_pos) { problems.insert(id, .MovedByHand) }
+                else if !on_any_display(displays.view_of(), e.frame) { problems.insert(id, .DisplayGone) }
+                else { live.push(e.clone()) }
             }
         }
     }
     let covered: Set<gary_wm.types.WindowId> = Set.new()
-    for i in 0..live.len() {
-        if live[i].window() is .Some(wid) { let _ = covered.insert(wid) }
-    }
+    for e in live { if e.window() is .Some(wid) { let _ = covered.insert(wid) } }
     let fallback_display = main_or_first_display(displays.view_of())
     let extra_unjournaled: u64 = 0
-    let tracked = wm.park_table.tracked_windows()
-    for i in 0..tracked.len() {
-        let id = tracked[i]
+    for id in wm.park_table.tracked_windows() {
         if covered.contains(id) { continue }
         let pending_opt: Option<Option<gary_wm.types.Rect>> = match wm.park_table.state(id) {
             .Some(.Settling { .. } | .Parked { .. }) => .Some(.None),
-            .Some(.Restoring { target, .. } | .RestoreStalled { target }) => {
-                .Some(if !target.is_null() { .Some(target) } else { .None })
-            }
+            .Some(.Restoring { target, .. } | .RestoreStalled { target }) => .Some(if !target.is_null() { .Some(target) } else { .None }),
             .Some(.Exempt) | .None => .None,
         }
         let Some(pending_target) = pending_opt else { continue }
@@ -1316,55 +790,26 @@ pub fn Wm.recovery_restore_with_reply(
             .Some(f) if !f.is_null() => f,
             _ => match pending_target {
                 .Some(f) => f,
-                .None => match wm.recovery.entries.get_view(id) {
-                    .Some(e) if !e.frame.is_null() => e.frame,
-                    _ => w.frame,
-                },
+                .None => match wm.recovery.entries.get_view(id) { .Some(e) if !e.frame.is_null() => e.frame, _ => w.frame },
             },
         }
-        let on_any = for j in 0..displays.len() {
-            if rects_intersect(displays[j].frame, base) { break true }
-        } else {
-            false
-        }
-        let target = if !base.is_null() && on_any { base } else { clamp_to_display(base, disp.visible_area) }
-        if !wm.recovery.entries.contains(id) {
-            extra_unjournaled += 1
-        }
+        let target = if !base.is_null() && on_any_display(displays.view_of(), base) { base } else { clamp_to_display(base, disp.visible_area) }
+        if !wm.recovery.entries.contains(id) { extra_unjournaled += 1 }
         live.push(JournalEntry {
-            id: w.id.value,
-            pid: w.pid.value,
-            bundle_id: w.bundle_id.clone(),
-            first_seen: JournalDate.from_wall(w.first_seen_wall),
-            frame: target,
-            workspace: wm.virtual_ws.workspace_of(id),
+            id: w.id.get(), pid: w.pid.get(), bundle_id: w.bundle_id.clone(),
+            first_seen: JournalDate.from_wall(w.first_seen_wall), frame: target, workspace: wm.virtual_ws.workspace_of(id),
         })
     }
-    for i in 0..live.len() {
-        if live[i].window() is .Some(id) {
-            let needs_unpark = wm.park_table.is_parked_or_settling(id)
-                || wm.park_table.is_restore_stalled(id)
-                || (wm.park_table.state(id) is .Some(.Restoring { .. }))
-            if needs_unpark {
-                let actions = wm.park_table.step(wm.now, .UnparkRequested { window: id, target: live[i].frame })
-                park_cancel_emitted_timers(actions.view_of(), mut fx)
-                wm.modal_rescue.note_restored(wm.now, id)
-            }
+    for e in live {
+        if e.window() is .Some(id) && (wm.park_table.is_parked_or_settling(id) || wm.park_table.is_restore_stalled(id) || wm.park_table.state(id) is .Some(.Restoring { .. })) {
+            park_cancel_emitted_timers(wm.park_table.step(wm.now, .UnparkRequested { window: id, target: e.frame }).view_of(), mut fx)
+            wm.modal_rescue.note_restored(wm.now, id)
         }
     }
     wm.cancel_all_park_restore_retries(mut fx)
-    wm.pre_park_frames = std.OrderedMap.new()
-    let timeout = match wm.lifecycle {
-        .Quitting(_) | .Gone => QUIT_ANSWER_TIMEOUT,
-        _ => PAUSE_ANSWER_TIMEOUT,
-    }
-    let run = RestoreRun {
-        total: wm.recovery.entries.len() + extra_unjournaled,
-        live: move live,
-        problems: move problems,
-        results: std.OrderedMap.new(),
-        timeout: timeout,
-    }
+    wm.pre_park_frames.clear()
+    let timeout = if wm.lifecycle is .Quitting(_) | .Gone { QUIT_ANSWER_TIMEOUT } else { PAUSE_ANSWER_TIMEOUT }
+    let run = RestoreRun { total: wm.recovery.entries.len() + extra_unjournaled, live: move live, problems: move problems, results: std.OrderedMap.new(), timeout: timeout }
     if wm.restore_write(run.live.view_of(), mut fx) is .Some(pass) {
         let deadline = arm_timer(mut wm.tokens, mut fx, .RestorePoll, timeout)
         wm.recovery.restore = .Writing { run: move run, pass: pass, deadline: deadline }
@@ -1373,133 +818,71 @@ pub fn Wm.recovery_restore_with_reply(
     }
 }
 
-pub fn Wm.recovery_restored(
-    mut wm: Wm,
-    id: RequestId,
-    move results: Vec<gary_wm.frames.FrameResult>,
-    last: bool,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    let matches = match wm.recovery.restore {
-        .Writing { pass, .. } => pass == id,
-        _ => false,
-    }
-    if !matches {
-        return
-    }
-    let cur = std.mem.replace(mut wm.recovery.restore, .Idle)
-    if move cur is .Writing { run, pass, deadline } {
-        let r = move run
-        for res in move results {
-            r.results.insert(res.job.id, move res)
-        }
-        if last {
-            cancel_timer(mut fx, .RestorePoll, deadline)
-            wm.restore_finish(move r, mut fx)
-        } else {
-            wm.recovery.restore = .Writing { run: move r, pass: pass, deadline: deadline }
-        }
+pub fn Wm.recovery_restored(mut wm: Wm, id: RequestId, move results: Vec<gary_wm.frames.FrameResult>, last: bool, mut fx: Vec<Effect>) needs { Observe } {
+    if !(wm.recovery.restore is .Writing { pass, .. } && pass == id) { return }
+    if std.mem.replace(mut wm.recovery.restore, .Idle) is .Writing { run, pass, deadline } {
+        for res in move results { run.results.insert(res.job.id, move res) }
+        if last { cancel_timer(mut fx, .RestorePoll, deadline); wm.restore_finish(move run, mut fx) }
+        else { wm.recovery.restore = .Writing { run: move run, pass: pass, deadline: deadline } }
     }
 }
 
 priv fn Wm.restore_after_write(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    let cur = std.mem.replace(mut wm.recovery.restore, .Idle)
-    if move cur is .Writing { run, .. } {
-        wm.restore_finish(move run, mut fx)
-    }
+    if std.mem.replace(mut wm.recovery.restore, .Idle) is .Writing { run, .. } { wm.restore_finish(move run, mut fx) }
 }
 
-priv fn Wm.restore_finish(mut wm: Wm, move run: RestoreRun, mut fx: Vec<Effect>) needs { Observe } {
-    let r = move run
-    let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+priv fn Wm.restore_finish(mut wm: Wm, move r: RestoreRun, mut fx: Vec<Effect>) needs { Observe } {
     let all_frames: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect> = std.OrderedMap.new()
-    for i in 0..listed.len() {
-        all_frames.insert(listed[i].id, listed[i].frame)
+    for lw in try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] } {
+        all_frames.insert(lw.id, lw.frame)
     }
-    for i in 0..r.live.len() {
-        let e = r.live[i]
+    for e in r.live {
         let Some(id) = e.window() else { continue }
-        let confirmed_by_ws = match all_frames.get_cloned(id) {
-            .Some(f) => !f.is_null() && !e.frame.is_null() && f.is_close(e.frame, RESTORE_CONFIRM_TOLERANCE),
-            .None => false,
-        }
-        let matched = match r.results.get_view(id) {
-            .Some(res) => res.matched(),
-            .None => false,
-        }
-        if matched || confirmed_by_ws || r.problems.contains(id) {
-            if all_frames.get_cloned(id) is .Some(f) {
-                if wm.park_table.state(id).is_some() {
-                    wm.park_observed_frame(id, f, mut fx)
-                }
-            }
+        let confirmed = all_frames.get_cloned(id) is .Some(f) && !f.is_null() && !e.frame.is_null() && f.is_close(e.frame, RESTORE_CONFIRM_TOLERANCE)
+        let matched = r.results.get_view(id) is .Some(res) && res.matched()
+        if matched || confirmed || r.problems.contains(id) {
+            if all_frames.get_cloned(id) is .Some(f) && wm.park_table.state(id).is_some() { wm.park_observed_frame(id, f, mut fx) }
             continue
         }
-        let p: gary_wm.frames.RestoreProblem = match r.results.get_view(id) {
+        r.problems.insert(id, match r.results.get_view(id) {
             .None => .NoAnswer { seconds: r.timeout.ns / 1_000_000_000 },
-            .Some(res) => match res.got {
-                .Some(got) => .WrongFrame { got: got, wanted: e.frame },
-                .None => .Unreadable { wanted: e.frame },
-            },
-        }
-        r.problems.insert(id, move p)
+            .Some(res) => match res.got { .Some(got) => .WrongFrame { got: got, wanted: e.frame }, .None => .Unreadable { wanted: e.frame } },
+        })
     }
     let retry: Set<gary_wm.types.WindowId> = Set.new()
     r.problems.for_each { id, p =>
         if p.retries() { let _ = retry.insert(id) }
-    }
-    r.problems.for_each { id, p =>
-        let tail = if retry.contains(id) { ", kept to try again" } else { "" }
-        fx.push(log_effect(.Warning, "recovery: window ${id.value}: $p$tail"))
+        fx.push(log_effect(.Warning, "recovery: window ${id.get()}: $p${if p.retries() { ", kept to try again" } else { "" }}"))
     }
     let ok_count = if r.total >= r.problems.len() { r.total - r.problems.len() } else { 0 }
-    let suffix = if r.problems.is_empty() { "" } else { ", see the log for the rest" }
-    let summary = "restored $ok_count of ${r.total} windows$suffix"
+    let summary = "restored $ok_count of ${r.total} windows${if r.problems.is_empty() { "" } else { ", see the log for the rest" }}"
     let _ = wm.recovery.drop_entries { id, _e => retry.contains(id) }
     wm.recovery.failed.keep(retry)
-    let retry_items = retry.items_view()
-    for i in 0..retry_items.len() {
-        let id = retry_items[i]
-        wm.recovery.failed.remember(id, observe_window_position(id))
-    }
-    let actions = wm.park_table.step(wm.now, .ClearRestoring)
-    park_cancel_emitted_timers(actions.view_of(), mut fx)
+    for id in retry.items_view() { wm.recovery.failed.remember(id, observe_window_position(id)) }
+    park_cancel_emitted_timers(wm.park_table.step(wm.now, .ClearRestoring).view_of(), mut fx)
     wm.recovery_save(mut fx)
     fx.push(log_effect(.Info, "recovery: $summary"))
     wm.recovery.restore = .Finished(move summary)
 }
 
-priv fn Wm.restore_write(
-    mut wm: Wm,
-    entries: [JournalEntry],
-    mut fx: Vec<Effect>,
-) -> Option<RequestId> needs { Observe } {
-    if entries.is_empty() {
-        return .None
-    }
+priv fn Wm.restore_write(mut wm: Wm, entries: [JournalEntry], mut fx: Vec<Effect>) -> Option<RequestId> needs { Observe } {
+    if entries.is_empty() { return .None }
     let on_screen = try { WindowServer.window_list(.OnScreen)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
     let stack: std.OrderedMap<gary_wm.types.WindowId, u64> = std.OrderedMap.new()
-    for i in 0..on_screen.len() {
-        if !stack.contains(on_screen[i].id) {
-            stack.insert(on_screen[i].id, i)
-        }
-    }
+    for i in 0..on_screen.len() { if !stack.contains(on_screen[i].id) { stack.insert(on_screen[i].id, i) } }
     let order: Vec<gary_wm.types.WindowId> = []
     let lf: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Rect> = std.OrderedMap.new()
     let pids: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Pid> = std.OrderedMap.new()
-    for i in 0..entries.len() {
-        let e = entries[i]
+    for e in entries {
         if e.window() is .Some(id) {
             order.push(id)
             lf.insert(id, e.frame)
-            if gary_wm.types.Pid.new(e.pid) is .Some(pid) {
-                pids.insert(id, pid)
-            }
+            if gary_wm.types.Pid.new(e.pid) is .Some(pid) { pids.insert(id, pid) }
         }
     }
     order.sort_by { a, b =>
-        let ka = stack.get_cloned(a) ?? 18446744073709551615u64
-        let kb = stack.get_cloned(b) ?? 18446744073709551615u64
+        let ka = stack.get_cloned(a) ?? std.u64.MAX
+        let kb = stack.get_cloned(b) ?? std.u64.MAX
         if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
     }
     wm.frames_submit(.Restore, gary_wm.layout.Layout.new(move lf, move order), move pids, .None, mut fx)

@@ -1,18 +1,10 @@
 namespace gary_wm_daemon
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub enum WatchFile {
-    Primary,
-    Palette,
-    Theme,
-    Insets,
-}
+pub enum WatchFile { Primary, Palette, Theme, Insets }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
-pub enum ReloadKind {
-    InsetsOnly,
-    Full,
-}
+pub enum ReloadKind { InsetsOnly, Full }
 
 @derive(std.Eq, std.Show)
 pub enum MultiWatchEvent {
@@ -27,145 +19,81 @@ priv service WatchBackend {
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-priv struct WatchDeadline {
-    at: gary_wm.core.Instant,
-    timer: gary_wm.config.TimerId,
-}
+priv struct WatchDeadline { at: gary_wm.core.Instant, timer: gary_wm.config.TimerId }
 
 @derive(std.Copy, std.Eq, std.Show)
-priv struct SlotOutcome {
-    armed_debounce: bool,
-    reloaded: bool,
-}
+priv struct SlotOutcome { armed_debounce: bool, reloaded: bool }
 
 priv struct WatchSlot {
     watcher: gary_wm.config.Watcher,
-    watches: std.OrderedMap<gary_wm.config.WatchId, gary_wm.macos.WatchToken>,
-    pending_debounce: Option<gary_wm.config.TimerId>,
-    retry: Option<WatchDeadline>,
+    watches: std.OrderedMap<gary_wm.config.WatchId, gary_wm.macos.WatchToken> = std.OrderedMap.new(),
+    pending_debounce: Option<gary_wm.config.TimerId> = .None,
+    retry: Option<WatchDeadline> = .None,
 }
 
-pub fn WatchSlot.start(
-    path: str,
-    now: gary_wm.core.Instant,
-) -> (WatchSlot, SlotOutcome) needs { WatchBackend, gary_wm.config.Namespace } {
+pub fn WatchSlot.start(path: str, now: gary_wm.core.Instant) -> (WatchSlot, SlotOutcome) needs { WatchBackend, gary_wm.config.Namespace } {
     let (watcher, init) = gary_wm.config.Watcher.start(path.clone())
-    let slot = WatchSlot {
-        watcher: move watcher,
-        watches: std.OrderedMap.new<gary_wm.config.WatchId, gary_wm.macos.WatchToken>(),
-        pending_debounce: .None,
-        retry: .None,
-    }
+    let slot = WatchSlot { watcher: move watcher }
     let outcome = slot.apply(now, move init)
     (move slot, outcome)
 }
 
-pub fn WatchSlot.step(
-    mut slot: WatchSlot,
-    now: gary_wm.core.Instant,
-    ev: gary_wm.config.WatcherEvent,
-) -> SlotOutcome needs { WatchBackend, gary_wm.config.Namespace } {
-    let eff = slot.watcher.step(ev)
-    slot.apply(now, move eff)
+pub fn WatchSlot.step(mut slot: WatchSlot, now: gary_wm.core.Instant, ev: gary_wm.config.WatcherEvent) -> SlotOutcome needs { WatchBackend, gary_wm.config.Namespace } {
+    slot.apply(now, slot.watcher.step(ev))
 }
 
-pub fn WatchSlot.stop(
-    mut slot: WatchSlot,
-    now: gary_wm.core.Instant,
-) needs { WatchBackend, gary_wm.config.Namespace } {
+pub fn WatchSlot.stop(mut slot: WatchSlot, now: gary_wm.core.Instant) needs { WatchBackend, gary_wm.config.Namespace } {
     let _ = slot.step(now, .Stop)
     let toks: Vec<gary_wm.macos.WatchToken> = []
     slot.watches.for_each { _id, tok => toks.push(tok) }
-    slot.watches = std.OrderedMap.new<gary_wm.config.WatchId, gary_wm.macos.WatchToken>()
-    for t in toks {
-        WatchBackend.unwatch(t)
-    }
+    slot.watches = std.OrderedMap.new()
+    for t in toks { WatchBackend.unwatch(t) }
     slot.pending_debounce = .None
     slot.retry = .None
 }
 
 pub fn WatchSlot.watch_id_for(slot: WatchSlot, token: gary_wm.macos.WatchToken) -> Option<gary_wm.config.WatchId> {
     let found: Option<gary_wm.config.WatchId> = .None
-    slot.watches.for_each { id, tok =>
-        if found.is_none() && tok == token {
-            found = .Some(id)
-        }
-    }
+    slot.watches.for_each { id, tok => if found.is_none() && tok == token { found = .Some(id) } }
     found
 }
 
-pub fn WatchSlot.fire_retry_if_due(
-    mut slot: WatchSlot,
-    now: gary_wm.core.Instant,
-) -> bool needs { WatchBackend, gary_wm.config.Namespace } {
+pub fn WatchSlot.fire_retry_if_due(mut slot: WatchSlot, now: gary_wm.core.Instant) -> bool needs { WatchBackend, gary_wm.config.Namespace } {
     let .Some(d) = slot.retry else { return false }
-    if now < d.at {
-        return false
-    }
+    if now < d.at { return false }
     slot.retry = .None
     let out = slot.step(now, .TimerFired { id: d.timer })
     out.armed_debounce || out.reloaded
 }
 
-pub fn WatchSlot.flush_debounce(
-    mut slot: WatchSlot,
-    now: gary_wm.core.Instant,
-) -> bool needs { WatchBackend, gary_wm.config.Namespace } {
+pub fn WatchSlot.flush_debounce(mut slot: WatchSlot, now: gary_wm.core.Instant) -> bool needs { WatchBackend, gary_wm.config.Namespace } {
     let .Some(timer) = slot.pending_debounce else { return false }
     slot.pending_debounce = .None
     slot.step(now, .TimerFired { id: timer }).armed_debounce
 }
 
-pub fn WatchSlot.apply(
-    mut slot: WatchSlot,
-    now: gary_wm.core.Instant,
-    move initial: Vec<gary_wm.config.WatcherEffect>,
-) -> SlotOutcome needs { WatchBackend, gary_wm.config.Namespace } {
-    let armed_debounce = false
-    let reloaded = false
+pub fn WatchSlot.apply(mut slot: WatchSlot, now: gary_wm.core.Instant, move initial: Vec<gary_wm.config.WatcherEffect>) -> SlotOutcome needs { WatchBackend, gary_wm.config.Namespace } {
+    let (armed_debounce, reloaded) = (false, false)
     let effects = move initial
     while !effects.is_empty() {
         let next: Vec<gary_wm.config.WatcherEffect> = []
         for effect in move effects {
             match move effect {
-                .Watch { watch } => {
-                    match WatchBackend.watch(watch.path) {
-                        .Some(pair) if pair.1 == watch.identity => {
-                            slot.watches.insert(watch.id, pair.0)
-                        }
-                        other => {
-                            if other is .Some(pair) {
-                                WatchBackend.unwatch(pair.0)
-                            }
-                            let fail_fx = slot.watcher.step(.ObservationFailed { id: watch.id })
-                            for f in move fail_fx {
-                                next.push(move f)
-                            }
-                        }
+                .Watch { watch } => match WatchBackend.watch(watch.path) {
+                    .Some(pair) if pair.1 == watch.identity => slot.watches.insert(watch.id, pair.0),
+                    other => {
+                        if other is .Some(pair) { WatchBackend.unwatch(pair.0) }
+                        for f in move slot.watcher.step(.ObservationFailed { id: watch.id }) { next.push(move f) }
                     }
-                }
-                .Unwatch { id } => {
-                    if slot.watches.remove(id) is .Some(t) {
-                        WatchBackend.unwatch(t)
-                    }
-                }
-                .ArmTimer { id, delay_ms } => {
-                    if delay_ms == gary_wm.config.DEBOUNCE_MS {
-                        slot.pending_debounce = .Some(id)
-                        slot.retry = .None
-                        armed_debounce = true
-                    } else {
-                        slot.pending_debounce = .None
-                        slot.retry = .Some(WatchDeadline {
-                            at: now.saturating_add(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() }),
-                            timer: id,
-                        })
-                    }
-                }
-                .CancelTimer => {
+                },
+                .Unwatch { id } => if slot.watches.remove(id) is .Some(t) { WatchBackend.unwatch(t) },
+                .ArmTimer { id, delay_ms } => if delay_ms == gary_wm.config.DEBOUNCE_MS {
+                    slot.pending_debounce = .Some(id); slot.retry = .None; armed_debounce = true
+                } else {
                     slot.pending_debounce = .None
-                    slot.retry = .None
-                }
+                    slot.retry = .Some(WatchDeadline { at: now.saturating_add(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() }), timer: id })
+                },
+                .CancelTimer => { slot.pending_debounce = .None; slot.retry = .None }
                 .Reload => reloaded = true,
             }
         }
@@ -174,15 +102,10 @@ pub fn WatchSlot.apply(
     SlotOutcome { armed_debounce: armed_debounce, reloaded: reloaded }
 }
 
-priv enum SiblingState {
-    Absent,
-    Watching(WatchSlot),
-}
-
 priv struct SiblingWatch {
     kind: WatchFile,
     path: str,
-    state: SiblingState,
+    slot: Option<WatchSlot>,
 }
 
 @derive(std.Eq)
@@ -191,53 +114,27 @@ priv enum DebounceState {
     Pending { at: gary_wm.core.Instant, dirty: Set<WatchFile> },
 }
 
-priv enum WatchLifecycle {
-    Active {
-        primary: WatchSlot,
-        siblings: Vec<SiblingWatch>,
-        debounce: DebounceState,
-    },
-    Stopped,
-}
-
 priv fn arm_debounce(mut debounce: DebounceState, now: gary_wm.core.Instant, file: WatchFile) {
     let at = now.saturating_add(std.time.Duration { ns: (gary_wm.config.DEBOUNCE_MS * 1_000_000u64).to_i64() })
-    let cur = std.mem.replace(mut debounce, .Idle)
-    match move cur {
-        .Idle => {
-            let dirty: Set<WatchFile> = Set.new()
-            let _ = dirty.insert(file)
-            debounce = .Pending { at: at, dirty: move dirty }
-        }
-        .Pending { dirty, .. } => {
-            let d = move dirty
-            let _ = d.insert(file)
-            debounce = .Pending { at: at, dirty: move d }
-        }
+    let dirty: Set<WatchFile> = match std.mem.replace(mut debounce, .Idle) {
+        .Idle => Set.new(),
+        .Pending { dirty, .. } => move dirty,
     }
-}
-
-priv fn reload_kind_for(dirty: Set<WatchFile>) -> ReloadKind {
-    if dirty.len() == 1u64 && dirty.contains(.Insets) {
-        .InsetsOnly
-    } else {
-        .Full
-    }
+    let _ = dirty.insert(file)
+    debounce = .Pending { at: at, dirty: move dirty }
 }
 
 pub struct MultiWatchState {
-    priv lifecycle: WatchLifecycle,
+    priv stopped: bool = false,
+    priv primary: WatchSlot,
+    priv siblings: Vec<SiblingWatch>,
+    priv debounce: DebounceState,
 }
 
-pub fn MultiWatchState.start(
-    config_path: str,
-    now: gary_wm.core.Instant,
-) -> MultiWatchState needs { WatchBackend, gary_wm.config.Namespace } {
+pub fn MultiWatchState.start(config_path: str, now: gary_wm.core.Instant) -> MultiWatchState needs { WatchBackend, gary_wm.config.Namespace } {
     let debounce = DebounceState.Idle
     let (primary, out) = WatchSlot.start(config_path, now)
-    if out.armed_debounce || out.reloaded {
-        arm_debounce(mut debounce, now, .Primary)
-    }
+    if out.armed_debounce || out.reloaded { arm_debounce(mut debounce, now, .Primary) }
     let siblings: Vec<SiblingWatch> = []
     let parent_opt: Option<str> = try { .Some(std.path.parent(config_path)?) } catch { std.NotFound { .. } => .None }
     if parent_opt is .Some(dir) {
@@ -246,344 +143,172 @@ pub fn MultiWatchState.start(
             (.Theme, gary_wm.config.THEME_FILE),
             (.Insets, gary_wm.config.INSETS_FILE),
         ]
-        for pair in specs {
-            let path = std.path.join(dir, pair.1)
-            if path == config_path {
-                continue
-            }
-            let st: SiblingState = if gary_wm.config.Namespace.stat(path).is_some() {
-                let (slot, sib_out) = WatchSlot.start(path, now)
-                if sib_out.armed_debounce || sib_out.reloaded {
-                    arm_debounce(mut debounce, now, pair.0)
-                }
-                .Watching(move slot)
-            } else {
-                .Absent
-            }
-            siblings.push(SiblingWatch { kind: pair.0, path: path, state: move st })
+        for (kind, file) in specs {
+            let path = std.path.join(dir, file)
+            if path == config_path { continue }
+            let slot: Option<WatchSlot> = if gary_wm.config.Namespace.stat(path).is_some() {
+                let (sl, sib_out) = WatchSlot.start(path, now)
+                if sib_out.armed_debounce || sib_out.reloaded { arm_debounce(mut debounce, now, kind) }
+                .Some(move sl)
+            } else { .None }
+            siblings.push(SiblingWatch { kind: kind, path: path, slot: move slot })
         }
     }
-    MultiWatchState {
-        lifecycle: .Active {
-            primary: move primary,
-            siblings: move siblings,
-            debounce: move debounce,
-        },
+    MultiWatchState { primary: move primary, siblings: move siblings, debounce: move debounce }
+}
+
+priv fn multi_watch_is_stopped(s: MultiWatchState) -> bool { s.stopped }
+
+priv fn feed_slot_tokens(mut slot: WatchSlot, tokens: [gary_wm.macos.WatchToken], now: gary_wm.core.Instant, kind: WatchFile, mut debounce: DebounceState) needs { WatchBackend, gary_wm.config.Namespace } {
+    for token in tokens {
+        if slot.watch_id_for(token) is .Some(id) {
+            let out = slot.step(now, .NodeChanged { id: id })
+            if out.armed_debounce || out.reloaded { arm_debounce(mut debounce, now, kind) }
+        }
     }
 }
 
-priv fn multi_watch_is_stopped(s: MultiWatchState) -> bool {
-    s.lifecycle is .Stopped
-}
-
-pub fn MultiWatchState.step(
-    mut s: MultiWatchState,
-    move event: MultiWatchEvent,
-) -> Option<ReloadKind> needs { WatchBackend, gary_wm.config.Namespace } {
-    let cur = std.mem.replace(mut s.lifecycle, .Stopped)
-    match (move cur, move event) {
-        (.Stopped, _) => {
-            s.lifecycle = .Stopped
-            .None
-        }
-        (.Active { primary, siblings, .. }, .Stop) => {
+pub fn MultiWatchState.step(mut s: MultiWatchState, move event: MultiWatchEvent) -> Option<ReloadKind> needs { WatchBackend, gary_wm.config.Namespace } {
+    if s.stopped { return .None }
+    match move event {
+        .Stop => {
             let zero = gary_wm.core.Instant.ZERO
-            let p = move primary
-            p.stop(zero)
-            let sibs = move siblings
-            for sib in move sibs {
-                if move sib.state is .Watching(slot) {
-                    let sl = move slot
-                    sl.stop(zero)
-                }
+            s.primary.stop(zero)
+            for sib in mut s.siblings {
+                if std.mem.replace(mut sib.slot, .None) is .Some(sl) { sl.stop(zero) }
             }
-            s.lifecycle = .Stopped
+            s.debounce = .Idle
+            s.stopped = true
             .None
         }
-        (.Active { primary, siblings, debounce }, .Tokens { tokens, now }) => {
-            let p = move primary
-            let sibs = move siblings
-            let db = move debounce
-            let updated_sibs: Vec<SiblingWatch> = Vec.with_capacity<SiblingWatch>(sibs.len())
-            for token in tokens {
-                if p.watch_id_for(token) is .Some(id) {
-                    let out = p.step(now, .NodeChanged { id: id })
-                    if out.armed_debounce || out.reloaded {
-                        arm_debounce(mut db, now, .Primary)
+        .Tokens { tokens, now } => {
+            feed_slot_tokens(mut s.primary, tokens, now, .Primary, mut s.debounce)
+            for sib in mut s.siblings {
+                match std.mem.replace(mut sib.slot, .None) {
+                    .Some(sl) => {
+                        feed_slot_tokens(mut sl, tokens, now, sib.kind, mut s.debounce)
+                        sib.slot = .Some(move sl)
                     }
+                    .None => if gary_wm.config.Namespace.stat(sib.path).is_some() {
+                        let (sl, _) = WatchSlot.start(sib.path, now)
+                        arm_debounce(mut s.debounce, now, sib.kind)
+                        sib.slot = .Some(move sl)
+                    },
                 }
             }
-            for sib in move sibs {
-                let kind = sib.kind
-                let path = sib.path
-                let st = move sib.state
-                match move st {
-                    .Watching(slot) => {
-                        let sl = move slot
-                        for token in tokens {
-                            if sl.watch_id_for(token) is .Some(id) {
-                                let out = sl.step(now, .NodeChanged { id: id })
-                                if out.armed_debounce || out.reloaded {
-                                    arm_debounce(mut db, now, kind)
-                                }
-                            }
-                        }
-                        updated_sibs.push(SiblingWatch { kind: kind, path: path, state: .Watching(move sl) })
-                    }
-                    .Absent => {
-                        if gary_wm.config.Namespace.stat(path).is_some() {
-                            let (sl, _) = WatchSlot.start(path, now)
-                            arm_debounce(mut db, now, kind)
-                            updated_sibs.push(SiblingWatch { kind: kind, path: path, state: .Watching(move sl) })
-                        } else {
-                            updated_sibs.push(SiblingWatch { kind: kind, path: path, state: .Absent })
-                        }
-                    }
-                }
-            }
-            s.lifecycle = .Active { primary: move p, siblings: move updated_sibs, debounce: move db }
             .None
         }
-        (.Active { primary, siblings, debounce }, .Tick { now }) => {
-            let p = move primary
-            let sibs = move siblings
-            let db = move debounce
-            if p.fire_retry_if_due(now) {
-                arm_debounce(mut db, now, .Primary)
-            }
-            let after_retry: Vec<SiblingWatch> = Vec.with_capacity<SiblingWatch>(sibs.len())
-            for sib in move sibs {
-                let kind = sib.kind
-                let path = sib.path
-                match move sib.state {
-                    .Watching(slot) => {
-                        let sl = move slot
-                        if sl.fire_retry_if_due(now) {
-                            arm_debounce(mut db, now, kind)
-                        }
-                        after_retry.push(SiblingWatch { kind: kind, path: path, state: .Watching(move sl) })
-                    }
-                    .Absent => after_retry.push(SiblingWatch { kind: kind, path: path, state: .Absent }),
+        .Tick { now } => {
+            if s.primary.fire_retry_if_due(now) { arm_debounce(mut s.debounce, now, .Primary) }
+            for sib in mut s.siblings {
+                if std.mem.replace(mut sib.slot, .None) is .Some(sl) {
+                    if sl.fire_retry_if_due(now) { arm_debounce(mut s.debounce, now, sib.kind) }
+                    sib.slot = .Some(move sl)
                 }
             }
-            let due = match db {
-                .Pending { at, .. } => now >= at,
-                .Idle => false,
-            }
-            if !due {
-                s.lifecycle = .Active { primary: move p, siblings: move after_retry, debounce: move db }
-                return .None
-            }
-            let dirty: Set<WatchFile> = match std.mem.replace(mut db, .Idle) {
+            if !(s.debounce is .Pending { at, .. } && now >= at) { return .None }
+            let dirty: Set<WatchFile> = match std.mem.replace(mut s.debounce, .Idle) {
                 .Pending { dirty, .. } => move dirty,
                 .Idle => Set.new(),
             }
-            if p.flush_debounce(now) {
-                arm_debounce(mut db, now, .Primary)
-            }
-            let final_sibs: Vec<SiblingWatch> = Vec.with_capacity<SiblingWatch>(after_retry.len())
-            for sib in move after_retry {
-                let kind = sib.kind
-                let path = sib.path
-                match move sib.state {
-                    .Watching(slot) => {
-                        let sl = move slot
-                        if sl.flush_debounce(now) {
-                            arm_debounce(mut db, now, kind)
-                        }
-                        if dirty.contains(kind) && gary_wm.config.Namespace.stat(path).is_none() {
-                            sl.stop(now)
-                            final_sibs.push(SiblingWatch { kind: kind, path: path, state: .Absent })
-                        } else {
-                            final_sibs.push(SiblingWatch { kind: kind, path: path, state: .Watching(move sl) })
-                        }
+            if s.primary.flush_debounce(now) { arm_debounce(mut s.debounce, now, .Primary) }
+            for sib in mut s.siblings {
+                if std.mem.replace(mut sib.slot, .None) is .Some(sl) {
+                    if sl.flush_debounce(now) { arm_debounce(mut s.debounce, now, sib.kind) }
+                    if dirty.contains(sib.kind) && gary_wm.config.Namespace.stat(sib.path).is_none() {
+                        sl.stop(now)
+                    } else {
+                        sib.slot = .Some(move sl)
                     }
-                    .Absent => final_sibs.push(SiblingWatch { kind: kind, path: path, state: .Absent }),
                 }
             }
-            let kind = reload_kind_for(dirty)
-            s.lifecycle = .Active { primary: move p, siblings: move final_sibs, debounce: move db }
-            .Some(kind)
+            .Some(if dirty.len() == 1u64 && dirty.contains(.Insets) { .InsetsOnly } else { .Full })
         }
     }
 }
 
-priv fn check_watch_slot(
-    slot: WatchSlot,
-    kind: WatchFile,
-    debounce: DebounceState,
-    mut seen_tokens: Set<gary_wm.macos.WatchToken>,
-) -> Result<(), gary_wm.types.InvariantViolation> {
-    if slot.watcher.check_invariants() is .Err(e) {
-        return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", e.detail))
-    }
+priv fn check_watch_slot(slot: WatchSlot, kind: WatchFile, debounce: DebounceState, mut seen_tokens: Set<gary_wm.macos.WatchToken>) -> Result<(), gary_wm.types.InvariantViolation> {
+    if slot.watcher.check_invariants() is .Err(e) { return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", e.detail)) }
     if slot.pending_debounce.is_some() && slot.retry.is_some() {
-        return .Err(gary_wm.types.InvariantViolation.new(
-            "MultiWatchState",
-            "${std.text.show(kind)} has both pending_debounce and retry timers",
-        ))
+        return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", "${std.text.show(kind)} has both pending_debounce and retry timers"))
     }
     let dup = false
-    slot.watches.for_each { _id, tok =>
-        if !seen_tokens.insert(tok) {
-            dup = true
-        }
-    }
-    if dup {
-        return .Err(gary_wm.types.InvariantViolation.new(
-            "MultiWatchState",
-            "duplicate watch token across slots (${std.text.show(kind)})",
-        ))
-    }
-    match debounce {
-        .Idle => {
-            if slot.pending_debounce.is_some() {
-                return .Err(gary_wm.types.InvariantViolation.new(
-                    "MultiWatchState",
-                    "${std.text.show(kind)} has pending_debounce while shared debounce is Idle",
-                ))
-            }
-        }
-        .Pending { dirty, .. } => {
-            if slot.pending_debounce.is_some() && !dirty.contains(kind) {
-                return .Err(gary_wm.types.InvariantViolation.new(
-                    "MultiWatchState",
-                    "${std.text.show(kind)} has pending_debounce but is absent from dirty set",
-                ))
-            }
+    slot.watches.for_each { _id, tok => if !seen_tokens.insert(tok) { dup = true } }
+    if dup { return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", "duplicate watch token (${std.text.show(kind)})")) }
+    if slot.pending_debounce.is_some() {
+        match debounce {
+            .Idle => return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", "${std.text.show(kind)} has pending_debounce while Idle")),
+            .Pending { dirty, .. } if !dirty.contains(kind) => return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", "${std.text.show(kind)} absent from dirty set")),
+            .Pending { .. } => {}
         }
     }
     .Ok(())
 }
 
 priv fn multi_watch_check_invariants(s: MultiWatchState) -> Result<(), gary_wm.types.InvariantViolation> {
-    let .Active { primary, siblings, debounce } = s.lifecycle else { return .Ok(()) }
-    if debounce is .Pending { dirty, .. } {
-        if dirty.is_empty() {
-            return .Err(gary_wm.types.InvariantViolation.new(
-                "MultiWatchState",
-                "shared debounce is Pending with an empty dirty set",
-            ))
-        }
+    if s.stopped { return .Ok(()) }
+    if s.debounce is .Pending { dirty, .. } && dirty.is_empty() {
+        return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", "shared debounce is Pending with empty dirty set"))
     }
     let seen_tokens: Set<gary_wm.macos.WatchToken> = Set.new()
     let seen_kinds: Set<WatchFile> = Set.new()
-    if check_watch_slot(primary, .Primary, debounce, mut seen_tokens) is .Err(e) {
-        return .Err(e)
-    }
-    for i in 0u64..siblings.len() {
-        let sib = siblings[i]
+    check_watch_slot(s.primary, .Primary, s.debounce, mut seen_tokens)?
+    for sib in s.siblings {
         if sib.kind == .Primary || !seen_kinds.insert(sib.kind) {
-            return .Err(gary_wm.types.InvariantViolation.new(
-                "MultiWatchState",
-                "invalid or duplicate sibling kind ${std.text.show(sib.kind)}",
-            ))
+            return .Err(gary_wm.types.InvariantViolation.new("MultiWatchState", "invalid or duplicate sibling kind ${std.text.show(sib.kind)}"))
         }
-        if sib.state is .Watching(slot) {
-            if check_watch_slot(slot, sib.kind, debounce, mut seen_tokens) is .Err(e) {
-                return .Err(e)
-            }
-        }
+        if sib.slot is .Some(slot) { check_watch_slot(slot, sib.kind, s.debounce, mut seen_tokens)? }
     }
     .Ok(())
 }
 
 priv layer FsSource: gary_wm.config.Source needs { std.sys.Fs } {
     fn read_text(path: str) -> Option<str> {
-        try {
-            .Some(std.sys.Fs.read_text(path)?)
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => .None
-        }
+        try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
     }
-
-    fn exists(path: str) -> bool {
-        fs_exists_quiet(path)
-    }
-
+    fn exists(path: str) -> bool { fs_exists_quiet(path) }
     fn write_atomic_new(path: str, staged_path: str, content: str) {
-        if fs_exists_quiet(path) {
-            return
-        }
+        if fs_exists_quiet(path) { return }
         let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
         if parent_opt is .Some(dir) {
             try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
         }
-        let _wrote = try {
-            let bytes = std.bytes.of_str(content)
-            std.sys.Fs.write(staged_path, bytes)?
-            std.sys.Fs.rename(staged_path, path)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
+        let _ = try { std.sys.Fs.write(staged_path, std.bytes.of_str(content))?; std.sys.Fs.rename(staged_path, path)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
-priv fn reload_config_for(
-    kind: ReloadKind,
-    cfg_path: str,
-    mut cached: Option<gary_wm.config.Config>,
-) -> Result<gary_wm.config.Config, gary_wm.config.Error> needs { std.sys.Fs } {
-    if kind == .InsetsOnly {
-        if cached is .Some(prev) {
-            let updated = prev.clone()
-            let parent_opt: Option<str> = try { .Some(std.path.parent(cfg_path)?) } catch { std.NotFound { .. } => .None }
-            let insets_opt: Option<gary_wm.config.GaryInsets> = match parent_opt {
-                .Some(dir) => {
-                    let p = std.path.join(dir, gary_wm.config.INSETS_FILE)
-                    let txt: Option<str> = try {
-                        .Some(std.sys.Fs.read_text(p)?)
-                    } catch {
-                        std.sys.IoError { .. } | std.Malformed { .. } => .None
-                    }
-                    match txt {
-                        .Some(s) => gary_wm.config.parse_insets(s),
-                        .None => .None,
-                    }
-                }
-                .None => .None,
+priv fn reload_config_for(kind: ReloadKind, cfg_path: str, mut cached: Option<gary_wm.config.Config>) -> Result<gary_wm.config.Config, gary_wm.config.Error> needs { std.sys.Fs } {
+    if kind == .InsetsOnly && cached is .Some(prev) {
+        let updated = prev.clone()
+        let parent_opt: Option<str> = try { .Some(std.path.parent(cfg_path)?) } catch { std.NotFound { .. } => .None }
+        let insets_opt: Option<gary_wm.config.GaryInsets> = match parent_opt {
+            .Some(dir) => {
+                let txt: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(dir, gary_wm.config.INSETS_FILE))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+                match txt { .Some(s) => gary_wm.config.parse_insets(s), .None => .None }
             }
-            updated.gary_insets = insets_opt ?? gary_wm.config.GaryInsets.default()
-            cached = .Some(updated.clone())
-            return .Ok(updated)
+            .None => .None,
         }
+        updated.gary_insets = insets_opt ?? gary_wm.config.GaryInsets.default()
+        cached = .Some(updated.clone())
+        return .Ok(updated)
     }
-    let loaded = provide { FsSource } {
-        try gary_wm.config.Config.load(cfg_path)
-    }
-    if loaded is .Ok(c) {
-        cached = .Some(c.clone())
-    }
+    let loaded = provide { FsSource } { try gary_wm.config.Config.load(cfg_path) }
+    if loaded is .Ok(c) { cached = .Some(c.clone()) }
     loaded
 }
 
 priv layer LiveNamespace: gary_wm.config.Namespace needs { std.sys.Fs, gary_wm.macos.MacSys } {
     fn lstat(path: str) -> Option<gary_wm.config.NodeInfo> {
         let meta = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
-        let kind: gary_wm.config.NodeKind = if meta.kind == .Dir {
-            .Directory
-        } else if meta.kind == .Symlink {
-            .Symlink
-        } else {
-            .Other
-        }
+        let kind: gary_wm.config.NodeKind = if meta.kind == .Dir { .Directory } else if meta.kind == .Symlink { .Symlink } else { .Other }
         let .Some(id) = gary_wm.macos.FileIdentity.from_link(path) else { return .None }
-        .Some(gary_wm.config.NodeInfo {
-            identity: gary_wm.config.FileIdentity { device: id.device, inode: id.inode },
-            kind: kind,
-        })
+        .Some(gary_wm.config.NodeInfo { identity: gary_wm.config.FileIdentity { device: id.device, inode: id.inode }, kind: kind })
     }
-
     fn stat(path: str) -> Option<gary_wm.config.FileIdentity> {
         let .Some(id) = gary_wm.macos.FileIdentity.of(path) else { return .None }
         .Some(gary_wm.config.FileIdentity { device: id.device, inode: id.inode })
     }
-
-    fn read_link(path: str) -> Option<str> {
-        try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
-    }
-
+    fn read_link(path: str) -> Option<str> { try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None } }
     fn observation(path: str) -> Option<gary_wm.config.FileIdentity> {
         let .Some(id) = gary_wm.macos.open_evtonly_identity(path) else { return .None }
         .Some(gary_wm.config.FileIdentity { device: id.device, inode: id.inode })
@@ -592,16 +317,12 @@ priv layer LiveNamespace: gary_wm.config.Namespace needs { std.sys.Fs, gary_wm.m
 
 priv layer FsWatcherBackend(watcher: view gary_wm.macos.FsWatcher): WatchBackend needs { gary_wm.macos.MacSys } {
     fn watch(path: str) -> Option<(gary_wm.macos.WatchToken, gary_wm.config.FileIdentity)> {
-        let res = try watcher.watch(path)
-        match res {
+        match try watcher.watch(path) {
             .Ok(w) => .Some((w.token, gary_wm.config.FileIdentity { device: w.identity.device, inode: w.identity.inode })),
             .Err(_) => .None,
         }
     }
-
-    fn unwatch(token: gary_wm.macos.WatchToken) {
-        watcher.unwatch(token)
-    }
+    fn unwatch(token: gary_wm.macos.WatchToken) { watcher.unwatch(token) }
 }
 
 pub linear struct ConfigWatchSource {
@@ -611,21 +332,11 @@ pub linear struct ConfigWatchSource {
     priv cached: Option<gary_wm.config.Config>,
 }
 
-pub fn ConfigWatchSource.start(
-    path: str,
-    move initial: Option<gary_wm.config.Config>,
-) -> ConfigWatchSource needs { std.sys.Fs, gary_wm.macos.MacSys } fails { gary_wm.macos.OsError } {
+pub fn ConfigWatchSource.start(path: str, move initial: Option<gary_wm.config.Config>) -> ConfigWatchSource needs { std.sys.Fs, gary_wm.macos.MacSys } fails { gary_wm.macos.OsError } {
     let watcher = gary_wm.macos.FsWatcher.new()?
     let now = gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos())
-    let state = provide { FsWatcherBackend(watcher), LiveNamespace } {
-        MultiWatchState.start(path, now)
-    }
-    ConfigWatchSource {
-        watcher: move watcher,
-        state: move state,
-        cfg_path: path.clone(),
-        cached: move initial,
-    }
+    let state = provide { FsWatcherBackend(watcher), LiveNamespace } { MultiWatchState.start(path, now) }
+    ConfigWatchSource { watcher: move watcher, state: move state, cfg_path: path.clone(), cached: move initial }
 }
 
 priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -638,54 +349,32 @@ priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 priv fn slot_retry_ns(slot: WatchSlot) -> Option<u64> {
-    match slot.retry {
-        .Some(d) => .Some(d.at.as_nanos()),
-        .None => .None,
-    }
+    match slot.retry { .Some(d) => .Some(d.at.as_nanos()), .None => .None }
 }
 
 pub fn ConfigWatchSource.next_deadline_ns(src: ConfigWatchSource) -> Option<u64> {
-    match src.state.lifecycle {
-        .Stopped => .None,
-        .Active { primary, siblings, debounce } => {
-            let best: Option<u64> = match debounce {
-                .Pending { at, .. } => .Some(at.as_nanos()),
-                .Idle => .None,
-            }
-            best = min_opt_u64(best, slot_retry_ns(primary))
-            for i in 0u64..siblings.len() {
-                if siblings[i].state is .Watching(slot) {
-                    best = min_opt_u64(best, slot_retry_ns(slot))
-                }
-            }
-            best
-        }
+    if src.state.stopped { return .None }
+    let best: Option<u64> = match src.state.debounce { .Pending { at, .. } => .Some(at.as_nanos()), .Idle => .None }
+    best = min_opt_u64(best, slot_retry_ns(src.state.primary))
+    for sib in src.state.siblings {
+        if sib.slot is .Some(slot) { best = min_opt_u64(best, slot_retry_ns(slot)) }
     }
+    best
 }
 
-pub fn ConfigWatchSource.poll(
-    mut src: ConfigWatchSource,
-) -> Option<Result<gary_wm.config.Config, gary_wm.config.Error>> needs { std.sys.Fs, gary_wm.macos.MacSys } {
+pub fn ConfigWatchSource.poll(mut src: ConfigWatchSource) -> Option<Result<gary_wm.config.Config, gary_wm.config.Error>> needs { std.sys.Fs, gary_wm.macos.MacSys } {
     let now = gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos())
-    let waited = try {
-        src.watcher.wait(.Some(0i64))?
-    } catch {
-        gary_wm.macos.OsError { .. } => .TimedOut
-    }
+    let waited = try { src.watcher.wait(.Some(0i64))? } catch { gary_wm.macos.OsError { .. } => .TimedOut }
     let tokens: Vec<gary_wm.macos.WatchToken> = match waited {
         .Events(evs) | .Woken(evs) | .Closed(evs) => {
-            let out: Vec<gary_wm.macos.WatchToken> = Vec.with_capacity<gary_wm.macos.WatchToken>(evs.len())
-            for ev in evs {
-                out.push(ev.token)
-            }
+            let out: Vec<gary_wm.macos.WatchToken> = Vec.with_capacity(evs.len())
+            for ev in evs { out.push(ev.token) }
             out
         }
         .TimedOut => []
     }
     let reload_kind: Option<ReloadKind> = provide { FsWatcherBackend(src.watcher), LiveNamespace } {
-        if !tokens.is_empty() {
-            let _ = src.state.step(.Tokens { tokens: tokens, now: now })
-        }
+        if !tokens.is_empty() { let _ = src.state.step(.Tokens { tokens: tokens, now: now }) }
         src.state.step(.Tick { now: now })
     }
     match reload_kind {
@@ -696,9 +385,6 @@ pub fn ConfigWatchSource.poll(
 
 pub fn ConfigWatchSource.close(move src: ConfigWatchSource) needs { std.sys.Fs, gary_wm.macos.MacSys } {
     let ConfigWatchSource { watcher, state, .. } = move src
-    let st = move state
-    provide { FsWatcherBackend(watcher), LiveNamespace } {
-        let _ = st.step(.Stop)
-    }
+    provide { FsWatcherBackend(watcher), LiveNamespace } { let _ = state.step(.Stop) }
     watcher.close()
 }

@@ -86,8 +86,6 @@ pub shareable extern service MacSys {
         mut out_kind: u8,
     ) -> i32 = "gary_wm_mac_fs_watcher_wait"
     fn fs_watcher_destroy(handle: u64) = "gary_wm_mac_fs_watcher_destroy"
-    fn run_loop_run_for(seconds: f64, return_after_source: u8) -> i32 = "gary_wm_mac_run_loop_run_for"
-    fn run_loop_wake_main() = "gary_wm_mac_run_loop_wake_main"
 }
 
 pub fn abi_version() -> i32 needs { MacSys } {

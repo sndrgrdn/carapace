@@ -1,20 +1,11 @@
 #import <ApplicationServices/ApplicationServices.h>
-#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
-#import <fcntl.h>
 #import <os/lock.h>
 #import <pthread.h>
-#import <stdatomic.h>
-#import <stdbool.h>
-#import <stdint.h>
 #import <stdlib.h>
-#import <string.h>
-#import <unistd.h>
-
-extern void gary_wm_mac_wake_main_runloop(void);
+#import "gary_wm_native.h"
 
 typedef struct {
     uint32_t high;
@@ -23,154 +14,83 @@ typedef struct {
 
 typedef void (*SlsNotifyProc)(uint32_t kind, void *data, size_t len, void *ctx);
 
-typedef int32_t (*FnSLSMainConnectionID)(void);
-typedef int32_t (*FnSLSNewConnection)(int32_t attr, int32_t *cid);
-typedef int32_t (*FnSLSReleaseConnection)(int32_t cid);
-typedef CFArrayRef (*FnSLSCopyManagedDisplaySpaces)(int32_t cid);
-typedef uint64_t (*FnSLSManagedDisplayGetCurrentSpace)(int32_t cid, CFStringRef uuid);
-typedef int32_t (*FnSLSSpaceGetType)(int32_t cid, uint64_t space_id);
-typedef CFArrayRef (*FnSLSCopySpacesForWindows)(int32_t cid, int32_t sel, CFArrayRef windows);
-typedef CFArrayRef (*FnSLSCopyWindowsWithOptionsAndTags)(int32_t cid, uint32_t owner, CFArrayRef spaces, uint32_t opts, uint64_t *set_tags, uint64_t *clear_tags);
-typedef CFTypeRef (*FnSLSWindowQueryWindows)(int32_t cid, CFArrayRef windows, int32_t count);
-typedef int32_t (*FnSLSGetWindowList)(int32_t cid, int32_t target, int32_t max_count, uint32_t *list, int32_t *out_count);
-typedef CFTypeRef (*FnSLSWindowQueryResultCopyWindows)(CFTypeRef query);
-typedef int32_t (*FnSLSWindowIteratorGetCount)(CFTypeRef it);
-typedef uint8_t (*FnSLSWindowIteratorAdvance)(CFTypeRef it);
-typedef uint32_t (*FnSLSWindowIteratorGetParentID)(CFTypeRef it);
-typedef uint32_t (*FnSLSWindowIteratorGetWindowID)(CFTypeRef it);
-typedef pid_t (*FnSLSWindowIteratorGetPID)(CFTypeRef it);
-typedef CGRect (*FnSLSWindowIteratorGetBounds)(CFTypeRef it);
-typedef uint64_t (*FnSLSWindowIteratorGetTags)(CFTypeRef it);
-typedef uint64_t (*FnSLSWindowIteratorGetAttributes)(CFTypeRef it);
-typedef int32_t (*FnSLSWindowIteratorGetLevel)(CFTypeRef it);
-typedef CFArrayRef (*FnSLSWindowIteratorGetCornerRadii)(CFTypeRef it);
-typedef int32_t (*FnSLSGetWindowOwner)(int32_t cid, uint32_t wid, int32_t *out_conn);
-typedef int32_t (*FnSLSConnectionGetPID)(int32_t conn, pid_t *out_pid);
-typedef int32_t (*FnSLSGetConnectionIDForPSN)(int32_t cid, GaryPsn *psn, int32_t *out_conn);
-typedef int32_t (*FnSLPSGetFrontProcess)(GaryPsn *psn);
-typedef int32_t (*FnSLSFindWindowAndOwner)(int32_t cid, int32_t a, int32_t b, int32_t d, CGPoint *p, CGPoint *wp, uint32_t *w, int32_t *o);
-typedef int32_t (*FnSLSGetWindowLevel)(int32_t cid, uint32_t wid, int32_t *out_level);
-typedef int32_t (*FnSLSRegisterNotifyProc)(SlsNotifyProc proc, uint32_t kind, void *ctx);
-typedef int32_t (*FnSLSRemoveNotifyProc)(SlsNotifyProc proc, uint32_t kind, void *ctx);
-typedef int32_t (*FnSLSRequestNotificationsForWindows)(int32_t cid, const uint32_t *wids, int32_t count);
-typedef int32_t (*FnSLSGetWindowBounds)(int32_t cid, uint32_t wid, CGRect *out_rect);
-typedef int32_t (*FnSLSGetWindowAlpha)(int32_t cid, uint32_t wid, float *out_alpha);
-typedef int32_t (*FnSLSWindowIsOrderedIn)(int32_t cid, uint32_t wid, uint8_t *out_ordered);
-typedef int32_t (*FnSLSGetWindowTags)(int32_t cid, uint32_t wid, uint64_t *out_tags, int32_t max_tag_size);
-typedef CFTypeRef (*FnSLSTransactionCreate)(int32_t cid);
-typedef int32_t (*FnSLSTransactionMoveWindowWithGroup)(CFTypeRef tx, uint32_t wid, CGPoint pt);
-typedef int32_t (*FnSLSTransactionCommit)(CFTypeRef tx, int32_t sync);
-typedef CFArrayRef (*FnSLSManagedDisplaysCopyRoleWindows)(int32_t cid, CFArrayRef display_uuids, int32_t role);
-typedef int32_t (*FnGetProcessForPID)(pid_t pid, GaryPsn *psn);
-typedef int32_t (*FnSLPSSetFrontProcessWithOptions)(GaryPsn *psn, uint32_t wid, uint32_t mode);
-typedef int32_t (*FnSLPSPostEventRecordTo)(GaryPsn *psn, uint8_t *record);
-typedef int32_t (*FnSLPSGetKeyFocusProcess)(GaryPsn *psn, uint8_t *flags);
+static void *resolve_sls(void *h, const char *name) {
+    void *p = h != NULL ? dlsym(h, name) : NULL;
+    return p != NULL ? p : dlsym(RTLD_DEFAULT, name);
+}
+
+static void *resolve_sls_only(void *h, const char *name) {
+    return h != NULL ? dlsym(h, name) : NULL;
+}
+
+static void *resolve_default(void *h, const char *name) {
+    (void)h;
+    return dlsym(RTLD_DEFAULT, name);
+}
+
+static void *resolve_key_focus(void *h, const char *name) {
+    void *p = resolve_sls(h, name);
+    return p != NULL ? p : resolve_sls(h, "SLPSGetKeyFocusProcess");
+}
+
+#define SPI_SYMBOLS(X) \
+    X(main_connection_id, "SLSMainConnectionID", resolve_sls, int32_t, (void)) \
+    X(new_connection, "SLSNewConnection", resolve_sls, int32_t, (int32_t, int32_t *)) \
+    X(release_connection, "SLSReleaseConnection", resolve_sls, int32_t, (int32_t)) \
+    X(copy_managed_display_spaces, "SLSCopyManagedDisplaySpaces", resolve_sls, CFArrayRef, (int32_t)) \
+    X(managed_display_get_current_space, "SLSManagedDisplayGetCurrentSpace", resolve_sls, uint64_t, (int32_t, CFStringRef)) \
+    X(space_get_type, "SLSSpaceGetType", resolve_sls, int32_t, (int32_t, uint64_t)) \
+    X(copy_spaces_for_windows, "SLSCopySpacesForWindows", resolve_sls, CFArrayRef, (int32_t, int32_t, CFArrayRef)) \
+    X(copy_windows_with_options_and_tags, "SLSCopyWindowsWithOptionsAndTags", resolve_sls, CFArrayRef, (int32_t, uint32_t, CFArrayRef, uint32_t, uint64_t *, uint64_t *)) \
+    X(window_query_windows, "SLSWindowQueryWindows", resolve_sls, CFTypeRef, (int32_t, CFArrayRef, int32_t)) \
+    X(get_window_list, "SLSGetWindowList", resolve_sls, int32_t, (int32_t, int32_t, int32_t, uint32_t *, int32_t *)) \
+    X(window_query_result_copy_windows, "SLSWindowQueryResultCopyWindows", resolve_sls, CFTypeRef, (CFTypeRef)) \
+    X(iter_get_count, "SLSWindowIteratorGetCount", resolve_sls, int32_t, (CFTypeRef)) \
+    X(iter_advance, "SLSWindowIteratorAdvance", resolve_sls, uint8_t, (CFTypeRef)) \
+    X(iter_get_parent_id, "SLSWindowIteratorGetParentID", resolve_sls, uint32_t, (CFTypeRef)) \
+    X(iter_get_window_id, "SLSWindowIteratorGetWindowID", resolve_sls, uint32_t, (CFTypeRef)) \
+    X(iter_get_pid, "SLSWindowIteratorGetPID", resolve_sls, pid_t, (CFTypeRef)) \
+    X(iter_get_bounds, "SLSWindowIteratorGetBounds", resolve_sls, CGRect, (CFTypeRef)) \
+    X(iter_get_tags, "SLSWindowIteratorGetTags", resolve_sls, uint64_t, (CFTypeRef)) \
+    X(iter_get_attributes, "SLSWindowIteratorGetAttributes", resolve_sls, uint64_t, (CFTypeRef)) \
+    X(iter_get_level, "SLSWindowIteratorGetLevel", resolve_sls, int32_t, (CFTypeRef)) \
+    X(iter_get_corner_radii, "SLSWindowIteratorGetCornerRadii", resolve_sls_only, CFArrayRef, (CFTypeRef)) \
+    X(get_window_owner, "SLSGetWindowOwner", resolve_sls, int32_t, (int32_t, uint32_t, int32_t *)) \
+    X(connection_get_pid, "SLSConnectionGetPID", resolve_sls, int32_t, (int32_t, pid_t *)) \
+    X(get_connection_id_for_psn, "SLSGetConnectionIDForPSN", resolve_sls, int32_t, (int32_t, GaryPsn *, int32_t *)) \
+    X(slps_get_front_process, "_SLPSGetFrontProcess", resolve_sls, int32_t, (GaryPsn *)) \
+    X(find_window_and_owner, "SLSFindWindowAndOwner", resolve_sls, int32_t, (int32_t, int32_t, int32_t, int32_t, CGPoint *, CGPoint *, uint32_t *, int32_t *)) \
+    X(get_window_level, "SLSGetWindowLevel", resolve_sls, int32_t, (int32_t, uint32_t, int32_t *)) \
+    X(register_notify_proc, "SLSRegisterNotifyProc", resolve_sls, int32_t, (SlsNotifyProc, uint32_t, void *)) \
+    X(remove_notify_proc, "SLSRemoveNotifyProc", resolve_sls, int32_t, (SlsNotifyProc, uint32_t, void *)) \
+    X(request_notifications_for_windows, "SLSRequestNotificationsForWindows", resolve_sls, int32_t, (int32_t, const uint32_t *, int32_t)) \
+    X(get_window_bounds, "SLSGetWindowBounds", resolve_sls, int32_t, (int32_t, uint32_t, CGRect *)) \
+    X(get_window_alpha, "SLSGetWindowAlpha", resolve_sls, int32_t, (int32_t, uint32_t, float *)) \
+    X(window_is_ordered_in, "SLSWindowIsOrderedIn", resolve_sls, int32_t, (int32_t, uint32_t, uint8_t *)) \
+    X(transaction_create, "SLSTransactionCreate", resolve_sls, CFTypeRef, (int32_t)) \
+    X(transaction_move_window_with_group, "SLSTransactionMoveWindowWithGroup", resolve_sls, int32_t, (CFTypeRef, uint32_t, CGPoint)) \
+    X(transaction_commit, "SLSTransactionCommit", resolve_sls, int32_t, (CFTypeRef, int32_t)) \
+    X(managed_displays_copy_role_windows, "SLSManagedDisplaysCopyRoleWindows", resolve_sls, CFArrayRef, (int32_t, CFArrayRef, int32_t)) \
+    X(get_process_for_pid, "GetProcessForPID", resolve_default, int32_t, (pid_t, GaryPsn *)) \
+    X(slps_set_front_process_with_options, "_SLPSSetFrontProcessWithOptions", resolve_sls, int32_t, (GaryPsn *, uint32_t, uint32_t)) \
+    X(slps_post_event_record_to, "SLPSPostEventRecordTo", resolve_sls, int32_t, (GaryPsn *, uint8_t *)) \
+    X(slps_get_key_focus_process, "_SLPSGetKeyFocusProcess", resolve_key_focus, int32_t, (GaryPsn *, uint8_t *))
 
 typedef struct {
-    FnSLSMainConnectionID main_connection_id;
-    FnSLSNewConnection new_connection;
-    FnSLSReleaseConnection release_connection;
-    FnSLSCopyManagedDisplaySpaces copy_managed_display_spaces;
-    FnSLSManagedDisplayGetCurrentSpace managed_display_get_current_space;
-    FnSLSSpaceGetType space_get_type;
-    FnSLSCopySpacesForWindows copy_spaces_for_windows;
-    FnSLSCopyWindowsWithOptionsAndTags copy_windows_with_options_and_tags;
-    FnSLSWindowQueryWindows window_query_windows;
-    FnSLSGetWindowList get_window_list;
-    FnSLSWindowQueryResultCopyWindows window_query_result_copy_windows;
-    FnSLSWindowIteratorGetCount iter_get_count;
-    FnSLSWindowIteratorAdvance iter_advance;
-    FnSLSWindowIteratorGetParentID iter_get_parent_id;
-    FnSLSWindowIteratorGetWindowID iter_get_window_id;
-    FnSLSWindowIteratorGetPID iter_get_pid;
-    FnSLSWindowIteratorGetBounds iter_get_bounds;
-    FnSLSWindowIteratorGetTags iter_get_tags;
-    FnSLSWindowIteratorGetAttributes iter_get_attributes;
-    FnSLSWindowIteratorGetLevel iter_get_level;
-    FnSLSWindowIteratorGetCornerRadii iter_get_corner_radii;
-    FnSLSGetWindowOwner get_window_owner;
-    FnSLSConnectionGetPID connection_get_pid;
-    FnSLSGetConnectionIDForPSN get_connection_id_for_psn;
-    FnSLPSGetFrontProcess slps_get_front_process;
-    FnSLSFindWindowAndOwner find_window_and_owner;
-    FnSLSGetWindowLevel get_window_level;
-    FnSLSRegisterNotifyProc register_notify_proc;
-    FnSLSRemoveNotifyProc remove_notify_proc;
-    FnSLSRequestNotificationsForWindows request_notifications_for_windows;
-    FnSLSGetWindowBounds get_window_bounds;
-    FnSLSGetWindowAlpha get_window_alpha;
-    FnSLSWindowIsOrderedIn window_is_ordered_in;
-    FnSLSGetWindowTags get_window_tags;
-    FnSLSTransactionCreate transaction_create;
-    FnSLSTransactionMoveWindowWithGroup transaction_move_window_with_group;
-    FnSLSTransactionCommit transaction_commit;
-    FnSLSManagedDisplaysCopyRoleWindows managed_displays_copy_role_windows;
-    FnGetProcessForPID get_process_for_pid;
-    FnSLPSSetFrontProcessWithOptions slps_set_front_process_with_options;
-    FnSLPSPostEventRecordTo slps_post_event_record_to;
-    FnSLPSGetKeyFocusProcess slps_get_key_focus_process;
+#define SPI_FIELD(field, sym, resolver, ret, args) ret (*field) args;
+    SPI_SYMBOLS(SPI_FIELD)
+#undef SPI_FIELD
 } SpiTable;
 
 static SpiTable g_spi;
-
-static void *sym_skylight_or_default(void *handle, const char *name) {
-    void *p = handle != NULL ? dlsym(handle, name) : NULL;
-    if (p == NULL) {
-        p = dlsym(RTLD_DEFAULT, name);
-    }
-    return p;
-}
 
 static const SpiTable *spi_table(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_LAZY | RTLD_NOLOAD);
-        g_spi.main_connection_id = (FnSLSMainConnectionID)sym_skylight_or_default(h, "SLSMainConnectionID");
-        g_spi.new_connection = (FnSLSNewConnection)sym_skylight_or_default(h, "SLSNewConnection");
-        g_spi.release_connection = (FnSLSReleaseConnection)sym_skylight_or_default(h, "SLSReleaseConnection");
-        g_spi.copy_managed_display_spaces = (FnSLSCopyManagedDisplaySpaces)sym_skylight_or_default(h, "SLSCopyManagedDisplaySpaces");
-        g_spi.managed_display_get_current_space = (FnSLSManagedDisplayGetCurrentSpace)sym_skylight_or_default(h, "SLSManagedDisplayGetCurrentSpace");
-        g_spi.space_get_type = (FnSLSSpaceGetType)sym_skylight_or_default(h, "SLSSpaceGetType");
-        g_spi.copy_spaces_for_windows = (FnSLSCopySpacesForWindows)sym_skylight_or_default(h, "SLSCopySpacesForWindows");
-        g_spi.copy_windows_with_options_and_tags = (FnSLSCopyWindowsWithOptionsAndTags)sym_skylight_or_default(h, "SLSCopyWindowsWithOptionsAndTags");
-        g_spi.window_query_windows = (FnSLSWindowQueryWindows)sym_skylight_or_default(h, "SLSWindowQueryWindows");
-        g_spi.get_window_list = (FnSLSGetWindowList)sym_skylight_or_default(h, "SLSGetWindowList");
-        g_spi.window_query_result_copy_windows = (FnSLSWindowQueryResultCopyWindows)sym_skylight_or_default(h, "SLSWindowQueryResultCopyWindows");
-        g_spi.iter_get_count = (FnSLSWindowIteratorGetCount)sym_skylight_or_default(h, "SLSWindowIteratorGetCount");
-        g_spi.iter_advance = (FnSLSWindowIteratorAdvance)sym_skylight_or_default(h, "SLSWindowIteratorAdvance");
-        g_spi.iter_get_parent_id = (FnSLSWindowIteratorGetParentID)sym_skylight_or_default(h, "SLSWindowIteratorGetParentID");
-        g_spi.iter_get_window_id = (FnSLSWindowIteratorGetWindowID)sym_skylight_or_default(h, "SLSWindowIteratorGetWindowID");
-        g_spi.iter_get_pid = (FnSLSWindowIteratorGetPID)sym_skylight_or_default(h, "SLSWindowIteratorGetPID");
-        g_spi.iter_get_bounds = (FnSLSWindowIteratorGetBounds)sym_skylight_or_default(h, "SLSWindowIteratorGetBounds");
-        g_spi.iter_get_tags = (FnSLSWindowIteratorGetTags)sym_skylight_or_default(h, "SLSWindowIteratorGetTags");
-        g_spi.iter_get_attributes = (FnSLSWindowIteratorGetAttributes)sym_skylight_or_default(h, "SLSWindowIteratorGetAttributes");
-        g_spi.iter_get_level = (FnSLSWindowIteratorGetLevel)sym_skylight_or_default(h, "SLSWindowIteratorGetLevel");
-        g_spi.iter_get_corner_radii = (FnSLSWindowIteratorGetCornerRadii)(h != NULL ? dlsym(h, "SLSWindowIteratorGetCornerRadii") : NULL);
-        g_spi.get_window_owner = (FnSLSGetWindowOwner)sym_skylight_or_default(h, "SLSGetWindowOwner");
-        g_spi.connection_get_pid = (FnSLSConnectionGetPID)sym_skylight_or_default(h, "SLSConnectionGetPID");
-        g_spi.get_connection_id_for_psn = (FnSLSGetConnectionIDForPSN)sym_skylight_or_default(h, "SLSGetConnectionIDForPSN");
-        g_spi.slps_get_front_process = (FnSLPSGetFrontProcess)sym_skylight_or_default(h, "_SLPSGetFrontProcess");
-        g_spi.find_window_and_owner = (FnSLSFindWindowAndOwner)sym_skylight_or_default(h, "SLSFindWindowAndOwner");
-        g_spi.get_window_level = (FnSLSGetWindowLevel)sym_skylight_or_default(h, "SLSGetWindowLevel");
-        g_spi.register_notify_proc = (FnSLSRegisterNotifyProc)sym_skylight_or_default(h, "SLSRegisterNotifyProc");
-        g_spi.remove_notify_proc = (FnSLSRemoveNotifyProc)sym_skylight_or_default(h, "SLSRemoveNotifyProc");
-        g_spi.request_notifications_for_windows = (FnSLSRequestNotificationsForWindows)sym_skylight_or_default(h, "SLSRequestNotificationsForWindows");
-        g_spi.get_window_bounds = (FnSLSGetWindowBounds)sym_skylight_or_default(h, "SLSGetWindowBounds");
-        g_spi.get_window_alpha = (FnSLSGetWindowAlpha)sym_skylight_or_default(h, "SLSGetWindowAlpha");
-        g_spi.window_is_ordered_in = (FnSLSWindowIsOrderedIn)sym_skylight_or_default(h, "SLSWindowIsOrderedIn");
-        g_spi.get_window_tags = (FnSLSGetWindowTags)sym_skylight_or_default(h, "SLSGetWindowTags");
-        g_spi.transaction_create = (FnSLSTransactionCreate)sym_skylight_or_default(h, "SLSTransactionCreate");
-        g_spi.transaction_move_window_with_group = (FnSLSTransactionMoveWindowWithGroup)sym_skylight_or_default(h, "SLSTransactionMoveWindowWithGroup");
-        g_spi.transaction_commit = (FnSLSTransactionCommit)sym_skylight_or_default(h, "SLSTransactionCommit");
-        g_spi.managed_displays_copy_role_windows = (FnSLSManagedDisplaysCopyRoleWindows)sym_skylight_or_default(h, "SLSManagedDisplaysCopyRoleWindows");
-        g_spi.get_process_for_pid = (FnGetProcessForPID)dlsym(RTLD_DEFAULT, "GetProcessForPID");
-        g_spi.slps_set_front_process_with_options = (FnSLPSSetFrontProcessWithOptions)sym_skylight_or_default(h, "_SLPSSetFrontProcessWithOptions");
-        g_spi.slps_post_event_record_to = (FnSLPSPostEventRecordTo)sym_skylight_or_default(h, "SLPSPostEventRecordTo");
-        void *kf = sym_skylight_or_default(h, "_SLPSGetKeyFocusProcess");
-        if (kf == NULL) {
-            kf = sym_skylight_or_default(h, "SLPSGetKeyFocusProcess");
-        }
-        g_spi.slps_get_key_focus_process = (FnSLPSGetKeyFocusProcess)kf;
+#define SPI_LOAD(field, sym, resolver, ret, args) g_spi.field = (ret (*) args)resolver(h, sym);
+        SPI_SYMBOLS(SPI_LOAD)
+#undef SPI_LOAD
     });
     return &g_spi;
 }
@@ -256,24 +176,7 @@ int32_t gary_wm_mac_spi_query_connection(void) {
 }
 
 static bool cf_i64_val(CFTypeRef obj, int64_t *out) {
-    if (obj == NULL) return false;
-    if (CFGetTypeID(obj) == CFNumberGetTypeID()) {
-        CFNumberRef n = (CFNumberRef)obj;
-        if (CFNumberIsFloatType(n)) {
-            double d = 0.0;
-            if (CFNumberGetValue(n, kCFNumberDoubleType, &d)) {
-                *out = (int64_t)d;
-                return true;
-            }
-            return false;
-        }
-        return CFNumberGetValue(n, kCFNumberSInt64Type, out) != false;
-    }
-    if (CFGetTypeID(obj) == CFBooleanGetTypeID()) {
-        *out = CFBooleanGetValue((CFBooleanRef)obj) ? 1 : 0;
-        return true;
-    }
-    return false;
+    return gary_wm_cf_to_i64(obj, true, false, out);
 }
 
 static CFArrayRef make_i64_cf_array(const int64_t *vals, size_t len) {
@@ -293,15 +196,6 @@ uint8_t gary_wm_mac_spi_window_level(int32_t cid, uint32_t wid, int32_t *out_lev
     const SpiTable *t = spi_table();
     if (t->get_window_level == NULL || out_level == NULL) return 0u;
     return t->get_window_level(cid, wid, out_level) == 0 ? 1u : 0u;
-}
-
-uint8_t gary_wm_mac_spi_window_tags(int32_t cid, uint32_t wid, uint64_t *out_tags) {
-    const SpiTable *t = spi_table();
-    if (t->get_window_tags == NULL || out_tags == NULL) return 0u;
-    uint64_t tags[2] = { 0u, 0u };
-    if (t->get_window_tags(cid, wid, tags, 64) != 0) return 0u;
-    *out_tags = tags[0];
-    return 1u;
 }
 
 uint8_t gary_wm_mac_spi_window_frame(int32_t cid, uint32_t wid, double *out_rect, uint64_t out_len) {
@@ -823,79 +717,6 @@ uint32_t gary_wm_mac_spi_space_window_ids(
     return count;
 }
 
-uint8_t gary_wm_mac_spi_window_info(
-    int32_t cid,
-    uint32_t wid,
-    int32_t *out_pid,
-    double *out_rect,
-    uint64_t out_rect_len,
-    int32_t *out_level,
-    uint32_t *out_parent,
-    uint64_t *out_tags,
-    uint64_t *out_attrs,
-    uint8_t *out_flags
-) {
-    const SpiTable *t = spi_table();
-    if (out_pid == NULL || out_rect == NULL || out_rect_len < 4u || out_level == NULL ||
-        out_parent == NULL || out_tags == NULL || out_attrs == NULL || out_flags == NULL ||
-        t->window_query_windows == NULL || t->window_query_result_copy_windows == NULL ||
-        t->iter_get_count == NULL || t->iter_advance == NULL) {
-        return 0u;
-    }
-    int64_t w64 = (int64_t)wid;
-    CFArrayRef arr = make_i64_cf_array(&w64, 1u);
-    if (arr == NULL) return 0u;
-    CFTypeRef q = t->window_query_windows(cid, arr, 1);
-    CFRelease(arr);
-    if (q == NULL) return 0u;
-    CFTypeRef it = t->window_query_result_copy_windows(q);
-    CFRelease(q);
-    if (it == NULL) return 0u;
-    if (t->iter_get_count(it) <= 0 || t->iter_advance(it) == 0u) {
-        CFRelease(it);
-        return 0u;
-    }
-    uint32_t parent = t->iter_get_parent_id(it);
-    uint64_t tags = t->iter_get_tags(it);
-    uint64_t attrs = t->iter_get_attributes(it);
-    int32_t level = t->iter_get_level(it);
-    int32_t raw_pid = (int32_t)t->iter_get_pid(it);
-    CGRect f = t->iter_get_bounds(it);
-    CFRelease(it);
-
-    bool ordered_in = false;
-    if (attrs == 0ULL) {
-        uint8_t ord = 0u;
-        if (t->window_is_ordered_in != NULL && t->window_is_ordered_in(cid, wid, &ord) == 0 && ord != 0u) {
-            ordered_in = true;
-        }
-    } else {
-        ordered_in = (attrs & 0x2ULL) != 0ULL;
-    }
-    if (raw_pid <= 0) {
-        int32_t fallback_pid = 0;
-        if (gary_wm_mac_spi_window_pid(cid, wid, &fallback_pid) != 0u) {
-            raw_pid = fallback_pid;
-        }
-    }
-    *out_pid = raw_pid;
-    out_rect[0] = f.origin.x;
-    out_rect[1] = f.origin.y;
-    out_rect[2] = f.size.width;
-    out_rect[3] = f.size.height;
-    *out_level = level;
-    *out_parent = parent;
-    *out_tags = tags;
-    *out_attrs = attrs;
-    uint8_t flags = 0u;
-    if (ordered_in) flags |= 1u;
-    if (is_doc_tags(parent, tags)) flags |= 2u;
-    if (is_visible_row(attrs, tags, ordered_in)) flags |= 4u;
-    if (is_minimized_row(attrs, tags, ordered_in)) flags |= 8u;
-    *out_flags = flags;
-    return 1u;
-}
-
 typedef struct {
     uint32_t wid;
     int32_t pid;
@@ -1119,7 +940,6 @@ typedef struct {
 
 static os_unfair_lock g_sky_ev_lock = OS_UNFAIR_LOCK_INIT;
 static bool g_sky_ev_active = false;
-static int g_sky_wake_read_fd = -1;
 static QueuedSkyEvent g_sky_ring[SKY_EVENT_RING_CAP];
 static uint32_t g_sky_head = 0u;
 static uint32_t g_sky_tail = 0u;
@@ -1226,13 +1046,6 @@ void gary_wm_mac_spi_events_stop(void) {
             (void)t->remove_notify_proc(sky_notify_handler, SKY_EVENT_KINDS[i], NULL);
         }
     }
-}
-
-int32_t gary_wm_mac_spi_events_wake_fd(void) {
-    os_unfair_lock_lock(&g_sky_ev_lock);
-    int fd = g_sky_wake_read_fd;
-    os_unfair_lock_unlock(&g_sky_ev_lock);
-    return fd;
 }
 
 uint8_t gary_wm_mac_spi_events_pop(

@@ -125,11 +125,6 @@ pub fn Container.mode(c: Container) -> gary_wm.types.LayoutMode {
 }
 
 @inline(always)
-pub fn Container.orientation_choice(c: Container) -> OrientationChoice {
-    c.choice
-}
-
-@inline(always)
 pub fn Container.len(c: Container) -> u64 {
     c.entries.len()
 }

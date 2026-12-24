@@ -1,48 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <dlfcn.h>
-#import <fcntl.h>
-#import <math.h>
 #import <os/lock.h>
 #import <stdatomic.h>
-#import <stdbool.h>
-#import <stdint.h>
 #import <stdlib.h>
-#import <string.h>
-#import <unistd.h>
-
-static uint64_t copy_nsstring_utf8(NSString *s, uint8_t *buf, uint64_t cap) {
-    if (s == nil || buf == NULL || cap == 0u) return 0u;
-    NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
-    if (data == nil) return 0u;
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    uint64_t len = (uint64_t)data.length;
-    if (len > cap) {
-        len = cap;
-        uint64_t i = len;
-        while (i > 0u && (bytes[i - 1u] & 0xC0u) == 0x80u) i--;
-        if (i > 0u) {
-            uint8_t lead = bytes[i - 1u];
-            uint64_t need = (lead & 0x80u) == 0u ? 1u
-                : (lead & 0xE0u) == 0xC0u ? 2u
-                : (lead & 0xF0u) == 0xE0u ? 3u
-                : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
-            if (need == 0u || (len - (i - 1u)) < need) len = i - 1u;
-        } else {
-            len = 0u;
-        }
-    }
-    if (len > 0u) memcpy(buf, bytes, (size_t)len);
-    return len;
-}
-
-static NSString *nsstring_from_slice(const uint8_t *ptr, uint64_t len) {
-    if (ptr == NULL || len == 0u) return @"";
-    NSString *s = [[NSString alloc] initWithBytes:ptr length:(NSUInteger)len encoding:NSUTF8StringEncoding];
-    return s != nil ? s : @"";
-}
+#import "gary_wm_native.h"
 
 uint8_t gary_wm_mac_app_set_activation_policy(uint32_t policy) {
     @autoreleasepool {
@@ -206,12 +169,6 @@ void gary_wm_mac_app_reply_should_terminate(uint8_t should_terminate) {
     }
 }
 
-void gary_wm_mac_app_terminate(void) {
-    @autoreleasepool {
-        [[NSApplication sharedApplication] terminate:nil];
-    }
-}
-
 void gary_wm_mac_app_beep(void) {
     NSBeep();
 }
@@ -219,25 +176,11 @@ void gary_wm_mac_app_beep(void) {
 void gary_wm_mac_app_open_url_or_path(const uint8_t *ptr, uint64_t len) {
     if (ptr == NULL || len == 0u) return;
     @autoreleasepool {
-        NSString *s = nsstring_from_slice(ptr, len);
+        NSString *s = gary_wm_nsstring_from_slice(ptr, len);
         NSURL *url = [s hasPrefix:@"/"] ? [NSURL fileURLWithPath:s] : [NSURL URLWithString:s];
         if (url != nil) {
             [[NSWorkspace sharedWorkspace] openURL:url];
         }
-    }
-}
-
-uint8_t gary_wm_mac_app_default_bool(const uint8_t *key_ptr, uint64_t key_len) {
-    @autoreleasepool {
-        NSString *k = nsstring_from_slice(key_ptr, key_len);
-        return [[NSUserDefaults standardUserDefaults] boolForKey:k] ? 1u : 0u;
-    }
-}
-
-void gary_wm_mac_app_set_default_bool(const uint8_t *key_ptr, uint64_t key_len, uint8_t value) {
-    @autoreleasepool {
-        NSString *k = nsstring_from_slice(key_ptr, key_len);
-        [[NSUserDefaults standardUserDefaults] setBool:(value != 0u) forKey:k];
     }
 }
 
@@ -264,7 +207,7 @@ uint8_t gary_wm_mac_app_set_login_item(
         BOOL ok = wanted != 0u ? [svc registerAndReturnError:&err] : [svc unregisterAndReturnError:&err];
         if (!ok) {
             if (err != nil && err_buf != NULL && out_err_len != NULL) {
-                *out_err_len = copy_nsstring_utf8(err.localizedDescription, err_buf, err_cap);
+                *out_err_len = gary_wm_copy_nsstring_utf8(err.localizedDescription, err_buf, err_cap);
             }
             return 0u;
         }
@@ -288,31 +231,31 @@ void gary_wm_mac_bundle_info(
         NSString *bid = [main bundleIdentifier];
         if (bid != nil && has_id && out_id_len) {
             *has_id = 1u;
-            *out_id_len = copy_nsstring_utf8(bid, id_buf, id_cap);
+            *out_id_len = gary_wm_copy_nsstring_utf8(bid, id_buf, id_cap);
         }
         NSDictionary *info = [main infoDictionary];
         id v = info[@"CFBundleShortVersionString"];
         if ([v isKindOfClass:[NSString class]] && has_ver && out_ver_len) {
             *has_ver = 1u;
-            *out_ver_len = copy_nsstring_utf8((NSString *)v, ver_buf, ver_cap);
+            *out_ver_len = gary_wm_copy_nsstring_utf8((NSString *)v, ver_buf, ver_cap);
         }
         id b = info[@"CFBundleVersion"];
         if ([b isKindOfClass:[NSString class]] && has_bld && out_bld_len) {
             *has_bld = 1u;
-            *out_bld_len = copy_nsstring_utf8((NSString *)b, bld_buf, bld_cap);
+            *out_bld_len = gary_wm_copy_nsstring_utf8((NSString *)b, bld_buf, bld_cap);
         }
     }
 }
 
 uint64_t gary_wm_mac_home_directory(uint8_t *out_buf, uint64_t out_cap) {
     @autoreleasepool {
-        return copy_nsstring_utf8(NSHomeDirectory(), out_buf, out_cap);
+        return gary_wm_copy_nsstring_utf8(NSHomeDirectory(), out_buf, out_cap);
     }
 }
 
 uint64_t gary_wm_mac_temp_directory(uint8_t *out_buf, uint64_t out_cap) {
     @autoreleasepool {
-        return copy_nsstring_utf8(NSTemporaryDirectory(), out_buf, out_cap);
+        return gary_wm_copy_nsstring_utf8(NSTemporaryDirectory(), out_buf, out_cap);
     }
 }
 
@@ -352,11 +295,11 @@ uint8_t gary_wm_mac_running_app_info(
         if (has_name) *has_name = 0u;
         if (app.bundleIdentifier != nil && has_bid && out_bid_len) {
             *has_bid = 1u;
-            *out_bid_len = copy_nsstring_utf8(app.bundleIdentifier, bid_buf, bid_cap);
+            *out_bid_len = gary_wm_copy_nsstring_utf8(app.bundleIdentifier, bid_buf, bid_cap);
         }
         if (app.localizedName != nil && has_name && out_name_len) {
             *has_name = 1u;
-            *out_name_len = copy_nsstring_utf8(app.localizedName, name_buf, name_cap);
+            *out_name_len = gary_wm_copy_nsstring_utf8(app.localizedName, name_buf, name_cap);
         }
         if (out_hidden) *out_hidden = app.hidden ? 1u : 0u;
         if (out_terminated) *out_terminated = app.terminated ? 1u : 0u;
@@ -384,7 +327,7 @@ uint32_t gary_wm_mac_running_apps_by_bundle(
 ) {
     if (bid_ptr == NULL || bid_len == 0u || out_pids == NULL || out_cap == 0u) return 0u;
     @autoreleasepool {
-        NSString *bid = nsstring_from_slice(bid_ptr, bid_len);
+        NSString *bid = gary_wm_nsstring_from_slice(bid_ptr, bid_len);
         NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
         uint32_t count = 0u;
         for (NSRunningApplication *app in apps) {
@@ -411,7 +354,7 @@ uint8_t gary_wm_mac_process_bundle_and_launch(
         if (out_launch_secs) *out_launch_secs = 0.0;
         if (app.bundleIdentifier != nil && has_bid && out_bid_len) {
             *has_bid = 1u;
-            *out_bid_len = copy_nsstring_utf8(app.bundleIdentifier, bid_buf, bid_cap);
+            *out_bid_len = gary_wm_copy_nsstring_utf8(app.bundleIdentifier, bid_buf, bid_cap);
         }
         NSDate *ld = app.launchDate;
         if (ld != nil && has_launch && out_launch_secs) {
@@ -617,15 +560,31 @@ uint8_t gary_wm_mac_screen_info(
         out_nums[6] = vf.size.width;
         out_nums[7] = vf.size.height;
         out_nums[8] = s.backingScaleFactor;
-        *out_name_len = copy_nsstring_utf8(s.localizedName, name_buf, name_cap);
+        *out_name_len = gary_wm_copy_nsstring_utf8(s.localizedName, name_buf, name_cap);
         return 1u;
     }
 }
 
+static double g_cached_primary_height = -1.0;
+
 double gary_wm_mac_primary_screen_height(void) {
+    if (g_cached_primary_height >= 0.0) {
+        return g_cached_primary_height;
+    }
     @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            [[NSNotificationCenter defaultCenter]
+                addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+                            g_cached_primary_height = -1.0;
+                        }];
+        });
         NSScreen *first = [[NSScreen screens] firstObject];
-        return first != nil ? first.frame.size.height : 0.0;
+        g_cached_primary_height = first != nil ? first.frame.size.height : 0.0;
+        return g_cached_primary_height;
     }
 }
 
@@ -746,90 +705,110 @@ typedef struct {
     uint32_t kind;
     uint32_t aux_u32;
     int32_t aux_i32;
-} ObsEvent;
+} GaryObsEvent;
 
-@interface GaryWmObsQueue : NSObject {
+@interface GaryObsQueue : NSObject {
 @public
-    os_unfair_lock _lock;
-    ObsEvent _ring[OBS_RING_CAP];
-    uint32_t _head;
-    uint32_t _tail;
-    uint32_t _len;
-    int _wake_read_fd;
-    int _wake_write_fd;
-    bool _stopped;
+    os_unfair_lock lock;
+    GaryObsEvent ring[OBS_RING_CAP];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t len;
+    bool stopped;
 }
-- (void)pushKind:(uint32_t)kind auxU32:(uint32_t)auxU32 auxI32:(int32_t)auxI32;
-- (uint8_t)popKind:(uint32_t *)outKind auxU32:(uint32_t *)outU32 auxI32:(int32_t *)outI32;
-- (int32_t)wakeReadFd;
-- (void)stop;
 @end
 
-@implementation GaryWmObsQueue
-- (instancetype)init {
-    self = [super init];
-    if (self != nil) {
-        _lock = OS_UNFAIR_LOCK_INIT;
-        _wake_read_fd = -1;
-        _wake_write_fd = -1;
-        _stopped = false;
-    }
-    return self;
+@implementation GaryObsQueue
+@end
+
+static GaryObsQueue *obs_queue_new(void) {
+    GaryObsQueue *q = [[GaryObsQueue alloc] init];
+    if (q != nil) q->lock = OS_UNFAIR_LOCK_INIT;
+    return q;
 }
 
-- (void)pushKind:(uint32_t)kind auxU32:(uint32_t)auxU32 auxI32:(int32_t)auxI32 {
+static void obs_queue_push(GaryObsQueue *q, uint32_t kind, uint32_t aux_u32, int32_t aux_i32) {
+    if (q == nil) return;
     bool pushed = false;
-    os_unfair_lock_lock(&_lock);
-    if (!_stopped) {
-        if (_len < OBS_RING_CAP) {
-            _ring[_tail] = (ObsEvent){ kind, auxU32, auxI32 };
-            _tail = (_tail + 1u) & OBS_RING_MASK;
-            _len++;
+    os_unfair_lock_lock(&q->lock);
+    if (!q->stopped) {
+        if (q->len < OBS_RING_CAP) {
+            q->ring[q->tail] = (GaryObsEvent){ kind, aux_u32, aux_i32 };
+            q->tail = (q->tail + 1u) & OBS_RING_MASK;
+            q->len++;
         }
         pushed = true;
     }
-    os_unfair_lock_unlock(&_lock);
-    if (pushed) {
-        gary_wm_mac_wake_main_runloop();
-    }
+    os_unfair_lock_unlock(&q->lock);
+    if (pushed) gary_wm_mac_wake_main_runloop();
 }
 
-- (uint8_t)popKind:(uint32_t *)outKind auxU32:(uint32_t *)outU32 auxI32:(int32_t *)outI32 {
-    if (outKind == NULL || outU32 == NULL || outI32 == NULL) return 0u;
-    os_unfair_lock_lock(&_lock);
-    if (_len == 0u) {
-        os_unfair_lock_unlock(&_lock);
+static uint8_t obs_queue_pop(GaryObsQueue *q, uint32_t *out_kind, uint32_t *out_u32, int32_t *out_i32) {
+    if (q == nil || out_kind == NULL || out_u32 == NULL || out_i32 == NULL) return 0u;
+    os_unfair_lock_lock(&q->lock);
+    if (q->len == 0u) {
+        os_unfair_lock_unlock(&q->lock);
         return 0u;
     }
-    ObsEvent ev = _ring[_head];
-    _head = (_head + 1u) & OBS_RING_MASK;
-    _len--;
-    os_unfair_lock_unlock(&_lock);
-    *outKind = ev.kind;
-    *outU32 = ev.aux_u32;
-    *outI32 = ev.aux_i32;
+    GaryObsEvent ev = q->ring[q->head];
+    q->head = (q->head + 1u) & OBS_RING_MASK;
+    q->len--;
+    os_unfair_lock_unlock(&q->lock);
+    *out_kind = ev.kind;
+    *out_u32 = ev.aux_u32;
+    *out_i32 = ev.aux_i32;
     return 1u;
 }
 
-- (int32_t)wakeReadFd {
-    return _wake_read_fd;
+static void obs_queue_stop(GaryObsQueue *q) {
+    if (q == nil) return;
+    os_unfair_lock_lock(&q->lock);
+    q->stopped = true;
+    os_unfair_lock_unlock(&q->lock);
 }
 
-- (void)stop {
-    os_unfair_lock_lock(&_lock);
-    _stopped = true;
-    os_unfair_lock_unlock(&_lock);
+typedef struct GaryObsBase GaryObsBase;
+typedef void (*GaryObsCleanupFn)(GaryObsBase *base);
+
+struct GaryObsBase {
+    void *queue_retained;
+    GaryObsCleanupFn cleanup;
+};
+
+static GaryObsBase *obs_alloc(size_t size, GaryObsCleanupFn cleanup, GaryObsQueue **out_q) {
+    GaryObsQueue *q = obs_queue_new();
+    if (q == nil) return NULL;
+    GaryObsBase *b = (GaryObsBase *)calloc(1u, size);
+    if (b == NULL) return NULL;
+    b->queue_retained = (__bridge_retained void *)q;
+    b->cleanup = cleanup;
+    *out_q = q;
+    return b;
 }
 
-- (void)dealloc {
-    if (_wake_read_fd >= 0) close(_wake_read_fd);
-    if (_wake_write_fd >= 0) close(_wake_write_fd);
+uint8_t gary_wm_mac_obs_pop(uint64_t handle, uint32_t *out_kind, uint32_t *out_u32, int32_t *out_i32) {
+    if (handle == 0u) return 0u;
+    GaryObsBase *b = (GaryObsBase *)(uintptr_t)handle;
+    return obs_queue_pop((__bridge GaryObsQueue *)b->queue_retained, out_kind, out_u32, out_i32);
 }
-@end
+
+void gary_wm_mac_obs_destroy(uint64_t handle) {
+    if (handle == 0u) return;
+    GaryObsBase *b = (GaryObsBase *)(uintptr_t)handle;
+    @autoreleasepool {
+        GaryObsQueue *q = (__bridge GaryObsQueue *)b->queue_retained;
+        obs_queue_stop(q);
+        if (b->cleanup != NULL) b->cleanup(b);
+        GaryObsQueue *drop_q = (__bridge_transfer GaryObsQueue *)b->queue_retained;
+        b->queue_retained = NULL;
+        (void)drop_q;
+    }
+    free(b);
+}
 
 @interface GaryWmAppDelegate : NSObject <NSApplicationDelegate> {
 @public
-    GaryWmObsQueue *_queue;
+    GaryObsQueue *_queue;
     uint8_t _terminate_later;
 }
 @end
@@ -837,145 +816,108 @@ typedef struct {
 @implementation GaryWmAppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
-    GaryWmAppDelegate *keep = self;
-    (void)keep;
-    [_queue pushKind:1u auxU32:0u auxI32:0];
+    obs_queue_push(_queue, 1u, 0u, 0);
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    GaryWmAppDelegate *keep = self;
-    (void)keep;
-    [_queue pushKind:2u auxU32:0u auxI32:0];
+    obs_queue_push(_queue, 2u, 0u, 0);
     return _terminate_later != 0u ? NSTerminateLater : NSTerminateNow;
 }
 @end
 
 typedef struct {
-    void *queue_retained;
+    GaryObsBase base;
     void *delegate_retained;
 } AppDelegateHandle;
 
+static void app_delegate_cleanup(GaryObsBase *base) {
+    AppDelegateHandle *h = (AppDelegateHandle *)base;
+    [[NSApplication sharedApplication] setDelegate:nil];
+    GaryWmAppDelegate *del = (__bridge_transfer GaryWmAppDelegate *)h->delegate_retained;
+    (void)del;
+}
+
 uint64_t gary_wm_mac_app_delegate_install(uint8_t terminate_later) {
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) return 0u;
-        AppDelegateHandle *h = (AppDelegateHandle *)calloc(1u, sizeof(AppDelegateHandle));
+        GaryObsQueue *q = nil;
+        AppDelegateHandle *h = (AppDelegateHandle *)obs_alloc(sizeof(AppDelegateHandle), app_delegate_cleanup, &q);
         if (h == NULL) return 0u;
         GaryWmAppDelegate *del = [[GaryWmAppDelegate alloc] init];
         del->_queue = q;
         del->_terminate_later = terminate_later;
         [[NSApplication sharedApplication] setDelegate:del];
-        h->queue_retained = (__bridge_retained void *)q;
         h->delegate_retained = (__bridge_retained void *)del;
         return (uint64_t)(uintptr_t)h;
     }
 }
 
-int32_t gary_wm_mac_app_delegate_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    AppDelegateHandle *h = (AppDelegateHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_app_delegate_pop(uint64_t handle, uint32_t *out_event) {
-    if (handle == 0u || out_event == NULL) return 0u;
-    AppDelegateHandle *h = (AppDelegateHandle *)(uintptr_t)handle;
-    uint32_t u = 0u;
-    int32_t i = 0;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:out_event auxU32:&u auxI32:&i];
-}
-
-void gary_wm_mac_app_delegate_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    AppDelegateHandle *h = (AppDelegateHandle *)(uintptr_t)handle;
-    @autoreleasepool {
-        [[NSApplication sharedApplication] setDelegate:nil];
-        GaryWmObsQueue *q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-        GaryWmAppDelegate *del = (__bridge_transfer GaryWmAppDelegate *)h->delegate_retained;
-        (void)del;
-        [q stop];
-    }
-    free(h);
-}
-
-typedef struct {
-    void *queue_retained;
-} ReconfigObsHandle;
-
 static void cg_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *user_info) {
     if ((flags & kCGDisplayBeginConfigurationFlag) != 0u) return;
-    ReconfigObsHandle *h = (ReconfigObsHandle *)user_info;
-    if (h != NULL && h->queue_retained != NULL) {
-        [(__bridge GaryWmObsQueue *)h->queue_retained pushKind:(uint32_t)display auxU32:(uint32_t)flags auxI32:0];
+    GaryObsBase *b = (GaryObsBase *)user_info;
+    if (b != NULL && b->queue_retained != NULL) {
+        obs_queue_push((__bridge GaryObsQueue *)b->queue_retained, (uint32_t)display, (uint32_t)flags, 0);
     }
+}
+
+static void display_reconfig_cleanup(GaryObsBase *base) {
+    CGDisplayRemoveReconfigurationCallback(cg_reconfig_cb, base);
 }
 
 uint64_t gary_wm_mac_display_reconfig_create(int32_t *out_err) {
     if (out_err) *out_err = 0;
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) {
+        GaryObsQueue *q = nil;
+        GaryObsBase *b = obs_alloc(sizeof(GaryObsBase), display_reconfig_cleanup, &q);
+        if (b == NULL) {
             if (out_err) *out_err = -1;
             return 0u;
         }
-        ReconfigObsHandle *h = (ReconfigObsHandle *)calloc(1u, sizeof(ReconfigObsHandle));
-        if (h == NULL) {
-            if (out_err) *out_err = -1;
-            return 0u;
-        }
-        h->queue_retained = (__bridge_retained void *)q;
-        CGError err = CGDisplayRegisterReconfigurationCallback(cg_reconfig_cb, h);
+        CGError err = CGDisplayRegisterReconfigurationCallback(cg_reconfig_cb, b);
         if (err != kCGErrorSuccess) {
-            GaryWmObsQueue *drop_q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-            [drop_q stop];
-            free(h);
+            b->cleanup = NULL;
+            gary_wm_mac_obs_destroy((uint64_t)(uintptr_t)b);
             if (out_err) *out_err = (int32_t)err;
             return 0u;
         }
-        return (uint64_t)(uintptr_t)h;
+        return (uint64_t)(uintptr_t)b;
     }
-}
-
-int32_t gary_wm_mac_display_reconfig_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    ReconfigObsHandle *h = (ReconfigObsHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_display_reconfig_pop(uint64_t handle, uint32_t *out_display, uint32_t *out_flags) {
-    if (handle == 0u || out_display == NULL || out_flags == NULL) return 0u;
-    ReconfigObsHandle *h = (ReconfigObsHandle *)(uintptr_t)handle;
-    int32_t unused = 0;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:out_display auxU32:out_flags auxI32:&unused];
-}
-
-void gary_wm_mac_display_reconfig_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    ReconfigObsHandle *h = (ReconfigObsHandle *)(uintptr_t)handle;
-    CGDisplayRemoveReconfigurationCallback(cg_reconfig_cb, h);
-    @autoreleasepool {
-        GaryWmObsQueue *q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-        [q stop];
-    }
-    free(h);
 }
 
 typedef struct {
-    void *queue_retained;
+    GaryObsBase base;
     void *tokens_retained;
     void *centers_retained;
-} PowerObsHandle;
+} NotifObsHandle;
+
+static void notif_obs_cleanup(GaryObsBase *base) {
+    NotifObsHandle *h = (NotifObsHandle *)base;
+    NSArray *tokens = (__bridge_transfer NSArray *)h->tokens_retained;
+    NSArray *centers = (__bridge_transfer NSArray *)h->centers_retained;
+    for (NSUInteger i = 0; i < tokens.count && i < centers.count; i++) {
+        [(NSNotificationCenter *)centers[i] removeObserver:tokens[i]];
+    }
+}
+
+static void notif_add(
+    NSMutableArray *tokens,
+    NSMutableArray *centers,
+    NSNotificationCenter *center,
+    NSNotificationName name,
+    void (^block)(NSNotification *note)
+) {
+    id tok = [center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:block];
+    [tokens addObject:tok];
+    [centers addObject:center];
+}
 
 uint64_t gary_wm_mac_power_observer_create(void) {
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) return 0u;
-        PowerObsHandle *h = (PowerObsHandle *)calloc(1u, sizeof(PowerObsHandle));
+        GaryObsQueue *q = nil;
+        NotifObsHandle *h = (NotifObsHandle *)obs_alloc(sizeof(NotifObsHandle), notif_obs_cleanup, &q);
         if (h == NULL) return 0u;
         NSNotificationCenter *ws_c = [[NSWorkspace sharedWorkspace] notificationCenter];
         NSNotificationCenter *dist_c = [NSDistributedNotificationCenter defaultCenter];
-        NSOperationQueue *mq = [NSOperationQueue mainQueue];
         NSMutableArray *tokens = [NSMutableArray arrayWithCapacity:8];
         NSMutableArray *centers = [NSMutableArray arrayWithCapacity:8];
 
@@ -989,12 +931,10 @@ uint64_t gary_wm_mac_power_observer_create(void) {
         ];
         for (NSUInteger i = 0; i < ws_names.count; i++) {
             uint32_t ev_kind = (uint32_t)i;
-            id tok = [ws_c addObserverForName:ws_names[i] object:nil queue:mq usingBlock:^(NSNotification *note) {
+            notif_add(tokens, centers, ws_c, ws_names[i], ^(NSNotification *note) {
                 (void)note;
-                [q pushKind:ev_kind auxU32:0u auxI32:0];
-            }];
-            [tokens addObject:tok];
-            [centers addObject:ws_c];
+                obs_queue_push(q, ev_kind, 0u, 0);
+            });
         }
         NSArray<NSNotificationName> *dist_names = @[
             @"com.apple.screenIsLocked",
@@ -1002,58 +942,24 @@ uint64_t gary_wm_mac_power_observer_create(void) {
         ];
         for (NSUInteger i = 0; i < dist_names.count; i++) {
             uint32_t ev_kind = (uint32_t)(6u + i);
-            id tok = [dist_c addObserverForName:dist_names[i] object:nil queue:mq usingBlock:^(NSNotification *note) {
+            notif_add(tokens, centers, dist_c, dist_names[i], ^(NSNotification *note) {
                 (void)note;
-                [q pushKind:ev_kind auxU32:0u auxI32:0];
-            }];
-            [tokens addObject:tok];
-            [centers addObject:dist_c];
+                obs_queue_push(q, ev_kind, 0u, 0);
+            });
         }
-        h->queue_retained = (__bridge_retained void *)q;
         h->tokens_retained = (__bridge_retained void *)tokens;
         h->centers_retained = (__bridge_retained void *)centers;
         return (uint64_t)(uintptr_t)h;
     }
 }
 
-int32_t gary_wm_mac_power_observer_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    PowerObsHandle *h = (PowerObsHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_power_observer_pop(uint64_t handle, uint32_t *out_event) {
-    if (handle == 0u || out_event == NULL) return 0u;
-    PowerObsHandle *h = (PowerObsHandle *)(uintptr_t)handle;
-    uint32_t u = 0u;
-    int32_t i = 0;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:out_event auxU32:&u auxI32:&i];
-}
-
-void gary_wm_mac_power_observer_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    PowerObsHandle *h = (PowerObsHandle *)(uintptr_t)handle;
-    @autoreleasepool {
-        GaryWmObsQueue *q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-        [q stop];
-        NSArray *tokens = (__bridge_transfer NSArray *)h->tokens_retained;
-        NSArray *centers = (__bridge_transfer NSArray *)h->centers_retained;
-        for (NSUInteger i = 0; i < tokens.count && i < centers.count; i++) {
-            [(NSNotificationCenter *)centers[i] removeObserver:tokens[i]];
-        }
-    }
-    free(h);
-}
-
 uint64_t gary_wm_mac_workspace_observer_create(void) {
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) return 0u;
-        PowerObsHandle *h = (PowerObsHandle *)calloc(1u, sizeof(PowerObsHandle));
+        GaryObsQueue *q = nil;
+        NotifObsHandle *h = (NotifObsHandle *)obs_alloc(sizeof(NotifObsHandle), notif_obs_cleanup, &q);
         if (h == NULL) return 0u;
         NSNotificationCenter *ws_c = [[NSWorkspace sharedWorkspace] notificationCenter];
         NSNotificationCenter *def_c = [NSNotificationCenter defaultCenter];
-        NSOperationQueue *mq = [NSOperationQueue mainQueue];
         NSMutableArray *tokens = [NSMutableArray arrayWithCapacity:7];
         NSMutableArray *centers = [NSMutableArray arrayWithCapacity:7];
 
@@ -1067,56 +973,30 @@ uint64_t gary_wm_mac_workspace_observer_create(void) {
         ];
         for (NSUInteger i = 0; i < ws_names.count; i++) {
             uint32_t ev_kind = (uint32_t)i;
-            id tok = [ws_c addObserverForName:ws_names[i] object:nil queue:mq usingBlock:^(NSNotification *note) {
+            notif_add(tokens, centers, ws_c, ws_names[i], ^(NSNotification *note) {
                 int32_t pid = 0;
                 id app = note.userInfo[NSWorkspaceApplicationKey];
                 if ([app isKindOfClass:[NSRunningApplication class]]) {
                     pid = (int32_t)[(NSRunningApplication *)app processIdentifier];
                 }
-                [q pushKind:ev_kind auxU32:0u auxI32:pid];
-            }];
-            [tokens addObject:tok];
-            [centers addObject:ws_c];
+                obs_queue_push(q, ev_kind, 0u, pid);
+            });
         }
-        id screen_tok = [def_c addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                                           object:nil
-                                            queue:mq
-                                       usingBlock:^(NSNotification *note) {
+        notif_add(tokens, centers, def_c, NSApplicationDidChangeScreenParametersNotification, ^(NSNotification *note) {
             (void)note;
-            [q pushKind:6u auxU32:0u auxI32:0];
-        }];
-        [tokens addObject:screen_tok];
-        [centers addObject:def_c];
-
-        h->queue_retained = (__bridge_retained void *)q;
+            obs_queue_push(q, 6u, 0u, 0);
+        });
         h->tokens_retained = (__bridge_retained void *)tokens;
         h->centers_retained = (__bridge_retained void *)centers;
         return (uint64_t)(uintptr_t)h;
     }
 }
 
-int32_t gary_wm_mac_workspace_observer_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    PowerObsHandle *h = (PowerObsHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_workspace_observer_pop(uint64_t handle, uint32_t *out_kind, int32_t *out_pid) {
-    if (handle == 0u || out_kind == NULL || out_pid == NULL) return 0u;
-    PowerObsHandle *h = (PowerObsHandle *)(uintptr_t)handle;
-    uint32_t u = 0u;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:out_kind auxU32:&u auxI32:out_pid];
-}
-
-void gary_wm_mac_workspace_observer_destroy(uint64_t handle) {
-    gary_wm_mac_power_observer_destroy(handle);
-}
-
 static uint8_t g_kvo_ctx = 0u;
 
 @interface GaryWmAppearanceObserver : NSObject {
 @public
-    GaryWmObsQueue *_queue;
+    GaryObsQueue *_queue;
 }
 @end
 
@@ -1130,101 +1010,58 @@ static uint8_t g_kvo_ctx = 0u;
         return;
     }
     if ([NSThread isMainThread]) {
-        GaryWmAppearanceObserver *keep = self;
-        (void)keep;
-        [_queue pushKind:1u auxU32:0u auxI32:0];
+        obs_queue_push(_queue, 1u, 0u, 0);
     } else {
         [self performSelectorOnMainThread:@selector(garyWmAppearanceChanged) withObject:nil waitUntilDone:NO];
     }
 }
 
 - (void)garyWmAppearanceChanged {
-    GaryWmAppearanceObserver *keep = self;
-    (void)keep;
-    [_queue pushKind:1u auxU32:0u auxI32:0];
+    obs_queue_push(_queue, 1u, 0u, 0);
 }
 @end
 
 typedef struct {
-    void *queue_retained;
+    NotifObsHandle notif;
     void *kvo_retained;
-    void *tok1_retained;
-    void *tok2_retained;
-    bool active;
 } AppearanceObsHandle;
+
+static void appearance_obs_cleanup(GaryObsBase *base) {
+    AppearanceObsHandle *h = (AppearanceObsHandle *)base;
+    GaryWmAppearanceObserver *kvo = (__bridge_transfer GaryWmAppearanceObserver *)h->kvo_retained;
+    [[NSApplication sharedApplication] removeObserver:kvo forKeyPath:@"effectiveAppearance" context:&g_kvo_ctx];
+    notif_obs_cleanup(base);
+}
 
 uint64_t gary_wm_mac_appearance_observer_create(void) {
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) return 0u;
-        AppearanceObsHandle *h = (AppearanceObsHandle *)calloc(1u, sizeof(AppearanceObsHandle));
+        GaryObsQueue *q = nil;
+        AppearanceObsHandle *h = (AppearanceObsHandle *)obs_alloc(sizeof(AppearanceObsHandle), appearance_obs_cleanup, &q);
         if (h == NULL) return 0u;
-        NSApplication *app = [NSApplication sharedApplication];
         GaryWmAppearanceObserver *kvo = [[GaryWmAppearanceObserver alloc] init];
         kvo->_queue = q;
-        [app addObserver:kvo forKeyPath:@"effectiveAppearance" options:0 context:&g_kvo_ctx];
+        [[NSApplication sharedApplication] addObserver:kvo forKeyPath:@"effectiveAppearance" options:0 context:&g_kvo_ctx];
 
-        NSOperationQueue *mq = [NSOperationQueue mainQueue];
-        id t1 = [[NSNotificationCenter defaultCenter] addObserverForName:NSSystemColorsDidChangeNotification
-                                                                  object:nil
-                                                                   queue:mq
-                                                              usingBlock:^(NSNotification *n) {
+        NSMutableArray *tokens = [NSMutableArray arrayWithCapacity:2];
+        NSMutableArray *centers = [NSMutableArray arrayWithCapacity:2];
+        notif_add(tokens, centers, [NSNotificationCenter defaultCenter], NSSystemColorsDidChangeNotification, ^(NSNotification *n) {
             (void)n;
-            [q pushKind:1u auxU32:0u auxI32:0];
-        }];
-        id t2 = [[[NSWorkspace sharedWorkspace] notificationCenter] addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
-                                                                                object:nil
-                                                                                 queue:mq
-                                                                            usingBlock:^(NSNotification *n) {
+            obs_queue_push(q, 1u, 0u, 0);
+        });
+        notif_add(tokens, centers, [[NSWorkspace sharedWorkspace] notificationCenter], NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, ^(NSNotification *n) {
             (void)n;
-            [q pushKind:1u auxU32:0u auxI32:0];
-        }];
-        h->queue_retained = (__bridge_retained void *)q;
+            obs_queue_push(q, 1u, 0u, 0);
+        });
+        h->notif.tokens_retained = (__bridge_retained void *)tokens;
+        h->notif.centers_retained = (__bridge_retained void *)centers;
         h->kvo_retained = (__bridge_retained void *)kvo;
-        h->tok1_retained = (__bridge_retained void *)t1;
-        h->tok2_retained = (__bridge_retained void *)t2;
-        h->active = true;
         return (uint64_t)(uintptr_t)h;
     }
 }
 
-int32_t gary_wm_mac_appearance_observer_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    AppearanceObsHandle *h = (AppearanceObsHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_appearance_observer_pop(uint64_t handle) {
-    if (handle == 0u) return 0u;
-    AppearanceObsHandle *h = (AppearanceObsHandle *)(uintptr_t)handle;
-    uint32_t k = 0u;
-    uint32_t u = 0u;
-    int32_t i = 0;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:&k auxU32:&u auxI32:&i];
-}
-
-void gary_wm_mac_appearance_observer_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    AppearanceObsHandle *h = (AppearanceObsHandle *)(uintptr_t)handle;
-    if (h->active) {
-        h->active = false;
-        @autoreleasepool {
-            GaryWmObsQueue *q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-            [q stop];
-            GaryWmAppearanceObserver *kvo = (__bridge_transfer GaryWmAppearanceObserver *)h->kvo_retained;
-            [[NSApplication sharedApplication] removeObserver:kvo forKeyPath:@"effectiveAppearance" context:&g_kvo_ctx];
-            id t1 = (__bridge_transfer id)h->tok1_retained;
-            id t2 = (__bridge_transfer id)h->tok2_retained;
-            [[NSNotificationCenter defaultCenter] removeObserver:t1];
-            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:t2];
-        }
-    }
-    free(h);
-}
-
 @interface GaryWmUiMenuDelegate : NSObject <NSMenuDelegate> {
 @public
-    GaryWmObsQueue *_queue;
+    GaryObsQueue *_queue;
     bool _pending_popup;
     bool _suppressing_needs_update;
 }
@@ -1235,53 +1072,59 @@ void gary_wm_mac_appearance_observer_destroy(uint64_t handle) {
 @implementation GaryWmUiMenuDelegate
 - (void)statusButtonClicked:(id)sender {
     (void)sender;
-    GaryWmUiMenuDelegate *keepSelf = self;
-    (void)keepSelf;
     _pending_popup = true;
-    [_queue pushKind:1u auxU32:0u auxI32:0];
+    obs_queue_push(_queue, 1u, 0u, 0);
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    GaryWmUiMenuDelegate *keepSelf = self;
-    NSMenu *keepMenu = menu;
-    (void)keepSelf;
-    (void)keepMenu;
+    (void)menu;
     if (!_suppressing_needs_update) {
-        [_queue pushKind:1u auxU32:0u auxI32:0];
+        obs_queue_push(_queue, 1u, 0u, 0);
     }
 }
 
 - (void)chosen:(NSMenuItem *)item {
-    GaryWmUiMenuDelegate *keepSelf = self;
-    (void)keepSelf;
     if (item != nil) {
         int64_t tag = (int64_t)item.tag;
-        [_queue pushKind:2u auxU32:(uint32_t)(tag & 0xFFFFFFFFLL) auxI32:(int32_t)(tag >> 32)];
+        obs_queue_push(_queue, 2u, (uint32_t)(tag & 0xFFFFFFFFLL), (int32_t)(tag >> 32));
     }
 }
 @end
 
 typedef struct {
-    void *queue_retained;
+    GaryObsBase base;
     void *item_retained;
     void *menu_retained;
     void *delegate_retained;
     void *stack_retained;
 } StatusBarHandle;
 
+static void status_bar_cleanup(GaryObsBase *base) {
+    StatusBarHandle *h = (StatusBarHandle *)base;
+    NSMenu *menu = (__bridge_transfer NSMenu *)h->menu_retained;
+    NSStatusItem *item = (__bridge_transfer NSStatusItem *)h->item_retained;
+    GaryWmUiMenuDelegate *del = (__bridge_transfer GaryWmUiMenuDelegate *)h->delegate_retained;
+    NSMutableArray *stack = (__bridge_transfer NSMutableArray *)h->stack_retained;
+    (void)del;
+    (void)stack;
+    menu.delegate = nil;
+    if (item.button != nil) {
+        item.button.target = nil;
+        item.button.action = NULL;
+    }
+    [[NSStatusBar systemStatusBar] removeStatusItem:item];
+}
+
 uint64_t gary_wm_mac_status_bar_create(void) {
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) return 0u;
-        StatusBarHandle *h = (StatusBarHandle *)calloc(1u, sizeof(StatusBarHandle));
+        GaryObsQueue *q = nil;
+        StatusBarHandle *h = (StatusBarHandle *)obs_alloc(sizeof(StatusBarHandle), status_bar_cleanup, &q);
         if (h == NULL) return 0u;
         NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
         NSMenu *menu = [[NSMenu alloc] init];
         menu.autoenablesItems = NO;
         GaryWmUiMenuDelegate *del = [[GaryWmUiMenuDelegate alloc] init];
         del->_queue = q;
-        del->_pending_popup = false;
-        del->_suppressing_needs_update = false;
         menu.delegate = del;
         if (item.button != nil) {
             item.button.font = [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightBold];
@@ -1290,7 +1133,6 @@ uint64_t gary_wm_mac_status_bar_create(void) {
             [item.button sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
         }
         NSMutableArray<NSMenu *> *stack = [NSMutableArray arrayWithObject:menu];
-        h->queue_retained = (__bridge_retained void *)q;
         h->item_retained = (__bridge_retained void *)item;
         h->menu_retained = (__bridge_retained void *)menu;
         h->delegate_retained = (__bridge_retained void *)del;
@@ -1329,7 +1171,7 @@ void gary_wm_mac_status_bar_set_appearance(
     @autoreleasepool {
         NSStatusItem *item = (__bridge NSStatusItem *)h->item_retained;
         if (item.button != nil) {
-            item.button.title = nsstring_from_slice(title_ptr, title_len);
+            item.button.title = gary_wm_nsstring_from_slice(title_ptr, title_len);
             item.button.appearsDisabled = appears_disabled != 0u;
         }
     }
@@ -1365,7 +1207,7 @@ void gary_wm_mac_status_bar_begin_submenu(uint64_t handle, const uint8_t *title_
         NSMutableArray<NSMenu *> *stack = (__bridge NSMutableArray<NSMenu *> *)h->stack_retained;
         NSMenu *cur = [stack lastObject];
         if (cur == nil) return;
-        NSString *title = nsstring_from_slice(title_ptr, title_len);
+        NSString *title = gary_wm_nsstring_from_slice(title_ptr, title_len);
         NSMenuItem *parent = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
         parent.enabled = YES;
         NSMenu *sub = [[NSMenu alloc] init];
@@ -1381,9 +1223,7 @@ void gary_wm_mac_status_bar_end_submenu(uint64_t handle) {
     StatusBarHandle *h = (StatusBarHandle *)(uintptr_t)handle;
     @autoreleasepool {
         NSMutableArray<NSMenu *> *stack = (__bridge NSMutableArray<NSMenu *> *)h->stack_retained;
-        if (stack.count > 1u) {
-            [stack removeLastObject];
-        }
+        if (stack.count > 1u) [stack removeLastObject];
     }
 }
 
@@ -1408,9 +1248,9 @@ void gary_wm_mac_status_bar_add_item(
         NSMenu *cur = [stack lastObject];
         if (cur == nil) return;
         GaryWmUiMenuDelegate *del = (__bridge GaryWmUiMenuDelegate *)h->delegate_retained;
-        NSString *title = nsstring_from_slice(title_ptr, title_len);
+        NSString *title = gary_wm_nsstring_from_slice(title_ptr, title_len);
         SEL act = actionable != 0u ? @selector(chosen:) : NULL;
-        NSString *key_eq = (key_equiv_ptr != NULL && key_equiv_len > 0u) ? nsstring_from_slice(key_equiv_ptr, key_equiv_len) : @"";
+        NSString *key_eq = (key_equiv_ptr != NULL && key_equiv_len > 0u) ? gary_wm_nsstring_from_slice(key_equiv_ptr, key_equiv_len) : @"";
         NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:title action:act keyEquivalent:key_eq];
         if (actionable != 0u) {
             mi.target = del;
@@ -1419,7 +1259,7 @@ void gary_wm_mac_status_bar_add_item(
         mi.enabled = enabled != 0u;
         mi.state = checked != 0u ? NSControlStateValueOn : NSControlStateValueOff;
         if (tip_ptr != NULL && tip_len > 0u) {
-            mi.toolTip = nsstring_from_slice(tip_ptr, tip_len);
+            mi.toolTip = gary_wm_nsstring_from_slice(tip_ptr, tip_len);
         }
         if (key_equiv_len > 0u || mod_mask != 0u) {
             mi.keyEquivalentModifierMask = (NSEventModifierFlags)mod_mask;
@@ -1428,43 +1268,9 @@ void gary_wm_mac_status_bar_add_item(
     }
 }
 
-int32_t gary_wm_mac_status_bar_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    StatusBarHandle *h = (StatusBarHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_status_bar_pop(uint64_t handle, uint32_t *out_kind, uint32_t *out_id, int32_t *out_opening) {
-    if (handle == 0u) return 0u;
-    StatusBarHandle *h = (StatusBarHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:out_kind auxU32:out_id auxI32:out_opening];
-}
-
-void gary_wm_mac_status_bar_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    StatusBarHandle *h = (StatusBarHandle *)(uintptr_t)handle;
-    @autoreleasepool {
-        GaryWmObsQueue *q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-        [q stop];
-        NSMenu *menu = (__bridge_transfer NSMenu *)h->menu_retained;
-        NSStatusItem *item = (__bridge_transfer NSStatusItem *)h->item_retained;
-        GaryWmUiMenuDelegate *del = (__bridge_transfer GaryWmUiMenuDelegate *)h->delegate_retained;
-        NSMutableArray *stack = (__bridge_transfer NSMutableArray *)h->stack_retained;
-        (void)del;
-        (void)stack;
-        menu.delegate = nil;
-        if (item.button != nil) {
-            item.button.target = nil;
-            item.button.action = NULL;
-        }
-        [[NSStatusBar systemStatusBar] removeStatusItem:item];
-    }
-    free(h);
-}
-
 @interface GaryWmUiOnboardingHandler : NSObject <NSWindowDelegate> {
 @public
-    GaryWmObsQueue *_queue;
+    GaryObsQueue *_queue;
 }
 - (void)pressed:(NSControl *)sender;
 @end
@@ -1472,33 +1278,44 @@ void gary_wm_mac_status_bar_destroy(uint64_t handle) {
 @implementation GaryWmUiOnboardingHandler
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
-    GaryWmUiOnboardingHandler *keep = self;
-    (void)keep;
-    [_queue pushKind:2u auxU32:0u auxI32:0];
+    obs_queue_push(_queue, 2u, 0u, 0);
 }
 
 - (void)pressed:(NSControl *)sender {
-    GaryWmUiOnboardingHandler *keep = self;
-    (void)keep;
-    if (sender != nil) {
-        [_queue pushKind:1u auxU32:0u auxI32:(int32_t)sender.tag];
-    }
+    if (sender != nil) obs_queue_push(_queue, 1u, 0u, (int32_t)sender.tag);
 }
 @end
 
 typedef struct {
-    void *queue_retained;
+    GaryObsBase base;
     void *window_retained;
     void *handler_retained;
 } OnboardingHandle;
 
+void gary_wm_mac_onboarding_close(uint64_t handle) {
+    if (handle == 0u) return;
+    OnboardingHandle *h = (OnboardingHandle *)(uintptr_t)handle;
+    if (h->window_retained != NULL) {
+        @autoreleasepool {
+            NSWindow *win = (__bridge_transfer NSWindow *)h->window_retained;
+            GaryWmUiOnboardingHandler *handler = (__bridge_transfer GaryWmUiOnboardingHandler *)h->handler_retained;
+            h->window_retained = NULL;
+            h->handler_retained = NULL;
+            win.delegate = nil;
+            (void)handler;
+            [win close];
+        }
+    }
+}
+
+static void onboarding_cleanup(GaryObsBase *base) {
+    gary_wm_mac_onboarding_close((uint64_t)(uintptr_t)base);
+}
+
 uint64_t gary_wm_mac_onboarding_create(void) {
     @autoreleasepool {
-        GaryWmObsQueue *q = [[GaryWmObsQueue alloc] init];
-        if (q == nil) return 0u;
-        OnboardingHandle *h = (OnboardingHandle *)calloc(1u, sizeof(OnboardingHandle));
-        if (h == NULL) return 0u;
-        h->queue_retained = (__bridge_retained void *)q;
+        GaryObsQueue *q = nil;
+        OnboardingHandle *h = (OnboardingHandle *)obs_alloc(sizeof(OnboardingHandle), onboarding_cleanup, &q);
         return (uint64_t)(uintptr_t)h;
     }
 }
@@ -1517,7 +1334,7 @@ void gary_wm_mac_onboarding_show(
         GaryWmUiOnboardingHandler *handler = nil;
         if (h->window_retained == NULL) {
             handler = [[GaryWmUiOnboardingHandler alloc] init];
-            handler->_queue = (__bridge GaryWmObsQueue *)h->queue_retained;
+            handler->_queue = (__bridge GaryObsQueue *)h->base.queue_retained;
             win = [[NSWindow alloc] initWithContentRect:NSZeroRect
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                 backing:NSBackingStoreBuffered
@@ -1531,15 +1348,15 @@ void gary_wm_mac_onboarding_show(
             win = (__bridge NSWindow *)h->window_retained;
             handler = (__bridge GaryWmUiOnboardingHandler *)h->handler_retained;
         }
-        NSTextField *heading = [NSTextField labelWithString:nsstring_from_slice(title_ptr, title_len)];
+        NSTextField *heading = [NSTextField labelWithString:gary_wm_nsstring_from_slice(title_ptr, title_len)];
         heading.font = [NSFont boldSystemFontOfSize:15.0];
-        NSTextField *body = [NSTextField wrappingLabelWithString:nsstring_from_slice(body_ptr, body_len)];
+        NSTextField *body = [NSTextField wrappingLabelWithString:gary_wm_nsstring_from_slice(body_ptr, body_len)];
         body.preferredMaxLayoutWidth = 380.0;
         [body.widthAnchor constraintEqualToConstant:380.0].active = YES;
 
         NSMutableArray<NSView *> *btns = [NSMutableArray array];
         if (btn1_ptr != NULL && btn1_len > 0u) {
-            NSButton *b1 = [NSButton buttonWithTitle:nsstring_from_slice(btn1_ptr, btn1_len)
+            NSButton *b1 = [NSButton buttonWithTitle:gary_wm_nsstring_from_slice(btn1_ptr, btn1_len)
                                               target:handler
                                               action:@selector(pressed:)];
             b1.tag = (NSInteger)tag1;
@@ -1547,7 +1364,7 @@ void gary_wm_mac_onboarding_show(
             [btns addObject:b1];
         }
         if (btn2_ptr != NULL && btn2_len > 0u) {
-            NSButton *b2 = [NSButton buttonWithTitle:nsstring_from_slice(btn2_ptr, btn2_len)
+            NSButton *b2 = [NSButton buttonWithTitle:gary_wm_nsstring_from_slice(btn2_ptr, btn2_len)
                                               target:handler
                                               action:@selector(pressed:)];
             b2.tag = (NSInteger)tag2;
@@ -1568,44 +1385,4 @@ void gary_wm_mac_onboarding_show(
 #pragma clang diagnostic pop
         [win makeKeyAndOrderFront:nil];
     }
-}
-
-void gary_wm_mac_onboarding_close(uint64_t handle) {
-    if (handle == 0u) return;
-    OnboardingHandle *h = (OnboardingHandle *)(uintptr_t)handle;
-    if (h->window_retained != NULL) {
-        @autoreleasepool {
-            NSWindow *win = (__bridge_transfer NSWindow *)h->window_retained;
-            GaryWmUiOnboardingHandler *handler = (__bridge_transfer GaryWmUiOnboardingHandler *)h->handler_retained;
-            h->window_retained = NULL;
-            h->handler_retained = NULL;
-            win.delegate = nil;
-            (void)handler;
-            [win close];
-        }
-    }
-}
-
-int32_t gary_wm_mac_onboarding_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    OnboardingHandle *h = (OnboardingHandle *)(uintptr_t)handle;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained wakeReadFd];
-}
-
-uint8_t gary_wm_mac_onboarding_pop(uint64_t handle, uint32_t *out_kind, int32_t *out_tag) {
-    if (handle == 0u || out_kind == NULL || out_tag == NULL) return 0u;
-    OnboardingHandle *h = (OnboardingHandle *)(uintptr_t)handle;
-    uint32_t u = 0u;
-    return [(__bridge GaryWmObsQueue *)h->queue_retained popKind:out_kind auxU32:&u auxI32:out_tag];
-}
-
-void gary_wm_mac_onboarding_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    gary_wm_mac_onboarding_close(handle);
-    OnboardingHandle *h = (OnboardingHandle *)(uintptr_t)handle;
-    @autoreleasepool {
-        GaryWmObsQueue *q = (__bridge_transfer GaryWmObsQueue *)h->queue_retained;
-        [q stop];
-    }
-    free(h);
 }

@@ -159,9 +159,12 @@ pub enum Effect {
     CaptureWorkspace {
         id: CaptureId,
         display: DisplayUuid,
+        display_id: u32,
+        display_frame: gary_wm.types.Rect,
         viewport: gary_wm.types.Rect,
         scale: f64,
         workspace: gary_wm.config.WorkspaceNumber,
+        exclude_desktop: bool,
     },
     CaptureWallpaper {
         display: DisplayUuid,

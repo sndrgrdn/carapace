@@ -147,22 +147,9 @@ pub fn Layout.excluding(layout: Layout, exclude: Option<gary_wm.types.WindowId>)
                     order.push(wid)
                 }
             }
-            Layout {
-                frames: move frames,
-                order: move order,
-                container_rects: [],
-            }
+            Layout { frames: move frames, order: move order, container_rects: [] }
         },
     }
-}
-
-pub fn Layout.into_excluding(move layout: Layout, exclude: Option<gary_wm.types.WindowId>) -> Layout {
-    if exclude is .Some(id) {
-        let _: Option<gary_wm.types.Rect> = layout.frames.remove(id)
-        layout.order.retain({ o => o != id })
-    }
-    layout.container_rects.clear()
-    move layout
 }
 
 priv fn path_eq_slice(a: Vec<u64>, b: [u64]) -> bool {
@@ -492,9 +479,10 @@ priv fn window_extent(known: f64) -> (f64, f64) {
     }
 }
 
-priv fn fill_container_extents(
+priv fn fill_container_extents_with(
     c: Container,
     gaps: Gaps,
+    min_padding: f64,
     padding: f64,
     minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
     mut table: Vec<NodeExtent>,
@@ -504,13 +492,7 @@ priv fn fill_container_extents(
     table.push(NODE_EXTENT_ZERO)
     let len: u64 = c.len()
     if len == 0u64 {
-        let entry: NodeExtent = NodeExtent {
-            h_min: 0.0,
-            h_pref: 0.0,
-            v_min: 0.0,
-            v_pref: 0.0,
-            subtree_len: 1u64,
-        }
+        let entry: NodeExtent = NodeExtent { h_min: 0.0, h_pref: 0.0, v_min: 0.0, v_pref: 0.0, subtree_len: 1u64 }
         table[idx] = entry
         return entry
     }
@@ -522,24 +504,14 @@ priv fn fill_container_extents(
         let ch: NodeExtent = match c.entries[i].node {
             .Window(id) => {
                 window_count += 1u64
-                let s: gary_wm.types.Size = if minimums.is_empty() {
-                    gary_wm.types.Size.ZERO
-                } else {
-                    minimums.get_cloned(id) ?? gary_wm.types.Size.ZERO
-                }
+                let s: gary_wm.types.Size = if minimums.is_empty() { gary_wm.types.Size.ZERO } else { minimums.get_cloned(id) ?? gary_wm.types.Size.ZERO }
                 let (hm, hp): (f64, f64) = window_extent(s.width)
                 let (vm, vp): (f64, f64) = window_extent(s.height)
-                let entry: NodeExtent = NodeExtent {
-                    h_min: hm,
-                    h_pref: hp,
-                    v_min: vm,
-                    v_pref: vp,
-                    subtree_len: 1u64,
-                }
+                let entry: NodeExtent = NodeExtent { h_min: hm, h_pref: hp, v_min: vm, v_pref: vp, subtree_len: 1u64 }
                 table.push(entry)
                 entry
             },
-            .Container(inner) => fill_container_extents(inner, gaps, padding, minimums, mut table, mut window_count),
+            .Container(inner) => fill_container_extents_with(inner, gaps, min_padding, padding, minimums, mut table, mut window_count),
         }
         h_min.push(ch.h_min)
         h_pref.push(ch.h_pref)
@@ -550,14 +522,47 @@ priv fn fill_container_extents(
     let h_along: bool = c.orientation() == .Horizontal
     let v_along: bool = c.orientation() == .Vertical
     let entry: NodeExtent = NodeExtent {
-        h_min: h_min.finish(mode, h_along, gaps.horizontal, 0.0, len),
+        h_min: h_min.finish(mode, h_along, gaps.horizontal, min_padding, len),
         h_pref: h_pref.finish(mode, h_along, gaps.horizontal, padding, len),
-        v_min: v_min.finish(mode, v_along, gaps.vertical, 0.0, len),
+        v_min: v_min.finish(mode, v_along, gaps.vertical, min_padding, len),
         v_pref: v_pref.finish(mode, v_along, gaps.vertical, padding, len),
         subtree_len: sat_sub_u64(table.len(), idx),
     }
     table[idx] = entry
     entry
+}
+
+priv fn fill_container_extents(
+    c: Container,
+    gaps: Gaps,
+    padding: f64,
+    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
+    mut table: Vec<NodeExtent>,
+    mut window_count: u64,
+) -> NodeExtent {
+    fill_container_extents_with(c, gaps, 0.0, padding, minimums, mut table, mut window_count)
+}
+
+priv fn node_min_extent(
+    node: Node,
+    axis: gary_wm.types.Orientation,
+    gap: f64,
+    padding: f64,
+    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
+) -> f64 {
+    match node {
+        .Window(id) => {
+            let s: gary_wm.types.Size = minimums.get_cloned(id) ?? gary_wm.types.Size.ZERO
+            let known: f64 = match axis { .Horizontal => s.width, .Vertical => s.height }
+            if known > 0.0 { known.ceil() } else { 0.0 }
+        },
+        .Container(c) => {
+            let table: Vec<NodeExtent> = []
+            let count: u64 = 0u64
+            let gaps: Gaps = Gaps { horizontal: gap, vertical: gap }
+            fill_container_extents_with(c, gaps, padding, padding, minimums, mut table, mut count).min_for(axis)
+        },
+    }
 }
 
 @inline(always)
@@ -1058,98 +1063,7 @@ pub fn Container.lay_out(
     let _: bool = c.lay_out_root(rect, gaps, padding, minimums, false, true, mut into)
 }
 
-priv fn container_lay_out_frames(
-    c: Container,
-    rect: gary_wm.types.Rect,
-    gaps: Gaps,
-    padding: f64,
-    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
-    mut into: Layout,
-) -> bool {
-    c.lay_out_root(rect, gaps, padding, minimums, false, false, mut into)
-}
-
-priv fn container_lay_out_as_tiles(
-    c: Container,
-    rect: gary_wm.types.Rect,
-    mut into: Layout,
-) {
+priv fn container_lay_out_as_tiles(c: Container, rect: gary_wm.types.Rect, mut into: Layout) {
     let mins: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size> = std.OrderedMap.new()
     let _: bool = c.lay_out_root(rect, Gaps.ZERO, 0.0, mins, true, true, mut into)
-}
-
-pub fn Container.accordion_rects(
-    c: Container,
-    r: gary_wm.types.Rect,
-    padding: f64,
-    minimums: [f64],
-) -> Vec<gary_wm.types.Rect> {
-    if c.is_empty() {
-        return []
-    }
-    let last: u64 = c.len() - 1u64
-    let active: u64 = c.active_index()
-    let axis: gary_wm.types.Orientation = c.axis(r)
-    let max_min: f64 = num_seq_max(minimums) ?? 0.0
-    let p: f64 = accordion_peek(r, axis, last, padding, max_min)
-    let out: Vec<gary_wm.types.Rect> = Vec.with_capacity(c.len())
-    for i in 0u64..=last {
-        out.push(accordion_child_rect(r, axis, last, active, p, i))
-    }
-    out
-}
-
-pub fn Node.minimum_extent(
-    node: Node,
-    axis: gary_wm.types.Orientation,
-    gap: f64,
-    padding: f64,
-    floor: f64,
-    minimums: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
-) -> f64 {
-    match node {
-        .Window(id) => {
-            let s: gary_wm.types.Size = minimums.get_cloned(id) ?? gary_wm.types.Size.ZERO
-            let known: f64 = match axis {
-                .Horizontal => s.width,
-                .Vertical => s.height,
-            }
-            if known > 0.0 { known.ceil() } else { floor }
-        },
-        .Container(c) => {
-            let along: bool = c.orientation() == gary_wm.types.ContainerOrientation.from_orientation(axis)
-            if !along {
-                let acc: Option<f64> = .None
-                for i in 0u64..c.entries.len() {
-                    acc = opt_max(acc, c.entries[i].node.minimum_extent(axis, gap, padding, floor, minimums))
-                }
-                return acc ?? 0.0
-            }
-            match c.mode() {
-                .Tiles => {
-                    if c.is_empty() {
-                        return 0.0
-                    }
-                    let total: f64 = 0.0
-                    for i in 0u64..c.entries.len() {
-                        total += c.entries[i].node.minimum_extent(axis, gap, padding, floor, minimums)
-                    }
-                    total + gap * (c.len() - 1u64).to_f64()
-                },
-                .Accordion => {
-                    if c.is_empty() {
-                        return 0.0
-                    }
-                    let acc: Option<f64> = .None
-                    for i in 0u64..c.entries.len() {
-                        acc = opt_max(acc, c.entries[i].node.minimum_extent(axis, gap, padding, floor, minimums))
-                    }
-                    match acc {
-                        .None => 0.0,
-                        .Some(largest) => largest + padding * min_u64(c.len() - 1u64, 2u64).to_f64(),
-                    }
-                },
-            }
-        },
-    }
 }

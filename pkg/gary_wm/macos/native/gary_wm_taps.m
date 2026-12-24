@@ -1,19 +1,11 @@
 #import <AppKit/AppKit.h>
-#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
-#import <fcntl.h>
 #import <os/lock.h>
 #import <pthread.h>
 #import <stdatomic.h>
-#import <stdbool.h>
-#import <stdint.h>
 #import <stdlib.h>
-#import <string.h>
-#import <unistd.h>
-
-extern void gary_wm_mac_wake_main_runloop(void);
+#import "gary_wm_native.h"
 
 enum {
     TAP_RING_CAP = 512u,
@@ -72,8 +64,6 @@ typedef struct {
     uint32_t mode;
     uint64_t mask;
     uint8_t auto_reenable;
-    int wake_read_fd;
-    int wake_write_fd;
     os_unfair_lock ring_lock;
     NativeTapEvent ring[TAP_RING_CAP];
     uint32_t head;
@@ -279,8 +269,6 @@ uint64_t gary_wm_mac_tap_create(
     ctx->mode = mode;
     ctx->mask = mask;
     ctx->auto_reenable = auto_reenable;
-    ctx->wake_read_fd = -1;
-    ctx->wake_write_fd = -1;
     atomic_store_explicit(&ctx->stop_requested, false, memory_order_relaxed);
     atomic_store_explicit(&ctx->enabled, false, memory_order_relaxed);
 
@@ -294,8 +282,6 @@ uint64_t gary_wm_mac_tap_create(
             ctx
         );
         if (port == NULL) {
-            if (ctx->wake_read_fd >= 0) close(ctx->wake_read_fd);
-            if (ctx->wake_write_fd >= 0) close(ctx->wake_write_fd);
             pthread_cond_destroy(&ctx->cv);
             pthread_mutex_destroy(&ctx->mu);
             free(ctx);
@@ -308,8 +294,6 @@ uint64_t gary_wm_mac_tap_create(
             if (source != NULL) CFRelease(source);
             CFMachPortInvalidate(port);
             CFRelease(port);
-            if (ctx->wake_read_fd >= 0) close(ctx->wake_read_fd);
-            if (ctx->wake_write_fd >= 0) close(ctx->wake_write_fd);
             pthread_cond_destroy(&ctx->cv);
             pthread_mutex_destroy(&ctx->mu);
             free(ctx);
@@ -328,8 +312,6 @@ uint64_t gary_wm_mac_tap_create(
     }
 
     if (pthread_create(&ctx->thread, NULL, tap_runloop_thread, ctx) != 0) {
-        if (ctx->wake_read_fd >= 0) close(ctx->wake_read_fd);
-        if (ctx->wake_write_fd >= 0) close(ctx->wake_write_fd);
         pthread_cond_destroy(&ctx->cv);
         pthread_mutex_destroy(&ctx->mu);
         free(ctx);
@@ -346,8 +328,6 @@ uint64_t gary_wm_mac_tap_create(
 
     if (!ok) {
         pthread_join(ctx->thread, NULL);
-        if (ctx->wake_read_fd >= 0) close(ctx->wake_read_fd);
-        if (ctx->wake_write_fd >= 0) close(ctx->wake_write_fd);
         pthread_cond_destroy(&ctx->cv);
         pthread_mutex_destroy(&ctx->mu);
         free(ctx);
@@ -365,12 +345,6 @@ void gary_wm_mac_tap_set_enabled(uint64_t handle, uint8_t enabled) {
         CGEventTapEnable(ctx->port, enabled != 0u);
     }
     os_unfair_lock_unlock(&ctx->port_lock);
-}
-
-int32_t gary_wm_mac_tap_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    TapSessionCtx *ctx = (TapSessionCtx *)(uintptr_t)handle;
-    return ctx->wake_read_fd;
 }
 
 void gary_wm_mac_tap_set_hotkey_filters(
@@ -515,8 +489,6 @@ void gary_wm_mac_tap_destroy(uint64_t handle) {
             pthread_join(ctx->thread, NULL);
         }
     }
-    if (ctx->wake_read_fd >= 0) close(ctx->wake_read_fd);
-    if (ctx->wake_write_fd >= 0) close(ctx->wake_write_fd);
     pthread_cond_destroy(&ctx->cv);
     pthread_mutex_destroy(&ctx->mu);
     free(ctx);
@@ -534,7 +506,6 @@ typedef struct {
     uint32_t _head;
     uint32_t _tail;
     uint32_t _len;
-    int _wake_write_fd;
     bool _stopped;
     void *_owner;
 }
@@ -542,13 +513,10 @@ typedef struct {
 @end
 
 @implementation GaryWmDisplayLinkTarget
-- (instancetype)initWithWakeFd:(int)wakeFd {
+- (instancetype)init {
     self = [super init];
     if (self != nil) {
         _lock = OS_UNFAIR_LOCK_INIT;
-        _wake_write_fd = wakeFd;
-        _stopped = false;
-        _owner = NULL;
     }
     return self;
 }
@@ -580,8 +548,6 @@ typedef struct {
     void *target_retained;
     void *link_retained;
     void *screen_obs_retained;
-    int wake_read_fd;
-    int wake_write_fd;
     bool running;
 } DisplayLinkHandle;
 
@@ -631,10 +597,8 @@ static void dl_create_link(DisplayLinkHandle *h) {
 uint64_t gary_wm_mac_display_link_create(void) {
     DisplayLinkHandle *h = (DisplayLinkHandle *)calloc(1u, sizeof(DisplayLinkHandle));
     if (h == NULL) return 0u;
-    h->wake_read_fd = -1;
-    h->wake_write_fd = -1;
     @autoreleasepool {
-        GaryWmDisplayLinkTarget *target = [[GaryWmDisplayLinkTarget alloc] initWithWakeFd:h->wake_write_fd];
+        GaryWmDisplayLinkTarget *target = [[GaryWmDisplayLinkTarget alloc] init];
         target->_owner = h;
         h->target_retained = (__bridge_retained void *)target;
         id obs = [[NSNotificationCenter defaultCenter]
@@ -692,18 +656,7 @@ void gary_wm_mac_display_link_invalidate(uint64_t handle) {
     if (handle == 0u) return;
     DisplayLinkHandle *h = (DisplayLinkHandle *)(uintptr_t)handle;
     h->running = false;
-    if (h->link_retained != NULL) {
-        @autoreleasepool {
-            CADisplayLink *link = (__bridge_transfer CADisplayLink *)h->link_retained;
-            h->link_retained = NULL;
-            [link invalidate];
-        }
-    }
-}
-
-int32_t gary_wm_mac_display_link_wake_fd(uint64_t handle) {
-    if (handle == 0u) return -1;
-    return ((DisplayLinkHandle *)(uintptr_t)handle)->wake_read_fd;
+    dl_invalidate_link_only(h);
 }
 
 uint8_t gary_wm_mac_display_link_pop_tick(uint64_t handle, uint64_t *out_ts, uint64_t *out_dur) {
@@ -746,7 +699,5 @@ void gary_wm_mac_display_link_destroy(uint64_t handle) {
             os_unfair_lock_unlock(&target->_lock);
         }
     }
-    if (h->wake_read_fd >= 0) close(h->wake_read_fd);
-    if (h->wake_write_fd >= 0) close(h->wake_write_fd);
     free(h);
 }

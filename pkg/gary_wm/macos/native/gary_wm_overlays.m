@@ -13,9 +13,7 @@
 #import <string.h>
 #import <unistd.h>
 
-extern int32_t gary_wm_mac_spi_main_connection(void);
-extern void gary_wm_mac_spi_move_overlay(int32_t cid, uint32_t wid, double x, double y);
-extern void gary_wm_mac_wake_main_runloop(void);
+#import "gary_wm_native.h"
 
 @interface GaryWmOverlayPanel : NSPanel
 @end
@@ -27,33 +25,8 @@ extern void gary_wm_mac_wake_main_runloop(void);
 }
 @end
 
-static double g_cached_primary_height = -1.0;
-
-static void overlay_ensure_screen_observer(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(__unused NSNotification *note) {
-                        g_cached_primary_height = -1.0;
-                    }];
-    });
-}
-
-static double overlay_primary_screen_height(void) {
-    if (g_cached_primary_height >= 0.0) {
-        return g_cached_primary_height;
-    }
-    overlay_ensure_screen_observer();
-    NSScreen *first = [[NSScreen screens] firstObject];
-    g_cached_primary_height = first != nil ? first.frame.size.height : 0.0;
-    return g_cached_primary_height;
-}
-
 static NSRect cg_to_appkit_rect(double x, double y, double w, double h) {
-    double ph = overlay_primary_screen_height();
+    double ph = gary_wm_mac_primary_screen_height();
     return NSMakeRect(x, ph - (y + h), w, h);
 }
 
@@ -256,6 +229,7 @@ void gary_wm_mac_cover_panel_destroy(uint64_t handle) {
 typedef struct {
     void *panel_retained;
     void *root_retained;
+    void *wp_retained;
     void *strip_retained;
     void *prev_retained;
     void *curr_retained;
@@ -338,19 +312,25 @@ uint64_t gary_wm_mac_swipe_overlay_create(int32_t level) {
         }
         CGColorRef black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
         CGColorRef backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
+        CALayer *wp_l = [CALayer layer];
         CALayer *strip = [CALayer layer];
         CALayer *prev_l = make_swipe_sublayer(backdrop);
         CALayer *curr_l = make_swipe_sublayer(backdrop);
         CALayer *next_l = make_swipe_sublayer(backdrop);
-        if (strip == nil || prev_l == nil || curr_l == nil || next_l == nil) {
+        if (wp_l == nil || strip == nil || prev_l == nil || curr_l == nil || next_l == nil) {
             CGColorRelease(black);
             CGColorRelease(backdrop);
             [panel close];
             return 0u;
         }
+        wp_l.contentsGravity = kCAGravityResizeAspectFill;
+        wp_l.masksToBounds = YES;
+        wp_l.opaque = YES;
+        wp_l.hidden = YES;
         root.masksToBounds = YES;
         root.backgroundColor = black;
         strip.masksToBounds = NO;
+        [root addSublayer:wp_l];
         [root addSublayer:strip];
         [strip addSublayer:prev_l];
         [strip addSublayer:curr_l];
@@ -365,6 +345,7 @@ uint64_t gary_wm_mac_swipe_overlay_create(int32_t level) {
         }
         h->panel_retained = (__bridge_retained void *)panel;
         h->root_retained = (__bridge_retained void *)root;
+        h->wp_retained = (__bridge_retained void *)wp_l;
         h->strip_retained = (__bridge_retained void *)strip;
         h->prev_retained = (__bridge_retained void *)prev_l;
         h->curr_retained = (__bridge_retained void *)curr_l;
@@ -383,13 +364,15 @@ void gary_wm_mac_swipe_overlay_show(
     uint8_t curr_kind, uint64_t curr_img,
     uint8_t next_kind, uint64_t next_img,
     double offset,
-    uint8_t transparent_bg
+    uint8_t transparent_bg,
+    uint64_t fixed_wp_img
 ) {
     if (handle == 0u || w <= 0.0 || h <= 0.0) return;
     SwipeOverlayHandle *ov = (SwipeOverlayHandle *)(uintptr_t)handle;
     @autoreleasepool {
         GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)ov->panel_retained;
         CALayer *root = (__bridge CALayer *)ov->root_retained;
+        CALayer *wp_l = (__bridge CALayer *)ov->wp_retained;
         CALayer *strip = (__bridge CALayer *)ov->strip_retained;
         CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
@@ -399,9 +382,10 @@ void gary_wm_mac_swipe_overlay_show(
         ov->height = h;
         [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
 
+        bool has_fixed_wp = (transparent_bg != 0u && fixed_wp_img != 0u);
         CGColorRef black = NULL;
         CGColorRef backdrop = NULL;
-        if (transparent_bg != 0u) {
+        if (transparent_bg != 0u && !has_fixed_wp) {
             panel.opaque = NO;
             panel.backgroundColor = [NSColor clearColor];
         } else {
@@ -411,12 +395,22 @@ void gary_wm_mac_swipe_overlay_show(
             backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
         }
 
+        double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
         double off = isfinite(offset) ? offset : 0.0;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         CGRect root_r = CGRectMake(0.0, 0.0, w, h);
         root.frame = root_r;
-        root.backgroundColor = transparent_bg != 0u ? NULL : black;
+        root.backgroundColor = (transparent_bg != 0u && !has_fixed_wp) ? NULL : black;
+        wp_l.frame = root_r;
+        if (has_fixed_wp) {
+            wp_l.contents = (__bridge id)(CGImageRef)(uintptr_t)fixed_wp_img;
+            wp_l.contentsScale = s;
+            wp_l.hidden = NO;
+        } else {
+            wp_l.contents = nil;
+            wp_l.hidden = YES;
+        }
         strip.transform = CATransform3DMakeTranslation(0.0, 0.0, 0.0);
         strip.frame = root_r;
         apply_swipe_slot(prev_l, prev_kind, prev_img, scale, transparent_bg, backdrop);
@@ -465,12 +459,14 @@ void gary_wm_mac_swipe_overlay_hide(uint64_t handle) {
     ov->has_last_offset = false;
     @autoreleasepool {
         GaryWmOverlayPanel *panel = (__bridge GaryWmOverlayPanel *)ov->panel_retained;
+        CALayer *wp_l = (__bridge CALayer *)ov->wp_retained;
         CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
         CALayer *next_l = (__bridge CALayer *)ov->next_retained;
         [panel orderOut:nil];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        wp_l.contents = nil; wp_l.hidden = YES;
         prev_l.contents = nil; prev_l.hidden = YES;
         curr_l.contents = nil; curr_l.hidden = YES;
         next_l.contents = nil; next_l.hidden = YES;
@@ -486,11 +482,12 @@ void gary_wm_mac_swipe_overlay_destroy(uint64_t handle) {
     @autoreleasepool {
         GaryWmOverlayPanel *panel = (__bridge_transfer GaryWmOverlayPanel *)ov->panel_retained;
         CALayer *root = (__bridge_transfer CALayer *)ov->root_retained;
+        CALayer *wp_l = (__bridge_transfer CALayer *)ov->wp_retained;
         CALayer *strip = (__bridge_transfer CALayer *)ov->strip_retained;
         CALayer *prev_l = (__bridge_transfer CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge_transfer CALayer *)ov->curr_retained;
         CALayer *next_l = (__bridge_transfer CALayer *)ov->next_retained;
-        (void)root; (void)strip; (void)prev_l; (void)curr_l; (void)next_l;
+        (void)root; (void)wp_l; (void)strip; (void)prev_l; (void)curr_l; (void)next_l;
         [panel close];
     }
     free(ov);
@@ -700,8 +697,11 @@ uint8_t gary_wm_mac_capture_pop_result(uint64_t *out_token, uint64_t *out_image)
 
 void gary_wm_mac_capture_rect_async(
     uint64_t token,
+    uint32_t display_id,
+    double df_x, double df_y, double df_w, double df_h,
     double x, double y, double w, double h,
-    double scale
+    double scale,
+    uint8_t exclude_desktop
 ) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0 ||
         !CGPreflightScreenCaptureAccess()) {
@@ -710,6 +710,58 @@ void gary_wm_mac_capture_rect_async(
     }
     double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
     @autoreleasepool {
+        if (exclude_desktop != 0u && display_id != 0u &&
+            isfinite(df_x) && isfinite(df_y) && isfinite(df_w) && isfinite(df_h) &&
+            df_w > 0.0 && df_h > 0.0) {
+            double lx = x - df_x;
+            double ly = y - df_y;
+            if (lx < 0.0) lx = 0.0;
+            if (ly < 0.0) ly = 0.0;
+            CGRect local_rect = CGRectMake(lx, ly, w, h);
+            pid_t my_pid = getpid();
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent *content, NSError *error) {
+                (void)error;
+                if (content == nil) {
+                    capture_push_result(token, NULL);
+                    return;
+                }
+                SCDisplay *target_disp = nil;
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == display_id) {
+                        target_disp = d;
+                        break;
+                    }
+                }
+                if (target_disp == nil) {
+                    capture_push_result(token, NULL);
+                    return;
+                }
+                NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+                for (SCWindow *win in content.windows) {
+                    if (win.windowLayer < 0 ||
+                        (win.owningApplication != nil && win.owningApplication.processID == my_pid)) {
+                        [excluded addObject:win];
+                    }
+                }
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
+                filter.includeMenuBar = NO;
+                if (@available(macOS 26.0, *)) {
+                    SCScreenshotConfiguration *cfg = make_screenshot_config(w, h, s, true, local_rect);
+                    [SCScreenshotManager captureScreenshotWithFilter:filter
+                                                       configuration:cfg
+                                                   completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
+                        (void)shot_err;
+                        CGImageRef img = output != nil ? output.sdrImage : NULL;
+                        capture_push_result(token, img);
+                    }];
+                } else {
+                    capture_push_result(token, NULL);
+                }
+            }];
+            return;
+        }
         if (@available(macOS 26.0, *)) {
             SCScreenshotConfiguration *cfg = make_screenshot_config(w, h, s, false, CGRectZero);
             CGRect rect = CGRectMake(x, y, w, h);

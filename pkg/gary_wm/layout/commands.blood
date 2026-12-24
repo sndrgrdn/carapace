@@ -207,34 +207,45 @@ pub fn Workspace.neighbor(
     best_id
 }
 
-priv fn ws_insert_window(mut ws: Workspace, id: gary_wm.types.WindowId) -> Option<()> {
-    if ws.contains(id) {
-        return .Some(())
+priv fn ws_split_last(path: [u64]) -> Option<(Vec<u64>, u64)> {
+    if path.len() == 0u64 { return .None }
+    .Some((copy_path(parent_path(path)), path[path.len() - 1u64]))
+}
+
+priv fn ws_insert_window_at(mut ws: Workspace, path: [u64], id: gary_wm.types.WindowId, idx: u64) -> Option<()> {
+    match container_with_at_mut(mut ws.root, path, { c => container_insert_node(mut c, .Window(id), idx) }) {
+        .Some(.Some(())) => .Some(()),
+        _ => .None,
     }
+}
+
+priv fn ws_remove_at(mut ws: Workspace, path: [u64], idx: u64) -> Option<Node> {
+    match container_with_at_mut(mut ws.root, path, { c => container_remove_node(mut c, idx) }) {
+        .Some(.Some(n)) => .Some(move n),
+        _ => .None,
+    }
+}
+
+priv fn ws_refocus(mut ws: Workspace) -> Option<()> {
+    match ws.focused() {
+        .Some(f) => ws_focus_window(mut ws, f),
+        .None => .Some(()),
+    }
+}
+
+priv fn ws_insert_window(mut ws: Workspace, id: gary_wm.types.WindowId) -> Option<()> {
+    if ws.contains(id) { return .Some(()) }
     let .Some((focused, path)) = ws_focused_path(ws) else {
         let end: u64 = ws.root.len()
-        let .Some(()) = container_insert_node(mut ws.root, .Window(id), end) else {
-            return .None
-        }
+        let .Some(()) = container_insert_node(mut ws.root, .Window(id), end) else { return .None }
         return ws_focus_window(mut ws, id)
     }
     let layout: Layout = ws.tiled_layout()
     let leaf: gary_wm.types.Rect = layout.frames.get_cloned(focused) ?? ws_inset_bounds(ws)
-    let axis: gary_wm.types.Orientation = if leaf.width() >= leaf.height() {
-        .Horizontal
-    } else {
-        .Vertical
-    }
-    if path.is_empty() {
-        return .None
-    }
-    let idx: u64 = path[path.len() - 1u64]
-    let pp: Vec<u64> = copy_path(parent_path(path.view_of()))
-    let .Some(parent_copy) = ws.root.container_at(pp.view_of()) else {
-        return .None
-    }
-    let parent_axis: gary_wm.types.Orientation = parent_copy.axis(ws.rect_at(pp.view_of(), layout))
-    let joins: bool = parent_axis == axis || parent_copy.len() == 1u64
+    let axis: gary_wm.types.Orientation = if leaf.width() >= leaf.height() { .Horizontal } else { .Vertical }
+    let .Some((pp, idx)) = ws_split_last(path.view_of()) else { return .None }
+    let .Some(parent_copy) = ws.root.container_at(pp.view_of()) else { return .None }
+    let joins: bool = parent_copy.axis(ws.rect_at(pp.view_of(), layout)) == axis || parent_copy.len() == 1u64
     let res: Option<Option<()>> = container_with_at_mut(mut ws.root, pp.view_of(), { p =>
         if p.len() == 1u64 && p.orientation != .Auto {
             p.orientation = gary_wm.types.ContainerOrientation.from_orientation(axis)
@@ -245,28 +256,13 @@ priv fn ws_insert_window(mut ws: Workspace, id: gary_wm.types.WindowId) -> Optio
             container_replace_node(mut p, idx, pair_node(axis, .Window(focused), .Window(id)))
         }
     })
-    match res {
-        .Some(.Some(())) => ws_focus_window(mut ws, id),
-        _ => .None,
-    }
+    match res { .Some(.Some(())) => ws_focus_window(mut ws, id), _ => .None }
 }
 
 priv fn ws_remove_window(mut ws: Workspace, id: gary_wm.types.WindowId) -> Option<()> {
-    let .Some(path) = ws.root.path_of(id) else {
-        return .Some(())
-    }
-    if path.is_empty() {
-        return .None
-    }
-    let idx: u64 = path[path.len() - 1u64]
-    let pp: Vec<u64> = copy_path(parent_path(path.view_of()))
-    let removed: Option<Option<Node>> = container_with_at_mut(mut ws.root, pp.view_of(), { p =>
-        container_remove_node(mut p, idx)
-    })
-    match removed {
-        .Some(.Some(_)) => {},
-        _ => return .None,
-    }
+    let .Some(path) = ws.root.path_of(id) else { return .Some(()) }
+    let .Some((pp, idx)) = ws_split_last(path.view_of()) else { return .None }
+    let .Some(_) = ws_remove_at(mut ws, pp.view_of(), idx) else { return .None }
     ws_normalize_tree(mut ws)
     if ws.focused() == .Some(id) {
         ws.focus = .Nothing
@@ -278,9 +274,7 @@ priv fn ws_remove_window(mut ws: Workspace, id: gary_wm.types.WindowId) -> Optio
             },
         }
         if next_opt is .Some(next) {
-            let .Some(()) = ws_focus_window(mut ws, next) else {
-                return .None
-            }
+            let .Some(()) = ws_focus_window(mut ws, next) else { return .None }
         }
     }
     .Some(())
@@ -429,11 +423,7 @@ priv fn ws_swap_windows(
     let .Some(()) = ws_leaf_replace(mut ws, b.view_of(), .Window(first)) else {
         return .None
     }
-    if ws.focused() is .Some(f) {
-        let .Some(()) = ws_focus_window(mut ws, f) else {
-            return .None
-        }
-    }
+    let .Some(()) = ws_refocus(mut ws) else { return .None }
     .Some(true)
 }
 
@@ -443,37 +433,15 @@ priv fn ws_split_window(
     id: gary_wm.types.WindowId,
     side: gary_wm.types.Direction,
 ) -> Option<bool> {
-    if !ws.can_split(target, id) {
-        return .Some(false)
-    }
-    let .Some(path) = ws.root.path_of(id) else {
-        return .Some(false)
-    }
-    let .Some(dest) = ws.root.path_of(target) else {
-        return .Some(false)
-    }
+    if !ws.can_split(target, id) { return .Some(false) }
+    let .Some(path) = ws.root.path_of(id) else { return .Some(false) }
+    let .Some(dest) = ws.root.path_of(target) else { return .Some(false) }
     ws_end_fullscreen(mut ws)
-    let .Some(()) = ws_detach(mut ws, path.view_of(), mut dest) else {
-        return .None
-    }
-    let (a, b): (gary_wm.types.WindowId, gary_wm.types.WindowId) = if side.is_forward() {
-        (target, id)
-    } else {
-        (id, target)
-    }
-    let .Some(()) = ws_leaf_replace(
-        mut ws,
-        dest.view_of(),
-        pair_node(side.orientation(), .Window(a), .Window(b)),
-    ) else {
-        return .None
-    }
+    let .Some(()) = ws_detach(mut ws, path.view_of(), mut dest) else { return .None }
+    let (a, b) = if side.is_forward() { (target, id) } else { (id, target) }
+    let .Some(()) = ws_leaf_replace(mut ws, dest.view_of(), pair_node(side.orientation(), .Window(a), .Window(b))) else { return .None }
     ws_normalize_tree(mut ws)
-    if ws.focused() is .Some(f) {
-        let .Some(()) = ws_focus_window(mut ws, f) else {
-            return .None
-        }
-    }
+    let .Some(()) = ws_refocus(mut ws) else { return .None }
     .Some(true)
 }
 
@@ -549,83 +517,41 @@ priv fn ws_move_in_tree(mut ws: Workspace, dir: gary_wm.types.Direction) -> Opti
         }
         if dest_is_container {
             let ins_ok: Option<Option<()>> = container_with_at_mut(mut ws.root, dest.view_of(), { c =>
-                let at: u64 = if fwd { 0u64 } else { c.len() }
-                container_insert_node(mut c, .Window(focused), at)
+                container_insert_node(mut c, .Window(focused), if fwd { 0u64 } else { c.len() })
             })
-            if !(ins_ok is .Some(.Some(()))) {
-                return .None
-            }
+            if !(ins_ok is .Some(.Some(()))) { return .None }
         } else {
-            if dest.is_empty() {
-                return .None
-            }
-            let dest_last: u64 = dest[dest.len() - 1u64]
-            let dest_pp: Vec<u64> = copy_path(parent_path(dest.view_of()))
-            let ins_ok: Option<Option<()>> = container_with_at_mut(mut ws.root, dest_pp.view_of(), { c =>
-                container_insert_node(mut c, .Window(focused), dest_last + 1u64)
-            })
-            if !(ins_ok is .Some(.Some(()))) {
-                return .None
-            }
+            let .Some((dest_pp, dest_last)) = ws_split_last(dest.view_of()) else { return .None }
+            let .Some(()) = ws_insert_window_at(mut ws, dest_pp.view_of(), focused, dest_last + 1u64) else { return .None }
         }
     } else if anc_opt is .Some(d) {
         let outer: Vec<u64> = copy_path(path.view_of()[0u64..(d + 1u64)])
-        let .Some(()) = ws_detach(mut ws, path.view_of(), mut outer) else {
-            return .None
-        }
-        if outer.is_empty() {
-            return .None
-        }
-        let outer_last: u64 = outer[outer.len() - 1u64]
-        let outer_pp: Vec<u64> = copy_path(parent_path(outer.view_of()))
+        let .Some(()) = ws_detach(mut ws, path.view_of(), mut outer) else { return .None }
+        let .Some((outer_pp, outer_last)) = ws_split_last(outer.view_of()) else { return .None }
         let at: u64 = outer_last + (if fwd { 1u64 } else { 0u64 })
-        let ins_ok: Option<Option<()>> = container_with_at_mut(mut ws.root, outer_pp.view_of(), { c =>
-            container_insert_node(mut c, .Window(focused), at)
-        })
-        if !(ins_ok is .Some(.Some(()))) {
-            return .None
-        }
+        let .Some(()) = ws_insert_window_at(mut ws, outer_pp.view_of(), focused, at) else { return .None }
     } else if ws.root.len() > 1u64 && (root_axis != axis || ws.root.mode() == .Accordion) {
-        let rem_ok: Option<Option<Node>> = container_with_at_mut(mut ws.root, pp.view_of(), { c =>
-            container_remove_node(mut c, idx)
-        })
-        match rem_ok {
-            .Some(.Some(_)) => {},
-            _ => return .None,
-        }
+        let .Some(_) = ws_remove_at(mut ws, pp.view_of(), idx) else { return .None }
         let co: gary_wm.types.ContainerOrientation = gary_wm.types.ContainerOrientation.from_orientation(axis)
         let old: Container = std.mem.replace(mut ws.root, Container.empty(co))
-        let wrapped_children: Vec<Node> = [.Container(move old)]
-        ws.root = container_with_children(co, .Tiles, move wrapped_children)
-        let at: u64 = if fwd { 1u64 } else { 0u64 }
-        let .Some(()) = container_insert_node(mut ws.root, .Window(focused), at) else {
-            return .None
-        }
+        ws.root = container_with_children(co, .Tiles, [.Container(move old)])
+        let .Some(()) = container_insert_node(mut ws.root, .Window(focused), if fwd { 1u64 } else { 0u64 }) else { return .None }
     } else {
         return .Some(false)
     }
     ws_normalize_tree(mut ws)
-    let .Some(()) = ws_focus_window(mut ws, focused) else {
-        return .None
-    }
+    let .Some(()) = ws_focus_window(mut ws, focused) else { return .None }
     .Some(true)
 }
 
 priv fn ws_rotate_tree(mut ws: Workspace, rotation: gary_wm.types.Rotation) -> Option<bool> {
-    if ws.root.len() < 2u64 {
-        return .Some(false)
-    }
+    if ws.root.len() < 2u64 { return .Some(false) }
     ws_end_fullscreen(mut ws)
     let layout: Layout = ws.tiled_layout()
-    let fallback: gary_wm.types.Rect = ws_inset_bounds(ws)
     let path: Vec<u64> = []
-    container_rotate_with(mut ws.root, mut path, layout, fallback, rotation)
+    container_rotate_with(mut ws.root, mut path, layout, ws_inset_bounds(ws), rotation)
     ws_normalize_tree(mut ws)
-    if ws.focused() is .Some(f) {
-        let .Some(()) = ws_focus_window(mut ws, f) else {
-            return .None
-        }
-    }
+    let .Some(()) = ws_refocus(mut ws) else { return .None }
     .Some(true)
 }
 
@@ -907,78 +833,42 @@ priv fn ws_child_floor(
     avail: f64,
     old: f64,
 ) -> Option<f64> {
-    let .Some(ch) = p.child(i) else {
-        return .None
-    }
-    let s: f64 = ch.minimum_extent(
-        axis,
-        gap,
-        ws.settings.accordion_padding,
-        0.0,
-        ws.settings.minimum_sizes,
-    )
+    let .Some(ch) = p.child(i) else { return .None }
+    let s: f64 = node_min_extent(ch, axis, gap, ws.settings.accordion_padding, ws.settings.minimum_sizes)
     .Some(num_min(old, num_max(MINIMUM_RATIO, s / avail)))
 }
 
 priv fn ws_leaf_replace(mut ws: Workspace, path: [u64], move node: Node) -> Option<()> {
-    if path.len() == 0u64 {
-        return .None
-    }
-    let idx: u64 = path[path.len() - 1u64]
-    let pp: [u64] = parent_path(path)
-    container_replace_at(mut ws.root, pp, idx, move node)
+    if path.len() == 0u64 { return .None }
+    container_replace_at(mut ws.root, parent_path(path), path[path.len() - 1u64], move node)
 }
 
 priv fn ws_focused_path(ws: Workspace) -> Option<(gary_wm.types.WindowId, Vec<u64>)> {
-    let .Some(f) = ws.focused() else {
-        return .None
-    }
-    let .Some(p) = ws.root.path_of(f) else {
-        return .None
-    }
+    let .Some(f) = ws.focused() else { return .None }
+    let .Some(p) = ws.root.path_of(f) else { return .None }
     .Some((f, move p))
 }
 
 priv fn ws_normalize_tree(mut ws: Workspace) {
     container_normalize(mut ws.root)
-    if ws.root.len() == 1u64 {
-        let unwrap_only: bool = match ws.root.child(0u64) {
-            .Some(.Container(_)) => true,
-            _ => false,
-        }
-        if unwrap_only {
-            if container_remove_node(mut ws.root, 0u64) is .Some(.Container(only)) {
-                ws.root = move only
-            }
+    if ws.root.len() == 1u64 && ws.root.child(0u64) is .Some(.Container(_)) {
+        if container_remove_node(mut ws.root, 0u64) is .Some(.Container(only)) {
+            ws.root = move only
         }
     }
 }
 
 priv fn ws_detach(mut ws: Workspace, path: [u64], mut other: Vec<u64>) -> Option<()> {
-    if path.len() == 0u64 {
-        return .None
-    }
+    if path.len() == 0u64 { return .None }
     let level: u64 = path.len() - 1u64
     let idx: u64 = path[level]
     let prefix: [u64] = path[0u64..level]
-    let rem_ok: Option<Option<Node>> = container_with_at_mut(mut ws.root, prefix, { c =>
-        container_remove_node(mut c, idx)
-    })
-    match rem_ok {
-        .Some(.Some(_)) => {},
-        _ => return .None,
-    }
+    let .Some(_) = ws_remove_at(mut ws, prefix, idx) else { return .None }
     if other.len() > level {
         let prefix_matches: bool = for i in 0u64..level {
-            if other[i] != prefix[i] {
-                break false
-            }
-        } else {
-            true
-        }
-        if prefix_matches && other[level] > idx {
-            other[level] = other[level] - 1u64
-        }
+            if other[i] != prefix[i] { break false }
+        } else { true }
+        if prefix_matches && other[level] > idx { other[level] = other[level] - 1u64 }
     }
     .Some(())
 }
@@ -986,16 +876,7 @@ priv fn ws_detach(mut ws: Workspace, path: [u64], mut other: Vec<u64>) -> Option
 priv fn ws_rebuild(mut ws: Workspace, ids: [gary_wm.types.WindowId]) -> Option<()> {
     let mode: gary_wm.types.LayoutMode = ws.default_layout
     let children: Vec<Node> = Vec.with_capacity(ids.len())
-    for i in 0u64..ids.len() {
-        children.push(.Window(ids[i]))
-    }
-    ws.root = container_with_children(
-        root_orientation(mode, ws.settings.auto_orient_accordions),
-        mode,
-        move children,
-    )
-    match ws.focused() {
-        .Some(f) => ws_focus_window(mut ws, f),
-        .None => .Some(()),
-    }
+    for id in ids { children.push(.Window(id)) }
+    ws.root = container_with_children(root_orientation(mode, ws.settings.auto_orient_accordions), mode, move children)
+    ws_refocus(mut ws)
 }

@@ -321,10 +321,6 @@ pub fn FsChanges.contains(c: FsChanges, other: FsChanges) -> bool {
     (c.raw & other.raw) == other.raw
 }
 
-pub fn FsChanges.detaches(c: FsChanges) -> bool {
-    (c.raw & (FsChanges.DELETE.raw | FsChanges.RENAME.raw | FsChanges.REVOKE.raw)) != 0u32
-}
-
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
 pub struct WatchToken {
     pub raw: u64,

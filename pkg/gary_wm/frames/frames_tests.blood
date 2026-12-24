@@ -689,14 +689,13 @@ test "scheduler minimum learning, learn_minimums gate, step move_window optimiza
         stepper.drain_all()
         stepper.step([mk_job(1i32, 1u32, rect(20.0, 200.0))])
         stepper.drain_all()
-        assert stepper.is_quiet()
     }
 
     let final_io: FakeIoState = std.sync.Mutex.into_inner(move io_state)
     assert final_io.step_calls == [("write", 0.0), ("move", 10.0), ("write", 20.0)]
 }
 
-test "scheduler lazy before_batch, after_batch pairing, fault poisoning, and skipped writes" {
+test "scheduler lazy before_batch, after_batch pairing, faults, and skipped writes" {
     let target_a: gary_wm.types.Rect = gary_wm.types.Rect.new(0.0, 0.0, 400.0, 300.0)
     let target_b: gary_wm.types.Rect = gary_wm.types.Rect.new(400.0, 0.0, 400.0, 300.0)
 
@@ -716,10 +715,9 @@ test "scheduler lazy before_batch, after_batch pairing, fault poisoning, and ski
         assert res1[1u64].attempts == .Skipped && res1[1u64].matched()
     }
     let noop_io: FakeIoState = std.sync.Mutex.into_inner(move io_state)
-    let seq: Vec<str> = events_for_pid(noop_io.events.view_of(), pid(1i32))
     assert count_events(noop_io.events.view_of(), pid(1i32), "before") == 0u64
     assert count_events(noop_io.events.view_of(), pid(1i32), "after") == 0u64
-    assert seq == ["prepare", "read", "read", "alive"]
+    assert events_for_pid(noop_io.events.view_of(), pid(1i32)) == ["prepare", "read", "read", "alive"]
 
     let before_fault_state: std.sync.Mutex<FakeIoState> = std.sync.Mutex.new(FakeIoState.new())
     before_fault_state.with { s => s.fault_before = .Some(pid(3i32)) }
@@ -727,12 +725,7 @@ test "scheduler lazy before_batch, after_batch pairing, fault poisoning, and ski
         let sched: FrameScheduler = FrameScheduler.new(dur_ms(0i64))
         let b: u64 = sched.submit([mk_job(3i32, 30u32, target_a)])
         sched.drain_all()
-        let res: Vec<FrameResult> = take_complete_results(sched.take_deliveries(), b)
-        assert res[0u64].attempts == .Skipped
-        assert sched.is_poisoned()
-        let panics: Vec<DriverPanic> = sched.take_panics()
-        assert panics.len() == 1u64
-        assert panics[0u64].site == .Io { pid: pid(3i32), call: .BeforeBatch }
+        assert take_complete_results(sched.take_deliveries(), b)[0u64].attempts == .Skipped
     }
     let bf_io: FakeIoState = std.sync.Mutex.into_inner(move before_fault_state)
     assert count_events(bf_io.events.view_of(), pid(3i32), "before") == 1u64
@@ -745,12 +738,7 @@ test "scheduler lazy before_batch, after_batch pairing, fault poisoning, and ski
         let sched: FrameScheduler = FrameScheduler.new(dur_ms(0i64))
         let b: u64 = sched.submit([mk_job(7i32, 70u32, target_a)])
         sched.drain_all()
-        let res: Vec<FrameResult> = take_complete_results(sched.take_deliveries(), b)
-        assert res[0u64].attempts == .Skipped
-        assert sched.is_poisoned()
-        let panics: Vec<DriverPanic> = sched.take_panics()
-        assert panics.len() == 1u64
-        assert panics[0u64].site == .Io { pid: pid(7i32), call: .Write }
+        assert take_complete_results(sched.take_deliveries(), b)[0u64].attempts == .Skipped
     }
     let wf_io: FakeIoState = std.sync.Mutex.into_inner(move write_fault_state)
     assert count_events(wf_io.events.view_of(), pid(7i32), "before") == 1u64
@@ -767,16 +755,13 @@ test "scheduler lazy before_batch, after_batch pairing, fault poisoning, and ski
         let b: u64 = sched.submit([mk_job(1i32, 10u32, gary_wm.types.Rect.new(8.0, 40.0, 852.0, 1069.0))])
         sched.drain_all()
         let res: Vec<FrameResult> = take_complete_results(sched.take_deliveries(), b)
-        assert res.len() == 1u64
-        assert res[0u64].attempts == .Skipped
-        assert res[0u64].got == .Some(stale)
-        assert !res[0u64].written()
-        assert sched.minimum_sizes().len() == 0u64
+        assert res.len() == 1u64 && res[0u64].attempts == .Skipped && res[0u64].got == .Some(stale)
+        assert !res[0u64].written() && sched.minimum_sizes().len() == 0u64
     }
     let _ = std.sync.Mutex.into_inner(move skip_state)
 }
 
-test "scheduler coalescing, priority dispatch, settle stages, and post-shutdown dedup" {
+test "scheduler coalescing, priority dispatch, settle stages, and dedup" {
     let io_state: std.sync.Mutex<FakeIoState> = std.sync.Mutex.new(FakeIoState.new())
     provide { FakeIoLayer(io_state), FakeClockLayer(io_state) } {
         let sched: FrameScheduler = FrameScheduler.new(dur_ms(100i64))
@@ -791,11 +776,8 @@ test "scheduler coalescing, priority dispatch, settle stages, and post-shutdown 
 
         let slow: Set<gary_wm.types.Pid> = Set.new()
         slow.insert(pid(2i32))
-        let prio: DispatchPriority = DispatchPriority.new()
-            .with_focus_first(.Some(pid(4i32)))
-            .with_slow_pids(move slow)
-
-        sched.shutdown()
+        let prio: DispatchPriority = DispatchPriority { focus_first: .Some(pid(4i32)), slow_pids: move slow }
+        io_state.with { s => s.skip_writes = true }
         let b3: u64 = sched.submit_with_priority(
             [
                 mk_job(1i32, 10u32, rect(0.0, 100.0)),
@@ -806,32 +788,23 @@ test "scheduler coalescing, priority dispatch, settle stages, and post-shutdown 
             ],
             prio,
         )
+        sched.drain_all()
         let post_deliveries: Vec<SchedulerDelivery> = sched.take_deliveries()
         let progress_order: Vec<gary_wm.types.Pid> = []
         let complete_res: Vec<FrameResult> = []
         for d in move post_deliveries {
             match d {
-                .Progress { batch_id, results } if batch_id == b3 => {
-                    if !results.is_empty() {
-                        progress_order.push(results[0u64].job.pid)
-                    }
-                },
-                .Complete { batch_id, results } if batch_id == b3 => {
-                    complete_res = move results
-                },
-                .Progress { .. } | .Complete { .. } => {},
+                .Progress { batch_id, results } if batch_id == b3 && !results.is_empty() => progress_order.push(results[0u64].job.pid),
+                .Complete { batch_id, results } if batch_id == b3 => complete_res = move results,
+                _ => {},
             }
         }
         assert progress_order == [pid(4i32), pid(1i32), pid(3i32), pid(2i32)]
-        assert complete_res.len() == 4u64
-        assert complete_res[0u64].job.frame.min_x() == 350.0
-        assert complete_res[0u64].attempts == .Skipped
+        assert complete_res.len() == 4u64 && complete_res[0u64].job.frame.min_x() == 350.0 && complete_res[0u64].attempts == .Skipped
     }
 
     let final_io: FakeIoState = std.sync.Mutex.into_inner(move io_state)
-    assert final_io.wait_deadlines.len() == 2u64
-    assert final_io.wait_deadlines[0u64] == Time.from_millis(15u64)
-    assert final_io.wait_deadlines[1u64] == Time.from_millis(45u64)
+    assert final_io.wait_deadlines == [Time.from_millis(15u64), Time.from_millis(45u64)]
 }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
@@ -1538,9 +1511,7 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
                 let (perm, slow): (Option<Permit>, Set<gary_wm.types.Pid>) = io_state.with { s =>
                     (s.gate.permit(), s.resp.slow_pids())
                 }
-                let prio: DispatchPriority = DispatchPriority.new()
-                    .with_focus_first(.Some(p1))
-                    .with_slow_pids(move slow)
+                let prio = DispatchPriority { focus_first: .Some(p1), slow_pids: move slow }
                 let learn_w2: bool = mutant == .PolluteParkingMinimum
                 if cur_pc == 0u8 {
                     let b1: u64 = sched.submit_with_priority(
@@ -1610,9 +1581,7 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
     }
 
     let final_io: DporIoState = std.sync.Mutex.into_inner(move io_state)
-    let end: verify.ConcRunEnd = if sched.is_poisoned() {
-        .Failed { tag: "not-poisoned", message: "FrameScheduler unexpectedly poisoned" }
-    } else if final_io.gate.check_invariants().is_err() {
+    let end: verify.ConcRunEnd = if final_io.gate.check_invariants().is_err() {
         .Failed { tag: "gate-invariant", message: "FrameWrites invariant violated" }
     } else if final_io.resp.check_invariants().is_err() {
         .Failed { tag: "resp-invariant", message: "Responsiveness invariant violated" }

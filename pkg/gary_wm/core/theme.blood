@@ -4,22 +4,14 @@ pub const NOTHING_TO_DO: str = "nothing to do"
 
 @derive(std.Eq)
 pub struct ThemeConfig {
-    pub borders: gary_wm.config.Borders,
-    pub base: gary_wm.config.ThemeTable,
-    pub themes: gary_wm.config.Themes,
-    pub selection: gary_wm.config.ThemeSelection,
-    pub gary_palette: gary_wm.config.GaryPalette,
+    pub borders: gary_wm.config.Borders = gary_wm.config.Borders.default(),
+    pub base: gary_wm.config.ThemeTable = gary_wm.config.ThemeTable.default(),
+    pub themes: gary_wm.config.Themes = gary_wm.config.Themes.default(),
+    pub selection: gary_wm.config.ThemeSelection = gary_wm.config.ThemeSelection.default(),
+    pub gary_palette: gary_wm.config.GaryPalette = gary_wm.config.GaryPalette.default(),
 }
 
-pub fn ThemeConfig.default() -> ThemeConfig {
-    ThemeConfig {
-        borders: gary_wm.config.Borders.default(),
-        base: gary_wm.config.ThemeTable.default(),
-        themes: gary_wm.config.Themes.default(),
-        selection: gary_wm.config.ThemeSelection.default(),
-        gary_palette: gary_wm.config.GaryPalette.default(),
-    }
-}
+pub fn ThemeConfig.default() -> ThemeConfig { ThemeConfig {} }
 
 @derive(std.Eq)
 pub enum ThemeEvent {
@@ -31,13 +23,7 @@ pub enum ThemeEvent {
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum ThemeReason {
-    Appearance,
-    Accent,
-    Contrast,
-    Command,
-    Config,
-}
+pub enum ThemeReason { Appearance, Accent, Contrast, Command, Config }
 
 pub fn ThemeReason.name(r: ThemeReason) -> str {
     match r {
@@ -61,8 +47,7 @@ impl std.Show for ThemeSource {
     fn show(src: ThemeSource, mut s: str) {
         match src {
             .Override => s.push("override"),
-            .Pinned(n) => s.push("theme:$n"),
-            .Appearance(n) => s.push("theme:$n"),
+            .Pinned(n) | .Appearance(n) => s.push("theme:$n"),
             .Borders => s.push("borders"),
         }
     }
@@ -70,20 +55,13 @@ impl std.Show for ThemeSource {
 
 @derive(std.Eq)
 pub struct ThemeSources {
-    pub active_color: ThemeSource,
-    pub inactive_color: ThemeSource,
-    pub width: ThemeSource,
-    pub active_width: ThemeSource,
+    pub active_color: ThemeSource = .Borders,
+    pub inactive_color: ThemeSource = .Borders,
+    pub width: ThemeSource = .Borders,
+    pub active_width: ThemeSource = .Borders,
 }
 
-pub fn ThemeSources.borders() -> ThemeSources {
-    ThemeSources {
-        active_color: .Borders,
-        inactive_color: .Borders,
-        width: .Borders,
-        active_width: .Borders,
-    }
-}
+pub fn ThemeSources.borders() -> ThemeSources { ThemeSources {} }
 
 pub fn ThemeSources.get(s: ThemeSources, key: gary_wm.config.ThemeKey) -> ThemeSource {
     match key {
@@ -120,24 +98,22 @@ pub fn ResolvedTheme.plain(b: gary_wm.config.Borders) -> ResolvedTheme {
         width: b.width,
         active_width: b.active_width,
         name: .None,
-        sources: ThemeSources.borders(),
+        sources: ThemeSources {},
     }
 }
 
 pub fn ResolvedTheme.onto(r: ResolvedTheme, b: gary_wm.config.Borders) -> gary_wm.config.Borders {
-    let out = b.clone()
-    out.width = r.width
-    out.active_width = r.active_width
-    out.active_color = r.active_color
-    out.inactive_color = r.inactive_color
-    out
+    gary_wm.config.Borders {
+        width: r.width,
+        active_width: r.active_width,
+        active_color: r.active_color,
+        inactive_color: r.inactive_color,
+        ..b.clone()
+    }
 }
 
 pub fn ResolvedTheme.focused_width(r: ResolvedTheme) -> f64 {
-    match r.active_width {
-        .Some(w) => w.get(),
-        .None => r.width.get(),
-    }
+    match r.active_width { .Some(w) => w.get(), .None => r.width.get() }
 }
 
 @derive(std.Eq, std.Show)
@@ -170,13 +146,20 @@ priv fn resolve_color(
     palette: gary_wm.config.GaryPalette,
     mut warnings: Vec<str>,
 ) -> gary_wm.config.Color {
-    if spec.resolve_with(accent, palette) is .Some(color) {
-        return color
-    }
+    if spec.resolve_with(accent, palette) is .Some(color) { return color }
     if spec is .Gary { key: gary_key, .. } {
         warnings.push("theme: Gary palette has no '${gary_key.as_str()}' for ${key.name()}; using system accent")
     }
     accent
+}
+
+priv fn lookup_theme(
+    themes: gary_wm.config.Themes,
+    name: Option<gary_wm.config.ThemeName>,
+) -> Option<(gary_wm.config.ThemeName, gary_wm.config.ThemeTable)> {
+    let n = name?
+    let t = themes.get_view(n)?
+    .Some((n.clone(), t.to_owned()))
 }
 
 priv fn resolve_with_warnings(
@@ -185,75 +168,28 @@ priv fn resolve_with_warnings(
     pinned: Option<gary_wm.config.ThemeName>,
     overrides: gary_wm.config.ThemeTable,
 ) -> (ResolvedTheme, Vec<str>) {
-    let pinned_table: Option<(gary_wm.config.ThemeName, gary_wm.config.ThemeTable)> = match pinned {
-        .Some(n) => match cfg.themes.get_view(n) {
-            .Some(t) => .Some((n.clone(), t.to_owned())),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    let sel_name = cfg.selection.for_appearance(gary_wm.config.Appearance {
+    let pinned_t = lookup_theme(cfg.themes, pinned)
+    let selected_t = lookup_theme(cfg.themes, cfg.selection.for_appearance(gary_wm.config.Appearance {
         dark: a.dark,
         increase_contrast: a.increase_contrast,
-    })
-    let selected_table: Option<(gary_wm.config.ThemeName, gary_wm.config.ThemeTable)> = match sel_name {
-        .Some(n) => match cfg.themes.get_view(n) {
-            .Some(t) => .Some((n, t.to_owned())),
-            .None => .None,
-        },
-        .None => .None,
-    }
+    }))
     let r = ResolvedTheme.plain(cfg.borders)
     let warnings: Vec<str> = []
-    r.name = match pinned_table {
-        .Some(pair) => .Some(pair.0.clone()),
-        .None => match selected_table {
-            .Some(pair) => .Some(pair.0.clone()),
-            .None => .None,
-        },
-    }
-    for i in 0..gary_wm.config.ThemeKey.ALL.len() {
-        let key = gary_wm.config.ThemeKey.ALL[i]
-        let found: Option<(ThemeSource, gary_wm.config.ThemeSetting)> = .None
-        if overrides.get(key) is .Some(s) {
-            found = .Some((.Override, move s))
-        }
-        if found is .None {
-            if pinned_table is .Some(pair) {
-                if pair.1.get(key) is .Some(s) {
-                    found = .Some((.Pinned(pair.0.clone()), move s))
-                }
-            }
-        }
-        if found is .None {
-            if selected_table is .Some(sp) {
-                if sp.1.get(key) is .Some(s) {
-                    found = .Some((.Appearance(sp.0.clone()), move s))
-                }
-            }
-        }
-        if found is .None {
-            if cfg.base.get(key) is .Some(s) {
-                found = .Some((.Borders, move s))
-            }
-        }
-        if found is .Some(pair) {
-            set_theme_source(mut r.sources, key, move pair.0)
-            match move pair.1 {
-                .ActiveColor(c) => {
-                    r.active_color = resolve_color(key, c, a.accent, cfg.gary_palette, mut warnings)
-                }
-                .InactiveColor(c) => {
-                    r.inactive_color = resolve_color(key, c, a.accent, cfg.gary_palette, mut warnings)
-                }
-                .Width(v) => {
-                    if gary_wm.config.BorderWidth.new(v.get()) is .Some(bw) {
-                        r.width = bw
-                    }
-                }
-                .ActiveWidth(v) => {
-                    r.active_width = .Some(v)
-                }
+    r.name = if pinned_t is .Some(p) { .Some(p.0.clone()) } else if selected_t is .Some(p) { .Some(p.0.clone()) } else { .None }
+    for key in gary_wm.config.ThemeKey.ALL {
+        let found: Option<(ThemeSource, gary_wm.config.ThemeSetting)> =
+            if overrides.get(key) is .Some(s) { .Some((.Override, move s)) }
+            else if pinned_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Pinned(p.0.clone()), move s)) }
+            else if selected_t is .Some(p) && p.1.get(key) is .Some(s) { .Some((.Appearance(p.0.clone()), move s)) }
+            else if cfg.base.get(key) is .Some(s) { .Some((.Borders, move s)) }
+            else { .None }
+        if found is .Some((src, setting)) {
+            set_theme_source(mut r.sources, key, move src)
+            match move setting {
+                .ActiveColor(c) => { r.active_color = resolve_color(key, c, a.accent, cfg.gary_palette, mut warnings) }
+                .InactiveColor(c) => { r.inactive_color = resolve_color(key, c, a.accent, cfg.gary_palette, mut warnings) }
+                .Width(v) => { if gary_wm.config.BorderWidth.new(v.get()) is .Some(bw) { r.width = bw } }
+                .ActiveWidth(v) => { r.active_width = .Some(v) }
             }
         }
     }
@@ -278,14 +214,12 @@ pub struct ThemeChange {
 
 @derive(std.Eq)
 pub struct ThemeOutput {
-    pub change: Option<ThemeChange>,
-    pub reply: Option<Reply>,
-    pub warnings: Vec<str>,
+    pub change: Option<ThemeChange> = .None,
+    pub reply: Option<Reply> = .None,
+    pub warnings: Vec<str> = [],
 }
 
-pub fn ThemeOutput.empty() -> ThemeOutput {
-    ThemeOutput { change: .None, reply: .None, warnings: [] }
-}
+pub fn ThemeOutput.empty() -> ThemeOutput { ThemeOutput {} }
 
 @derive(std.Eq)
 pub struct Theming {
@@ -303,69 +237,46 @@ pub enum Theme {
     ShutDown,
 }
 
-pub fn Theme.new() -> Theme {
-    .Unstarted { config: .None, appearance: .None }
-}
+pub fn Theme.new() -> Theme { .Unstarted { config: .None, appearance: .None } }
 
 pub fn Theme.resolved(th: Theme) -> Option<ResolvedTheme> {
-    match th {
-        .Running(t) => .Some(t.resolved.clone()),
-        .Unstarted { .. } | .ShutDown => .None,
-    }
+    match th { .Running(t) => .Some(t.resolved.clone()), _ => .None }
 }
 
 pub fn Theme.reported(th: Theme) -> Option<ReportedTheme> {
-    match th {
-        .Running(t) => .Some(ReportedTheme.new(t.resolved, t.appearance)),
-        .Unstarted { .. } | .ShutDown => .None,
-    }
+    match th { .Running(t) => .Some(ReportedTheme.new(t.resolved, t.appearance)), _ => .None }
 }
 
 pub fn Theme.pinned(th: Theme) -> Option<gary_wm.config.ThemeName> {
-    match th {
-        .Running(t) => t.pinned.clone(),
-        .Unstarted { .. } | .ShutDown => .None,
-    }
+    match th { .Running(t) => t.pinned.clone(), _ => .None }
 }
 
 pub fn Theme.is_dark(th: Theme) -> Option<bool> {
-    match th {
-        .Running(t) => .Some(t.appearance.dark),
-        .Unstarted { .. } | .ShutDown => .None,
-    }
+    match th { .Running(t) => .Some(t.appearance.dark), _ => .None }
 }
 
 priv fn known_theme_name(themes: gary_wm.config.Themes, name: gary_wm.config.ThemeName) -> Option<gary_wm.config.ThemeName> {
-    let names = themes.names()
-    for i in 0..names.len() {
-        if gary_wm.types.text_equal(names[i].as_str().to_owned(), name.as_str().to_owned()) {
-            return .Some(names[i].clone())
+    for n in themes.names() {
+        if gary_wm.types.text_equal(n.as_str().to_owned(), name.as_str().to_owned()) {
+            return .Some(n.clone())
         }
     }
     .None
 }
 
-priv fn start_or_wait(
-    move cfg: Option<ThemeConfig>,
-    app: Option<AppearanceSample>,
-    mut out: ThemeOutput,
-) -> Theme {
+priv fn start_or_wait(move cfg: Option<ThemeConfig>, app: Option<AppearanceSample>, mut out: ThemeOutput) -> Theme {
     match (move cfg, app) {
         (.Some(config), .Some(appearance)) => {
             let plain = ReportedTheme.new(ResolvedTheme.plain(config.borders), appearance)
-            let pair = resolve_with_warnings(config, appearance, .None, gary_wm.config.ThemeTable.default())
-            for i in 0..pair.1.len() {
-                out.warnings.push(pair.1[i].clone())
-            }
-            let now = ReportedTheme.new(pair.0, appearance)
-            if plain != now {
-                out.change = .Some(ThemeChange { prev: move plain, now: move now, reason: .Config })
-            }
+            let (resolved, warnings) = resolve_with_warnings(config, appearance, .None, gary_wm.config.ThemeTable.default())
+            for w in move warnings { out.warnings.push(move w) }
+            let now = ReportedTheme.new(resolved, appearance)
+            if plain != now { out.change = .Some(ThemeChange { prev: move plain, now: move now, reason: .Config }) }
             .Running(Theming {
                 config: move config,
                 appearance: appearance,
                 overrides: gary_wm.config.ThemeTable.default(),
-                resolved: move pair.0,
+                resolved: move resolved,
                 pinned: .None,
             })
         }
@@ -374,41 +285,27 @@ priv fn start_or_wait(
 }
 
 pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
-    let out = ThemeOutput.empty()
-    let prev = std.mem.replace(mut th, .ShutDown)
-    match move prev {
-        .ShutDown => {
-            if event is .Command(_) {
-                out.reply = .Some(.Error("quitting"))
-            }
-        }
+    let out = ThemeOutput {}
+    match std.mem.replace(mut th, .ShutDown) {
+        .ShutDown => { if event is .Command(_) { out.reply = .Some(.Error("quitting")) } }
         .Unstarted { config, appearance } => match move event {
             .Shutdown => {}
             .Command(_) => {
                 th = .Unstarted { config: move config, appearance: appearance }
                 out.reply = .Some(.Error("theme: starting; try again in a moment"))
             }
-            .Config(c) => {
-                th = start_or_wait(.Some(move c), appearance, mut out)
-            }
-            .Launched(s) | .Appearance(s) => {
-                th = start_or_wait(move config, .Some(s), mut out)
-            }
+            .Config(c) => { th = start_or_wait(.Some(move c), appearance, mut out) }
+            .Launched(s) | .Appearance(s) => { th = start_or_wait(move config, .Some(s), mut out) }
         },
-        .Running(t) => {
-            let cur = move t
+        .Running(cur) => {
             let reported = ReportedTheme.new(cur.resolved, cur.appearance)
             let warn_palette = false
             let reason: ThemeReason = match move event {
                 .Shutdown => return out,
                 .Launched(s) | .Appearance(s) => {
-                    let r: ThemeReason = if cur.appearance.dark != s.dark {
-                        .Appearance
-                    } else if cur.appearance.increase_contrast != s.increase_contrast {
-                        .Contrast
-                    } else {
-                        .Accent
-                    }
+                    let r: ThemeReason = if cur.appearance.dark != s.dark { .Appearance }
+                        else if cur.appearance.increase_contrast != s.increase_contrast { .Contrast }
+                        else { .Accent }
                     cur.appearance = s
                     r
                 }
@@ -425,14 +322,10 @@ pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
                     .Config
                 }
                 .Command(cmd) => {
-                    let is_query = match cmd { .Query => true, _ => false }
-                    warn_palette = !is_query
+                    warn_palette = !(cmd is .Query)
                     out.reply = .Some(match move cmd {
                         .Pin(n) => match known_theme_name(cur.config.themes, n) {
-                            .Some(k) => {
-                                cur.pinned = .Some(move k)
-                                .Ok("")
-                            }
+                            .Some(k) => { cur.pinned = .Some(move k); .Ok("") }
                             .None => .Error("unknown theme '$n' (${cur.config.themes.listing()})"),
                         },
                         .Auto => {
@@ -440,37 +333,24 @@ pub fn Theme.step(mut th: Theme, move event: ThemeEvent) -> ThemeOutput {
                             cur.pinned = .None
                             .Ok(if had { "" } else { NOTHING_TO_DO })
                         }
-                        .Set(s) => {
-                            cur.overrides.set(move s)
+                        .Set(s) => { cur.overrides.set(move s); .Ok("") }
+                        .Unset(k) => .Ok(if cur.overrides.unset(k) { "" } else { NOTHING_TO_DO }),
+                        .UnsetAll => if cur.overrides.is_empty() {
+                            .Ok(NOTHING_TO_DO)
+                        } else {
+                            cur.overrides = gary_wm.config.ThemeTable.default()
                             .Ok("")
-                        }
-                        .Unset(k) => {
-                            .Ok(if cur.overrides.unset(k) { "" } else { NOTHING_TO_DO })
-                        }
-                        .UnsetAll => {
-                            if cur.overrides.is_empty() {
-                                .Ok(NOTHING_TO_DO)
-                            } else {
-                                cur.overrides = gary_wm.config.ThemeTable.default()
-                                .Ok("")
-                            }
-                        }
+                        },
                         .Query => .Ok(theme_query_json(cur.pinned, cur.appearance, cur.overrides, cur.resolved)),
                     })
                     .Command
                 }
             }
-            let pair = resolve_with_warnings(cur.config, cur.appearance, cur.pinned, cur.overrides)
-            if warn_palette {
-                for i in 0..pair.1.len() {
-                    out.warnings.push(pair.1[i].clone())
-                }
-            }
-            cur.resolved = move pair.0
+            let (resolved, warnings) = resolve_with_warnings(cur.config, cur.appearance, cur.pinned, cur.overrides)
+            if warn_palette { for w in move warnings { out.warnings.push(move w) } }
+            cur.resolved = move resolved
             let now = ReportedTheme.new(cur.resolved, cur.appearance)
-            if reported != now {
-                out.change = .Some(ThemeChange { prev: move reported, now: move now, reason: reason })
-            }
+            if reported != now { out.change = .Some(ThemeChange { prev: move reported, now: move now, reason: reason }) }
             th = .Running(move cur)
         }
     }
@@ -482,20 +362,19 @@ pub fn Theme.check_invariants(th: Theme) -> Result<(), gary_wm.types.InvariantVi
     if t.resolved != resolve_theme(t.config, t.appearance, t.pinned, t.overrides) {
         return .Err(gary_wm.types.InvariantViolation.new("Theme", "resolved mismatch"))
     }
-    if t.pinned is .Some(n) {
-        if !t.config.themes.contains(n) {
-            return .Err(gary_wm.types.InvariantViolation.new("Theme", "pinned theme unknown"))
-        }
+    if t.pinned is .Some(n) && !t.config.themes.contains(n) {
+        return .Err(gary_wm.types.InvariantViolation.new("Theme", "pinned theme unknown"))
     }
     .Ok(())
 }
 
+priv fn push_kv_str(mut buf: std.bytes.Bytes, prefix: str, val: str) {
+    buf.push_str(prefix)
+    std.json.push_str(mut buf, val)
+}
+
 priv fn push_json_f64_bytes(mut buf: std.bytes.Bytes, v: f64) {
-    if !v.is_finite() {
-        buf.push_str("null")
-    } else {
-        buf.push_str(gary_wm.config.config_number(v))
-    }
+    if !v.is_finite() { buf.push_str("null") } else { buf.push_str(gary_wm.config.config_number(v)) }
 }
 
 priv fn theme_query_json(
@@ -510,22 +389,13 @@ priv fn theme_query_json(
         .Some(n) => std.json.push_str(mut buf, n.as_str().to_owned()),
         .None => buf.push_str("null"),
     }
-    buf.push_str(",\"selection\":")
-    let sel_str: str = match pinned {
-        .Some(n) => n.as_str().to_owned(),
-        .None => gary_wm.config.ThemeName.AUTO,
-    }
-    std.json.push_str(mut buf, sel_str)
-    buf.push_str(",\"appearance\":")
-    std.json.push_str(mut buf, if a.dark { "dark" } else { "light" })
+    push_kv_str(mut buf, ",\"selection\":", match pinned { .Some(n) => n.as_str().to_owned(), .None => gary_wm.config.ThemeName.AUTO })
+    push_kv_str(mut buf, ",\"appearance\":", if a.dark { "dark" } else { "light" })
     buf.push_str(",\"increase-contrast\":")
     buf.push_str(if a.increase_contrast { "true" } else { "false" })
-    buf.push_str(",\"accent\":")
-    std.json.push_str(mut buf, gary_wm.config.color_hex(a.accent))
-    buf.push_str(",\"resolved\":{\"active-color\":")
-    std.json.push_str(mut buf, gary_wm.config.color_hex(r.active_color))
-    buf.push_str(",\"inactive-color\":")
-    std.json.push_str(mut buf, gary_wm.config.color_hex(r.inactive_color))
+    push_kv_str(mut buf, ",\"accent\":", gary_wm.config.color_hex(a.accent))
+    push_kv_str(mut buf, ",\"resolved\":{\"active-color\":", gary_wm.config.color_hex(r.active_color))
+    push_kv_str(mut buf, ",\"inactive-color\":", gary_wm.config.color_hex(r.inactive_color))
     buf.push_str(",\"width\":")
     push_json_f64_bytes(mut buf, r.width.get())
     buf.push_str(",\"active-width\":")

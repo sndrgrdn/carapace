@@ -4,10 +4,7 @@ priv fn parse_ok(src: str) -> Config needs { std.test.Asserts } {
     let res: Result<Config, Error> = try Config.parse(src)
     match res {
         .Ok(c) => move c,
-        .Err(_) => {
-            assert false
-            Config.default()
-        }
+        .Err(_) => { assert false; Config.default() }
     }
 }
 
@@ -15,28 +12,15 @@ priv fn parse_err(src: str) -> Error needs { std.test.Asserts } {
     let res: Result<Config, Error> = try Config.parse(src)
     match res {
         .Err(err) => move err,
-        .Ok(_) => {
-            assert false
-            Error.new("unexpected ok")
-        }
+        .Ok(_) => { assert false; Error.new("unexpected ok") }
     }
 }
 
 priv fn wn(n: u64) -> WorkspaceNumber needs { std.test.Asserts } {
-    match WorkspaceNumber.new(n) {
-        .Some(v) => v,
-        .None => {
-            assert false
-            WorkspaceNumber.ONE
-        }
-    }
+    WorkspaceNumber.new(n) ?? { assert false; WorkspaceNumber.ONE }
 }
 
-priv enum FakeFsEntry {
-    Dir,
-    File { content: str },
-    Link { target: str },
-}
+priv enum FakeFsEntry { Dir, File { content: str }, Link { target: str } }
 
 priv struct FakeFilesystem {
     priv entries: std.OrderedMap<str, (u64, FakeFsEntry)>,
@@ -49,24 +33,13 @@ priv struct FakeFilesystem {
 priv fn FakeFilesystem.new() -> FakeFilesystem {
     let entries: std.OrderedMap<str, (u64, FakeFsEntry)> = std.OrderedMap.new()
     entries.insert("/", (1u64, .Dir))
-    FakeFilesystem {
-        entries: move entries,
-        next_inode: 2u64,
-        watches: std.OrderedMap.new(),
-        hidden: Set.new(),
-        notes: Set.new(),
-    }
+    FakeFilesystem { entries: move entries, next_inode: 2u64, watches: std.OrderedMap.new(), hidden: Set.new(), notes: Set.new() }
 }
 
 priv fn FakeFilesystem.notify(mut fs: FakeFilesystem, inode: u64) {
-    let n: u64 = fs.watches.len()
-    for i in 0u64..n {
-        if fs.watches.key_view_at(i) is .Some(k) {
-            if fs.watches.value_view_at(i) is .Some(v) {
-                if v == inode {
-                    let _ = fs.notes.insert(k.to_owned())
-                }
-            }
+    for i in 0u64..fs.watches.len() {
+        if fs.watches.key_view_at(i) is .Some(k) && fs.watches.value_view_at(i) is .Some(v) && v == inode {
+            let _ = fs.notes.insert(k.to_owned())
         }
     }
 }
@@ -75,43 +48,26 @@ priv fn FakeFilesystem.resolve_path(fs: FakeFilesystem, path: str, follow: bool)
     let comps: Vec<str> = path_components(path)
     let rem: Vec<str> = Vec.with_capacity(comps.len())
     let ci: u64 = comps.len()
-    while ci > 0u64 {
-        ci -= 1u64
-        rem.push(comps[ci].clone())
-    }
+    while ci > 0u64 { ci -= 1u64; rem.push(comps[ci].clone()) }
     let cur: str = "/"
     let links: u64 = 0u64
     while !rem.is_empty() {
         let .Some(cur_entry) = fs.entries.get_view(cur) else { return .None }
-        if !(cur_entry.1 is .Dir) {
-            return .None
-        }
+        if !(cur_entry.1 is .Dir) { return .None }
         let c: str = rem.pop() catch { NotFound { .. } => break }
-        if c == "." {
-            continue
-        }
-        if c == ".." {
-            cur = parent_path(cur)
-            continue
-        }
+        if c == "." { continue }
+        if c == ".." { cur = parent_path(cur); continue }
         let next: str = join_path(cur, c)
         let .Some(next_entry) = fs.entries.get_view(next) else { return .None }
         match next_entry.1 {
             .Link { target } if follow || !rem.is_empty() => {
-                let target_owned: str = target.clone()
                 links += 1u64
-                if links > MAX_SYMLINKS {
-                    return .None
-                }
-                if target_owned.starts_with("/") {
-                    cur = "/"
-                }
+                if links > MAX_SYMLINKS { return .None }
+                let target_owned: str = target.clone()
+                if target_owned.starts_with("/") { cur = "/" }
                 let tcomps: Vec<str> = path_components(target_owned)
                 let ti: u64 = tcomps.len()
-                while ti > 0u64 {
-                    ti -= 1u64
-                    rem.push(tcomps[ti].clone())
-                }
+                while ti > 0u64 { ti -= 1u64; rem.push(tcomps[ti].clone()) }
             }
             _ => cur = move next,
         }
@@ -121,64 +77,40 @@ priv fn FakeFilesystem.resolve_path(fs: FakeFilesystem, path: str, follow: bool)
 
 priv fn FakeFilesystem.set_entry(mut fs: FakeFilesystem, path: str, move entry: Option<FakeFsEntry>) -> bool {
     let parts: Vec<str> = path_components(path)
-    if parts.is_empty() {
-        return false
-    }
+    if parts.is_empty() { return false }
     let last_idx: u64 = parts.len() - 1u64
     let name: str = parts[last_idx].clone()
-    if name == "." || name == ".." {
-        return false
-    }
+    if name == "." || name == ".." { return false }
     let parent_raw: str = "/"
     for i in 0u64..last_idx {
-        if i > 0u64 {
-            parent_raw.push("/")
-        }
+        if i > 0u64 { parent_raw.push("/") }
         parent_raw.push(parts[i])
     }
     let .Some(p) = fs.resolve_path(parent_raw, true) else { return false }
     let .Some(p_entry) = fs.entries.get_view(p) else { return false }
-    if !(p_entry.1 is .Dir) {
-        return false
-    }
+    if !(p_entry.1 is .Dir) { return false }
     let pi: u64 = p_entry.0
     let full: str = join_path(p, name)
     let old_inode: Option<u64> = match entry {
         .Some(e) => {
             let new_inode: u64 = fs.next_inode
             fs.next_inode += 1u64
-            match fs.entries.replace(move full, (new_inode, move e)) {
-                .Some(prev) => .Some(prev.0),
-                .None => .None,
-            }
+            match fs.entries.replace(move full, (new_inode, move e)) { .Some(prev) => .Some(prev.0), .None => .None }
         }
-        .None => match fs.entries.remove(full) {
-            .Some(prev) => .Some(prev.0),
-            .None => return false,
-        },
+        .None => match fs.entries.remove(full) { .Some(prev) => .Some(prev.0), .None => return false },
     }
-    if old_inode is .Some(oi) {
-        fs.notify(oi)
-    }
+    if old_inode is .Some(oi) { fs.notify(oi) }
     fs.notify(pi)
     true
 }
 
 priv fn FakeFilesystem.create_dir(mut fs: FakeFilesystem, path: str) -> bool {
-    let comps: Vec<str> = path_components(path)
     let cur: str = "/"
-    for i in 0u64..comps.len() {
-        cur = join_path(cur, comps[i])
+    for comp in path_components(path) {
+        cur = join_path(cur, comp)
         match fs.resolve_path(cur, true) {
-            .Some(r) => match fs.entries.get_view(r) {
-                .Some(e) if e.1 is .Dir => {}
-                _ => return false,
-            },
-            .None => {
-                if !fs.set_entry(cur, .Some(.Dir)) {
-                    return false
-                }
-            }
+            .Some(r) => match fs.entries.get_view(r) { .Some(e) if e.1 is .Dir => {}, _ => return false },
+            .None => if !fs.set_entry(cur, .Some(.Dir)) { return false },
         }
     }
     true
@@ -187,9 +119,7 @@ priv fn FakeFilesystem.create_dir(mut fs: FakeFilesystem, path: str) -> bool {
 priv fn FakeFilesystem.write_file(mut fs: FakeFilesystem, path: str, move content: str) -> bool {
     if fs.resolve_path(path, true) is .Some(p) {
         if fs.entries.get_view(p) is .Some(e) {
-            if !(e.1 is .File { .. }) {
-                return false
-            }
+            if !(e.1 is .File { .. }) { return false }
             let inode: u64 = e.0
             let _ = fs.entries.replace(move p, (inode, .File { content: move content }))
             fs.notify(inode)
@@ -204,41 +134,22 @@ priv fn FakeFilesystem.save_atomically(mut fs: FakeFilesystem, path: str, move c
     fs.set_entry(target, .Some(.File { content: move content }))
 }
 
-priv fn FakeFilesystem.remove(mut fs: FakeFilesystem, path: str) -> bool {
-    fs.set_entry(path, .None)
-}
+priv fn FakeFilesystem.remove(mut fs: FakeFilesystem, path: str) -> bool { fs.set_entry(path, .None) }
 
 priv fn FakeFilesystem.read_file(fs: FakeFilesystem, path: str) -> Option<str> {
     let .Some(r) = fs.resolve_path(path, true) else { return .None }
-    match fs.entries.get_view(r) {
-        .Some(e) => match e.1 {
-            .File { content } => .Some(content.clone()),
-            _ => .None,
-        },
-        .None => .None,
-    }
+    match fs.entries.get_view(r) { .Some(e) => match e.1 { .File { content } => .Some(content.clone()), _ => .None }, .None => .None }
 }
 
 priv fn FakeFilesystem.set_observable(mut fs: FakeFilesystem, path: str, ok: bool) {
-    if ok {
-        let _ = fs.hidden.remove(path)
-    } else {
-        let _ = fs.hidden.insert(path.clone())
-    }
+    if ok { let _ = fs.hidden.remove(path) } else { let _ = fs.hidden.insert(path.clone()) }
 }
 
 priv fn FakeFilesystem.lstat(fs: FakeFilesystem, path: str) -> Option<NodeInfo> {
     let .Some(r) = fs.resolve_path(path, false) else { return .None }
     let .Some(e) = fs.entries.get_view(r) else { return .None }
-    let kind: NodeKind = match e.1 {
-        .Dir => .Directory,
-        .Link { .. } => .Symlink,
-        .File { .. } => .Other,
-    }
-    .Some(NodeInfo {
-        identity: FileIdentity { device: 1u64, inode: e.0 },
-        kind: kind,
-    })
+    let kind: NodeKind = match e.1 { .Dir => .Directory, .Link { .. } => .Symlink, .File { .. } => .Other }
+    .Some(NodeInfo { identity: FileIdentity { device: 1u64, inode: e.0 }, kind: kind })
 }
 
 priv fn FakeFilesystem.stat(fs: FakeFilesystem, path: str) -> Option<FileIdentity> {
@@ -250,18 +161,11 @@ priv fn FakeFilesystem.stat(fs: FakeFilesystem, path: str) -> Option<FileIdentit
 priv fn FakeFilesystem.read_link(fs: FakeFilesystem, path: str) -> Option<str> {
     let .Some(r) = fs.resolve_path(path, false) else { return .None }
     let .Some(e) = fs.entries.get_view(r) else { return .None }
-    match e.1 {
-        .Link { target } => .Some(target.clone()),
-        _ => .None,
-    }
+    match e.1 { .Link { target } => .Some(target.clone()), _ => .None }
 }
 
 priv fn FakeFilesystem.observation(fs: FakeFilesystem, path: str) -> Option<FileIdentity> {
-    if fs.hidden.contains(path) {
-        .None
-    } else {
-        fs.stat(path)
-    }
+    if fs.hidden.contains(path) { .None } else { fs.stat(path) }
 }
 
 priv layer FakeNsLayer(fs: FakeFilesystem): Namespace {
@@ -281,16 +185,8 @@ priv struct FakeDriver {
 
 priv fn FakeDriver.start(move fs: FakeFilesystem, move path: str) -> FakeDriver {
     let fs_snap: FakeFilesystem = fs.clone()
-    let (watcher, fx): (Watcher, Vec<WatcherEffect>) = provide { FakeNsLayer(fs_snap) } {
-        Watcher.start(move path)
-    }
-    let d: FakeDriver = FakeDriver {
-        fs: move fs,
-        watcher: move watcher,
-        now_ms: 0u64,
-        timer: .None,
-        reloads: [],
-    }
+    let (watcher, fx): (Watcher, Vec<WatcherEffect>) = provide { FakeNsLayer(fs_snap) } { Watcher.start(move path) }
+    let d: FakeDriver = FakeDriver { fs: move fs, watcher: move watcher, now_ms: 0u64, timer: .None, reloads: [] }
     d.run(move fx)
     d.deliver()
     d
@@ -298,19 +194,14 @@ priv fn FakeDriver.start(move fs: FakeFilesystem, move path: str) -> FakeDriver 
 
 priv fn FakeDriver.step(mut d: FakeDriver, ev: WatcherEvent) {
     let fs_snap: FakeFilesystem = d.fs.clone()
-    let fx: Vec<WatcherEffect> = provide { FakeNsLayer(fs_snap) } {
-        d.watcher.step(ev)
-    }
+    let fx: Vec<WatcherEffect> = provide { FakeNsLayer(fs_snap) } { d.watcher.step(ev) }
     d.run(move fx)
 }
 
 priv fn FakeDriver.deliver(mut d: FakeDriver) {
     while !d.fs.notes.is_empty() {
         let pending: Set<WatchId> = std.mem.replace(mut d.fs.notes, Set.new())
-        let items: [WatchId] = pending.items_view()
-        for i in 0u64..items.len() {
-            d.step(.NodeChanged { id: items[i] })
-        }
+        for id in pending.items_view() { d.step(.NodeChanged { id: id }) }
     }
 }
 
@@ -324,18 +215,11 @@ priv fn FakeDriver.run(mut d: FakeDriver, move effects: Vec<WatcherEffect>) {
                     d.step(.ObservationFailed { id: watch.id })
                 }
             }
-            .Unwatch { id } => {
-                let _ = d.fs.watches.remove(id)
-            }
-            .ArmTimer { id, delay_ms } => {
-                d.timer = .Some((id, d.now_ms + delay_ms))
-            }
-            .CancelTimer => {
-                d.timer = .None
-            }
+            .Unwatch { id } => { let _ = d.fs.watches.remove(id) }
+            .ArmTimer { id, delay_ms } => { d.timer = .Some((id, d.now_ms + delay_ms)) }
+            .CancelTimer => { d.timer = .None }
             .Reload => {
-                let body: Option<str> = d.fs.read_file(d.watcher.path())
-                let res: Result<Config, Error> = match body {
+                let res: Result<Config, Error> = match d.fs.read_file(d.watcher.path()) {
                     .Some(s) => try Config.parse(s),
                     .None => .Err(Error.new("read failed")),
                 }
@@ -348,9 +232,7 @@ priv fn FakeDriver.run(mut d: FakeDriver, move effects: Vec<WatcherEffect>) {
 priv fn FakeDriver.advance(mut d: FakeDriver, duration_ms: u64) {
     let end_ms: u64 = d.now_ms + duration_ms
     while d.timer is .Some((id, dl)) {
-        if dl > end_ms {
-            break
-        }
+        if dl > end_ms { break }
         d.now_ms = dl
         d.timer = .None
         d.step(.TimerFired { id: id })
@@ -366,12 +248,8 @@ priv fn tick_driver(mut d: FakeDriver) -> Vec<Result<Config, Error>> {
 }
 
 priv layer MemConfigSourceLayer(files: std.OrderedMap<str, str>): Source {
-    fn read_text(path: str) -> Option<str> {
-        files.get_cloned(path)
-    }
-    fn exists(path: str) -> bool {
-        files.contains(path)
-    }
+    fn read_text(path: str) -> Option<str> { files.get_cloned(path) }
+    fn exists(path: str) -> bool { files.contains(path) }
     fn write_atomic_new(_path: str, _staged_path: str, _content: str) {}
 }
 
@@ -864,14 +742,8 @@ test "parse_insets hostile inputs and gary color specs" {
     assert GaryKey.new("a_valid-key123").is_some()
 }
 
-priv fn test_push_str(mut buf: std.bytes.Bytes, s: view str) {
-    let raw: [u8] = s
-    buf.push_u32_le(raw.len().to_u32())
-    buf.push_bytes(raw)
-}
-
-priv fn test_push_f64(mut buf: std.bytes.Bytes, v: f64) {
-    buf.push_u64_le(std.f64.to_bits(v))
+priv fn test_push_f64s(mut buf: std.bytes.Bytes, vals: [f64]) {
+    for v in vals { buf.push_u64_le(std.f64.to_bits(v)) }
 }
 
 priv fn test_build_frame(tag: u8, body: [u8]) -> Vec<u8> {
@@ -885,210 +757,116 @@ priv fn test_build_frame(tag: u8, body: [u8]) -> Vec<u8> {
 
 test "gary_bus binary codec, streaming decoder, and reconnect state machine" {
     let hello: Vec<u8> = encode_hello("gary-wm")
-    assert std.bytes.load_u32_le(hello, 0u64) == 13u32
-    assert hello[4u64] == WIRE_VERSION
-    assert hello[5u64] == TAG_REQ_HELLO
-    assert std.bytes.load_u32_le(hello, 6u64) == 7u32
+    assert std.bytes.load_u32_le(hello, 0u64) == 13u32 && hello[4u64] == WIRE_VERSION
+    assert hello[5u64] == TAG_REQ_HELLO && std.bytes.load_u32_le(hello, 6u64) == 7u32
 
     let sub: Vec<u8> = encode_subscribe_wm()
-    assert std.bytes.load_u32_le(sub, 0u64) == 10u32
-    assert sub[4u64] == WIRE_VERSION
-    assert sub[5u64] == TAG_REQ_SET_SUBSCRIPTIONS
-    assert std.bytes.load_u32_le(sub, 6u64) == 4u32
-    assert sub[10u64] == TOPIC_THEME
-    assert sub[11u64] == TOPIC_DISPLAYS
-    assert sub[12u64] == TOPIC_INSETS
-    assert sub[13u64] == TOPIC_WALLPAPER
+    assert std.bytes.load_u32_le(sub, 0u64) == 10u32 && sub[4u64] == WIRE_VERSION && sub[5u64] == TAG_REQ_SET_SUBSCRIPTIONS
+    assert std.bytes.load_u32_le(sub, 6u64) == 4u32 && sub[10u64] == TOPIC_THEME && sub[11u64] == TOPIC_DISPLAYS
+    assert sub[12u64] == TOPIC_INSETS && sub[13u64] == TOPIC_WALLPAPER
 
     let ws_frame: Vec<u8> = encode_update_workspaces([
-        GaryBusWorkspaceEntry {
-            id: "1",
-            monitor: "1",
-            focused: true,
-            visible: true,
-            occupied: true,
-        },
-        GaryBusWorkspaceEntry {
-            id: "2",
-            monitor: "1",
-            focused: false,
-            visible: false,
-            occupied: false,
-        },
+        GaryBusWorkspaceEntry { id: "1", monitor: "1", focused: true, visible: true, occupied: true },
+        GaryBusWorkspaceEntry { id: "2", monitor: "1", focused: false, visible: false, occupied: false },
     ])
-    assert ws_frame[4u64] == WIRE_VERSION
-    assert ws_frame[5u64] == TAG_REQ_UPDATE_WORKSPACES
-    assert std.bytes.load_u32_le(ws_frame, 6u64) == 2u32
+    assert ws_frame[4u64] == WIRE_VERSION && ws_frame[5u64] == TAG_REQ_UPDATE_WORKSPACES && std.bytes.load_u32_le(ws_frame, 6u64) == 2u32
 
     let focus_none: Vec<u8> = encode_update_focus(.None)
-    assert focus_none.len() == 7u64
-    assert focus_none[5u64] == TAG_REQ_UPDATE_FOCUS
-    assert focus_none[6u64] == 0u8
-
+    assert focus_none.len() == 7u64 && focus_none[5u64] == TAG_REQ_UPDATE_FOCUS && focus_none[6u64] == 0u8
     let focus_some: Vec<u8> = encode_update_focus(.Some(GaryBusFocusInfo {
-        window_id: 42u32,
-        workspace: "1",
-        app_name: "Ghostty",
-        bundle_id: "com.mitchellh.ghostty",
-        title: "shell",
+        window_id: 42u32, workspace: "1", app_name: "Ghostty", bundle_id: "com.mitchellh.ghostty", title: "shell",
     }))
-    assert focus_some[4u64] == WIRE_VERSION
-    assert focus_some[5u64] == TAG_REQ_UPDATE_FOCUS
-    assert focus_some[6u64] == 1u8
+    assert focus_some[4u64] == WIRE_VERSION && focus_some[5u64] == TAG_REQ_UPDATE_FOCUS && focus_some[6u64] == 1u8
     assert std.bytes.load_u32_le(focus_some, 7u64) == 42u32
 
     let welcome_body: std.bytes.Bytes = std.bytes.Bytes.new()
     welcome_body.push_u64_le(7u64)
     let welcome_frame: Vec<u8> = test_build_frame(TAG_MSG_WELCOME, welcome_body.view_of())
-    let welcome: GaryBusMessage = decode_bus_message(welcome_frame)?
-    assert welcome == .Welcome { client: 7u64 }
+    assert decode_bus_message(welcome_frame)? == .Welcome { client: 7u64 }
 
     let pong_frame: Vec<u8> = test_build_frame(TAG_MSG_PONG, [])
     assert decode_bus_message(pong_frame)? == .Pong
 
     let err_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    test_push_str(mut err_body, "bad request")
-    let err_frame: Vec<u8> = test_build_frame(TAG_MSG_ERROR, err_body.view_of())
-    assert decode_bus_message(err_frame)? == .Error { message: "bad request" }
+    write_str_view(mut err_body, "bad request")
+    assert decode_bus_message(test_build_frame(TAG_MSG_ERROR, err_body.view_of()))? == .Error { message: "bad request" }
 
     let theme_body: std.bytes.Bytes = std.bytes.Bytes.new()
     theme_body.push_byte(0u8)
     theme_body.push_u32_le(2u32)
-    test_push_str(mut theme_body, "background")
-    test_push_f64(mut theme_body, 0.1)
-    test_push_f64(mut theme_body, 0.1)
-    test_push_f64(mut theme_body, 0.15)
-    test_push_f64(mut theme_body, 1.0)
-    test_push_str(mut theme_body, "accent")
-    test_push_f64(mut theme_body, 0.5)
-    test_push_f64(mut theme_body, 0.6)
-    test_push_f64(mut theme_body, 0.95)
-    test_push_f64(mut theme_body, 1.0)
-    test_push_str(mut theme_body, "SF Pro")
-    test_push_f64(mut theme_body, 13.0)
-    test_push_f64(mut theme_body, 15.0)
-    test_push_f64(mut theme_body, 2.0)
-    test_push_f64(mut theme_body, 12.0)
-    test_push_f64(mut theme_body, 12.0)
-    test_push_f64(mut theme_body, 6.0)
-    test_push_f64(mut theme_body, 14.0)
-    test_push_f64(mut theme_body, 32.0)
-    test_push_f64(mut theme_body, 10.0)
+    write_str_view(mut theme_body, "background")
+    test_push_f64s(mut theme_body, [0.1, 0.1, 0.15, 1.0])
+    write_str_view(mut theme_body, "accent")
+    test_push_f64s(mut theme_body, [0.5, 0.6, 0.95, 1.0])
+    write_str_view(mut theme_body, "SF Pro")
+    test_push_f64s(mut theme_body, [13.0, 15.0, 2.0, 12.0, 12.0, 6.0, 14.0, 32.0, 10.0])
     theme_body.push_byte(1u8)
-    test_push_f64(mut theme_body, 0.28)
+    test_push_f64s(mut theme_body, [0.28])
     theme_body.push_byte(1u8)
-    let theme_frame: Vec<u8> = test_build_frame(TAG_MSG_THEME, theme_body.view_of())
-    match decode_bus_message(theme_frame)? {
-        .Theme { palette, preview } => {
-            assert preview
-            assert palette.mode is .Dark
-            assert palette.colors.contains("accent")
-        }
+    match decode_bus_message(test_build_frame(TAG_MSG_THEME, theme_body.view_of()))? {
+        .Theme { palette, preview } => assert preview && palette.mode is .Dark && palette.colors.contains("accent"),
         _ => assert false,
     }
 
     let insets_body: std.bytes.Bytes = std.bytes.Bytes.new()
     insets_body.push_u32_le(2u32)
-    test_push_str(mut insets_body, "cg-1")
-    test_push_f64(mut insets_body, 32.0)
-    test_push_f64(mut insets_body, 0.0)
-    test_push_f64(mut insets_body, 0.0)
-    test_push_f64(mut insets_body, 0.0)
-    test_push_str(mut insets_body, "cg-2")
-    test_push_f64(mut insets_body, 0.0)
-    test_push_f64(mut insets_body, 0.0)
-    test_push_f64(mut insets_body, 0.0)
-    test_push_f64(mut insets_body, 0.0)
-    let insets_frame: Vec<u8> = test_build_frame(TAG_MSG_INSETS, insets_body.view_of())
-    match decode_bus_message(insets_frame)? {
-        .Insets { insets } => {
-            assert insets.displays.len() == 1u64
-            assert insets.for_display(1u32, "").top == 32i64
-        }
+    write_str_view(mut insets_body, "cg-1")
+    test_push_f64s(mut insets_body, [32.0, 0.0, 0.0, 0.0])
+    write_str_view(mut insets_body, "cg-2")
+    test_push_f64s(mut insets_body, [0.0, 0.0, 0.0, 0.0])
+    match decode_bus_message(test_build_frame(TAG_MSG_INSETS, insets_body.view_of()))? {
+        .Insets { insets } => assert insets.displays.len() == 1u64 && insets.for_display(1u32, "").top == 32i64,
         _ => assert false,
     }
 
     let disp_body: std.bytes.Bytes = std.bytes.Bytes.new()
     disp_body.push_u32_le(1u32)
-    test_push_str(mut disp_body, "cg-1")
+    write_str_view(mut disp_body, "cg-1")
     disp_body.push_u64_le(0u64)
-    test_push_f64(mut disp_body, 0.0)
-    test_push_f64(mut disp_body, 0.0)
-    test_push_f64(mut disp_body, 1728.0)
-    test_push_f64(mut disp_body, 1117.0)
-    test_push_f64(mut disp_body, 32.0)
+    test_push_f64s(mut disp_body, [0.0, 0.0, 1728.0, 1117.0, 32.0])
     disp_body.push_byte(1u8)
-    test_push_f64(mut disp_body, 760.0)
-    test_push_f64(mut disp_body, 968.0)
+    test_push_f64s(mut disp_body, [760.0, 968.0])
     disp_body.push_u32_le(120u32)
-    let disp_frame: Vec<u8> = test_build_frame(TAG_MSG_DISPLAYS, disp_body.view_of())
-    match decode_bus_message(disp_frame)? {
-        .Displays { displays } => {
-            assert displays.len() == 1u64
-            assert displays[0].id == "cg-1"
-            assert displays[0].refresh_rate == 120u32
-            assert displays[0].notch == .Some((760.0, 968.0))
-        }
+    match decode_bus_message(test_build_frame(TAG_MSG_DISPLAYS, disp_body.view_of()))? {
+        .Displays { displays } => assert displays.len() == 1u64 && displays[0].id == "cg-1" && displays[0].refresh_rate == 120u32 && displays[0].notch == .Some((760.0, 968.0)),
         _ => assert false,
     }
 
     let wp_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    test_push_str(mut wp_body, "/tmp/default.png")
+    write_str_view(mut wp_body, "/tmp/default.png")
     wp_body.push_byte(1u8)
-    test_push_str(mut wp_body, "/tmp/loop.mp4")
+    write_str_view(mut wp_body, "/tmp/loop.mp4")
     wp_body.push_byte(0u8)
     wp_body.push_u32_le(1u32)
-    test_push_str(mut wp_body, "cg-2")
-    test_push_str(mut wp_body, "/tmp/second.png")
-    wp_body.push_byte(0u8)
-    wp_body.push_byte(1u8)
-    wp_body.push_byte(1u8)
+    write_str_view(mut wp_body, "cg-2")
+    write_str_view(mut wp_body, "/tmp/second.png")
+    wp_body.push_bytes([0u8, 1u8, 1u8])
     wp_body.push_u64_le(9u64)
-    let wp_frame: Vec<u8> = test_build_frame(TAG_MSG_WALLPAPER, wp_body.view_of())
-    match decode_bus_message(wp_frame)? {
+    match decode_bus_message(test_build_frame(TAG_MSG_WALLPAPER, wp_body.view_of()))? {
         .Wallpaper { static_path, video_path, fit, displays, generation } => {
-            assert static_path == "/tmp/default.png"
-            assert video_path == .Some("/tmp/loop.mp4")
-            assert fit == .Fill
-            assert generation == 9u64
-            let wp = GaryWallpaper {
-                static_path: static_path,
-                video_path: video_path,
-                fit: fit,
-                displays: displays,
-                generation: generation,
-            }
-            assert wp.static_path_for(2u32, "uuid-2") == "/tmp/second.png"
-            assert wp.static_path_for(1u32, "uuid-1") == "/tmp/default.png"
+            assert static_path == "/tmp/default.png" && video_path == .Some("/tmp/loop.mp4") && fit == .Fill && generation == 9u64
+            let wp = GaryWallpaper { static_path: static_path, video_path: video_path, fit: fit, displays: displays, generation: generation }
+            assert wp.static_path_for(2u32, "uuid-2") == "/tmp/second.png" && wp.static_path_for(1u32, "uuid-1") == "/tmp/default.png"
         }
         _ => assert false,
     }
 
     let action_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    test_push_str(mut action_body, "gary-launcher:toggle")
-    let action_frame: Vec<u8> = test_build_frame(TAG_MSG_ACTION, action_body.view_of())
-    assert decode_bus_message(action_frame)? == .Ignored
+    write_str_view(mut action_body, "gary-launcher:toggle")
+    assert decode_bus_message(test_build_frame(TAG_MSG_ACTION, action_body.view_of()))? == .Ignored
 
     let dec: GaryBusDecoder = GaryBusDecoder.new()
-    assert dec.check_invariants().is_ok()
-    assert dec.push_bytes(welcome_frame[0u64..5u64]).is_ok()
-    assert dec.next_frame() == .Ok(.None)
+    assert dec.check_invariants().is_ok() && dec.push_bytes(welcome_frame[0u64..5u64]).is_ok() && dec.next_frame() == .Ok(.None)
     let combined: std.bytes.Bytes = std.bytes.Bytes.new()
     combined.push_bytes(welcome_frame[5u64..welcome_frame.len()])
     combined.push_bytes(pong_frame)
     assert dec.push_bytes(combined.view_of()).is_ok()
-    assert dec.next_frame() == .Ok(.Some(welcome_frame.clone()))
-    assert dec.next_frame() == .Ok(.Some(pong_frame.clone()))
-    assert dec.next_frame() == .Ok(.None)
-    assert dec.buffered_len() == 0u64
-    assert dec.check_invariants().is_ok()
+    assert dec.next_frame() == .Ok(.Some(welcome_frame.clone())) && dec.next_frame() == .Ok(.Some(pong_frame.clone()))
+    assert dec.next_frame() == .Ok(.None) && dec.buffered_len() == 0u64 && dec.check_invariants().is_ok()
 
     let bad_len_dec: GaryBusDecoder = GaryBusDecoder.new()
-    let short_hdr: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
-    assert bad_len_dec.push_bytes(short_hdr).is_ok()
-    assert bad_len_dec.next_frame() == .Err(.FrameTooShort)
-    assert bad_len_dec.is_failed()
-    assert bad_len_dec.check_invariants().is_ok()
+    assert bad_len_dec.push_bytes([1u8, 0u8, 0u8, 0u8]).is_ok() && bad_len_dec.next_frame() == .Err(.FrameTooShort)
+    assert bad_len_dec.is_failed() && bad_len_dec.check_invariants().is_ok()
     bad_len_dec.reset()
     assert !bad_len_dec.is_failed()
 
@@ -1096,11 +874,8 @@ test "gary_bus binary codec, streaming decoder, and reconnect state machine" {
     bad_ver[4u64] = 99u8
     let bad_ver_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(bad_ver)
     assert bad_ver_res == .Err(.UnsupportedVersion)
-
-    let bad_tag: Vec<u8> = test_build_frame(0xFEu8, [])
-    let bad_tag_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(bad_tag)
+    let bad_tag_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(test_build_frame(0xFEu8, []))
     assert bad_tag_res == .Err(.UnknownTag)
-
     let trailing: Vec<u8> = pong_frame.clone()
     trailing.push(0u8)
     let trailing_res: Result<GaryBusMessage, BusWireError> = try decode_bus_message(trailing)
@@ -1108,17 +883,13 @@ test "gary_bus binary codec, streaming decoder, and reconnect state machine" {
 
     let sm: GaryBusReconnect = GaryBusReconnect.new()
     assert sm.check_invariants().is_ok()
-    assert sm.step(.ConnectFailed) == [.WaitBackoff { backoff_ms: 100u64 }]
-    assert sm.check_invariants().is_ok()
+    assert sm.step(.ConnectFailed) == [.WaitBackoff { backoff_ms: 100u64 }] && sm.check_invariants().is_ok()
     assert sm.step(.BackoffElapsed) == [.AttemptConnect]
     assert sm.step(.ConnectFailed) == [.WaitBackoff { backoff_ms: 200u64 }]
-    assert sm.step(.Connected { client: 3u64 }).is_empty()
-    assert sm.state() == .Connected { client: 3u64 }
+    assert sm.step(.Connected { client: 3u64 }).is_empty() && sm.state() == .Connected { client: 3u64 }
     assert sm.step(.Disconnected) == [.NotifyDisconnected, .WaitBackoff { backoff_ms: 100u64 }]
     assert sm.step(.Connected { client: 4u64 }).is_empty()
-    assert sm.step(.Stop) == [.NotifyDisconnected, .Shutdown]
-    assert sm.state() is .Stopped
-    assert sm.step(.BackoffElapsed).is_empty()
+    assert sm.step(.Stop) == [.NotifyDisconnected, .Shutdown] && sm.state() is .Stopped && sm.step(.BackoffElapsed).is_empty()
 }
 
 test "config watcher fake filesystem lifecycle" {

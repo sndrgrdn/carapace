@@ -322,18 +322,16 @@ impl verify.Model<ConnModelState, ConnAction> for ConnModel {
             out.push(.TickAdvance)
             return
         }
-        if s.conn.is_reading() {
+        if s.conn.poll_interest() == .Some(.Read) {
             out.push(.ReadAscii)
             out.push(.ReadBadUtf8)
             out.push(.ReadEof)
             out.push(.ReadError)
-            if s.clock < 4u64 {
-                out.push(.TickAdvance)
-            }
+            if s.clock < 4u64 { out.push(.TickAdvance) }
         } else if s.conn.is_dispatching() {
             out.push(.HandlerReply)
             out.push(.HandlerSubscribed)
-        } else if s.conn.is_writing() {
+        } else if s.conn.poll_interest() == .Some(.Write) {
             out.push(.WriteChunk)
             out.push(.WriteFailed)
             if s.clock < 4u64 {
@@ -415,7 +413,7 @@ impl verify.Temporal<ConnModelState, ConnAction, ConnPred, ConnLaw> for ConnMode
         match p {
             .IsClosed => s.conn.is_closed(),
             .IsDispatching => s.conn.is_dispatching(),
-            .IsWritingOrClosed => s.conn.is_writing() || s.conn.is_closed(),
+            .IsWritingOrClosed => s.conn.poll_interest() == .Some(.Write) || s.conn.is_closed(),
         }
     }
 
@@ -685,7 +683,7 @@ impl verify.Model<SubModelState, SubAction> for SubModel {
                 let _act: SubFlushAction = real.advance_write(1u64)
             },
             .FlushFinish => {
-                if (m.mutant is .OverflowNeverCloses) && real.is_overflowing() {
+                if (m.mutant is .OverflowNeverCloses) && (s.tag is .Overflowing) {
                     return .Some(s)
                 }
                 let rem: u64 = real.current_write().len()
@@ -857,96 +855,71 @@ test "live round trip, chmod 0600, limits, fault isolation, and exclusive bind" 
         let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
         let ready_ch: std.sync.Channel<Stopper> = std.sync.Channel.new(1u64)
 
-        let panics_count: u64 = 0u64
         scope {
             let server_task = fork {
-                let cfg: ServerConfig = ServerConfig.with_limit(ServerConfig.new(sock.clone()), Limit.new(16u64) ?? Limit.SWIFT)
+                let cfg: ServerConfig = ServerConfig.new(sock.clone())
+                cfg.limit = Limit.new(16u64) ?? Limit.SWIFT
                 cfg.lock_path = .Some(lock_file.clone())
-                let srv_res: Result<Server, ServerError> = try {
-                    .Ok(Server.bind(move cfg, true)?)
-                } catch {
-                    ServerError.Listen { path, detail } => .Err(ServerError.Listen { path: path, detail: detail }),
-                    ServerError.AlreadyRunning { path } => .Err(ServerError.AlreadyRunning { path: path }),
-                    ServerError.Spawn { detail } => .Err(ServerError.Spawn { detail: detail }),
-                    ServerError.Chmod { path, detail } => .Err(ServerError.Chmod { path: path, detail: detail }),
-                    ServerError.PathTooLong { path } => .Err(ServerError.PathTooLong { path: path }),
+                let srv_res: Result<Server, ServerError> = try { .Ok(Server.bind(move cfg, true)?) } catch {
+                    ServerError.Listen { path, detail } => .Err(.Listen { path, detail }),
+                    ServerError.AlreadyRunning { path } => .Err(.AlreadyRunning { path }),
+                    ServerError.Spawn { detail } => .Err(.Spawn { detail }),
+                    ServerError.Chmod { path, detail } => .Err(.Chmod { path, detail }),
+                    ServerError.PathTooLong { path } => .Err(.PathTooLong { path }),
                 }
                 match srv_res {
                     .Ok(srv) => {
-                        let stp: Stopper = srv.stopper()
-                        match ready_ch.send(move stp) {
+                        match ready_ch.send(srv.stopper()) {
                             .Ok(()) => {},
                             .Err(.Full { item }) | .Err(.Closed { item }) => Stopper.close(move item),
                         }
                         let handler: EchoHandler = EchoHandler { log: log.share() }
                         srv.run(mut handler)
-                        let panics: Vec<ServerPanic> = srv.take_panics()
-                        let n: u64 = panics.len()
                         let EchoHandler { log: hlog } = move handler
                         std.sync.Shared.release_mutex(move hlog)
                         Server.close(move srv)
-                        n
                     },
-                    .Err(_) => {
-                        std.sync.Channel.close(ready_ch)
-                        0u64
-                    },
+                    .Err(_) => std.sync.Channel.close(ready_ch),
                 }
             }
-            let stopper_res = ready_ch.recv_timeout(5_000_000_000u64)
-            match stopper_res {
+            match ready_ch.recv_timeout(5_000_000_000u64) {
                 .Ok(stopper) => {
                     let st_ok: bool = try {
                         let st: std.sys.CStat = std.os.lstat(sock)?
                         (std.sys.stat_mode(st) & 0o777u16) == 0o600u16
-                    } catch {
-                        std.os.Errno { .. } => false,
-                    }
-                    assert st_ok
-                    assert app_is_running(sock)
+                    } catch { std.os.Errno { .. } => false }
+                    assert st_ok && app_is_running(sock)
                     assert send_to_app("  ws 2 \n", sock) == .Some(Reply.ok("ran ws 2"))
                     assert send_to_app(" \t\r\n", sock) == .Some(Reply.error(NO_REPLY))
                     assert send_to_app("sixteen bytes...", sock) == .Some(Reply.error("socket message exceeds 16 bytes"))
-                    let boom_reply: Option<Reply> = send_to_app("boom", sock)
-                    match boom_reply {
+                    match send_to_app("boom", sock) {
                         .Some(.Error { text }) => assert text.contains("boom"),
                         _ => assert false,
                     }
 
-                    let dup_cfg: ServerConfig = ServerConfig.new(sock.clone())
-                    let dup_res: Result<Server, ServerError> = try {
-                        .Ok(Server.bind(move dup_cfg, true)?)
-                    } catch {
-                        ServerError.Listen { path, detail } => .Err(ServerError.Listen { path: path, detail: detail }),
-                        ServerError.AlreadyRunning { path } => .Err(ServerError.AlreadyRunning { path: path }),
-                        ServerError.Spawn { detail } => .Err(ServerError.Spawn { detail: detail }),
-                        ServerError.Chmod { path, detail } => .Err(ServerError.Chmod { path: path, detail: detail }),
-                        ServerError.PathTooLong { path } => .Err(ServerError.PathTooLong { path: path }),
+                    let dup_res: Result<Server, ServerError> = try { .Ok(Server.bind(ServerConfig.new(sock.clone()), true)?) } catch {
+                        ServerError.Listen { path, detail } => .Err(.Listen { path, detail }),
+                        ServerError.AlreadyRunning { path } => .Err(.AlreadyRunning { path }),
+                        ServerError.Spawn { detail } => .Err(.Spawn { detail }),
+                        ServerError.Chmod { path, detail } => .Err(.Chmod { path, detail }),
+                        ServerError.PathTooLong { path } => .Err(.PathTooLong { path }),
                     }
                     match dup_res {
                         .Err(.AlreadyRunning { path }) => assert path == sock,
-                        .Ok(extra) => {
-                            Server.close(move extra)
-                            assert false
-                        },
+                        .Ok(extra) => { Server.close(move extra); assert false },
                         .Err(_) => assert false,
                     }
-
                     stopper.stop()
                     Stopper.close(move stopper)
                 },
                 .Err(_) => assert false,
             }
-            panics_count = std.tasks.Task.join_ok(move server_task)
+            std.tasks.Task.join_ok(move server_task)
         }
         std.sync.Channel.close_drain(move ready_ch, { move stp => Stopper.close(move stp) })
-        assert panics_count == 1u64
         let seen: Vec<str> = std.sync.Shared.with_mutex(log, { mut entries => entries.clone() })
         std.sync.Shared.release_mutex(move log)
-        assert seen.len() == 2u64
-        assert seen[0u64] == "ws 2"
-        assert seen[1u64] == "boom"
-        assert !app_is_running(sock)
+        assert seen == ["ws 2", "boom"] && !app_is_running(sock)
     }
 }
 

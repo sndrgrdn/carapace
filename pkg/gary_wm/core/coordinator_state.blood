@@ -11,67 +11,31 @@ pub const CLASSIFY_SETTLE_LIMIT: std.time.Duration = std.time.Duration { ns: 1_0
 pub const CLASSIFY_RETRY_DELAY: std.time.Duration = std.time.Duration { ns: 200_000_000 }
 
 priv const TITLE_BAR_OPTIONAL_BUNDLES: [str; 13] = [
-    "com.google.Chrome",
-    "com.apple.ActivityMonitor",
-    "org.gimp.gimp-2.10",
-    "com.valvesoftware.steam.helper",
-    "org.alacritty",
-    "net.kovidgoyal.kitty",
-    "com.github.wez.wezterm",
-    "com.googlecode.iterm2",
-    "org.qutebrowser.qutebrowser",
-    "org.gnu.Emacs",
-    "com.microsoft.VSCode",
-    "com.vscodium",
-    "company.thebrowser.Browser",
+    "com.google.Chrome", "com.apple.ActivityMonitor", "org.gimp.gimp-2.10",
+    "com.valvesoftware.steam.helper", "org.alacritty", "net.kovidgoyal.kitty",
+    "com.github.wez.wezterm", "com.googlecode.iterm2", "org.qutebrowser.qutebrowser",
+    "org.gnu.Emacs", "com.microsoft.VSCode", "com.vscodium", "company.thebrowser.Browser",
 ]
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum OverviewState {
-    Closed,
-    Open,
-    Settling(Token),
-}
-
+pub enum OverviewState { Closed, Open, Settling(Token) }
 @inline(always)
-pub fn OverviewState.is_active(o: OverviewState) -> bool {
-    o != .Closed
-}
+pub fn OverviewState.is_active(o: OverviewState) -> bool { o != .Closed }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum Tiling {
-    Off,
-    On { since: Instant },
-}
-
+pub enum Tiling { Off, On { since: Instant } }
 pub const Tiling.ON_AT_LAUNCH: Tiling = Tiling.On { since: Instant.ZERO }
-
 @inline(always)
-pub fn Tiling.is_on(t: Tiling) -> bool {
-    match t {
-        .On { .. } => true,
-        .Off => false,
-    }
-}
+pub fn Tiling.is_on(t: Tiling) -> bool { t is .On { .. } }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum FlushMode {
-    Animate,
-    Snap,
-}
+pub enum FlushMode { Animate, Snap }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub struct Departing {
-    pub release: Token,
-    pub deadline: Instant,
-    pub settle_cycles: u8,
-}
+pub struct Departing { pub release: Token, pub deadline: Instant, pub settle_cycles: u8 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum TabEligibility {
-    Eligible,
-    Standalone,
-}
+pub enum TabEligibility { Eligible, Standalone }
 
 @derive(std.Copy, std.Eq, std.Show)
 pub enum Tile {
@@ -82,136 +46,63 @@ pub enum Tile {
 
 @inline(always)
 pub fn Tile.tab_eligibility(t: Tile) -> TabEligibility {
-    match t {
-        .Untiled { tabs } => tabs,
-        .Tiled { tabs, .. } => tabs,
-        .Held { .. } => .Eligible,
-    }
+    match t { .Untiled { tabs } | .Tiled { tabs, .. } => tabs, .Held { .. } => .Eligible }
 }
 
 pub fn settle_cycles_for(bundle_id: Option<str>) -> u8 {
-    match bundle_id {
-        .Some(b) if gary_wm.types.text_equal(b, GHOSTTY_BUNDLE) => GHOSTTY_SETTLE_CYCLES,
-        _ => 1,
-    }
+    if bundle_id == .Some(GHOSTTY_BUNDLE) { GHOSTTY_SETTLE_CYCLES } else { 1 }
 }
 
 @derive(std.Eq, std.Show)
 pub enum DragState {
     Idle,
-    Active {
-        window: gary_wm.types.WindowId,
-        start: gary_wm.types.Rect,
-        placeholders: PlaceholderView,
-        polls: Set<Token>,
-    },
+    Active { window: gary_wm.types.WindowId, start: gary_wm.types.Rect, placeholders: PlaceholderView, polls: Set<Token> },
 }
 
 @derive(std.Eq, std.Show)
-pub struct Drag {
-    pub state: DragState,
-}
-
-pub fn Drag.new() -> Drag {
-    Drag { state: .Idle }
-}
-
+pub struct Drag { pub state: DragState = .Idle }
+pub fn Drag.new() -> Drag { Drag {} }
 @inline(always)
-pub fn Drag.dragging(d: Drag) -> Option<gary_wm.types.WindowId> {
-    match d.state {
-        .Idle => .None,
-        .Active { window, .. } => .Some(window),
-    }
-}
-
+pub fn Drag.dragging(d: Drag) -> Option<gary_wm.types.WindowId> { match d.state { .Idle => .None, .Active { window, .. } => .Some(window) } }
 @inline(always)
-pub fn Drag.placeholders(d: Drag) -> PlaceholderView {
-    match d.state {
-        .Idle => .Hidden,
-        .Active { placeholders, .. } => placeholders,
-    }
-}
+pub fn Drag.placeholders(d: Drag) -> PlaceholderView { match d.state { .Idle => .Hidden, .Active { placeholders, .. } => placeholders } }
 
-pub fn Drag.poll_count(d: Drag) -> u64 {
-    match d.state {
-        .Idle => 0,
-        .Active { polls, .. } => polls.len(),
-    }
-}
-
-pub fn drop_target(
-    id: gary_wm.types.WindowId,
-    layout: gary_wm.layout.Layout,
-    pt: gary_wm.types.Point,
-) -> Option<gary_wm.types.WindowId> {
-    for i in 0..layout.order.len() {
-        let w = layout.order[i]
-        if w != id {
-            if layout.frames.get_view(w) is .Some(f) {
-                if f.contains_point(pt) {
-                    return .Some(w)
-                }
-            }
-        }
+pub fn drop_target(id: gary_wm.types.WindowId, layout: gary_wm.layout.Layout, pt: gary_wm.types.Point) -> Option<gary_wm.types.WindowId> {
+    for w in layout.order {
+        if w != id && layout.frames.get_view(w) is .Some(f) && f.contains_point(pt) { return .Some(w) }
     }
     .None
 }
 
-priv fn edge_abs(v: f64) -> f64 {
-    if v < 0.0 { -v } else { v }
-}
+priv fn edge_abs(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
 
 pub fn moved_edges(t: gary_wm.types.Rect, f: gary_wm.types.Rect) -> Option<Set<gary_wm.types.Direction>> {
     let edges: Set<gary_wm.types.Direction> = Set.new()
     let left_m = edge_abs(f.min_x() - t.min_x()) > 2.0
     let right_m = edge_abs(f.max_x() - t.max_x()) > 2.0
-    if left_m && right_m {
-        return .None
-    }
+    if left_m && right_m { return .None }
     if left_m { let _ = edges.insert(.Left) }
     if right_m { let _ = edges.insert(.Right) }
-
     let up_m = edge_abs(f.min_y() - t.min_y()) > 2.0
     let down_m = edge_abs(f.max_y() - t.max_y()) > 2.0
-    if up_m && down_m {
-        return .None
-    }
+    if up_m && down_m { return .None }
     if up_m { let _ = edges.insert(.Up) }
     if down_m { let _ = edges.insert(.Down) }
-
     if edges.is_empty() { .None } else { .Some(move edges) }
 }
 
 @derive(std.Eq)
-pub struct RuleRun {
-    pub command: gary_wm.commands.Command,
-    pub implicit: Option<gary_wm.types.WindowId>,
-}
+pub struct RuleRun { pub command: gary_wm.commands.Command, pub implicit: Option<gary_wm.types.WindowId> }
 
 @derive(std.Eq)
-pub struct Classifier {
-    pub pending: std.OrderedMap<Token, RuleRun>,
-}
-
-pub fn Classifier.new() -> Classifier {
-    Classifier { pending: std.OrderedMap.new() }
-}
-
-pub fn Classifier.owns_later(c: Classifier, token: Token) -> bool {
-    c.pending.contains(token)
-}
-
-pub fn Classifier.take_rule(mut c: Classifier, token: Token) -> Option<RuleRun> {
-    c.pending.remove(token)
-}
+pub struct Classifier { pub pending: std.OrderedMap<Token, RuleRun> = std.OrderedMap.new() }
+pub fn Classifier.new() -> Classifier { Classifier {} }
+pub fn Classifier.owns_later(c: Classifier, token: Token) -> bool { c.pending.contains(token) }
+pub fn Classifier.take_rule(mut c: Classifier, token: Token) -> Option<RuleRun> { c.pending.remove(token) }
 
 priv fn is_title_bar_optional(bundle: Option<str>) -> bool {
     let .Some(b) = bundle else { return false }
-    for i in 0..TITLE_BAR_OPTIONAL_BUNDLES.len() {
-        if TITLE_BAR_OPTIONAL_BUNDLES[i] == b {
-            return true
-        }
-    }
+    for item in TITLE_BAR_OPTIONAL_BUNDLES { if item == b { return true } }
     false
 }
 
@@ -226,38 +117,28 @@ pub fn Classifier.classify(
     let kind = window_kind(snap.subrole) ?? .Panel
     let floats: Option<bool> = .None
     let cmds: Vec<gary_wm.commands.Command> = []
-    for ri in 0..config.rules.len() {
-        let rule = config.rules[ri]
+    for rule in config.rules {
         if rule.matches(w.bundle_id) {
-            let run_slice = rule.run.as_slice()
-            for ci in 0..run_slice.len() {
+            for raw in rule.run.as_slice() {
                 let parsed: Option<gary_wm.commands.Command> =
-                    try { .Some(gary_wm.commands.Command.parse(run_slice[ci])?) } catch { gary_wm.commands.CommandError { .. } => .None }
+                    try { .Some(gary_wm.commands.Command.parse(raw)?) } catch { gary_wm.commands.CommandError { .. } => .None }
                 if move parsed is .Some(cmd) {
                     match cmd {
-                        .Layout { names, window: .None } if names.len() == 1 => {
-                            let first = names.as_slice()[0]
-                            match first {
-                                .Floating => { floats = .Some(true) }
-                                .Tiling => { floats = .Some(false) }
-                                _ => { cmds.push(.Layout { names: move names, window: .None }) }
-                            }
-                        }
+                        .Layout { names, window: .None } if names.len() == 1 => match names.as_slice()[0] {
+                            .Floating => { floats = .Some(true) }
+                            .Tiling => { floats = .Some(false) }
+                            _ => { cmds.push(.Layout { names: move names, window: .None }) }
+                        },
                         other => { cmds.push(move other) }
                     }
                 }
             }
         }
     }
-    let is_ghostty = match w.bundle_id {
-        .Some(b) => gary_wm.types.text_equal(b, GHOSTTY_BUNDLE),
-        .None => false,
-    }
     let lacks_fs = !is_title_bar_optional(w.bundle_id)
         && snap.fullscreen_button != .Some(true)
-        && (!is_ghostty || snap.close_button == .Some(true))
-    let rule_float = floats ?? (config.float_windows_without_fullscreen && lacks_fs)
-    let floating = kind != .Normal || !snap.resizable || rule_float
+        && (w.bundle_id != .Some(GHOSTTY_BUNDLE) || snap.close_button == .Some(true))
+    let floating = kind != .Normal || !snap.resizable || (floats ?? (config.float_windows_without_fullscreen && lacks_fs))
     let runs_rules = !cmds.is_empty()
     for cmd in move cmds {
         let t = arm_timer(mut tokens, mut fx, .Later, std.time.Duration { ns: 0 })
@@ -268,31 +149,14 @@ pub fn Classifier.classify(
 
 @derive(std.Eq, std.Show)
 pub enum Tracked {
-    Classifying {
-        request: RequestId,
-        deadline: Option<Instant>,
-        floating: Option<bool>,
-        adopt: Option<DisplayUuid>,
-        tabs: TabEligibility,
-    },
-    Settling {
-        deadline: Instant,
-        floating: Option<bool>,
-        retry: Option<Token>,
-        adopt: Option<DisplayUuid>,
-        tabs: TabEligibility,
-    },
-    Floating {
-        tabs: TabEligibility,
-    },
+    Classifying { request: RequestId, deadline: Option<Instant>, floating: Option<bool>, adopt: Option<DisplayUuid>, tabs: TabEligibility },
+    Settling { deadline: Instant, floating: Option<bool>, retry: Option<Token>, adopt: Option<DisplayUuid>, tabs: TabEligibility },
+    Floating { tabs: TabEligibility },
     Tiling(Tile),
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub struct Placement {
-    pub floating: bool,
-    pub workspace: Option<gary_wm.config.WorkspaceNumber>,
-}
+pub struct Placement { pub floating: bool, pub workspace: Option<gary_wm.config.WorkspaceNumber> }
 
 pub fn Tracked.cancel_timers(tr: Tracked, id: gary_wm.types.WindowId, mut fx: Vec<Effect>) {
     match tr {
@@ -305,10 +169,7 @@ pub fn Tracked.cancel_timers(tr: Tracked, id: gary_wm.types.WindowId, mut fx: Ve
 
 @inline(always)
 pub fn Tracked.tab_eligibility(tr: Tracked) -> TabEligibility {
-    match tr {
-        .Classifying { tabs, .. } | .Settling { tabs, .. } | .Floating { tabs } => tabs,
-        .Tiling(tile) => tile.tab_eligibility(),
-    }
+    match tr { .Classifying { tabs, .. } | .Settling { tabs, .. } | .Floating { tabs } => tabs, .Tiling(tile) => tile.tab_eligibility() }
 }
 
 pub fn Tracked.placement(tr: Tracked) -> Option<Placement> {
@@ -322,80 +183,32 @@ pub fn Tracked.placement(tr: Tracked) -> Option<Placement> {
 
 @derive(std.Eq)
 pub struct Coordinator {
-    pub table: WindowTable,
-    pub tracked: std.OrderedMap<gary_wm.types.WindowId, Tracked>,
-    pub workspaces: std.OrderedMap<gary_wm.config.WorkspaceNumber, gary_wm.layout.Workspace>,
-    pub overview: OverviewState,
-    pub pending_flush: std.OrderedMap<gary_wm.config.WorkspaceNumber, FlushMode>,
-    pub rescue_pid_hint: Option<gary_wm.types.Pid>,
-    pub subscribed: bool,
+    pub table: WindowTable = WindowTable.new(),
+    pub tracked: std.OrderedMap<gary_wm.types.WindowId, Tracked> = std.OrderedMap.new(),
+    pub workspaces: std.OrderedMap<gary_wm.config.WorkspaceNumber, gary_wm.layout.Workspace> = std.OrderedMap.new(),
+    pub overview: OverviewState = .Closed,
+    pub pending_flush: std.OrderedMap<gary_wm.config.WorkspaceNumber, FlushMode> = std.OrderedMap.new(),
+    pub rescue_pid_hint: Option<gary_wm.types.Pid> = .None,
 }
 
-pub fn Coordinator.new() -> Coordinator {
-    Coordinator {
-        table: WindowTable.new(),
-        tracked: std.OrderedMap.new(),
-        workspaces: std.OrderedMap.new(),
-        overview: .Closed,
-        pending_flush: std.OrderedMap.new(),
-        rescue_pid_hint: .None,
-        subscribed: true,
-    }
-}
-
-pub fn Coordinator.windows(c: Coordinator) -> view WindowTable from { c } {
-    c.table
-}
-
-pub fn Coordinator.placement(c: Coordinator, id: gary_wm.types.WindowId) -> Option<Placement> {
-    match c.tracked.get_view(id) {
-        .Some(tr) => tr.placement(),
-        .None => .None,
-    }
-}
-
-pub fn Coordinator.workspace_of(c: Coordinator, id: gary_wm.types.WindowId) -> Option<gary_wm.config.WorkspaceNumber> {
-    match c.placement(id) {
-        .Some(p) => p.workspace,
-        .None => .None,
-    }
-}
-
-pub fn Coordinator.workspace(
-    c: Coordinator,
-    ws: gary_wm.config.WorkspaceNumber,
-) -> Option<view gary_wm.layout.Workspace> from { c } {
-    c.workspaces.get_view(ws)
-}
-
+pub fn Coordinator.new() -> Coordinator { Coordinator {} }
+pub fn Coordinator.windows(c: Coordinator) -> view WindowTable from { c } { c.table }
+pub fn Coordinator.placement(c: Coordinator, id: gary_wm.types.WindowId) -> Option<Placement> { c.tracked.get_view(id)?.placement() }
+pub fn Coordinator.workspace_of(c: Coordinator, id: gary_wm.types.WindowId) -> Option<gary_wm.config.WorkspaceNumber> { c.placement(id)?.workspace }
+pub fn Coordinator.workspace(c: Coordinator, ws: gary_wm.config.WorkspaceNumber) -> Option<view gary_wm.layout.Workspace> from { c } { c.workspaces.get_view(ws) }
 @inline(always)
-pub fn Coordinator.overview_active(c: Coordinator) -> bool {
-    c.overview.is_active()
-}
-
-@inline(always)
-pub fn Coordinator.overview_state(c: Coordinator) -> OverviewState {
-    c.overview
-}
+pub fn Coordinator.overview_active(c: Coordinator) -> bool { c.overview.is_active() }
 
 pub fn Coordinator.is_floating(c: Coordinator, id: gary_wm.types.WindowId) -> Option<bool> {
-    match c.tracked.get_view(id) {
-        .None => .None,
-        .Some(.Settling { floating, .. }) => .Some(floating ?? true),
-        .Some(.Classifying { deadline: .Some(_), floating, .. }) => .Some(floating ?? true),
-        .Some(.Classifying { deadline: .None, floating, .. }) => floating,
-        .Some(other) => match other.placement() {
-            .Some(p) => .Some(p.floating),
-            .None => .None,
-        },
+    match c.tracked.get_view(id)? {
+        .Settling { floating, .. } | .Classifying { deadline: .Some(_), floating, .. } => .Some(floating ?? true),
+        .Classifying { deadline: .None, floating, .. } => floating,
+        other => .Some(other.placement()?.floating),
     }
 }
 
 pub fn Coordinator.departing_deadline(c: Coordinator, id: gary_wm.types.WindowId) -> Option<Instant> {
-    match c.tracked.get_view(id) {
-        .Some(.Tiling(.Tiled { departing: .Some(d), .. })) => .Some(d.deadline),
-        _ => .None,
-    }
+    match c.tracked.get_view(id) { .Some(.Tiling(.Tiled { departing: .Some(d), .. })) => .Some(d.deadline), _ => .None }
 }
 
 pub fn Coordinator.layout_name(c: Coordinator, id: gary_wm.types.WindowId) -> str {
@@ -403,190 +216,60 @@ pub fn Coordinator.layout_name(c: Coordinator, id: gary_wm.types.WindowId) -> st
     let .Some(ws) = c.workspace(ws_num) else { return "floating" }
     let .Some(container) = ws.container_of(id) else { return "floating" }
     let .Some(axis) = ws.container_axis_of(id) else { return "floating" }
-    if ws.fullscreen() == .Some(id) {
-        return "fullscreen"
-    }
-    let ax = if axis == .Horizontal { "h_" } else { "v_" }
-    let md = if container.mode() == .Accordion { "accordion" } else { "tiles" }
-    "$ax$md"
+    if ws.fullscreen() == .Some(id) { return "fullscreen" }
+    "${if axis == .Horizontal { "h_" } else { "v_" }}${if container.mode() == .Accordion { "accordion" } else { "tiles" }}"
 }
 
 pub fn Coordinator.owns_request(c: Coordinator, id: RequestId) -> bool {
     let found = false
-    c.tracked.for_each { _wid, tr =>
-        if tr is .Classifying { request, .. } {
-            if request == id {
-                found = true
-            }
-        }
-    }
+    c.tracked.for_each { _wid, tr => if tr is .Classifying { request, .. } && request == id { found = true } }
     found
 }
 
 pub fn Coordinator.mark_flush(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, mode: FlushMode) {
-    match c.pending_flush.get_cloned(ws_num) {
-        .Some(_) => {
-            if mode == .Snap {
-                c.pending_flush.insert(ws_num, .Snap)
-            }
-        }
-        .None => {
-            c.pending_flush.insert(ws_num, mode)
-        }
-    }
+    if !c.pending_flush.contains(ws_num) || mode == .Snap { c.pending_flush.insert(ws_num, mode) }
 }
 
 pub fn Coordinator.mark_all_flush(mut c: Coordinator, mode: FlushMode) {
-    let keys = c.workspaces.keys()
-    for i in 0..keys.len() {
-        c.mark_flush(keys[i], mode)
-    }
+    for k in c.workspaces.keys() { c.mark_flush(k, mode) }
 }
 
-pub fn Coordinator.edit<T>(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    change: |mut gary_wm.layout.Workspace| -> T,
-) -> Option<T> {
-    let .Some(ws) = c.workspaces.remove(ws_num) else { return .None }
+pub fn Coordinator.edit<T>(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, change: |mut gary_wm.layout.Workspace| -> T) -> Option<T> {
+    let ws = c.workspaces.remove(ws_num)?
     let before = ws.layout()
     let out = change(mut ws)
-    let after = ws.layout()
-    let needs_pass = after.requires_pass(before)
+    let needs_pass = ws.layout().requires_pass(before)
     c.workspaces.insert(ws_num, move ws)
-    if needs_pass {
-        c.mark_flush(ws_num, .Animate)
-    }
+    if needs_pass { c.mark_flush(ws_num, .Animate) }
     .Some(move out)
 }
 
-pub fn Coordinator.command_on<T>(
-    mut c: Coordinator,
-    id: gary_wm.types.WindowId,
-    change: |mut gary_wm.layout.Workspace| -> T,
-) -> Option<T> {
-    let .Some(ws) = c.workspace_of(id) else { return .None }
-    c.edit(ws, { mut w =>
-        let _ = w.focus(id)
-        change(mut w)
-    })
+pub fn Coordinator.command_on<T>(mut c: Coordinator, id: gary_wm.types.WindowId, change: |mut gary_wm.layout.Workspace| -> T) -> Option<T> {
+    c.edit(c.workspace_of(id)?, { mut w => let _ = w.focus(id); change(mut w) })
 }
 
-pub fn Coordinator.workspace_focused(c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber) -> Option<gary_wm.types.WindowId> {
-    match c.workspaces.get_view(ws_num) {
-        .Some(ws) => ws.focused(),
-        .None => .None,
-    }
-}
+pub fn Coordinator.workspace_focused(c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber) -> Option<gary_wm.types.WindowId> { c.workspaces.get_view(ws_num)?.focused() }
+pub fn Coordinator.workspace_edge_window(c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, dir: gary_wm.types.Direction) -> Option<gary_wm.types.WindowId> { c.workspaces.get_view(ws_num)?.edge_window(dir) }
+pub fn Coordinator.workspace_layout_frame(c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, id: gary_wm.types.WindowId) -> Option<gary_wm.types.Rect> { c.workspaces.get_view(ws_num)?.layout().frames.get_cloned(id) }
+pub fn Coordinator.workspace_layout_excluding(c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, excluding: Option<gary_wm.types.WindowId>) -> Option<gary_wm.layout.Layout> { .Some(c.workspaces.get_view(ws_num)?.layout_excluding(excluding)) }
+pub fn Coordinator.workspace_layout_clone(c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber) -> Option<gary_wm.layout.Layout> { .Some(c.workspaces.get_view(ws_num)?.layout()) }
+pub fn Coordinator.layout_container(c: Coordinator, id: gary_wm.types.WindowId) -> Option<(gary_wm.layout.Container, gary_wm.types.Orientation)> { c.workspaces.get_view(c.workspace_of(id)?)?.layout_container_of(id) }
+pub fn Coordinator.focus_in_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, id: gary_wm.types.WindowId) -> Option<()> { c.edit(ws_num, { mut w => w.focus(id) }) }
+pub fn Coordinator.insert_in_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, id: gary_wm.types.WindowId) -> Option<()> { c.edit(ws_num, { mut w => w.insert(id) }) }
+pub fn Coordinator.remove_from_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, id: gary_wm.types.WindowId) -> Option<()> { c.edit(ws_num, { mut w => w.remove(id) }) }
+pub fn Coordinator.replace_in_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, old: gary_wm.types.WindowId, new_id: gary_wm.types.WindowId) -> Option<()> { c.edit(ws_num, { mut w => w.replace(old, new_id) }) }
 
-pub fn Coordinator.workspace_edge_window(
-    c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    dir: gary_wm.types.Direction,
-) -> Option<gary_wm.types.WindowId> {
-    match c.workspaces.get_view(ws_num) {
-        .Some(ws) => ws.edge_window(dir),
-        .None => .None,
-    }
-}
-
-pub fn Coordinator.workspace_layout_frame(
-    c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    id: gary_wm.types.WindowId,
-) -> Option<gary_wm.types.Rect> {
-    match c.workspaces.get_view(ws_num) {
-        .Some(ws) => ws.layout().frames.get_cloned(id),
-        .None => .None,
-    }
-}
-
-pub fn Coordinator.workspace_layout_excluding(
-    c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    excluding: Option<gary_wm.types.WindowId>,
-) -> Option<gary_wm.layout.Layout> {
-    match c.workspaces.get_view(ws_num) {
-        .Some(ws) => .Some(ws.layout_excluding(excluding)),
-        .None => .None,
-    }
-}
-
-pub fn Coordinator.workspace_layout_clone(
-    c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-) -> Option<gary_wm.layout.Layout> {
-    match c.workspaces.get_view(ws_num) {
-        .Some(ws) => .Some(ws.layout()),
-        .None => .None,
-    }
-}
-
-pub fn Coordinator.layout_container(
-    c: Coordinator,
-    id: gary_wm.types.WindowId,
-) -> Option<(gary_wm.layout.Container, gary_wm.types.Orientation)> {
-    let .Some(ws_num) = c.workspace_of(id) else { return .None }
-    let .Some(ws) = c.workspaces.get_view(ws_num) else { return .None }
-    ws.layout_container_of(id)
-}
-
-pub fn Coordinator.focus_in_workspace(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    id: gary_wm.types.WindowId,
-) -> Option<()> {
-    c.edit(ws_num, { mut w => w.focus(id) })
-}
-
-pub fn Coordinator.insert_in_workspace(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    id: gary_wm.types.WindowId,
-) -> Option<()> {
-    c.edit(ws_num, { mut w => w.insert(id) })
-}
-
-pub fn Coordinator.remove_from_workspace(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    id: gary_wm.types.WindowId,
-) -> Option<()> {
-    c.edit(ws_num, { mut w => w.remove(id) })
-}
-
-pub fn Coordinator.replace_in_workspace(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    old: gary_wm.types.WindowId,
-    new_id: gary_wm.types.WindowId,
-) -> Option<()> {
-    c.edit(ws_num, { mut w => w.replace(old, new_id) })
-}
-
-pub fn Coordinator.set_workspace_minimum_sizes(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    move sizes: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>,
-) -> Option<bool> {
-    let .Some(ws) = c.workspaces.remove(ws_num) else { return .None }
+pub fn Coordinator.set_workspace_minimum_sizes(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, move sizes: std.OrderedMap<gary_wm.types.WindowId, gary_wm.types.Size>) -> Option<bool> {
+    let ws = c.workspaces.remove(ws_num)?
     let before = ws.layout()
     let ok = ws.set_minimum_sizes(move sizes) is .Ok(_)
-    let after = ws.layout()
-    let needs_pass = after.requires_pass(before)
+    let needs_pass = ws.layout().requires_pass(before)
     c.workspaces.insert(ws_num, move ws)
-    if needs_pass {
-        c.mark_flush(ws_num, .Animate)
-    }
+    if needs_pass { c.mark_flush(ws_num, .Animate) }
     .Some(ok)
 }
 
-pub fn Coordinator.fit_workspace_bounds_and_gaps(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    bounds: gary_wm.types.Rect,
-    gaps: gary_wm.layout.Gaps,
-) -> Vec<str> {
+pub fn Coordinator.fit_workspace_bounds_and_gaps(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, bounds: gary_wm.types.Rect, gaps: gary_wm.layout.Gaps) -> Vec<str> {
     let errs: Vec<str> = []
     let _ = c.edit(ws_num, { mut w =>
         if w.set_bounds(bounds) is .Err(e) { errs.push("$e") }
@@ -595,29 +278,14 @@ pub fn Coordinator.fit_workspace_bounds_and_gaps(
     errs
 }
 
-pub fn Coordinator.resize_in_workspace(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    id: gary_wm.types.WindowId,
-    size: gary_wm.types.Size,
-    edges: Set<gary_wm.types.Direction>,
-) -> Option<bool> {
+pub fn Coordinator.resize_in_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, id: gary_wm.types.WindowId, size: gary_wm.types.Size, edges: Set<gary_wm.types.Direction>) -> Option<bool> {
     c.edit(ws_num, { mut w => w.resize_to(id, size, edges) })
 }
 
-pub fn Coordinator.swap_in_workspace(
-    mut c: Coordinator,
-    ws_num: gary_wm.config.WorkspaceNumber,
-    a: gary_wm.types.WindowId,
-    b: gary_wm.types.WindowId,
-) -> Option<bool> {
+pub fn Coordinator.swap_in_workspace(mut c: Coordinator, ws_num: gary_wm.config.WorkspaceNumber, a: gary_wm.types.WindowId, b: gary_wm.types.WindowId) -> Option<bool> {
     c.edit(ws_num, { mut w => w.swap(a, b) })
 }
 
-pub fn Coordinator.apply_in_workspace(
-    mut c: Coordinator,
-    win: gary_wm.types.WindowId,
-    op: gary_wm.layout.Op,
-) -> Option<gary_wm.layout.Outcome> {
+pub fn Coordinator.apply_in_workspace(mut c: Coordinator, win: gary_wm.types.WindowId, op: gary_wm.layout.Op) -> Option<gary_wm.layout.Outcome> {
     c.command_on(win, { mut w => w.apply(op) })
 }

@@ -1,55 +1,16 @@
 namespace gary_wm.commands
 
 priv fn parse_ok(input: str) -> Command needs { std.test.Asserts } {
-    Command.parse(input) catch {
-        CommandError { message, .. } => {
-            assert false
-            .Fullscreen
-        }
-    }
+    Command.parse(input) catch { CommandError { .. } => { assert false; .Fullscreen } }
 }
 
 priv fn parse_err(input: str) -> CommandError needs { std.test.Asserts } {
     let res: Result<Command, CommandError> = try Command.parse(input)
-    match res {
-        .Err(e) => move e,
-        .Ok(_) => {
-            assert false
-            CommandError.new(input, "")
-        }
-    }
+    match res { .Err(e) => move e, .Ok(_) => { assert false; CommandError.new(input, "") } }
 }
 
-priv fn split_pipe(row: str) -> (str, str) {
-    let b: [u8] = row
-    for i in 0u64..b.len() {
-        if b[i] == '|' {
-            let left: view str = row[0u64..i]
-            let right: view str = row[i + 1u64..b.len()]
-            return (left.to_owned(), right.to_owned())
-        }
-    }
-    (row.clone(), "")
-}
-
-priv fn first_word(line: view str) -> view str {
-    let b: [u8] = line
-    for i in 0u64..b.len() {
-        if b[i] == ' ' {
-            return line[0u64..i]
-        }
-    }
-    line
-}
-
-priv fn before_colon(text: view str) -> view str {
-    let b: [u8] = text
-    for i in 0u64..b.len() {
-        if b[i] == ':' {
-            return text[0u64..i]
-        }
-    }
-    text
+priv fn split_at(row: view str, sep: u8) -> (view str, view str) {
+    gary_wm.types.split_once_byte(row, sep) ?? (row, "")
 }
 
 test "oracle commands errors and config check" {
@@ -89,34 +50,29 @@ test "oracle commands errors and config check" {
         let cmd: Command = parse_ok(l)
         let shown: str = std.text.show(cmd)
         assert parse_ok(shown) == cmd
-        seen.insert(first_word(l).to_owned())
+        seen.insert(split_at(l, ' ').0.to_owned())
     }
     assert seen.len() == 28u64
-    for i in 0u64..28u64 {
-        assert seen.contains(REFERENCE[i].name().to_owned())
-    }
+    for i in 0u64..28u64 { assert seen.contains(REFERENCE[i].name().to_owned()) }
 
-    let eqs: [str; 6] = [
+    for pair in [
         "move-window-to-workspace --follow 3 --window-id 7|move-window-to-workspace 3 --follow --window-id 7",
         "focus down --wrap-around|focus down --boundaries-action wrap-around-the-workspace",
         "list-windows --all --app-id x|list-windows --all --app-bundle-id x",
         "list-monitors --focused|list-displays --focused",
         "workspace +3|workspace 3",
         "rotate|rotate cw",
-    ]
-    for i in 0u64..6u64 {
-        let (a, b): (str, str) = split_pipe(eqs[i])
-        assert parse_ok(a) == parse_ok(b)
+    ] {
+        let (a, b) = split_at(pair, '|')
+        assert parse_ok(a.to_owned()) == parse_ok(b.to_owned())
     }
 
     assert parse_ok("move-window-to-workspace 3 --window-id 7").window() == gary_wm.types.WindowId.new(7u32)
-    assert Ordinal.new(0i64).is_none()
-    assert Ordinal.new(1i64) == .Some(Ordinal.ONE)
-    assert Ordinal.MAX.get() == std.i64.MAX
+    assert Ordinal.new(0i64).is_none() && Ordinal.new(1i64) == .Some(Ordinal.ONE) && Ordinal.MAX.get() == std.i64.MAX
     let _ = parse_err("layout tiles --window-id -0")
     assert parse_ok("theme set width 2") != parse_ok("theme set active-width 2")
 
-    let errs: [str; 9] = [
+    for row in [
         "|empty command",
         "workspace zero|can't parse 'workspace zero', expected 'workspace <number|prev|next>'",
         "rotate side|can't parse 'rotate side', expected 'rotate [cw|ccw]'",
@@ -126,12 +82,10 @@ test "oracle commands errors and config check" {
         "subscribe nope|unknown event 'nope', expected one of: startup, workspace-changing, workspace-changed, focus-changed, focused-display-changed, display-changed, theme-changed, trigger, workspaces",
         "trigger t novalue|'novalue' is not KEY=VALUE",
         "trigger t k=1 K=2|'K' names the same variable as an earlier key",
-    ]
-    for i in 0u64..9u64 {
-        let (t, exp): (str, str) = split_pipe(errs[i])
-        let e: CommandError = parse_err(t)
-        assert e.input == t
-        assert std.text.show(e).contains(exp)
+    ] {
+        let (t, exp) = split_at(row, '|')
+        let e: CommandError = parse_err(t.to_owned())
+        assert e.input == t && std.text.show(e).contains(exp)
     }
 
     let unk: str = std.text.show(parse_err("frobnicate"))
@@ -209,7 +163,7 @@ test "oracle commands errors and config check" {
     assert fs.len() == 5u64
     let heads: Vec<str> = []
     for i in 0u64..fs.len() {
-        heads.push(before_colon(fs[i].message).to_owned())
+        heads.push(split_at(fs[i].message, ':').0.to_owned())
     }
     assert std.text.join(heads, ",") == "bindings.alt-h,hooks.display-changed,hooks.theme-changed,triggers.night,triggers.night"
     assert fs[4].message.contains("unknown event 'nope'")
@@ -306,19 +260,13 @@ test "format engine defaults specials uses and alignment" {
     }
 
     let sp_fmt: Format<MonitorVariable> = Format.parse("%{monitor-id}%{tab}%{monitor-name}%{newline}done") catch {
-        FormatError { .. } => {
-            assert false
-            Format.default_monitor()
-        }
+        FormatError { .. } => { assert false; Format.default_monitor() }
     }
     let rm: Map<MonitorVariable, str> = Map.new()
     rm.insert(.MonitorId, "1")
     rm.insert(.MonitorName, "Built-in")
     let rows_m: Vec<Map<MonitorVariable, str>> = [move rm]
     assert sp_fmt.render(rows_m.view_of()) == "1\tBuilt-in\ndone"
-
-    assert MonitorVariable.MonitorId.to_workspace_variable() == .MonitorId
-    assert WorkspaceVariable.MonitorName.to_window_variable() == .MonitorName
 }
 
 test "layout describing next_layout and command edge cases" {
@@ -513,21 +461,20 @@ priv fn draw_command(mut t: std.Tape) -> Command {
         }
         .Focus { direction: dir, edge: edge }
     } else if tag == 3u64 {
-        let dim: ResizeDimension = ResizeDimension.ALL[t.int_span(0i64, 2i64).to_u64()]
-        let by: i64 = t.int_span(-100i64, 100i64)
-        .Resize { dimension: dim, by: by }
+        let dims: [ResizeDimension; 3] = [.Smart, .Width, .Height]
+        let dim: ResizeDimension = dims[t.int_span(0i64, 2i64).to_u64()]
+        .Resize { dimension: dim, by: t.int_span(-100i64, 100i64) }
     } else if tag == 4u64 {
-        let l0: LayoutName = LayoutName.ALL[t.int_span(0i64, 10i64).to_u64()]
-        let l1: LayoutName = LayoutName.ALL[t.int_span(0i64, 10i64).to_u64()]
-        let lvec: Vec<LayoutName> = [l0, l1]
+        let layouts: [LayoutName; 11] = [.Tiles, .Accordion, .Horizontal, .Vertical, .Auto, .HTiles, .VTiles, .HAccordion, .VAccordion, .Floating, .Tiling]
+        let lvec: Vec<LayoutName> = [layouts[t.int_span(0i64, 10i64).to_u64()], layouts[t.int_span(0i64, 10i64).to_u64()]]
         let names: gary_wm.config.NonEmpty<LayoutName> = gary_wm.config.NonEmpty.new(move lvec)
             ?? gary_wm.config.NonEmpty.one(LayoutName.Tiles)
         .Layout { names: move names, window: .None }
     } else if tag == 5u64 {
-        let rot: gary_wm.types.Rotation = if t.bool() { .Clockwise } else { .CounterClockwise }
-        .Rotate { rotation: rot }
+        .Rotate { rotation: if t.bool() { .Clockwise } else { .CounterClockwise } }
     } else if tag == 6u64 {
-        .Enable { toggle: Toggle.ALL[t.int_span(0i64, 2i64).to_u64()] }
+        let toggles: [Toggle; 3] = [.On, .Off, .Toggle]
+        .Enable { toggle: toggles[t.int_span(0i64, 2i64).to_u64()] }
     } else if tag == 7u64 {
         let q: WorkspaceQuery = WorkspaceQuery.default()
         if t.bool() {

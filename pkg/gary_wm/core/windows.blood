@@ -5,31 +5,18 @@ pub const DOCK_BUNDLE: str = "com.apple.dock"
 pub const MOVE_SETTLE: std.time.Duration = std.time.Duration { ns: 100_000_000 }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
-pub enum WindowKind {
-    Normal,
-    Dialog,
-    Sheet,
-    Panel,
-}
+pub enum WindowKind { Normal, Dialog, Sheet, Panel }
 
 pub fn window_kind(subrole: Option<str>) -> Option<WindowKind> {
-    let .Some(s) = subrole else { return .None }
-    if s == "AXStandardWindow" {
-        .Some(.Normal)
-    } else if s == "AXDialog" || s == "AXSystemDialog" {
-        .Some(.Dialog)
-    } else if s == "AXSheet" {
-        .Some(.Sheet)
-    } else {
-        .Some(.Panel)
-    }
+    let s = subrole?
+    .Some(if s == "AXStandardWindow" { .Normal }
+        else if s == "AXDialog" || s == "AXSystemDialog" { .Dialog }
+        else if s == "AXSheet" { .Sheet }
+        else { .Panel })
 }
 
 priv fn trunc_f64(v: f64) -> f64 {
-    if !v.is_finite() {
-        return 0.0
-    }
-    if v >= 0.0 { v.floor() } else { v.ceil() }
+    if !v.is_finite() { 0.0 } else if v >= 0.0 { v.floor() } else { v.ceil() }
 }
 
 @derive(std.Eq, std.Show)
@@ -40,63 +27,30 @@ pub struct Window {
     pub first_seen_wall: WallTime,
     pub app_name: Option<str>,
     pub bundle_id: Option<str>,
-    pub frame: gary_wm.types.Rect,
-    pub level: i32,
+    pub frame: gary_wm.types.Rect = gary_wm.types.Rect.ZERO,
+    pub level: i32 = 0,
     pub space: Option<gary_wm.types.SpaceId>,
-    pub ordered_in: bool,
-    pub document: bool,
-    pub visible: bool,
-    pub minimized: bool,
-    pub sticky: bool,
-    pub corner_radius: f64,
+    pub ordered_in: bool = false,
+    pub document: bool = false,
+    pub visible: bool = false,
+    pub minimized: bool = false,
+    pub sticky: bool = false,
+    pub corner_radius: f64 = 0.0,
 }
 
-pub fn Window.new(
-    info: WindowInfo,
-    first_seen: Instant,
-    first_seen_wall: WallTime,
-    move app_name: Option<str>,
-    move bundle_id: Option<str>,
-) -> Window {
+pub fn Window.new(info: WindowInfo, first_seen: Instant, first_seen_wall: WallTime, move app_name: Option<str>, move bundle_id: Option<str>) -> Window {
     let w = Window {
-        id: info.id,
-        pid: info.pid,
-        first_seen: first_seen,
-        first_seen_wall: first_seen_wall,
-        app_name: move app_name,
-        bundle_id: move bundle_id,
-        frame: gary_wm.types.Rect.ZERO,
-        level: 0,
-        space: info.space,
-        ordered_in: false,
-        document: false,
-        visible: false,
-        minimized: false,
-        sticky: false,
-        corner_radius: 0.0,
+        id: info.id, pid: info.pid, first_seen: first_seen, first_seen_wall: first_seen_wall,
+        app_name: move app_name, bundle_id: move bundle_id, space: info.space,
     }
     w.apply(info)
     w
 }
 
 @inline(always)
-pub fn Window.is_normal(w: Window) -> bool {
-    w.level == 0 && w.ordered_in && w.visible && w.document
-}
-
-pub fn Window.is_window_manager(w: Window) -> bool {
-    match w.bundle_id {
-        .Some(b) => b == WINDOW_MANAGER_BUNDLE,
-        .None => false,
-    }
-}
-
-pub fn Window.is_dock(w: Window) -> bool {
-    match w.bundle_id {
-        .Some(b) => b == DOCK_BUNDLE,
-        .None => false,
-    }
-}
+pub fn Window.is_normal(w: Window) -> bool { w.level == 0 && w.ordered_in && w.visible && w.document }
+pub fn Window.is_window_manager(w: Window) -> bool { w.bundle_id == .Some(WINDOW_MANAGER_BUNDLE) }
+pub fn Window.is_dock(w: Window) -> bool { w.bundle_id == .Some(DOCK_BUNDLE) }
 
 pub fn Window.apply(mut w: Window, info: WindowInfo) {
     w.frame = info.frame
@@ -106,35 +60,18 @@ pub fn Window.apply(mut w: Window, info: WindowInfo) {
     w.visible = info.visible
     w.minimized = info.minimized
     w.sticky = info.sticky
-    if w.document && w.corner_radius == 0.0 {
-        w.corner_radius = trunc_f64(info.corner_radius)
-    }
+    if w.document && w.corner_radius == 0.0 { w.corner_radius = trunc_f64(info.corner_radius) }
 }
 
 pub fn Window.would_change(w: Window, info: WindowInfo) -> bool {
-    let next_radius = if info.document && w.corner_radius == 0.0 {
-        trunc_f64(info.corner_radius)
-    } else {
-        w.corner_radius
-    }
-    w.frame != info.frame
-        || w.level != info.level
-        || w.space != info.space
-        || w.ordered_in != info.ordered_in
-        || w.document != info.document
-        || w.visible != info.visible
-        || w.minimized != info.minimized
-        || w.sticky != info.sticky
-        || w.corner_radius.to_bits() != next_radius.to_bits()
+    let next_radius = if info.document && w.corner_radius == 0.0 { trunc_f64(info.corner_radius) } else { w.corner_radius }
+    w.frame != info.frame || w.level != info.level || w.space != info.space || w.ordered_in != info.ordered_in
+        || w.document != info.document || w.visible != info.visible || w.minimized != info.minimized
+        || w.sticky != info.sticky || w.corner_radius.to_bits() != next_radius.to_bits()
 }
 
 @derive(std.Eq, std.Show)
-pub enum Change {
-    Added(Window),
-    Removed(Window),
-    Updated(Window),
-    None,
-}
+pub enum Change { Added(Window), Removed(Window), Updated(Window), None }
 
 @derive(std.Eq, std.Show)
 pub struct WindowEvent {
@@ -145,35 +82,18 @@ pub struct WindowEvent {
 }
 
 pub fn WindowEvent.window(e: WindowEvent) -> Option<Window> {
-    match e.change {
-        .Added(w) | .Removed(w) | .Updated(w) => .Some(w.clone()),
-        .None => .None,
-    }
+    match e.change { .Added(w) | .Removed(w) | .Updated(w) => .Some(w.clone()), .None => .None }
 }
 
 @inline(always)
-pub fn WindowEvent.is_removal(e: WindowEvent) -> bool {
-    match e.change {
-        .Removed(_) => true,
-        .Added(_) | .Updated(_) | .None => false,
-    }
-}
+pub fn WindowEvent.is_removal(e: WindowEvent) -> bool { e.change is .Removed(_) }
 
 @derive(std.Eq)
-pub struct TableStep {
-    pub effects: Vec<Effect>,
-    pub published: Vec<WindowEvent>,
-}
-
-pub fn TableStep.empty() -> TableStep {
-    TableStep { effects: [], published: [] }
-}
+pub struct TableStep { pub effects: Vec<Effect> = [], pub published: Vec<WindowEvent> = [] }
+pub fn TableStep.empty() -> TableStep { TableStep {} }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum RetirePolicy {
-    Normal,
-    PauseInaccessible,
-}
+pub enum RetirePolicy { Normal, PauseInaccessible }
 
 @derive(std.Eq, std.Show)
 pub enum TableInput {
@@ -187,34 +107,17 @@ pub enum TableInput {
 
 @derive(std.Eq, std.Show)
 pub struct WindowTable {
-    pub windows: std.OrderedMap<gary_wm.types.WindowId, Window>,
-    pub seeded: Option<(Instant, gary_wm.types.Pid)>,
-    pub settling: std.OrderedMap<gary_wm.types.WindowId, Token>,
-    pub watched: Vec<gary_wm.types.WindowId>,
-    pub watch_dirty: bool,
+    pub windows: std.OrderedMap<gary_wm.types.WindowId, Window> = std.OrderedMap.new(),
+    pub seeded: Option<(Instant, gary_wm.types.Pid)> = .None,
+    pub settling: std.OrderedMap<gary_wm.types.WindowId, Token> = std.OrderedMap.new(),
+    pub watched: Vec<gary_wm.types.WindowId> = [],
+    pub watch_dirty: bool = false,
 }
 
-pub fn WindowTable.new() -> WindowTable {
-    WindowTable {
-        windows: std.OrderedMap.new(),
-        seeded: .None,
-        settling: std.OrderedMap.new(),
-        watched: [],
-        watch_dirty: false,
-    }
-}
-
-pub fn WindowTable.get(t: WindowTable, id: gary_wm.types.WindowId) -> Option<Window> {
-    t.windows.get_cloned(id)
-}
-
-pub fn WindowTable.contains(t: WindowTable, id: gary_wm.types.WindowId) -> bool {
-    t.windows.contains(id)
-}
-
-pub fn WindowTable.is_empty(t: WindowTable) -> bool {
-    t.windows.is_empty()
-}
+pub fn WindowTable.new() -> WindowTable { WindowTable {} }
+pub fn WindowTable.get(t: WindowTable, id: gary_wm.types.WindowId) -> Option<Window> { t.windows.get_cloned(id) }
+pub fn WindowTable.contains(t: WindowTable, id: gary_wm.types.WindowId) -> bool { t.windows.contains(id) }
+pub fn WindowTable.is_empty(t: WindowTable) -> bool { t.windows.is_empty() }
 
 pub fn WindowTable.ids(t: WindowTable) -> Vec<gary_wm.types.WindowId> {
     let out = t.windows.keys()
@@ -225,98 +128,52 @@ pub fn WindowTable.ids(t: WindowTable) -> Vec<gary_wm.types.WindowId> {
 pub fn WindowTable.values_sorted(t: WindowTable) -> Vec<Window> {
     let ids = t.ids()
     let out: Vec<Window> = Vec.with_capacity(ids.len())
-    for i in 0..ids.len() {
-        if t.windows.get_cloned(ids[i]) is .Some(w) {
-            out.push(move w)
-        }
-    }
+    for id in ids { if t.windows.get_cloned(id) is .Some(w) { out.push(move w) } }
     out
 }
 
 pub fn WindowTable.note_observed_frame(mut t: WindowTable, id: gary_wm.types.WindowId, frame: gary_wm.types.Rect) {
-    if !frame.is_null() {
-        if t.windows.get_cloned(id) is .Some(w) {
-            let updated = move w
-            updated.frame = frame
-            t.windows.insert(id, move updated)
-        }
-    }
+    if !frame.is_null() && t.windows.get_cloned(id) is .Some(w) { w.frame = frame; t.windows.insert(id, move w) }
 }
 
-pub fn WindowTable.seeded_at(t: WindowTable) -> Option<Instant> {
-    match t.seeded {
-        .Some(pair) => .Some(pair.0),
-        .None => .None,
-    }
-}
+pub fn WindowTable.seeded_at(t: WindowTable) -> Option<Instant> { match t.seeded { .Some(p) => .Some(p.0), .None => .None } }
 
 pub fn WindowTable.sync_watch(mut t: WindowTable) -> Option<Effect> {
-    if !t.watch_dirty {
-        return .None
-    }
+    if !t.watch_dirty { return .None }
     t.watch_dirty = false
     let current = t.ids()
-    if current == t.watched {
-        return .None
-    }
+    if current == t.watched { return .None }
     t.watched = current.clone()
     .Some(.WatchWindows(move current))
 }
 
-priv fn make_window_from_info(
-    info: WindowInfo,
-    space: Option<gary_wm.types.SpaceId>,
-    first_seen: Instant,
-    first_seen_wall: WallTime,
-    own_pid: gary_wm.types.Pid,
-) -> Option<Window> needs { Apps } {
-    if info.pid == own_pid || info.parent.is_some() {
-        return .None
-    }
-    let app_name: Option<str> = .None
-    let bundle_id: Option<str> = .None
-    if Apps.app(info.pid) is .Some(a) {
-        app_name = a.name
-        bundle_id = a.bundle_id
-    }
+priv fn make_window_from_info(info: WindowInfo, space: Option<gary_wm.types.SpaceId>, first_seen: Instant, first_seen_wall: WallTime, own_pid: gary_wm.types.Pid) -> Option<Window> needs { Apps } {
+    if info.pid == own_pid || info.parent.is_some() { return .None }
+    let (app_name, bundle_id): (Option<str>, Option<str>) = match Apps.app(info.pid) { .Some(a) => (move a.name, move a.bundle_id), .None => (.None, .None) }
     let w = Window.new(info, first_seen, first_seen_wall, move app_name, move bundle_id)
-    w.space = match space {
-        .Some(s) => .Some(s),
-        .None => info.space,
-    }
+    w.space = match space { .Some(s) => .Some(s), .None => info.space }
     .Some(move w)
 }
 
-priv fn may_retire_inaccessible(
-    t: WindowTable,
-    id: gary_wm.types.WindowId,
-    retire: RetirePolicy,
-) -> bool needs { Apps } {
+priv fn may_retire_inaccessible(t: WindowTable, id: gary_wm.types.WindowId, retire: RetirePolicy) -> bool needs { Apps } {
     match retire {
         .Normal => true,
         .PauseInaccessible => match t.windows.get_view(id) {
-            .Some(w) => match Apps.app(w.pid) {
-                .Some(a) => a.terminated,
-                .None => true,
-            },
+            .Some(w) => match Apps.app(w.pid) { .Some(a) => a.terminated, .None => true },
             .None => false,
         },
     }
 }
 
 priv fn stop_settling(mut t: WindowTable, id: gary_wm.types.WindowId, mut out: TableStep) {
-    if t.settling.remove(id) is .Some(tok) {
-        cancel_timer(mut out.effects, .MoveSettle(id), tok)
-    }
+    if t.settling.remove(id) is .Some(tok) { cancel_timer(mut out.effects, .MoveSettle(id), tok) }
 }
 
-priv fn remove_window(
-    mut t: WindowTable,
-    id: gary_wm.types.WindowId,
-    cause: SkyKind,
-    pid: Option<gary_wm.types.Pid>,
-    mut out: TableStep,
-) {
+priv fn push_none_ev(mut out: TableStep, cause: SkyKind, pid: Option<gary_wm.types.Pid>, space: Option<gary_wm.types.SpaceId>) {
+    out.published.push(WindowEvent { cause: cause, change: .None, pid: pid, space: space })
+}
+
+priv fn remove_window(mut t: WindowTable, id: gary_wm.types.WindowId, cause: SkyKind, pid: Option<gary_wm.types.Pid>, mut out: TableStep) {
     stop_settling(mut t, id, mut out)
     match t.windows.remove(id) {
         .Some(w) => {
@@ -324,28 +181,16 @@ priv fn remove_window(
             let owner = w.pid
             out.published.push(WindowEvent { cause: cause, change: .Removed(move w), pid: .Some(owner), space: .None })
         }
-        .None => {
-            out.published.push(WindowEvent { cause: cause, change: .None, pid: pid, space: .None })
-        }
+        .None => push_none_ev(mut out, cause, pid, .None),
     }
 }
 
 priv fn add_with_info(
-    mut t: WindowTable,
-    now: Instant,
-    wall: WallTime,
-    id: gary_wm.types.WindowId,
-    move info: Option<WindowInfo>,
-    own_pid: gary_wm.types.Pid,
-    space: Option<gary_wm.types.SpaceId>,
-    cause: SkyKind,
-    pid: Option<gary_wm.types.Pid>,
-    mut out: TableStep,
+    mut t: WindowTable, now: Instant, wall: WallTime, id: gary_wm.types.WindowId,
+    move info: Option<WindowInfo>, own_pid: gary_wm.types.Pid, space: Option<gary_wm.types.SpaceId>,
+    cause: SkyKind, pid: Option<gary_wm.types.Pid>, mut out: TableStep,
 ) needs { Apps } {
-    let created: Option<Window> = match info {
-        .Some(i) => make_window_from_info(i, space, now, wall, own_pid),
-        .None => .None,
-    }
+    let created: Option<Window> = match info { .Some(i) => make_window_from_info(i, space, now, wall, own_pid), .None => .None }
     match move created {
         .Some(w) => {
             let owner = w.pid
@@ -353,157 +198,86 @@ priv fn add_with_info(
             t.watch_dirty = true
             out.published.push(WindowEvent { cause: cause, change: .Added(move w), pid: .Some(owner), space: space })
         }
-        .None => {
-            out.published.push(WindowEvent { cause: cause, change: .None, pid: pid, space: space })
-        }
+        .None => push_none_ev(mut out, cause, pid, space),
     }
 }
 
 priv fn refresh_with_info(
-    mut t: WindowTable,
-    id: gary_wm.types.WindowId,
-    move fetched: Result<Option<WindowInfo>, ObserveError>,
-    cause: SkyKind,
-    retire: RetirePolicy,
-    mut out: TableStep,
+    mut t: WindowTable, id: gary_wm.types.WindowId, move fetched: Result<Option<WindowInfo>, ObserveError>,
+    cause: SkyKind, retire: RetirePolicy, mut out: TableStep,
 ) needs { Apps } {
     stop_settling(mut t, id, mut out)
-    if !t.windows.contains(id) {
-        return
-    }
+    if !t.windows.contains(id) { return }
     let info = match move fetched {
         .Ok(.Some(i)) => move i,
-        .Ok(.None) => {
-            if may_retire_inaccessible(t, id, retire) {
-                remove_window(mut t, id, cause, .None, mut out)
-            }
-            return
-        }
+        .Ok(.None) => { if may_retire_inaccessible(t, id, retire) { remove_window(mut t, id, cause, .None, mut out) }; return }
         .Err(_) => return,
     }
     let .Some(w) = t.windows.get_cloned(id) else { return }
-    let updated = move w
-    updated.apply(info)
-    updated.space = info.space
-    let pid = updated.pid
-    let snapshot = updated.clone()
-    t.windows.insert(id, move updated)
-    out.published.push(WindowEvent { cause: cause, change: .Updated(move snapshot), pid: .Some(pid), space: .None })
+    w.apply(info)
+    w.space = info.space
+    let pid = w.pid
+    let snap = w.clone()
+    t.windows.insert(id, move w)
+    out.published.push(WindowEvent { cause: cause, change: .Updated(move snap), pid: .Some(pid), space: .None })
 }
 
-priv fn refresh_window(
-    mut t: WindowTable,
-    id: gary_wm.types.WindowId,
-    cause: SkyKind,
-    retire: RetirePolicy,
-    mut out: TableStep,
-) needs { WindowServer, Apps } {
+priv fn refresh_window(mut t: WindowTable, id: gary_wm.types.WindowId, cause: SkyKind, retire: RetirePolicy, mut out: TableStep) needs { WindowServer, Apps } {
     let fetched = try WindowServer.window(id)
     refresh_with_info(mut t, id, move fetched, cause, retire, mut out)
 }
 
-priv fn moved_window(
-    mut t: WindowTable,
-    mut tokens: Tokens,
-    id: gary_wm.types.WindowId,
-    cause: SkyKind,
-    retire: RetirePolicy,
-    mut out: TableStep,
-) needs { WindowServer, Apps } {
-    if !t.windows.contains(id) {
-        return
-    }
+priv fn moved_window(mut t: WindowTable, mut tokens: Tokens, id: gary_wm.types.WindowId, cause: SkyKind, retire: RetirePolicy, mut out: TableStep) needs { WindowServer, Apps } {
+    if !t.windows.contains(id) { return }
     let frame_opt = try { WindowServer.window_frame(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
-    let .Some(frame) = frame_opt else {
-        refresh_window(mut t, id, cause, retire, mut out)
-        return
-    }
-    if frame.is_null() {
-        refresh_window(mut t, id, cause, retire, mut out)
-        return
-    }
+    let .Some(frame) = frame_opt else { refresh_window(mut t, id, cause, retire, mut out); return }
+    if frame.is_null() { refresh_window(mut t, id, cause, retire, mut out); return }
     let .Some(w) = t.windows.get_cloned(id) else { return }
-    let updated = move w
-    updated.frame = frame
-    let pid = updated.pid
-    let snapshot = updated.clone()
-    t.windows.insert(id, move updated)
-    out.published.push(WindowEvent { cause: cause, change: .Updated(move snapshot), pid: .Some(pid), space: .None })
+    w.frame = frame
+    let pid = w.pid
+    let snap = w.clone()
+    t.windows.insert(id, move w)
+    out.published.push(WindowEvent { cause: cause, change: .Updated(move snap), pid: .Some(pid), space: .None })
     stop_settling(mut t, id, mut out)
-    let tok = arm_timer(mut tokens, mut out.effects, .MoveSettle(id), MOVE_SETTLE)
-    t.settling.insert(id, tok)
+    t.settling.insert(id, arm_timer(mut tokens, mut out.effects, .MoveSettle(id), MOVE_SETTLE))
 }
 
-priv fn retire_missing(
-    mut t: WindowTable,
-    live: [gary_wm.types.WindowId],
-    retire: RetirePolicy,
-    mut out: TableStep,
-) needs { WindowServer, Apps } {
+priv fn fetch_batch_opt(ids: [gary_wm.types.WindowId]) -> Option<std.OrderedMap<gary_wm.types.WindowId, WindowInfo>> needs { WindowServer } {
+    try { .Some(WindowServer.windows_batch(ids)?) } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+}
+
+priv fn retire_missing(mut t: WindowTable, live: [gary_wm.types.WindowId], retire: RetirePolicy, mut out: TableStep) needs { WindowServer, Apps } {
     let live_set: Set<gary_wm.types.WindowId> = Set.new()
-    for i in 0..live.len() { let _ = live_set.insert(live[i]) }
-    let all_ids = t.ids()
+    for id in live { let _ = live_set.insert(id) }
     let missing: Vec<gary_wm.types.WindowId> = []
-    for i in 0..all_ids.len() {
-        if !live_set.contains(all_ids[i]) {
-            missing.push(all_ids[i])
+    for id in t.ids() { if !live_set.contains(id) { missing.push(id) } }
+    if missing.is_empty() { return }
+    let batch = fetch_batch_opt(missing)
+    for id in missing {
+        let gone = match batch {
+            .Some(map) => !map.contains(id),
+            .None => (try WindowServer.window(id)) is .Ok(.None),
         }
-    }
-    if !missing.is_empty() {
-        let missing_batch: Option<std.OrderedMap<gary_wm.types.WindowId, WindowInfo>> =
-            try { .Some(WindowServer.windows_batch(missing)?) } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
-        for i in 0..missing.len() {
-            let id = missing[i]
-            let gone = match missing_batch {
-                .Some(map) => !map.contains(id),
-                .None => match (try WindowServer.window(id)) {
-                    .Ok(.None) => true,
-                    _ => false,
-                },
-            }
-            if gone && may_retire_inaccessible(t, id, retire) {
-                remove_window(mut t, id, .WindowDestroy, .None, mut out)
-            }
-        }
+        if gone && may_retire_inaccessible(t, id, retire) { remove_window(mut t, id, .WindowDestroy, .None, mut out) }
     }
 }
 
-priv fn reconcile_ids(
-    mut t: WindowTable,
-    now: Instant,
-    wall: WallTime,
-    ids: [gary_wm.types.WindowId],
-    retire: RetirePolicy,
-    mut out: TableStep,
-) needs { WindowServer, Apps } {
-    if ids.is_empty() {
-        return
-    }
-    let batch: Option<std.OrderedMap<gary_wm.types.WindowId, WindowInfo>> =
-        try { .Some(WindowServer.windows_batch(ids)?) } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+priv fn reconcile_ids(mut t: WindowTable, now: Instant, wall: WallTime, ids: [gary_wm.types.WindowId], retire: RetirePolicy, mut out: TableStep) needs { WindowServer, Apps } {
+    if ids.is_empty() { return }
+    let batch = fetch_batch_opt(ids)
     let own_pid = Apps.own_pid()
-    for i in 0..ids.len() {
-        let id = ids[i]
+    for id in ids {
         if t.windows.contains(id) {
-            let fetched: Result<Option<WindowInfo>, ObserveError> = match batch {
-                .Some(map) => .Ok(map.get_cloned(id)),
-                .None => try WindowServer.window(id),
-            }
+            let fetched: Result<Option<WindowInfo>, ObserveError> = match batch { .Some(map) => .Ok(map.get_cloned(id)), .None => try WindowServer.window(id) }
             if fetched is .Ok(.Some(info)) {
                 stop_settling(mut t, id, mut out)
-                let unchanged = match t.windows.get_view(id) {
-                    .Some(w) => !w.would_change(info),
-                    .None => false,
-                }
-                if unchanged {
-                    continue
-                }
+                if t.windows.get_view(id) is .Some(w) && !w.would_change(info) { continue }
                 refresh_with_info(mut t, id, .Ok(.Some(move info)), .WindowUpdate, retire, mut out)
             } else {
                 refresh_with_info(mut t, id, move fetched, .WindowUpdate, retire, mut out)
             }
         } else {
-            let info: Option<WindowInfo> = match batch {
+            let info = match batch {
                 .Some(map) => map.get_cloned(id),
                 .None => try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None },
             }
@@ -512,43 +286,22 @@ priv fn reconcile_ids(
     }
 }
 
-priv fn reconcile_drift_ids(
-    mut t: WindowTable,
-    now: Instant,
-    wall: WallTime,
-    ids: [gary_wm.types.WindowId],
-    check_frame: bool,
-    retire: RetirePolicy,
-    mut out: TableStep,
-) needs { WindowServer, Apps } {
-    if ids.is_empty() {
-        return
-    }
-    let batch: Option<std.OrderedMap<gary_wm.types.WindowId, WindowInfo>> =
-        try { .Some(WindowServer.windows_batch(ids)?) } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
+priv fn reconcile_drift_ids(mut t: WindowTable, now: Instant, wall: WallTime, ids: [gary_wm.types.WindowId], check_frame: bool, retire: RetirePolicy, mut out: TableStep) needs { WindowServer, Apps } {
+    if ids.is_empty() { return }
+    let batch = fetch_batch_opt(ids)
     let own_pid = Apps.own_pid()
-    for i in 0..ids.len() {
-        let id = ids[i]
-        let info: Option<WindowInfo> = match batch {
+    for id in ids {
+        let info = match batch {
             .Some(map) => map.get_cloned(id),
             .None => try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None },
         }
         if t.windows.get_view(id) is .Some(existing) {
-            let .Some(inf) = move info else {
-                refresh_with_info(mut t, id, .Ok(.None), .WindowUpdate, retire, mut out)
-                continue
-            }
-            let state_changed = existing.level != inf.level
-                || existing.space != inf.space
-                || existing.ordered_in != inf.ordered_in
-                || existing.document != inf.document
-                || existing.visible != inf.visible
-                || existing.minimized != inf.minimized
-                || existing.sticky != inf.sticky
-            let frame_changed = check_frame && !inf.frame.is_null() && !existing.frame.is_close(inf.frame, 1.0)
+            let .Some(inf) = move info else { refresh_with_info(mut t, id, .Ok(.None), .WindowUpdate, retire, mut out); continue }
+            let state_changed = existing.level != inf.level || existing.space != inf.space || existing.ordered_in != inf.ordered_in
+                || existing.document != inf.document || existing.visible != inf.visible || existing.minimized != inf.minimized || existing.sticky != inf.sticky
             if state_changed {
                 refresh_with_info(mut t, id, .Ok(.Some(move inf)), .WindowUpdate, retire, mut out)
-            } else if frame_changed {
+            } else if check_frame && !inf.frame.is_null() && !existing.frame.is_close(inf.frame, 1.0) {
                 refresh_with_info(mut t, id, .Ok(.Some(move inf)), .WindowMove, retire, mut out)
             }
         } else {
@@ -557,128 +310,62 @@ priv fn reconcile_drift_ids(
     }
 }
 
-priv fn handle_sky_event(
-    mut t: WindowTable,
-    now: Instant,
-    wall: WallTime,
-    mut tokens: Tokens,
-    e: SkyEvent,
-    retire: RetirePolicy,
-    mut out: TableStep,
-) needs { WindowServer, Apps } {
+priv fn handle_sky_event(mut t: WindowTable, now: Instant, wall: WallTime, mut tokens: Tokens, e: SkyEvent, retire: RetirePolicy, mut out: TableStep) needs { WindowServer, Apps } {
     let cause = e.kind
     let .Some(id) = e.window else {
-        let keep = match cause {
-            .WindowCreate | .SpaceChange | .SpaceCreated | .SpaceDestroyed | .FrontApp | .WindowDestroy => true,
-            _ => false,
-        }
-        out.published.push(WindowEvent {
-            cause: cause,
-            change: .None,
-            pid: e.pid,
-            space: if keep { e.space } else { .None },
-        })
+        let keep = cause is .WindowCreate | .SpaceChange | .SpaceCreated | .SpaceDestroyed | .FrontApp | .WindowDestroy
+        push_none_ev(mut out, cause, e.pid, if keep { e.space } else { .None })
         return
     }
     match cause {
         .WindowCreate => {
-            let diff_pid = match t.windows.get_view(id) {
-                .Some(o) => e.pid != .Some(o.pid),
-                .None => false,
-            }
-            if diff_pid {
-                remove_window(mut t, id, .WindowDestroy, .None, mut out)
-            }
-            if t.windows.contains(id) {
-                refresh_window(mut t, id, cause, retire, mut out)
-            } else {
-                let own_pid = Apps.own_pid()
+            if t.windows.get_view(id) is .Some(o) && e.pid != .Some(o.pid) { remove_window(mut t, id, .WindowDestroy, .None, mut out) }
+            if t.windows.contains(id) { refresh_window(mut t, id, cause, retire, mut out) }
+            else {
                 let info = try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
-                add_with_info(mut t, now, wall, id, move info, own_pid, e.space, cause, e.pid, mut out)
+                add_with_info(mut t, now, wall, id, move info, Apps.own_pid(), e.space, cause, e.pid, mut out)
             }
         }
-        .WindowDestroy => match (try WindowServer.window(id)) {
+        .WindowDestroy => match try WindowServer.window(id) {
             .Ok(.Some(_)) => refresh_window(mut t, id, cause, retire, mut out),
-            .Ok(.None) => {
-                if may_retire_inaccessible(t, id, retire) {
-                    remove_window(mut t, id, cause, e.pid, mut out)
-                } else {
-                    out.published.push(WindowEvent { cause: cause, change: .None, pid: e.pid, space: .None })
-                }
-            }
-            .Err(_) => {
-                out.published.push(WindowEvent { cause: cause, change: .None, pid: e.pid, space: .None })
-            }
+            .Ok(.None) => if may_retire_inaccessible(t, id, retire) { remove_window(mut t, id, cause, e.pid, mut out) } else { push_none_ev(mut out, cause, e.pid, .None) },
+            .Err(_) => push_none_ev(mut out, cause, e.pid, .None),
         },
         .WindowClose => remove_window(mut t, id, cause, e.pid, mut out),
-        .SpaceChange | .SpaceCreated | .SpaceDestroyed | .FrontApp => {
-            out.published.push(WindowEvent { cause: cause, change: .None, pid: e.pid, space: e.space })
-        }
+        .SpaceChange | .SpaceCreated | .SpaceDestroyed | .FrontApp => push_none_ev(mut out, cause, e.pid, e.space),
         .WindowTitle => {
-            let ch: Change = match t.windows.get_cloned(id) {
-                .Some(w) => .Updated(move w),
-                .None => .None,
-            }
+            let ch: Change = match t.windows.get_cloned(id) { .Some(w) => .Updated(move w), .None => .None }
             out.published.push(WindowEvent { cause: cause, change: move ch, pid: e.pid, space: .None })
         }
-        .WindowMove | .WindowResize => {
-            if t.windows.contains(id) {
-                moved_window(mut t, mut tokens, id, cause, retire, mut out)
-            } else {
-                out.published.push(WindowEvent { cause: cause, change: .None, pid: e.pid, space: .None })
-            }
-        }
+        .WindowMove | .WindowResize => if t.windows.contains(id) { moved_window(mut t, mut tokens, id, cause, retire, mut out) } else { push_none_ev(mut out, cause, e.pid, .None) },
         .WindowReorder => match t.windows.get_cloned(id) {
-            .Some(existing) => {
-                let pid = existing.pid
-                out.published.push(WindowEvent { cause: cause, change: .Updated(move existing), pid: .Some(pid), space: .None })
-            }
-            .None => {
-                out.published.push(WindowEvent { cause: cause, change: .None, pid: e.pid, space: .None })
-            }
+            .Some(existing) => { let pid = existing.pid; out.published.push(WindowEvent { cause: cause, change: .Updated(move existing), pid: .Some(pid), space: .None }) }
+            .None => push_none_ev(mut out, cause, e.pid, .None),
         },
-        .WindowUpdate | .WindowLevel | .WindowUnhide | .WindowHide => {
-            if t.windows.contains(id) {
-                refresh_window(mut t, id, cause, retire, mut out)
-            } else {
-                out.published.push(WindowEvent { cause: cause, change: .None, pid: e.pid, space: .None })
-            }
-        }
+        .WindowUpdate | .WindowLevel | .WindowUnhide | .WindowHide =>
+            if t.windows.contains(id) { refresh_window(mut t, id, cause, retire, mut out) } else { push_none_ev(mut out, cause, e.pid, .None) },
     }
 }
 
-pub fn WindowTable.step_with_policy(
-    mut t: WindowTable,
-    now: Instant,
-    wall: WallTime,
-    mut tokens: Tokens,
-    move input: TableInput,
-    retire: RetirePolicy,
-) -> TableStep needs { WindowServer, Apps } {
-    let out = TableStep.empty()
+pub fn WindowTable.step_with_policy(mut t: WindowTable, now: Instant, wall: WallTime, mut tokens: Tokens, move input: TableInput, retire: RetirePolicy) -> TableStep needs { WindowServer, Apps } {
+    let out = TableStep {}
     match move input {
-        .Seed => {
-            if t.seeded is .None {
-                let own_pid = Apps.own_pid()
-                t.seeded = .Some((now, own_pid))
-                let ids = try { WindowServer.window_ids()? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
-                let batch: Option<std.OrderedMap<gary_wm.types.WindowId, WindowInfo>> =
-                    try { .Some(WindowServer.windows_batch(ids)?) } catch { ObserveError.Unavailable | ObserveError.Gone => .None }
-                for i in 0..ids.len() {
-                    let id = ids[i]
-                    let info: Option<WindowInfo> = match batch {
-                        .Some(map) => map.get_cloned(id),
-                        .None => try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None },
-                    }
-                    if info is .Some(inf) {
-                        if make_window_from_info(inf, .None, now, wall, own_pid) is .Some(w) {
-                            t.windows.insert(id, move w)
-                            t.watch_dirty = true
-                        }
-                    }
+        .Seed => if t.seeded is .None {
+            let own_pid = Apps.own_pid()
+            t.seeded = .Some((now, own_pid))
+            let ids = try { WindowServer.window_ids()? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
+            let batch = fetch_batch_opt(ids)
+            for id in ids {
+                let info = match batch {
+                    .Some(map) => map.get_cloned(id),
+                    .None => try { WindowServer.window(id)? } catch { ObserveError.Unavailable | ObserveError.Gone => .None },
+                }
+                if info is .Some(inf) && make_window_from_info(inf, .None, now, wall, own_pid) is .Some(w) {
+                    t.windows.insert(id, move w)
+                    t.watch_dirty = true
                 }
             }
-        }
+        },
         .Sky(e) => handle_sky_event(mut t, now, wall, mut tokens, e, retire, mut out),
         .Reconcile => {
             let live = try { WindowServer.window_ids()? } catch { ObserveError.Unavailable | ObserveError.Gone => return out }
@@ -691,26 +378,16 @@ pub fn WindowTable.step_with_policy(
             reconcile_drift_ids(mut t, now, wall, live, check_frame, retire, mut out)
         }
         .ReconcileIds(ids) => reconcile_ids(mut t, now, wall, ids, retire, mut out),
-        .Timer(TimerId { kind: .MoveSettle(w), token }) => {
-            if t.settling.get_cloned(w) == .Some(token) {
-                let _ = t.settling.remove(w)
-                refresh_window(mut t, w, .WindowUpdate, retire, mut out)
-            }
-        }
+        .Timer(TimerId { kind: .MoveSettle(w), token }) => if t.settling.get_cloned(w) == .Some(token) {
+            let _ = t.settling.remove(w)
+            refresh_window(mut t, w, .WindowUpdate, retire, mut out)
+        },
         .Timer(_) => {}
     }
-    if t.sync_watch() is .Some(eff) {
-        out.effects.push(move eff)
-    }
+    if t.sync_watch() is .Some(eff) { out.effects.push(move eff) }
     out
 }
 
-pub fn WindowTable.step(
-    mut t: WindowTable,
-    now: Instant,
-    wall: WallTime,
-    mut tokens: Tokens,
-    move input: TableInput,
-) -> TableStep needs { WindowServer, Apps } {
+pub fn WindowTable.step(mut t: WindowTable, now: Instant, wall: WallTime, mut tokens: Tokens, move input: TableInput) -> TableStep needs { WindowServer, Apps } {
     t.step_with_policy(now, wall, mut tokens, move input, .Normal)
 }

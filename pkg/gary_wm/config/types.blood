@@ -454,9 +454,7 @@ pub fn NonEmpty.into_vec<T>(move ne: NonEmpty<T>) -> Vec<T> {
 }
 
 @derive(std.Copy, std.Eq, std.Ord)
-pub struct WindowWidth {
-    priv value: f64,
-}
+pub struct WindowWidth { priv value: f64 }
 
 pub const WindowWidth.MIN: f64 = 0.1
 pub const WindowWidth.MAX: f64 = 1.0
@@ -471,29 +469,22 @@ pub fn WindowWidth.new(v: f64) -> Option<WindowWidth> {
 }
 
 @inline(always)
-pub fn WindowWidth.get(w: WindowWidth) -> f64 {
-    w.value
-}
+pub fn WindowWidth.get(w: WindowWidth) -> f64 { w.value }
 
 impl std.Show for WindowWidth {
-    fn show(x: WindowWidth, mut s: str) {
-        s.push(config_number(x.value))
-    }
+    fn show(x: WindowWidth, mut s: str) { s.push(config_number(x.value)) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord)
-pub struct NonNegativeWidth {
-    priv value: f64,
-}
+pub struct NonNegativeWidth { priv value: f64 }
 
 pub fn NonNegativeWidth.checked(v: f64) -> NonNegativeWidth fails { Error } {
     if !std.f64.is_finite(v) || v < 0.0 {
         fail Error.new(WIDTH_ERROR.clone())
     } else if v > MAX_BORDER_WIDTH {
         fail Error.new(WIDTH_LIMIT_ERROR.clone())
-    } else {
-        NonNegativeWidth { value: v + 0.0 }
     }
+    NonNegativeWidth { value: v + 0.0 }
 }
 
 pub fn NonNegativeWidth.new(v: f64) -> Option<NonNegativeWidth> {
@@ -502,138 +493,86 @@ pub fn NonNegativeWidth.new(v: f64) -> Option<NonNegativeWidth> {
 }
 
 @inline(always)
-pub fn NonNegativeWidth.get(w: NonNegativeWidth) -> f64 {
-    w.value
-}
+pub fn NonNegativeWidth.get(w: NonNegativeWidth) -> f64 { w.value }
 
 impl std.Show for NonNegativeWidth {
-    fn show(x: NonNegativeWidth, mut s: str) {
-        s.push(config_number(x.value))
-    }
+    fn show(x: NonNegativeWidth, mut s: str) { s.push(config_number(x.value)) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord)
-pub struct BorderWidth {
-    priv value: f64,
-}
+pub struct BorderWidth { priv value: f64 }
 
 pub const BorderWidth.DEFAULT: BorderWidth = BorderWidth { value: 4.0 }
 
 pub fn BorderWidth.new(v: f64) -> Option<BorderWidth> {
-    if std.f64.is_finite(v) && v <= MAX_BORDER_WIDTH {
-        .Some(BorderWidth { value: v + 0.0 })
-    } else {
-        .None
-    }
+    if std.f64.is_finite(v) && v <= MAX_BORDER_WIDTH { .Some(BorderWidth { value: v + 0.0 }) } else { .None }
 }
 
 @inline(always)
-pub fn BorderWidth.get(w: BorderWidth) -> f64 {
-    w.value
-}
+pub fn BorderWidth.get(w: BorderWidth) -> f64 { w.value }
 
 impl std.Show for BorderWidth {
-    fn show(x: BorderWidth, mut s: str) {
-        s.push(config_number(x.value))
-    }
+    fn show(x: BorderWidth, mut s: str) { s.push(config_number(x.value)) }
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
-pub struct AnimationDuration {
-    priv ms_value: u16,
-}
+pub struct AnimationDuration { priv ms_value: u16 }
 
 pub const AnimationDuration.MAX_MS: u16 = 1000u16
 pub const AnimationDuration.DEFAULT: AnimationDuration = AnimationDuration { ms_value: 150u16 }
 
 pub fn AnimationDuration.from_ms(ms: u16) -> Option<AnimationDuration> {
-    if ms <= AnimationDuration.MAX_MS {
-        .Some(AnimationDuration { ms_value: ms })
-    } else {
-        .None
-    }
+    if ms <= AnimationDuration.MAX_MS { .Some(AnimationDuration { ms_value: ms }) } else { .None }
 }
 
 @inline(always)
-pub fn AnimationDuration.ms(d: AnimationDuration) -> u16 {
-    d.ms_value
-}
+pub fn AnimationDuration.ms(d: AnimationDuration) -> u16 { d.ms_value }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub struct WorkspaceNumber {
-    priv value: u64,
-}
+pub struct WorkspaceNumber { priv value: u64 }
 
 pub const WorkspaceNumber.ONE: WorkspaceNumber = WorkspaceNumber { value: 1u64 }
 
 pub fn WorkspaceNumber.new(n: u64) -> Option<WorkspaceNumber> {
-    if n == 0u64 || n > std.i64.MAX.to_u64() {
-        .None
-    } else {
-        .Some(WorkspaceNumber { value: n })
-    }
+    if n == 0u64 || n > std.i64.MAX.to_u64() { .None } else { .Some(WorkspaceNumber { value: n }) }
 }
 
 @inline(always)
-pub fn WorkspaceNumber.get(w: WorkspaceNumber) -> u64 {
-    w.value
-}
+pub fn WorkspaceNumber.get(w: WorkspaceNumber) -> u64 { w.value }
 
 pub fn WorkspaceNumber.through(w: WorkspaceNumber) -> Vec<WorkspaceNumber> {
     let out: Vec<WorkspaceNumber> = Vec.with_capacity(w.value)
     for n in 1u64..=w.value {
-        if WorkspaceNumber.new(n) is .Some(wn) {
-            out.push(wn)
-        }
+        if WorkspaceNumber.new(n) is .Some(wn) { out.push(wn) }
     }
     out
 }
 
 impl std.Show for WorkspaceNumber {
-    fn show(x: WorkspaceNumber, mut s: str) {
-        std.text.push_u64(mut s, x.value)
-    }
+    fn show(x: WorkspaceNumber, mut s: str) { std.text.push_u64(mut s, x.value) }
 }
 
 pub fn config_number(v: f64) -> str {
     let lim: f64 = 9223372036854775808.0
     if !std.f64.is_nan(v) && std.f64.fract(v) == 0.0 && v >= -lim && v < lim {
-        let i: i64 = v.to_i64()
         let out: str = ""
-        std.text.push_i64(mut out, i)
+        std.text.push_i64(mut out, v.to_i64())
         return out
     }
     std.text.show(v)
 }
 
 pub fn format_alpha(v: f64) -> str {
-    let clean: f64 = v + 0.0
-    if !std.f64.is_nan(clean) && std.f64.fract(clean) == 0.0 && clean >= 0.0 && clean <= 1.0 {
-        let i: i64 = clean.to_i64()
-        let out: str = ""
-        std.text.push_i64(mut out, i)
-        return out
-    }
-    std.text.show(clean)
+    config_number(v + 0.0)
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum SwipeWallpaper {
-    Fixed,
-    Slide,
-}
-
-pub const SwipeWallpaper.ALL: [SwipeWallpaper; 2] = [.Fixed, .Slide]
+pub enum SwipeWallpaper { Fixed, Slide }
 
 pub fn SwipeWallpaper.name(w: SwipeWallpaper) -> str {
-    match w {
-        .Fixed => "fixed",
-        .Slide => "slide",
-    }
+    match w { .Fixed => "fixed", .Slide => "slide" }
 }
 
 impl std.Show for SwipeWallpaper {
-    fn show(x: SwipeWallpaper, mut s: str) {
-        s.push(x.name())
-    }
+    fn show(x: SwipeWallpaper, mut s: str) { s.push(x.name()) }
 }

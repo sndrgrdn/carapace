@@ -51,6 +51,7 @@ pub extern service MacOverlays {
         next_img: u64,
         offset: f64,
         transparent_bg: u8,
+        fixed_wp_img: u64,
     ) = "gary_wm_mac_swipe_overlay_show"
     fn swipe_overlay_update(handle: u64, offset: f64) = "gary_wm_mac_swipe_overlay_update"
     fn swipe_overlay_hide(handle: u64) = "gary_wm_mac_swipe_overlay_hide"
@@ -66,7 +67,20 @@ pub extern service MacOverlays {
     fn capture_image_release(handle: u64) = "gary_wm_mac_capture_image_release"
     fn load_image_file(path: [u8]) -> u64 = "gary_wm_mac_load_image_file"
     fn capture_pop_result(mut out_token: u64, mut out_image: u64) -> u8 = "gary_wm_mac_capture_pop_result"
-    fn capture_rect_async(token: u64, x: f64, y: f64, w: f64, h: f64, scale: f64) = "gary_wm_mac_capture_rect_async"
+    fn capture_rect_async(
+        token: u64,
+        display_id: u32,
+        df_x: f64,
+        df_y: f64,
+        df_w: f64,
+        df_h: f64,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        scale: f64,
+        exclude_desktop: u8,
+    ) = "gary_wm_mac_capture_rect_async"
     fn capture_wallpaper_async(
         token: u64,
         display_id: u32,

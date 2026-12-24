@@ -5,119 +5,37 @@ pub fn swift_max(x: f64, y: f64) -> f64 {
     if y >= x { y } else { x }
 }
 
-@inline(always)
-pub fn swift_min(x: f64, y: f64) -> f64 {
-    if y < x { y } else { x }
-}
-
-priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
-    for _ in 0u64..count {
-        out.push_byte('0')
-    }
-}
-
 pub fn describe_f64(value: f64) -> str {
-    if value.is_nan() {
-        return "nan"
-    }
-    let neg: bool = (value.to_bits() >> 63u64) != 0u64
-    if value.is_infinite() {
-        return if neg { "-inf" } else { "inf" }
-    }
-    if value == 0.0 {
-        return if neg { "-0.0" } else { "0.0" }
-    }
-
-    let abs_val: f64 = value.abs()
+    if value.is_nan() { return "nan" }
     let raw: str = ""
-    std.text.push_f64_shortest(mut raw, abs_val)
-    let raw_bytes: [u8] = raw
-
-    let exp_idx: u64 = raw.find("e") catch { NotFound { .. } => raw.len() }
-    let explicit_exp: i64 = if exp_idx < raw.len() {
-        let exp_slice: view str = raw[exp_idx + 1u64..raw.len()]
-        std.num.parse_i64(exp_slice) catch {
-            std.Malformed { .. } => 0i64,
-            std.Overflow { .. } => 0i64,
-        }
-    } else {
-        0i64
+    std.text.push_f64_shortest(mut raw, value)
+    if value.is_infinite() { return raw }
+    let e: u64 = raw.find("e") catch { NotFound { .. } => raw.len() }
+    if e < raw.len() {
+        let tail: view str = raw[e + 1u64..raw.len()]
+        let neg_exp: bool = tail.starts_with("-")
+        let exp: view str = if neg_exp || tail.starts_with("+") { tail[1u64..tail.len()] } else { tail }
+        let sign: view str = if neg_exp { "-" } else { "+" }
+        let pad: view str = if exp.len() == 1u64 { "0" } else { "" }
+        return "${raw[0u64..e]}e$sign$pad$exp"
     }
-
-    let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
-    let dot_pos: Option<u64> = .None
-    let first_nonzero: Option<u64> = .None
-    let mant_digit_count: u64 = 0u64
-    for i in 0u64..exp_idx {
-        let b: u8 = raw_bytes[i]
-        if b == '.' {
-            dot_pos = .Some(mant_digit_count)
-        } else if b >= '0' && b <= '9' {
-            if first_nonzero.is_none() && b != '0' {
-                first_nonzero = .Some(mant_digit_count)
-            }
-            if first_nonzero.is_some() {
-                digits.push_byte(b)
-            }
-            mant_digit_count += 1u64
+    if value.abs() > 9_007_199_254_740_992.0 {
+        let neg: bool = value < 0.0
+        let start: u64 = if neg { 1u64 } else { 0u64 }
+        let end: u64 = raw.find(".") catch { NotFound { .. } => raw.len() }
+        let b: [u8] = raw
+        let trim: u64 = end
+        while trim > start + 1u64 && b[trim - 1u64] == '0' { trim -= 1u64 }
+        let pfx: view str = if neg { "-" } else { "" }
+        let exp: u64 = end - start - 1u64
+        if trim > start + 1u64 {
+            return "$pfx${raw[start..start + 1u64]}.${raw[start + 1u64..trim]}e+$exp"
         }
+        return "$pfx${raw[start..start + 1u64]}e+$exp"
     }
-
-    let first_nz: u64 = first_nonzero ?? 0u64
-    let int_digits: u64 = dot_pos ?? mant_digit_count
-    let exp: i64 = explicit_exp + (int_digits.to_i64() - first_nz.to_i64() - 1i64)
-
-    let d_bytes: [u8] = digits.view_of()
-    let d_len: u64 = d_bytes.len()
-    while d_len > 1u64 && d_bytes[d_len - 1u64] == '0' {
-        d_len -= 1u64
-    }
-
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    if neg {
-        out.push_byte('-')
-    }
-
-    if exp < -4i64 || abs_val > 9_007_199_254_740_992.0 {
-        out.push_byte(d_bytes[0u64])
-        if d_len > 1u64 {
-            out.push_byte('.')
-            out.push_bytes(d_bytes[1u64..d_len])
-        }
-        out.push_byte('e')
-        out.push_byte(if exp < 0i64 { '-' } else { '+' })
-        let abs_exp: u64 = if exp < 0i64 { (-exp).to_u64() } else { exp.to_u64() }
-        if abs_exp < 10u64 {
-            out.push_byte('0')
-        }
-        out.push_u64(abs_exp)
-    } else {
-        let pt: i64 = exp + 1i64
-        if pt <= 0i64 {
-            out.push_str("0.")
-            push_zeros(mut out, (-pt).to_u64())
-            out.push_bytes(d_bytes[0u64..d_len])
-        } else {
-            let u: u64 = pt.to_u64()
-            if d_len <= u {
-                out.push_bytes(d_bytes[0u64..d_len])
-                push_zeros(mut out, u - d_len)
-                out.push_str(".0")
-            } else {
-                out.push_bytes(d_bytes[0u64..u])
-                out.push_byte('.')
-                out.push_bytes(d_bytes[u..d_len])
-            }
-        }
-    }
-
-    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "nan" }
+    raw
 }
 
 pub fn describe_rect(r: Rect) -> str {
-    let x: str = describe_f64(r.origin.x)
-    let y: str = describe_f64(r.origin.y)
-    let w: str = describe_f64(r.size.width)
-    let h: str = describe_f64(r.size.height)
-    "($x, $y, $w, $h)"
+    "(${describe_f64(r.origin.x)}, ${describe_f64(r.origin.y)}, ${describe_f64(r.size.width)}, ${describe_f64(r.size.height)})"
 }

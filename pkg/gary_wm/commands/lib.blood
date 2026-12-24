@@ -55,24 +55,14 @@ priv fn expected_list(kind: str, got: str, all: [str]) -> str {
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash)
-pub enum FindingLevel {
-    Error,
-    Warning,
-}
-
-pub const FindingLevel.ALL: [FindingLevel; 2] = [.Error, .Warning]
+pub enum FindingLevel { Error, Warning }
 
 pub fn FindingLevel.as_str(l: FindingLevel) -> str {
-    match l {
-        .Error => "error",
-        .Warning => "warning",
-    }
+    match l { .Error => "error", .Warning => "warning" }
 }
 
 impl std.Show for FindingLevel {
-    fn show(x: FindingLevel, mut s: str) {
-        s.push(x.as_str())
-    }
+    fn show(x: FindingLevel, mut s: str) { s.push(x.as_str()) }
 }
 
 @derive(std.Eq)
@@ -102,16 +92,7 @@ priv fn check_command_list(cmds: [str], place: str, mut out: Vec<ConfigFinding>)
 }
 
 priv fn sort_binding_order(mut entries: Vec<(str, u64)>) {
-    let n: u64 = entries.len()
-    for end in 1u64..n {
-        let i: u64 = end
-        while i > 0u64 && gary_wm.types.text_less(entries[i].0, entries[i - 1u64].0) {
-            let tmp: (str, u64) = entries[i].clone()
-            entries[i] = entries[i - 1u64].clone()
-            entries[i - 1u64] = move tmp
-            i -= 1u64
-        }
-    }
+    entries.sort_by { a, b => gary_wm.types.text_compare(a.0, b.0) }
 }
 
 pub fn check_config(config: gary_wm.config.Config) -> Vec<ConfigFinding> {

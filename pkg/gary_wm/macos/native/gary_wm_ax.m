@@ -1,11 +1,7 @@
 #import <ApplicationServices/ApplicationServices.h>
-#import <CoreFoundation/CoreFoundation.h>
-#import <Foundation/Foundation.h>
 #import <dlfcn.h>
-#import <stdbool.h>
-#import <stdint.h>
 #import <stdlib.h>
-#import <string.h>
+#import "gary_wm_native.h"
 
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *out_window) __attribute__((weak_import));
 
@@ -173,11 +169,6 @@ void gary_wm_mac_ax_release(uint64_t handle) {
     CFRelease((CFTypeRef)(uintptr_t)handle);
 }
 
-uint8_t gary_wm_mac_ax_equal(uint64_t a, uint64_t b) {
-    if (a == 0u || b == 0u) return a == b ? 1u : 0u;
-    return CFEqual((CFTypeRef)(uintptr_t)a, (CFTypeRef)(uintptr_t)b) ? 1u : 0u;
-}
-
 uint8_t gary_wm_mac_ax_window_number(uint64_t handle, uint32_t *out_wid) {
     if (handle == 0u || out_wid == NULL) return 0u;
     if (&_AXUIElementGetWindow == NULL) return 0u;
@@ -214,27 +205,7 @@ int32_t gary_wm_mac_ax_copy_string(
             NSString *ns = (__bridge NSString *)raw;
             NSData *data = [ns dataUsingEncoding:NSUTF8StringEncoding];
             if (data != nil) {
-                const uint8_t *bytes = (const uint8_t *)data.bytes;
-                uint64_t copy_len = (uint64_t)data.length;
-                if (copy_len > out_cap) {
-                    copy_len = out_cap;
-                    uint64_t i = copy_len;
-                    while (i > 0u && (bytes[i - 1u] & 0xC0u) == 0x80u) i--;
-                    if (i > 0u) {
-                        uint8_t lead = bytes[i - 1u];
-                        uint64_t need = (lead & 0x80u) == 0u ? 1u
-                            : (lead & 0xE0u) == 0xC0u ? 2u
-                            : (lead & 0xF0u) == 0xE0u ? 3u
-                            : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
-                        if (need == 0u || (copy_len - (i - 1u)) < need) copy_len = i - 1u;
-                    } else {
-                        copy_len = 0u;
-                    }
-                }
-                if (copy_len > 0u) {
-                    memcpy(out_buf, bytes, (size_t)copy_len);
-                }
-                *out_len = copy_len;
+                *out_len = gary_wm_copy_utf8_bytes((const uint8_t *)data.bytes, (uint64_t)data.length, out_buf, out_cap);
                 *out_present = 1u;
             }
         }
@@ -623,25 +594,7 @@ uint8_t gary_wm_mac_ax_multi_get(
     AxMultiSlot *slot = &snap->slots[index];
     if (out_kind) *out_kind = slot->kind;
     if (slot->kind == 1u && slot->str_val != NULL && str_buf != NULL && out_str_len != NULL) {
-        const uint8_t *bytes = (const uint8_t *)slot->str_val;
-        size_t n = slot->str_len;
-        if (n > str_cap) {
-            n = (size_t)str_cap;
-            size_t i = n;
-            while (i > 0u && (bytes[i - 1u] & 0xC0u) == 0x80u) i--;
-            if (i > 0u) {
-                uint8_t lead = bytes[i - 1u];
-                size_t need = (lead & 0x80u) == 0u ? 1u
-                    : (lead & 0xE0u) == 0xC0u ? 2u
-                    : (lead & 0xF0u) == 0xE0u ? 3u
-                    : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
-                if (need == 0u || (n - (i - 1u)) < need) n = i - 1u;
-            } else {
-                n = 0u;
-            }
-        }
-        if (n > 0u) memcpy(str_buf, bytes, n);
-        *out_str_len = (uint64_t)n;
+        *out_str_len = gary_wm_copy_utf8_bytes((const uint8_t *)slot->str_val, (uint64_t)slot->str_len, str_buf, str_cap);
     } else if (slot->kind == 2u && out_bool != NULL) {
         *out_bool = slot->bool_val;
     } else if (slot->kind == 3u && out_num != NULL) {

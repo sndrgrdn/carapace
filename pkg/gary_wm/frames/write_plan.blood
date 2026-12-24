@@ -26,14 +26,8 @@ pub struct WritePlan {
 
 impl std.Eq for WritePlan {
     fn eq(a: WritePlan, b: WritePlan) -> bool {
-        if a.count != b.count {
-            return false
-        }
-        for i in 0u64..a.count.to_u64() {
-            if a.ops[i] != b.ops[i] {
-                return false
-            }
-        }
+        if a.count != b.count { return false }
+        for i in 0u64..a.count.to_u64() { if a.ops[i] != b.ops[i] { return false } }
         true
     }
 }
@@ -41,61 +35,25 @@ impl std.Eq for WritePlan {
 priv const ZERO_OP: WriteOp = WriteOp.Position(gary_wm.types.Point.ZERO)
 
 @inline(always)
-pub fn WritePlan.empty() -> WritePlan {
-    WritePlan {
-        ops: [ZERO_OP, ZERO_OP, ZERO_OP],
-        count: 0u8,
-    }
-}
-
+pub fn WritePlan.empty() -> WritePlan { WritePlan { ops: [ZERO_OP, ZERO_OP, ZERO_OP], count: 0u8 } }
 @inline(always)
-pub fn WritePlan.one(a: WriteOp) -> WritePlan {
-    WritePlan {
-        ops: [a, ZERO_OP, ZERO_OP],
-        count: 1u8,
-    }
-}
-
+pub fn WritePlan.one(a: WriteOp) -> WritePlan { WritePlan { ops: [a, ZERO_OP, ZERO_OP], count: 1u8 } }
 @inline(always)
-pub fn WritePlan.two(a: WriteOp, b: WriteOp) -> WritePlan {
-    WritePlan {
-        ops: [a, b, ZERO_OP],
-        count: 2u8,
-    }
-}
-
+pub fn WritePlan.two(a: WriteOp, b: WriteOp) -> WritePlan { WritePlan { ops: [a, b, ZERO_OP], count: 2u8 } }
 @inline(always)
-pub fn WritePlan.three(a: WriteOp, b: WriteOp, c: WriteOp) -> WritePlan {
-    WritePlan {
-        ops: [a, b, c],
-        count: 3u8,
-    }
-}
-
+pub fn WritePlan.three(a: WriteOp, b: WriteOp, c: WriteOp) -> WritePlan { WritePlan { ops: [a, b, c], count: 3u8 } }
 @inline(always)
-pub fn WritePlan.len(plan: WritePlan) -> u64 {
-    plan.count.to_u64()
-}
-
+pub fn WritePlan.len(plan: WritePlan) -> u64 { plan.count.to_u64() }
 @inline(always)
-pub fn WritePlan.is_empty(plan: WritePlan) -> bool {
-    plan.count == 0u8
-}
-
+pub fn WritePlan.is_empty(plan: WritePlan) -> bool { plan.count == 0u8 }
 @inline(always)
 pub fn WritePlan.get(plan: WritePlan, index: u64) -> Option<WriteOp> {
-    if index < plan.count.to_u64() {
-        .Some(plan.ops[index])
-    } else {
-        .None
-    }
+    if index < plan.count.to_u64() { .Some(plan.ops[index]) } else { .None }
 }
 
 pub fn WritePlan.to_vec(plan: WritePlan) -> Vec<WriteOp> {
     let out: Vec<WriteOp> = Vec.with_capacity(plan.count.to_u64())
-    for i in 0u64..plan.count.to_u64() {
-        out.push(plan.ops[i])
-    }
+    for i in 0u64..plan.count.to_u64() { out.push(plan.ops[i]) }
     out
 }
 
@@ -108,10 +66,7 @@ pub enum ShrinkUndershoot {
 
 @inline(always)
 pub fn ShrinkUndershoot.bottom_edge(display_max_y: f64) -> ShrinkUndershoot {
-    .BottomEdge {
-        display_max_y: display_max_y,
-        margin: BOTTOM_EDGE_UNDERSHOOT_MARGIN,
-    }
+    .BottomEdge { display_max_y, margin: BOTTOM_EDGE_UNDERSHOOT_MARGIN }
 }
 
 @derive(std.Copy, std.Eq, std.Show)
@@ -122,80 +77,44 @@ pub struct WritePlanOptions {
 
 @inline(always)
 pub fn WritePlanOptions.new() -> WritePlanOptions {
-    WritePlanOptions {
-        shrink_undershoot: .None,
-        trailing_position_on_grow: false,
-    }
+    WritePlanOptions { shrink_undershoot: .None, trailing_position_on_grow: false }
 }
 
 @inline(always)
-pub fn WritePlanOptions.with_shrink_undershoot(options: WritePlanOptions, policy: ShrinkUndershoot) -> WritePlanOptions {
-    WritePlanOptions {
-        shrink_undershoot: policy,
-        trailing_position_on_grow: options.trailing_position_on_grow,
-    }
+pub fn WritePlanOptions.with_shrink_undershoot(o: WritePlanOptions, shrink_undershoot: ShrinkUndershoot) -> WritePlanOptions {
+    WritePlanOptions { shrink_undershoot, trailing_position_on_grow: o.trailing_position_on_grow }
 }
 
 @inline(always)
-pub fn WritePlanOptions.with_trailing_position_on_grow(options: WritePlanOptions, enabled: bool) -> WritePlanOptions {
-    WritePlanOptions {
-        shrink_undershoot: options.shrink_undershoot,
-        trailing_position_on_grow: enabled,
-    }
+pub fn WritePlanOptions.with_trailing_position_on_grow(o: WritePlanOptions, trailing_position_on_grow: bool) -> WritePlanOptions {
+    WritePlanOptions { shrink_undershoot: o.shrink_undershoot, trailing_position_on_grow }
 }
 
 @inline(always)
-priv fn is_finite_rect(rect: gary_wm.types.Rect) -> bool {
-    rect.origin.x.is_finite()
-        && rect.origin.y.is_finite()
-        && rect.size.width.is_finite()
-        && rect.size.height.is_finite()
-        && rect.max_x().is_finite()
-        && rect.max_y().is_finite()
+priv fn is_finite_rect(r: gary_wm.types.Rect) -> bool {
+    r.origin.x.is_finite() && r.origin.y.is_finite() && r.size.width.is_finite() && r.size.height.is_finite()
+        && r.max_x().is_finite() && r.max_y().is_finite()
 }
 
 @inline(always)
-priv fn near_bottom_edge(rect: gary_wm.types.Rect, display_max_y: f64, margin: f64) -> bool {
-    display_max_y.is_finite()
-        && margin.is_finite()
-        && margin >= 0.0
-        && (rect.max_y() - display_max_y).abs() <= margin
+priv fn near_bottom_edge(r: gary_wm.types.Rect, display_max_y: f64, margin: f64) -> bool {
+    display_max_y.is_finite() && margin.is_finite() && margin >= 0.0 && (r.max_y() - display_max_y).abs() <= margin
 }
 
 @inline(always)
-priv fn undershot_size(target: gary_wm.types.Size, shrinks_w: bool, shrinks_h: bool) -> gary_wm.types.Size {
-    let w: f64 = if shrinks_w {
-        std.f64.max(target.width - SHRINK_UNDERSHOOT, 1.0)
-    } else {
-        target.width
-    }
-    let h: f64 = if shrinks_h {
-        std.f64.max(target.height - SHRINK_UNDERSHOOT, 1.0)
-    } else {
-        target.height
-    }
-    gary_wm.types.Size.new(w, h)
-}
-
-pub fn plan_frame_write(
-    prev: Option<gary_wm.types.Rect>,
-    target: gary_wm.types.Rect,
-    shrink_undershoot: bool,
-) -> WritePlan {
-    let policy: ShrinkUndershoot = if shrink_undershoot { .Always } else { .None }
-    plan_frame_write_with_policy(prev, target, policy)
-}
-
-pub fn plan_frame_write_with_policy(
-    prev: Option<gary_wm.types.Rect>,
-    target: gary_wm.types.Rect,
-    policy: ShrinkUndershoot,
-) -> WritePlan {
-    plan_frame_write_with_options(
-        prev,
-        target,
-        WritePlanOptions.new().with_shrink_undershoot(policy),
+priv fn undershot_size(t: gary_wm.types.Size, sw: bool, sh: bool) -> gary_wm.types.Size {
+    gary_wm.types.Size.new(
+        if sw { std.f64.max(t.width - SHRINK_UNDERSHOOT, 1.0) } else { t.width },
+        if sh { std.f64.max(t.height - SHRINK_UNDERSHOOT, 1.0) } else { t.height },
     )
+}
+
+pub fn plan_frame_write(prev: Option<gary_wm.types.Rect>, target: gary_wm.types.Rect, shrink_undershoot: bool) -> WritePlan {
+    plan_frame_write_with_policy(prev, target, if shrink_undershoot { .Always } else { .None })
+}
+
+pub fn plan_frame_write_with_policy(prev: Option<gary_wm.types.Rect>, target: gary_wm.types.Rect, policy: ShrinkUndershoot) -> WritePlan {
+    plan_frame_write_with_options(prev, target, WritePlanOptions.new().with_shrink_undershoot(policy))
 }
 
 pub fn plan_frame_write_with_options(
@@ -204,109 +123,64 @@ pub fn plan_frame_write_with_options(
     options: WritePlanOptions,
 ) -> WritePlan {
     let target: gary_wm.types.Rect = raw_target.standardized()
-    if !is_finite_rect(target) {
-        return WritePlan.empty()
-    }
+    if !is_finite_rect(target) { return WritePlan.empty() }
     let valid_prev: Option<gary_wm.types.Rect> = match prev_opt {
-        .Some(r) => {
-            let sr: gary_wm.types.Rect = r.standardized()
-            if is_finite_rect(sr) { .Some(sr) } else { .None }
-        },
+        .Some(r) => { let sr = r.standardized(); if is_finite_rect(sr) { .Some(sr) } else { .None } },
         .None => .None,
     }
     let .Some(prev) = valid_prev else {
-        let first_size: gary_wm.types.Size = match options.shrink_undershoot {
-            .BottomEdge { display_max_y, margin } if near_bottom_edge(target, display_max_y, margin) => {
-                undershot_size(target.size, false, true)
-            },
+        let first_size = match options.shrink_undershoot {
+            .BottomEdge { display_max_y, margin } if near_bottom_edge(target, display_max_y, margin) => undershot_size(target.size, false, true),
             .None | .Always | .BottomEdge { .. } => target.size,
         }
-        return WritePlan.three(
-            .Size(first_size),
-            .Position(target.origin),
-            .Size(target.size),
-        )
+        return WritePlan.three(.Size(first_size), .Position(target.origin), .Size(target.size))
     }
 
     let same_origin: bool = (target.origin.x - prev.origin.x).abs() <= FRAME_NOOP_TOLERANCE
         && (target.origin.y - prev.origin.y).abs() <= FRAME_NOOP_TOLERANCE
     let same_size: bool = (target.size.width - prev.size.width).abs() <= FRAME_NOOP_TOLERANCE
         && (target.size.height - prev.size.height).abs() <= FRAME_NOOP_TOLERANCE
-
-    if same_origin && same_size {
-        return WritePlan.empty()
-    }
-    if same_size {
-        return WritePlan.one(.Position(target.origin))
-    }
+    if same_origin && same_size { return WritePlan.empty() }
+    if same_size { return WritePlan.one(.Position(target.origin)) }
 
     let shrinks_w: bool = prev.size.width - target.size.width > FRAME_NOOP_TOLERANCE
     let shrinks_h: bool = prev.size.height - target.size.height > FRAME_NOOP_TOLERANCE
-    let (undershoot_w, undershoot_h): (bool, bool) = match options.shrink_undershoot {
+    let (uw, uh): (bool, bool) = match options.shrink_undershoot {
         .None => (false, false),
         .Always => (shrinks_w, shrinks_h),
         .BottomEdge { display_max_y, margin } => (
             false,
-            shrinks_h
-                && (near_bottom_edge(prev, display_max_y, margin)
-                    || near_bottom_edge(target, display_max_y, margin)),
+            shrinks_h && (near_bottom_edge(prev, display_max_y, margin) || near_bottom_edge(target, display_max_y, margin)),
         ),
     }
-    let do_undershoot: bool = undershoot_w || undershoot_h
-    let first_size: gary_wm.types.Size = if do_undershoot {
-        undershot_size(target.size, undershoot_w, undershoot_h)
-    } else {
-        target.size
-    }
-
+    let do_u: bool = uw || uh
+    let first_size = if do_u { undershot_size(target.size, uw, uh) } else { target.size }
     let pure_grow: bool = target.size.width >= prev.size.width && target.size.height >= prev.size.height
 
     if same_origin {
-        if do_undershoot {
-            return WritePlan.two(.Size(first_size), .Size(target.size))
-        }
-        if pure_grow && options.trailing_position_on_grow {
-            return WritePlan.two(.Size(target.size), .Position(target.origin))
-        }
+        if do_u { return WritePlan.two(.Size(first_size), .Size(target.size)) }
+        if pure_grow && options.trailing_position_on_grow { return WritePlan.two(.Size(target.size), .Position(target.origin)) }
         return WritePlan.one(.Size(target.size))
     }
-
     if pure_grow {
-        if options.trailing_position_on_grow {
-            return WritePlan.three(
-                .Position(target.origin),
-                .Size(target.size),
-                .Position(target.origin),
-            )
+        return if options.trailing_position_on_grow {
+            WritePlan.three(.Position(target.origin), .Size(target.size), .Position(target.origin))
+        } else {
+            WritePlan.two(.Position(target.origin), .Size(target.size))
         }
-        return WritePlan.two(.Position(target.origin), .Size(target.size))
     }
-
-    let pure_shrink: bool = target.size.width <= prev.size.width && target.size.height <= prev.size.height
-    if pure_shrink && !do_undershoot {
+    if !do_u && target.size.width <= prev.size.width && target.size.height <= prev.size.height {
         return WritePlan.two(.Size(target.size), .Position(target.origin))
     }
-
-    WritePlan.three(
-        .Size(first_size),
-        .Position(target.origin),
-        .Size(target.size),
-    )
+    WritePlan.three(.Size(first_size), .Position(target.origin), .Size(target.size))
 }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum AxFailureKind {
-    FastFail,
-    Unanswered { retain_handle: bool },
-}
+pub enum AxFailureKind { FastFail, Unanswered { retain_handle: bool } }
 
 @inline(always)
 pub fn classify_ax_failure(elapsed: std.time.Duration) -> AxFailureKind {
-    if elapsed.ns >= UNANSWERED_AFTER.ns {
-        .Unanswered { retain_handle: true }
-    } else {
-        .FastFail
-    }
+    if elapsed.ns >= UNANSWERED_AFTER.ns { .Unanswered { retain_handle: true } } else { .FastFail }
 }
 
 @derive(std.Copy, std.Eq, std.Show)
@@ -317,114 +191,63 @@ pub enum PidHealth {
 
 @inline(always)
 pub fn PidHealth.ewma_ms(health: PidHealth) -> f64 {
-    match health {
-        .Healthy { ewma_ms } | .Backoff { ewma_ms, .. } => ewma_ms,
-    }
+    match health { .Healthy { ewma_ms } | .Backoff { ewma_ms, .. } => ewma_ms }
 }
 
-priv fn step_pid_health(
-    current: Option<PidHealth>,
-    now: Time,
-    elapsed: std.time.Duration,
-    timed_out: bool,
-) -> PidHealth {
-    let prev: f64 = match current {
-        .None => 0.0,
-        .Some(h) => h.ewma_ms(),
-    }
-    let elapsed_ns: i64 = if elapsed.ns < 0i64 { 0i64 } else { elapsed.ns }
-    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+priv fn step_pid_health(current: Option<PidHealth>, now: Time, elapsed: std.time.Duration, timed_out: bool) -> PidHealth {
+    let prev: f64 = match current { .None => 0.0, .Some(h) => h.ewma_ms() }
+    let elapsed_ms: f64 = (if elapsed.ns < 0i64 { 0i64 } else { elapsed.ns }).to_f64() / 1_000_000.0
     let clamped: f64 = std.f64.min(std.f64.min(elapsed_ms, prev + EWMA_CLAMP_STEP_MS), EWMA_CAP_MS)
     let ewma_ms: f64 = std.f64.clamp(prev * (1.0 - EWMA_ALPHA) + clamped * EWMA_ALPHA, 0.0, EWMA_CAP_MS)
     let is_hang: bool = timed_out && elapsed.ns >= HANG_THRESHOLD.ns
 
+    if is_hang {
+        let candidate: Time = now.saturating_add(HANG_BACKOFF)
+        let next_until: Time = match current {
+            .Some(.Backoff { until, .. }) if until > candidate => until,
+            _ => candidate,
+        }
+        return .Backoff { until: next_until, ewma_ms }
+    }
     match current {
-        .Some(.Backoff { until, .. }) => {
-            if is_hang {
-                let candidate: Time = now.saturating_add(HANG_BACKOFF)
-                let next_until: Time = if until > candidate { until } else { candidate }
-                .Backoff { until: next_until, ewma_ms: ewma_ms }
-            } else if timed_out && now < until {
-                .Backoff { until: until, ewma_ms: ewma_ms }
-            } else {
-                .Healthy { ewma_ms: ewma_ms }
-            }
-        },
-        .None | .Some(.Healthy { .. }) => {
-            if is_hang {
-                .Backoff {
-                    until: now.saturating_add(HANG_BACKOFF),
-                    ewma_ms: ewma_ms,
-                }
-            } else {
-                .Healthy { ewma_ms: ewma_ms }
-            }
-        },
+        .Some(.Backoff { until, .. }) if timed_out && now < until => .Backoff { until, ewma_ms },
+        _ => .Healthy { ewma_ms },
     }
 }
 
 @derive(std.Eq, std.Show)
-pub struct Responsiveness {
-    priv pids: std.OrderedMap<gary_wm.types.Pid, PidHealth>,
-}
+pub struct Responsiveness { priv pids: std.OrderedMap<gary_wm.types.Pid, PidHealth> }
 
-pub fn Responsiveness.new() -> Responsiveness {
-    Responsiveness {
-        pids: std.OrderedMap.new(),
-    }
-}
-
-pub fn Responsiveness.health(r: Responsiveness, pid: gary_wm.types.Pid) -> Option<PidHealth> {
-    r.pids.get_cloned(pid)
-}
+pub fn Responsiveness.new() -> Responsiveness { Responsiveness { pids: std.OrderedMap.new() } }
+pub fn Responsiveness.health(r: Responsiveness, pid: gary_wm.types.Pid) -> Option<PidHealth> { r.pids.get_cloned(pid) }
 
 pub fn Responsiveness.should_skip(r: Responsiveness, pid: gary_wm.types.Pid, now: Time) -> bool {
-    match r.pids.get_view(pid) {
-        .Some(.Backoff { until, .. }) => now < until,
-        .Some(.Healthy { .. }) | .None => false,
-    }
+    match r.pids.get_view(pid) { .Some(.Backoff { until, .. }) => now < until, _ => false }
 }
 
-pub fn Responsiveness.record_call(
-    mut r: Responsiveness,
-    pid: gary_wm.types.Pid,
-    now: Time,
-    elapsed: std.time.Duration,
-    timed_out: bool,
-) {
-    let next: PidHealth = step_pid_health(r.pids.get_cloned(pid), now, elapsed, timed_out)
-    r.pids.insert(pid, next)
+pub fn Responsiveness.record_call(mut r: Responsiveness, pid: gary_wm.types.Pid, now: Time, elapsed: std.time.Duration, timed_out: bool) {
+    r.pids.insert(pid, step_pid_health(r.pids.get_cloned(pid), now, elapsed, timed_out))
 }
 
 pub fn Responsiveness.ewma_ms(r: Responsiveness, pid: gary_wm.types.Pid) -> Option<f64> {
-    match r.pids.get_view(pid) {
-        .Some(h) => .Some(h.ewma_ms()),
-        .None => .None,
-    }
+    match r.pids.get_view(pid) { .Some(h) => .Some(h.ewma_ms()), .None => .None }
 }
 
 pub fn Responsiveness.is_slow(r: Responsiveness, pid: gary_wm.types.Pid) -> bool {
-    match r.ewma_ms(pid) {
-        .Some(ewma) => ewma >= SLOW_LANE_THRESHOLD_MS,
-        .None => false,
-    }
+    match r.ewma_ms(pid) { .Some(ewma) => ewma >= SLOW_LANE_THRESHOLD_MS, .None => false }
 }
 
 pub fn Responsiveness.slow_pids(r: Responsiveness) -> Set<gary_wm.types.Pid> {
     let out: Set<gary_wm.types.Pid> = Set.new()
     for i in 0u64..r.pids.len() {
-        if r.pids.key_view_at(i) is .Some(pid) && r.pids.value_view_at(i) is .Some(h) {
-            if h.ewma_ms() >= SLOW_LANE_THRESHOLD_MS {
-                out.insert(pid.to_owned())
-            }
+        if r.pids.key_view_at(i) is .Some(pid) && r.pids.value_view_at(i) is .Some(h) && h.ewma_ms() >= SLOW_LANE_THRESHOLD_MS {
+            out.insert(pid.to_owned())
         }
     }
     out
 }
 
-pub fn Responsiveness.forget_pid(mut r: Responsiveness, pid: gary_wm.types.Pid) {
-    let _: Option<PidHealth> = r.pids.remove(pid)
-}
+pub fn Responsiveness.forget_pid(mut r: Responsiveness, pid: gary_wm.types.Pid) { let _ = r.pids.remove(pid) }
 
 pub fn Responsiveness.check_invariants(r: Responsiveness) -> Result<(), InvariantViolation> {
     let min_until: Time = Time.from_duration(HANG_BACKOFF)
@@ -432,19 +255,10 @@ pub fn Responsiveness.check_invariants(r: Responsiveness) -> Result<(), Invarian
         if r.pids.key_view_at(i) is .Some(pid) && r.pids.value_view_at(i) is .Some(health) {
             let owned_pid: gary_wm.types.Pid = pid.to_owned()
             let ewma: f64 = health.ewma_ms()
-            if !ewma.is_finite() {
-                return .Err(.NonFiniteEwma { pid: owned_pid })
-            }
-            if !(ewma >= 0.0 && ewma <= EWMA_CAP_MS) {
-                return .Err(.EwmaOutOfRange { pid: owned_pid })
-            }
-            match health {
-                .Healthy { .. } => {},
-                .Backoff { until, .. } => {
-                    if until < min_until {
-                        return .Err(.BackoffBelowMinimum { pid: owned_pid })
-                    }
-                },
+            if !ewma.is_finite() { return .Err(.NonFiniteEwma { pid: owned_pid }) }
+            if !(ewma >= 0.0 && ewma <= EWMA_CAP_MS) { return .Err(.EwmaOutOfRange { pid: owned_pid }) }
+            if health is .Backoff { until, .. } && until < min_until {
+                return .Err(.BackoffBelowMinimum { pid: owned_pid })
             }
         }
     }

@@ -13,7 +13,6 @@ pub shareable extern service MacAx {
     fn ax_application(pid: i32) -> u64 = "gary_wm_mac_ax_application"
     fn ax_retain(handle: u64) -> u64 = "gary_wm_mac_ax_retain"
     fn ax_release(handle: u64) = "gary_wm_mac_ax_release"
-    fn ax_equal(a: u64, b: u64) -> u8 = "gary_wm_mac_ax_equal"
     fn ax_window_number(handle: u64, mut out_wid: u32) -> u8 = "gary_wm_mac_ax_window_number"
     fn ax_set_timeout(handle: u64, secs: f32) -> i32 = "gary_wm_mac_ax_set_timeout"
     fn ax_copy_string(
@@ -101,46 +100,25 @@ pub const AxError.NAMED: [AxError; 15] = [
 ]
 
 pub fn AxError.from_code(c: i32) -> Result<(), AxError> {
-    match c {
-        0i32 => .Ok(()),
-        -25200i32 => .Err(.Failure),
-        -25201i32 => .Err(.IllegalArgument),
-        -25202i32 => .Err(.InvalidUiElement),
-        -25203i32 => .Err(.InvalidUiElementObserver),
-        -25204i32 => .Err(.CannotComplete),
-        -25205i32 => .Err(.AttributeUnsupported),
-        -25206i32 => .Err(.ActionUnsupported),
-        -25207i32 => .Err(.NotificationUnsupported),
-        -25208i32 => .Err(.NotImplemented),
-        -25209i32 => .Err(.NotificationAlreadyRegistered),
-        -25210i32 => .Err(.NotificationNotRegistered),
-        -25211i32 => .Err(.ApiDisabled),
-        -25212i32 => .Err(.NoValue),
-        -25213i32 => .Err(.ParameterizedAttributeUnsupported),
-        -25214i32 => .Err(.NotEnoughPrecision),
-        other => .Err(.Unknown(other)),
+    if c == 0i32 {
+        return .Ok(())
     }
+    if c <= -25200i32 && c >= -25214i32 {
+        return .Err(AxError.NAMED[(-25200i32 - c).to_u64()])
+    }
+    .Err(.Unknown(c))
 }
 
 pub fn AxError.code(e: AxError) -> i32 {
-    match e {
-        .Failure => -25200i32,
-        .IllegalArgument => -25201i32,
-        .InvalidUiElement => -25202i32,
-        .InvalidUiElementObserver => -25203i32,
-        .CannotComplete => -25204i32,
-        .AttributeUnsupported => -25205i32,
-        .ActionUnsupported => -25206i32,
-        .NotificationUnsupported => -25207i32,
-        .NotImplemented => -25208i32,
-        .NotificationAlreadyRegistered => -25209i32,
-        .NotificationNotRegistered => -25210i32,
-        .ApiDisabled => -25211i32,
-        .NoValue => -25212i32,
-        .ParameterizedAttributeUnsupported => -25213i32,
-        .NotEnoughPrecision => -25214i32,
-        .Unknown(c) => c,
+    if e is .Unknown(c) {
+        return c
     }
+    for i in 0u64..AxError.NAMED.len() {
+        if AxError.NAMED[i] == e {
+            return -25200i32 - i.to_i32()
+        }
+    }
+    -25200i32
 }
 
 pub fn AxError.is_invalid_element(e: AxError) -> bool {
@@ -174,77 +152,56 @@ pub enum Attribute {
     Enabled,
 }
 
+priv const ATTRIBUTE_TABLE: [(Attribute, str); 19] = [
+    (.Windows, "AXWindows"),
+    (.MainWindow, "AXMainWindow"),
+    (.FocusedWindow, "AXFocusedWindow"),
+    (.FocusedUiElement, "AXFocusedUIElement"),
+    (.Frontmost, "AXFrontmost"),
+    (.ManualAccessibility, "AXManualAccessibility"),
+    (.Position, "AXPosition"),
+    (.Size, "AXSize"),
+    (.Title, "AXTitle"),
+    (.Subrole, "AXSubrole"),
+    (.Minimized, "AXMinimized"),
+    (.Main, "AXMain"),
+    (.Focused, "AXFocused"),
+    (.Hidden, "AXHidden"),
+    (.EnhancedUserInterface, "AXEnhancedUserInterface"),
+    (.CloseButton, "AXCloseButton"),
+    (.MinimizeButton, "AXMinimizeButton"),
+    (.FullScreenButton, "AXFullScreenButton"),
+    (.Enabled, "AXEnabled"),
+]
+
 pub fn Attribute.id(a: Attribute) -> u32 {
-    match a {
-        .Windows => 0u32,
-        .MainWindow => 1u32,
-        .FocusedWindow => 2u32,
-        .FocusedUiElement => 3u32,
-        .Frontmost => 4u32,
-        .ManualAccessibility => 5u32,
-        .Position => 6u32,
-        .Size => 7u32,
-        .Title => 8u32,
-        .Subrole => 9u32,
-        .Minimized => 10u32,
-        .Main => 11u32,
-        .Focused => 12u32,
-        .Hidden => 13u32,
-        .EnhancedUserInterface => 14u32,
-        .CloseButton => 15u32,
-        .MinimizeButton => 16u32,
-        .FullScreenButton => 17u32,
-        .Enabled => 18u32,
+    for i in 0u64..ATTRIBUTE_TABLE.len() {
+        let (attr, _name) = ATTRIBUTE_TABLE[i]
+        if attr == a {
+            return i.to_u32()
+        }
     }
+    0u32
 }
 
 pub fn Attribute.name(a: Attribute) -> str {
-    match a {
-        .Windows => "AXWindows",
-        .MainWindow => "AXMainWindow",
-        .FocusedWindow => "AXFocusedWindow",
-        .FocusedUiElement => "AXFocusedUIElement",
-        .Frontmost => "AXFrontmost",
-        .ManualAccessibility => "AXManualAccessibility",
-        .Position => "AXPosition",
-        .Size => "AXSize",
-        .Title => "AXTitle",
-        .Subrole => "AXSubrole",
-        .Minimized => "AXMinimized",
-        .Main => "AXMain",
-        .Focused => "AXFocused",
-        .Hidden => "AXHidden",
-        .EnhancedUserInterface => "AXEnhancedUserInterface",
-        .CloseButton => "AXCloseButton",
-        .MinimizeButton => "AXMinimizeButton",
-        .FullScreenButton => "AXFullScreenButton",
-        .Enabled => "AXEnabled",
+    for entry in ATTRIBUTE_TABLE {
+        let (attr, name) = entry
+        if attr == a {
+            return name.clone()
+        }
     }
+    ""
 }
 
 pub fn Attribute.from_name(s: str) -> Option<Attribute> {
-    match s {
-        "AXWindows" => .Some(.Windows),
-        "AXMainWindow" => .Some(.MainWindow),
-        "AXFocusedWindow" => .Some(.FocusedWindow),
-        "AXFocusedUIElement" => .Some(.FocusedUiElement),
-        "AXFrontmost" => .Some(.Frontmost),
-        "AXManualAccessibility" => .Some(.ManualAccessibility),
-        "AXPosition" => .Some(.Position),
-        "AXSize" => .Some(.Size),
-        "AXTitle" => .Some(.Title),
-        "AXSubrole" => .Some(.Subrole),
-        "AXMinimized" => .Some(.Minimized),
-        "AXMain" => .Some(.Main),
-        "AXFocused" => .Some(.Focused),
-        "AXHidden" => .Some(.Hidden),
-        "AXEnhancedUserInterface" => .Some(.EnhancedUserInterface),
-        "AXCloseButton" => .Some(.CloseButton),
-        "AXMinimizeButton" => .Some(.MinimizeButton),
-        "AXFullScreenButton" => .Some(.FullScreenButton),
-        "AXEnabled" => .Some(.Enabled),
-        _ => .None,
+    for entry in ATTRIBUTE_TABLE {
+        let (attr, name) = entry
+        if gary_wm.types.text_equal(name, s) {
+            return .Some(attr)
+        }
     }
+    .None
 }
 
 @derive(std.Copy, std.Eq, std.Ord, std.Hash, std.Show)
@@ -351,10 +308,6 @@ pub fn AxElement.application(pid: gary_wm.types.Pid) -> AxElement needs { MacAx 
 
 pub fn AxElement.clone_handle(el: AxElement) -> AxElement needs { MacAx } {
     AxElement { handle: MacAx.ax_retain(el.handle) }
-}
-
-pub fn AxElement.equals(a: AxElement, b: AxElement) -> bool needs { MacAx } {
-    MacAx.ax_equal(a.handle, b.handle) != 0u8
 }
 
 pub fn AxElement.window_number(el: AxElement) -> Option<u32> needs { MacAx } {
@@ -536,10 +489,6 @@ pub fn AxElement.attributes(el: AxElement, attrs: [Attribute]) -> Vec<Option<AxA
         }
     }
     out
-}
-
-pub fn AxElement.from_raw_handle(handle: u64) -> Option<AxElement> {
-    if handle == 0u64 { .None } else { .Some(AxElement { handle: handle }) }
 }
 
 pub fn AxElement.close(move el: AxElement) needs { MacAx } {

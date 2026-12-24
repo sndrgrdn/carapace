@@ -3,7 +3,6 @@ namespace gary_wm.macos
 pub extern service MacTaps {
     fn tap_create(location: u32, placement: u32, mode: u32, mask: u64, auto_reenable: u8) -> u64 = "gary_wm_mac_tap_create"
     fn tap_set_enabled(handle: u64, enabled: u8) = "gary_wm_mac_tap_set_enabled"
-    fn tap_wake_fd(handle: u64) -> i32 = "gary_wm_mac_tap_wake_fd"
     fn tap_set_hotkey_filters(
         handle: u64,
         keycodes: [u32],
@@ -33,7 +32,6 @@ pub extern service MacTaps {
     fn display_link_start(handle: u64) = "gary_wm_mac_display_link_start"
     fn display_link_stop(handle: u64) = "gary_wm_mac_display_link_stop"
     fn display_link_invalidate(handle: u64) = "gary_wm_mac_display_link_invalidate"
-    fn display_link_wake_fd(handle: u64) -> i32 = "gary_wm_mac_display_link_wake_fd"
     fn display_link_pop_tick(handle: u64, mut out_ts: u64, mut out_dur: u64) -> u8 = "gary_wm_mac_display_link_pop_tick"
     fn display_link_destroy(handle: u64) = "gary_wm_mac_display_link_destroy"
 }
@@ -102,52 +100,48 @@ pub enum EventKind {
     Other(u8),
 }
 
+priv const EVENT_KIND_TABLE: [(EventKind, u32); 18] = [
+    (.Null, 0u32),
+    (.LeftMouseDown, 1u32),
+    (.LeftMouseUp, 2u32),
+    (.RightMouseDown, 3u32),
+    (.RightMouseUp, 4u32),
+    (.MouseMoved, 5u32),
+    (.LeftMouseDragged, 6u32),
+    (.RightMouseDragged, 7u32),
+    (.KeyDown, 10u32),
+    (.KeyUp, 11u32),
+    (.FlagsChanged, 12u32),
+    (.ScrollWheel, 22u32),
+    (.TabletPointer, 23u32),
+    (.TabletProximity, 24u32),
+    (.OtherMouseDown, 25u32),
+    (.OtherMouseUp, 26u32),
+    (.OtherMouseDragged, 27u32),
+    (.Gesture, 29u32),
+]
+
 pub fn EventKind.code(k: EventKind) -> u32 {
-    match k {
-        .Null => 0u32,
-        .LeftMouseDown => 1u32,
-        .LeftMouseUp => 2u32,
-        .RightMouseDown => 3u32,
-        .RightMouseUp => 4u32,
-        .MouseMoved => 5u32,
-        .LeftMouseDragged => 6u32,
-        .RightMouseDragged => 7u32,
-        .KeyDown => 10u32,
-        .KeyUp => 11u32,
-        .FlagsChanged => 12u32,
-        .ScrollWheel => 22u32,
-        .TabletPointer => 23u32,
-        .TabletProximity => 24u32,
-        .OtherMouseDown => 25u32,
-        .OtherMouseUp => 26u32,
-        .OtherMouseDragged => 27u32,
-        .Gesture => 29u32,
-        .Other(c) => c.to_u32(),
+    if k is .Other(c) {
+        return c.to_u32()
     }
+    for entry in EVENT_KIND_TABLE {
+        let (kind, code) = entry
+        if kind == k {
+            return code
+        }
+    }
+    0u32
 }
 
 pub fn EventKind.from_code(c: u32) -> Option<EventKind> {
-    match c {
-        0u32 => .Some(.Null),
-        1u32 => .Some(.LeftMouseDown),
-        2u32 => .Some(.LeftMouseUp),
-        3u32 => .Some(.RightMouseDown),
-        4u32 => .Some(.RightMouseUp),
-        5u32 => .Some(.MouseMoved),
-        6u32 => .Some(.LeftMouseDragged),
-        7u32 => .Some(.RightMouseDragged),
-        10u32 => .Some(.KeyDown),
-        11u32 => .Some(.KeyUp),
-        12u32 => .Some(.FlagsChanged),
-        22u32 => .Some(.ScrollWheel),
-        23u32 => .Some(.TabletPointer),
-        24u32 => .Some(.TabletProximity),
-        25u32 => .Some(.OtherMouseDown),
-        26u32 => .Some(.OtherMouseUp),
-        27u32 => .Some(.OtherMouseDragged),
-        29u32 => .Some(.Gesture),
-        _ => if c < 64u32 { .Some(.Other(c.to_u8())) } else { .None },
+    for entry in EVENT_KIND_TABLE {
+        let (kind, code) = entry
+        if code == c {
+            return .Some(kind)
+        }
     }
+    if c < 64u32 { .Some(.Other(c.to_u8())) } else { .None }
 }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
@@ -271,7 +265,6 @@ pub enum TapNotice {
 
 pub linear struct EventTapSession {
     priv handle: u64,
-    priv wake_fd: i32,
 }
 
 pub fn EventTapSession.start(spec: TapSpec, recovery: Recovery) -> EventTapSession needs { MacTaps } fails { TapError } {
@@ -280,10 +273,7 @@ pub fn EventTapSession.start(spec: TapSpec, recovery: Recovery) -> EventTapSessi
     if h == 0u64 {
         fail .CreateFailed
     }
-    EventTapSession {
-        handle: h,
-        wake_fd: MacTaps.tap_wake_fd(h),
-    }
+    EventTapSession { handle: h }
 }
 
 pub fn EventTapSession.enable(s: EventTapSession) needs { MacTaps } {
@@ -292,10 +282,6 @@ pub fn EventTapSession.enable(s: EventTapSession) needs { MacTaps } {
 
 pub fn EventTapSession.disable(s: EventTapSession) needs { MacTaps } {
     MacTaps.tap_set_enabled(s.handle, 0u8)
-}
-
-pub fn EventTapSession.wake_fd(s: EventTapSession) -> Option<i32> {
-    if s.wake_fd >= 0i32 { .Some(s.wake_fd) } else { .None }
 }
 
 pub fn EventTapSession.set_hotkey_filters(s: EventTapSession, filters: [HotkeyFilter]) needs { MacTaps } {
@@ -384,7 +370,7 @@ pub fn EventTapSession.pop(s: EventTapSession) -> Option<TapNotice> needs { MacT
 }
 
 pub fn EventTapSession.close(move s: EventTapSession) needs { MacTaps } {
-    let EventTapSession { handle, .. } = move s
+    let EventTapSession { handle } = move s
     if handle != 0u64 {
         MacTaps.tap_destroy(handle)
     }
@@ -408,7 +394,6 @@ pub fn preferred_frame_rate_range(max_fps: i64) -> (f32, f32, f32) {
 
 pub linear struct DisplayLinkSession {
     priv handle: u64,
-    priv wake_fd: i32,
 }
 
 pub fn DisplayLinkSession.new() -> Option<DisplayLinkSession> needs { MacTaps } {
@@ -416,10 +401,7 @@ pub fn DisplayLinkSession.new() -> Option<DisplayLinkSession> needs { MacTaps } 
     if h == 0u64 {
         return .None
     }
-    .Some(DisplayLinkSession {
-        handle: h,
-        wake_fd: MacTaps.display_link_wake_fd(h),
-    })
+    .Some(DisplayLinkSession { handle: h })
 }
 
 pub fn DisplayLinkSession.start(s: DisplayLinkSession) needs { MacTaps } {
@@ -434,10 +416,6 @@ pub fn DisplayLinkSession.invalidate(s: DisplayLinkSession) needs { MacTaps } {
     MacTaps.display_link_invalidate(s.handle)
 }
 
-pub fn DisplayLinkSession.wake_fd(s: DisplayLinkSession) -> Option<i32> {
-    if s.wake_fd >= 0i32 { .Some(s.wake_fd) } else { .None }
-}
-
 pub fn DisplayLinkSession.pop_tick(s: DisplayLinkSession) -> Option<(u64, u64)> needs { MacTaps } {
     let ts: u64 = 0u64
     let dur: u64 = 0u64
@@ -448,7 +426,7 @@ pub fn DisplayLinkSession.pop_tick(s: DisplayLinkSession) -> Option<(u64, u64)> 
 }
 
 pub fn DisplayLinkSession.close(move s: DisplayLinkSession) needs { MacTaps } {
-    let DisplayLinkSession { handle, .. } = move s
+    let DisplayLinkSession { handle } = move s
     if handle != 0u64 {
         MacTaps.display_link_destroy(handle)
     }
@@ -490,8 +468,28 @@ pub fn request_screen_capture_access() -> bool needs { MacOverlays } {
     MacOverlays.capture_request_access() != 0u8
 }
 
-pub fn capture_rect_async(token: u64, rect: gary_wm.types.Rect, scale: f64) needs { MacOverlays } {
-    MacOverlays.capture_rect_async(token, rect.min_x(), rect.min_y(), rect.width(), rect.height(), scale)
+pub fn capture_rect_async(
+    token: u64,
+    display_id: u32,
+    display_frame: gary_wm.types.Rect,
+    rect: gary_wm.types.Rect,
+    scale: f64,
+    exclude_desktop: bool,
+) needs { MacOverlays } {
+    MacOverlays.capture_rect_async(
+        token,
+        display_id,
+        display_frame.min_x(),
+        display_frame.min_y(),
+        display_frame.width(),
+        display_frame.height(),
+        rect.min_x(),
+        rect.min_y(),
+        rect.width(),
+        rect.height(),
+        scale,
+        if exclude_desktop { 1u8 } else { 0u8 },
+    )
 }
 
 pub fn capture_wallpaper_async(
@@ -579,6 +577,7 @@ pub fn SwipeOverlaySession.show(
     next: SwipeSlot,
     offset: f64,
     transparent_bg: bool,
+    fixed_wp_img: u64,
 ) needs { MacOverlays } {
     let (pk, pi) = prev.encode()
     let (ck, ci) = curr.encode()
@@ -599,6 +598,7 @@ pub fn SwipeOverlaySession.show(
         ni,
         offset,
         trans_u8,
+        fixed_wp_img,
     )
 }
 

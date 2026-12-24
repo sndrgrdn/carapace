@@ -3,49 +3,24 @@ namespace gary_wm_daemon
 priv layer LiveCliHost: CliHost needs { std.sys.Stdio, gary_wm.macos.MacSys } {
     fn stdout(text: str) -> bool {
         let b: [u8] = text
-        try {
-            std.sys.Stdio.write_out(b)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
+        try { std.sys.Stdio.write_out(b)?; true } catch { std.sys.IoError { .. } => false }
     }
-
-    fn stderr(text: str) {
-        std.sys.Stdio.eprintln(text)
-    }
-
+    fn stderr(text: str) { std.sys.Stdio.eprintln(text) }
     fn read_stdin_to_end() -> Vec<u8> {
         let b = std.bytes.Bytes.new()
         loop {
-            let n = try {
-                std.sys.Stdio.read_in(mut b)?
-            } catch {
-                std.sys.IoError { .. } => 0u64
-            }
-            if n == 0u64 {
-                break
-            }
+            let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
         }
         std.bytes.Bytes.into_vec(move b)
     }
-
-    fn ignore_recovery_signals() {
-        gary_wm.macos.ignore_recovery_signals()
-    }
-
-    fn stdout_is_discarded() -> bool {
-        gary_wm.macos.is_fd_discarded(1i32)
-    }
-
+    fn ignore_recovery_signals() { gary_wm.macos.ignore_recovery_signals() }
+    fn stdout_is_discarded() -> bool { gary_wm.macos.is_fd_discarded(1i32) }
     fn redirect_output(log_path: str) {
-        let _o = (try gary_wm.macos.append_stream_to(.Output, log_path)).is_ok()
-        let _e = (try gary_wm.macos.append_stream_to(.Error, log_path)).is_ok()
+        let _ = (try gary_wm.macos.append_stream_to(.Output, log_path)).is_ok()
+        let _ = (try gary_wm.macos.append_stream_to(.Error, log_path)).is_ok()
     }
-
-    fn launch(_paths: Paths) -> ExitStatus {
-        .Success
-    }
+    fn launch(_paths: Paths) -> ExitStatus { .Success }
 }
 
 priv fn run_daemon_with_assistive(
@@ -53,9 +28,7 @@ priv fn run_daemon_with_assistive(
     home: str,
     assistive_flag: view std.sync.Atomic<bool>,
 ) -> ExitStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc, gary_wm.socket.ChmodSys, gary_wm.macos.MacBridges } {
-    provide { MacEnhancedUiBackend(assistive_flag) } {
-        launch_daemon(paths, home, assistive_flag)
-    }
+    provide { MacEnhancedUiBackend(assistive_flag) } { launch_daemon(paths, home, assistive_flag) }
 }
 
 pub fn main() -> u8 {
@@ -63,22 +36,13 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let info = gary_wm.macos.main_bundle()
         let home = gary_wm.macos.home_directory()
-        let temp_dir = gary_wm.macos.temp_directory()
-        let cwd = std.sys.Env.var("PWD") ?? "/"
         let env = Environment {
             home: home.clone(),
-            temp_dir: temp_dir,
-            current_dir: cwd,
-            bundle: Bundle {
-                identifier: info.identifier,
-                short_version: info.short_version,
-                build: info.build,
-            },
+            temp_dir: gary_wm.macos.temp_directory(),
+            current_dir: std.sys.Env.var("PWD") ?? "/",
+            bundle: Bundle { identifier: info.identifier, short_version: info.short_version, build: info.build },
         }
-        let args = std.os.args()
-        let outcome = provide { LiveCliHost } {
-            run_cli_outcome(args.view_of(), env)
-        }
+        let outcome = provide { LiveCliHost } { run_cli_outcome(std.os.args().view_of(), env) }
         let status: ExitStatus = match outcome {
             .Done(s) => s,
             .LaunchDaemon(paths) => {

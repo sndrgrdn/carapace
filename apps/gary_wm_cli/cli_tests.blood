@@ -385,96 +385,66 @@ test "header edge cases and BOM stripping" {
 }
 
 test "io, poll, stdout-closed, broken-pipe, and OOM errors in subscribe" {
-    let st_read: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
-    st_read.inject_stream = .Some(.ReadError)
-    let r1: IoRunResult = run_subscribe_mem(move st_read)
-    assert r1.code == 1u8
-    assert vec_eq_str(r1.stderr, ERR_READ_FAILED)
-
-    let st_poll: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
-    st_poll.inject_stream = .Some(.PollError)
-    let r2: IoRunResult = run_subscribe_mem(move st_poll)
-    assert r2.code == 1u8
-    assert vec_eq_str(r2.stderr, ERR_POLL_FAILED)
-
-    let st_werr: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
-    st_werr.stdout_mode = .Error
-    let r3: IoRunResult = run_subscribe_mem(move st_werr)
-    assert r3.code == 1u8
-    assert vec_eq_str(r3.stderr, ERR_WRITE_FAILED)
-
-    let st_pipe: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
-    st_pipe.stdout_mode = .BrokenPipe
-    let r4: IoRunResult = run_subscribe_mem(move st_pipe)
-    assert r4.code == 0u8
-    assert r4.stderr.is_empty()
-
-    let st_closed: MemoryIoState = MemoryIoState.from_str("ok\nhello\n")
-    st_closed.inject_stream = .Some(.StdoutClosed)
-    let r5: IoRunResult = run_subscribe_mem(move st_closed)
-    assert r5.code == 0u8
-    assert r5.stderr.is_empty()
+    let cases: [(Option<StreamRead>, WriteStatus, u8, str); 5] = [
+        (.Some(.ReadError), .Ok, 1u8, ERR_READ_FAILED),
+        (.Some(.PollError), .Ok, 1u8, ERR_POLL_FAILED),
+        (.None, .Error, 1u8, ERR_WRITE_FAILED),
+        (.None, .BrokenPipe, 0u8, ""),
+        (.Some(.StdoutClosed), .Ok, 0u8, ""),
+    ]
+    for (inject, mode, want_code, want_err) in cases {
+        let st = MemoryIoState.from_str("ok\nhello\n")
+        st.inject_stream = inject
+        st.stdout_mode = mode
+        let r = run_subscribe_mem(move st)
+        assert r.code == want_code && vec_eq_str(r.stderr, want_err)
+    }
 
     let big_err: Vec<u8> = []
     vec_push_str(mut big_err, "error\n")
     vec_push_repeat(mut big_err, 'e', MAX_LINE_WIRE_BYTES + 10u64)
-    let st_oom: MemoryIoState = MemoryIoState.from_bytes(move big_err)
+    let st_oom = MemoryIoState.from_bytes(move big_err)
     st_oom.allow_spill = false
-    let r6: IoRunResult = run_subscribe_mem(move st_oom)
-    assert r6.code == 1u8
-    assert vec_eq_str(r6.stderr, ERR_OUT_OF_MEMORY)
+    let r6 = run_subscribe_mem(move st_oom)
+    assert r6.code == 1u8 && vec_eq_str(r6.stderr, ERR_OUT_OF_MEMORY)
 }
 
 test "run_reply handles small, large spill, BOM, errors, and overflow" {
-    let r1: IoRunResult = run_reply_mem(MemoryIoState.from_str("ok\nhello"))
-    assert r1.code == 0u8
-    assert vec_eq_str(r1.stdout, "hello\n")
-    assert r1.stderr.is_empty()
-
-    let r_empty: IoRunResult = run_reply_mem(MemoryIoState.from_str("ok\n"))
-    assert r_empty.code == 0u8
-    assert r_empty.stdout.is_empty()
-    assert r_empty.stderr.is_empty()
-
-    let r_err: IoRunResult = run_reply_mem(MemoryIoState.from_str("error\nbad cmd"))
-    assert r_err.code == 1u8
-    assert r_err.stdout.is_empty()
-    assert vec_eq_str(r_err.stderr, "bad cmd\n")
-
-    let r_none: IoRunResult = run_reply_mem(MemoryIoState.from_str("no-newline"))
-    assert r_none.code == 1u8
-    assert vec_eq_str(r_none.stderr, err_no_reply())
+    let reply_cases: [(str, u8, str, str); 4] = [
+        ("ok\nhello", 0u8, "hello\n", ""),
+        ("ok\n", 0u8, "", ""),
+        ("error\nbad cmd", 1u8, "", "bad cmd\n"),
+        ("no-newline", 1u8, "", err_no_reply()),
+    ]
+    for (input, code, want_out, want_err) in reply_cases {
+        let r = run_reply_mem(MemoryIoState.from_str(input))
+        assert r.code == code && vec_eq_str(r.stdout, want_out) && vec_eq_str(r.stderr, want_err)
+    }
 
     let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
     vec_push_str(mut bom, "ok\nbom-ok")
-    let r_bom: IoRunResult = run_reply_mem(MemoryIoState.from_bytes(move bom))
-    assert r_bom.code == 0u8
-    assert vec_eq_str(r_bom.stdout, "bom-ok\n")
+    let r_bom = run_reply_mem(MemoryIoState.from_bytes(move bom))
+    assert r_bom.code == 0u8 && vec_eq_str(r_bom.stdout, "bom-ok\n")
 
     let big: Vec<u8> = []
     vec_push_str(mut big, "ok\n")
     vec_push_repeat(mut big, 'm', 24576u64)
-    let r_big: IoRunResult = run_reply_mem(MemoryIoState.from_bytes(move big))
-    assert r_big.code == 0u8
-    assert r_big.stdout.len() == 24577u64
-    assert r_big.stderr.is_empty()
+    let r_big = run_reply_mem(MemoryIoState.from_bytes(move big))
+    assert r_big.code == 0u8 && r_big.stdout.len() == 24577u64 && r_big.stderr.is_empty()
 
     let over: Vec<u8> = []
     vec_push_str(mut over, "ok\n")
     vec_push_repeat(mut over, 'm', max_reply_bytes())
-    let r_over: IoRunResult = run_reply_mem(MemoryIoState.from_bytes(move over))
-    assert r_over.code == 1u8
-    assert r_over.stdout.is_empty()
-    assert vec_eq_str(r_over.stderr, ERR_REPLY_TOO_LARGE)
+    let r_over = run_reply_mem(MemoryIoState.from_bytes(move over))
+    assert r_over.code == 1u8 && r_over.stdout.is_empty() && vec_eq_str(r_over.stderr, ERR_REPLY_TOO_LARGE)
 
     let oom_wire: Vec<u8> = []
     vec_push_str(mut oom_wire, "ok\n")
     vec_push_repeat(mut oom_wire, 'm', SMALL_REPLY_BYTES + 16u64)
-    let st_oom: MemoryIoState = MemoryIoState.from_bytes(move oom_wire)
+    let st_oom = MemoryIoState.from_bytes(move oom_wire)
     st_oom.allow_spill = false
-    let r_oom: IoRunResult = run_reply_mem(move st_oom)
-    assert r_oom.code == 1u8
-    assert vec_eq_str(r_oom.stderr, ERR_OUT_OF_MEMORY)
+    let r_oom = run_reply_mem(move st_oom)
+    assert r_oom.code == 1u8 && vec_eq_str(r_oom.stderr, ERR_OUT_OF_MEMORY)
 }
 
 priv struct FakeRuntimeState {

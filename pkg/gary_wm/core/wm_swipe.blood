@@ -2,18 +2,13 @@ namespace gary_wm.core
 
 priv fn push_swipe_timer_effect(eff: SwipeTimerEffect, mut fx: Vec<Effect>) {
     match eff {
-        .Arm { token, after } => {
-            fx.push(.Timer(.Arm { id: TimerId { kind: .SwipeTimeout, token: token }, after: after }))
-        }
+        .Arm { token, after } => fx.push(.Timer(.Arm { id: TimerId { kind: .SwipeTimeout, token: token }, after: after })),
         .Cancel(token) => cancel_timer(mut fx, .SwipeTimeout, token),
     }
 }
 
 pub fn Wm.swipe_interactive_available(wm: Wm) -> bool needs { Observe } {
-    wm.config.swipe.enabled
-        && wm.config.swipe.animate
-        && !Settings.reduce_motion()
-        && Settings.screen_capture_authorized()
+    wm.config.swipe.enabled && wm.config.swipe.animate && !Settings.reduce_motion() && Settings.screen_capture_authorized()
 }
 
 pub fn Wm.swipe_sync_config(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
@@ -23,22 +18,15 @@ pub fn Wm.swipe_sync_config(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     wm.swipe_transition_abort(mut fx)
     wm.swipe_sync_timeout(mut fx)
     wm.swipe_sync_tap(mut fx)
-    if cfg.interactive && wm.lifecycle.started() {
-        wm.swipe_capture_wallpapers(mut fx)
-    }
+    if cfg.interactive && wm.lifecycle.started() { wm.swipe_capture_wallpapers(mut fx) }
 }
 
 pub fn Wm.swipe_sync_tap(mut wm: Wm, mut fx: Vec<Effect>) {
-    let desired = wm.lifecycle.started()
-        && !(wm.lifecycle is .Quitting(_) || wm.lifecycle == .Gone)
-        && wm.enablement.is_enabled()
-        && wm.config.swipe.enabled
+    let desired = wm.lifecycle.started() && !(wm.lifecycle is .Quitting(_) | .Gone) && wm.enablement.is_enabled() && wm.config.swipe.enabled
     if desired != wm.swipe_tap_on {
         wm.swipe_tap_on = desired
         fx.push(.SwipeTap(desired))
-        if !desired {
-            wm.swipe_reset(.TapReset, mut fx)
-        }
+        if !desired { wm.swipe_reset(.TapReset, mut fx) }
     }
 }
 
@@ -49,14 +37,9 @@ pub fn Wm.swipe_reset(mut wm: Wm, move event: SwipeEvent, mut fx: Vec<Effect>) {
 }
 
 pub fn Wm.swipe_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
-    let now_ms = wm.now.as_nanos() / 1_000_000
-    let res = wm.swipe.on_timer(now_ms, id.token, mut wm.tokens)
-    if res.1 is .Some(eff) {
-        push_swipe_timer_effect(eff, mut fx)
-    }
-    if res.0 is .Some(action) {
-        wm.swipe_apply_action(action, mut fx)
-    }
+    let (action, eff) = wm.swipe.on_timer(wm.now.as_nanos() / 1_000_000, id.token, mut wm.tokens)
+    if eff is .Some(e) { push_swipe_timer_effect(e, mut fx) }
+    if action is .Some(a) { wm.swipe_apply_action(a, mut fx) }
 }
 
 pub fn Wm.swipe_transition_timeout(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Observe } {
@@ -70,122 +53,77 @@ pub fn Wm.swipe_transition_captured(mut wm: Wm, id: CaptureId, ok: bool, mut fx:
 }
 
 pub fn Wm.swipe_transition_tick(mut wm: Wm, timestamp: Instant, mut fx: Vec<Effect>) needs { Observe } {
-    if !wm.swipe_transition.needs_display_link() {
-        return
-    }
+    if !wm.swipe_transition.needs_display_link() { return }
     let now = if wm.now > timestamp { wm.now } else { timestamp }
     let effects = wm.swipe_transition.step(.Tick { now: now }, mut wm.tokens)
     wm.swipe_apply_transition_effects(move effects, mut fx)
 }
 
 pub fn Wm.swipe_transition_abort(mut wm: Wm, mut fx: Vec<Effect>) {
-    if wm.swipe_transition.is_idle() {
-        return
-    }
-    let effects = wm.swipe_transition.step(.Abort, mut wm.tokens)
-    for eff in move effects {
+    if wm.swipe_transition.is_idle() { return }
+    for eff in move wm.swipe_transition.step(.Abort, mut wm.tokens) {
         match move eff {
             .Overlay(cmd) => fx.push(.SwipeOverlay(move cmd)),
             .CancelTimeout(tok) => cancel_timer(mut fx, .SwipeTransitionTimeout, tok),
-            .CaptureCurrent { .. }
-            | .StartPreCommit { .. }
-            | .InstantFallback { .. }
-            | .RefreshSnapshot { .. }
-            | .ArmTimeout { .. } => {}
+            _ => {}
         }
     }
     wm.sync_display_link(mut fx)
 }
 
 pub fn Wm.swipe_check_pre_commit_done(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    if wm.swipe_transition.is_pre_committing()
-        && wm.frames.in_flight.is_empty()
-        && wm.frames.running.is_none()
-    {
+    if wm.swipe_transition.is_pre_committing() && wm.frames.in_flight.is_empty() && wm.frames.running.is_none() {
         let effects = wm.swipe_transition.step(.PreCommitDone { now: wm.now }, mut wm.tokens)
         wm.swipe_apply_transition_effects(move effects, mut fx)
     }
 }
 
 pub fn Wm.swipe_capture_wallpapers(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
-    if !wm.swipe_interactive_available() {
-        return
-    }
-    if wm.config.swipe.wallpaper == .Fixed {
-        return
-    }
-    let ds = wm.displays.displays()
-    for i in 0..ds.len() {
-        let display = ds[i]
-        let visible = effective_visible_area(display, wm.config.gary_insets)
-        let viewport = swipe_viewport(display.frame, visible)
-        if viewport.width() > 0.0 && viewport.height() > 0.0 {
-            let static_opt: Option<(u64, str)> = match wm.gary_wallpaper {
-                .Some(wp) => {
-                    let p: str = wp.static_path_for(display.id, display.uuid.as_str())
-                    if !p.is_empty() {
-                        .Some((wp.generation, move p))
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None,
+    if !wm.swipe_interactive_available() { return }
+    for display in wm.displays.displays() {
+        let viewport = swipe_viewport(display.frame, effective_visible_area(display, wm.config.gary_insets))
+        if !(viewport.width() > 0.0 && viewport.height() > 0.0) { continue }
+        let static_opt: Option<(u64, str)> = match wm.gary_wallpaper {
+            .Some(wp) => {
+                let p = wp.static_path_for(display.id, display.uuid.as_str())
+                if !p.is_empty() { .Some((wp.generation, move p)) } else { .None }
             }
-            match move static_opt {
-                .Some((gen, path)) => {
-                    let already_loaded: bool = match wm.loaded_wallpaper_gen.get_view(display.uuid) {
-                        .Some(prev) => prev.0 == gen && prev.1 == path,
-                        .None => false,
-                    }
-                    if !already_loaded {
-                        wm.loaded_wallpaper_gen.insert(display.uuid.clone(), (gen, path.clone()))
-                        fx.push(.LoadWallpaperImage {
-                            display: display.uuid.clone(),
-                            path: move path,
-                            generation: gen,
-                        })
-                    }
+            .None => .None,
+        }
+        match move static_opt {
+            .Some((gen, path)) => {
+                let loaded = wm.loaded_wallpaper_gen.get_view(display.uuid) is .Some(prev) && prev.0 == gen && prev.1 == path
+                if !loaded {
+                    wm.loaded_wallpaper_gen.insert(display.uuid.clone(), (gen, path.clone()))
+                    fx.push(.LoadWallpaperImage { display: display.uuid.clone(), path: move path, generation: gen })
                 }
-                .None => {
-                    let _ = wm.loaded_wallpaper_gen.remove(display.uuid)
-                    fx.push(.CaptureWallpaper {
-                        display: display.uuid.clone(),
-                        display_id: display.id,
-                        display_frame: display.frame,
-                        viewport: viewport,
-                        scale: display.backing_scale,
-                    })
-                }
+            }
+            .None => {
+                let _ = wm.loaded_wallpaper_gen.remove(display.uuid)
+                fx.push(.CaptureWallpaper {
+                    display: display.uuid.clone(),
+                    display_id: display.id,
+                    display_frame: display.frame,
+                    viewport: viewport,
+                    scale: display.backing_scale,
+                })
             }
         }
     }
 }
 
-pub fn Wm.swipe_handle_frame(
-    mut wm: Wm,
-    device: SwipeDeviceId,
-    move touches: Vec<SwipeTouch>,
-    mut fx: Vec<Effect>,
-) needs { Observe } {
-    if !wm.config.swipe.enabled {
-        return
-    }
+pub fn Wm.swipe_handle_frame(mut wm: Wm, device: SwipeDeviceId, move touches: Vec<SwipeTouch>, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.config.swipe.enabled { return }
     if wm.swipe.is_idle() {
         let was_interactive = wm.swipe.is_interactive()
         let interactive = wm.swipe_interactive_available()
         wm.swipe.set_interactive(interactive)
-        if was_interactive && !interactive {
-            wm.swipe_transition_abort(mut fx)
-        } else if interactive && !was_interactive {
-            wm.swipe_capture_wallpapers(mut fx)
-        }
+        if was_interactive && !interactive { wm.swipe_transition_abort(mut fx) }
+        else if interactive && !was_interactive { wm.swipe_capture_wallpapers(mut fx) }
     }
     let blocked = !wm.enablement.is_enabled() || wm.layout_paused() || wm.drag.dragging().is_some()
-    if wm.swipe.step_action(.ContextBlocked(blocked)) is .Some(cancel) {
-        wm.swipe_apply_action(cancel, mut fx)
-    }
-    let now_ms = wm.now.as_nanos() / 1_000_000
-    let action = wm.swipe.step_action(.Frame { now_ms: now_ms, device: device, touches: move touches })
+    if wm.swipe.step_action(.ContextBlocked(blocked)) is .Some(cancel) { wm.swipe_apply_action(cancel, mut fx) }
+    let action = wm.swipe.step_action(.Frame { now_ms: wm.now.as_nanos() / 1_000_000, device: device, touches: move touches })
     wm.swipe_sync_timeout(mut fx)
     if action is .Some(act) {
         wm.reset_logout_guard(mut fx)
@@ -194,112 +132,82 @@ pub fn Wm.swipe_handle_frame(
 }
 
 priv fn Wm.swipe_apply_action(mut wm: Wm, action: SwipeAction, mut fx: Vec<Effect>) needs { Observe } {
-    match action {
+    let ev: TransitionEvent = match action {
         .Instant(dir) => {
-            if wm.config.swipe.animate
-                && !Settings.reduce_motion()
-                && !Settings.screen_capture_authorized()
-                && !wm.screen_capture_prompted
-            {
+            if wm.config.swipe.animate && !Settings.reduce_motion() && !Settings.screen_capture_authorized() && !wm.screen_capture_prompted {
                 wm.screen_capture_prompted = true
                 fx.push(.RequestScreenCaptureAccess)
             }
             wm.swipe_switch_workspace(dir, mut fx)
+            return
         }
         .Engage { dx, velocity_x, .. } => {
             let Some(session) = wm.build_swipe_session(mut fx) else { return }
-            let capture_id = CaptureId.new(wm.tokens.issue())
-            let effects = wm.swipe_transition.step(
-                .Begin { now: wm.now, session: move session, capture_id: capture_id, dx: dx, velocity_x: velocity_x },
-                mut wm.tokens,
-            )
-            wm.swipe_apply_transition_effects(move effects, mut fx)
+            .Begin { now: wm.now, session: move session, capture_id: CaptureId.new(wm.tokens.issue()), dx: dx, velocity_x: velocity_x }
         }
-        .Move { dx, velocity_x, .. } => {
-            let effects = wm.swipe_transition.step(.Move { dx: dx, velocity_x: velocity_x }, mut wm.tokens)
-            wm.swipe_apply_transition_effects(move effects, mut fx)
-        }
-        .Release { dx, velocity_x, .. } => {
-            let effects = wm.swipe_transition.step(.Release { now: wm.now, dx: dx, velocity_x: velocity_x }, mut wm.tokens)
-            wm.swipe_apply_transition_effects(move effects, mut fx)
-        }
-        .Cancel { .. } => {
-            let effects = wm.swipe_transition.step(.Cancel { now: wm.now }, mut wm.tokens)
-            wm.swipe_apply_transition_effects(move effects, mut fx)
-        }
+        .Move { dx, velocity_x, .. } => .Move { dx: dx, velocity_x: velocity_x },
+        .Release { dx, velocity_x, .. } => .Release { now: wm.now, dx: dx, velocity_x: velocity_x },
+        .Cancel { .. } => .Cancel { now: wm.now },
     }
+    let effects = wm.swipe_transition.step(move ev, mut wm.tokens)
+    wm.swipe_apply_transition_effects(move effects, mut fx)
 }
 
 priv fn Wm.build_swipe_session(mut wm: Wm, mut fx: Vec<Effect>) -> Option<SwipeSession> needs { Observe } {
-    if !wm.sleep_wake.is_layout_suspended() {
-        wm.reconcile_displays(mut fx)
-    }
-    let Some(display) = wm.focused_display() else { return .None }
-    if wm.display_suspension_error(display.uuid).is_some() {
-        return .None
-    }
+    if !wm.sleep_wake.is_layout_suspended() { wm.reconcile_displays(mut fx) }
+    let display = wm.focused_display()?
+    if wm.display_suspension_error(display.uuid).is_some() { return .None }
     let assigned = wm.virtual_ws.workspaces_on(display.uuid)
-    let Some(origin) = wm.active_workspace_on(display.uuid) else { return .None }
-    let pos_opt: Option<u64> = .None
-    for i in 0..assigned.len() {
-        if assigned[i] == origin { pos_opt = .Some(i); break }
-    }
-    let Some(pos) = pos_opt else { return .None }
-    let prev = wm.next_swipe_workspace(assigned.view_of(), pos, false)
-    let next = wm.next_swipe_workspace(assigned.view_of(), pos, true)
-    let visible = effective_visible_area(display, wm.config.gary_insets)
-    let viewport = swipe_viewport(display.frame, visible)
-    if !(viewport.width() > 0.0 && viewport.height() > 0.0) {
-        return .None
-    }
+    let origin = wm.active_workspace_on(display.uuid)?
+    let pos = for i in 0..assigned.len() { if assigned[i] == origin { break Option.Some(i) } } else { Option.None }?
+    let viewport = swipe_viewport(display.frame, effective_visible_area(display, wm.config.gary_insets))
+    if !(viewport.width() > 0.0 && viewport.height() > 0.0) { return .None }
     .Some(SwipeSession {
         display: display.uuid.clone(),
         viewport: viewport,
         scale: display.backing_scale,
         origin: origin,
-        prev: prev,
-        next: next,
+        prev: wm.next_swipe_workspace(assigned.view_of(), pos, false),
+        next: wm.next_swipe_workspace(assigned.view_of(), pos, true),
         natural: wm.config.swipe.natural,
         transparent_background: wm.config.swipe.wallpaper == .Fixed,
     })
 }
 
-priv fn Wm.swipe_apply_transition_effects(
-    mut wm: Wm,
-    move effects: Vec<TransitionEffect>,
+priv fn Wm.push_capture_workspace(
+    wm: Wm,
+    id: CaptureId,
+    move display: DisplayUuid,
+    viewport: gary_wm.types.Rect,
+    scale: f64,
+    workspace: gary_wm.config.WorkspaceNumber,
+    exclude_desktop: bool,
     mut fx: Vec<Effect>,
-) needs { Observe } {
+) {
+    let (display_id, display_frame) = match display_by_uuid(wm.displays.displays(), display) {
+        .Some(d) => (d.id, d.frame),
+        .None => (0u32, gary_wm.types.Rect.ZERO),
+    }
+    fx.push(.CaptureWorkspace {
+        id: id, display: move display, display_id: display_id, display_frame: display_frame,
+        viewport: viewport, scale: scale, workspace: workspace, exclude_desktop: exclude_desktop,
+    })
+}
+
+priv fn Wm.swipe_apply_transition_effects(mut wm: Wm, move effects: Vec<TransitionEffect>, mut fx: Vec<Effect>) needs { Observe } {
+    let exclude_desktop = wm.config.swipe.wallpaper == .Fixed
     for eff in move effects {
         match move eff {
-            .CaptureCurrent { id, display, viewport, scale, workspace } => {
-                fx.push(.CaptureWorkspace {
-                    id: id,
-                    display: move display,
-                    viewport: viewport,
-                    scale: scale,
-                    workspace: workspace,
-                })
-            }
-            .Overlay(cmd) => fx.push(.SwipeOverlay(move cmd)),
-            .StartPreCommit { workspace } => {
-                let _ = wm.show_workspace_inner(workspace, .None, false, mut fx)
-            }
-            .InstantFallback { workspace } => {
-                let _ = wm.show_workspace(workspace, .None, mut fx)
-            }
+            .CaptureCurrent { id, display, viewport, scale, workspace } =>
+                wm.push_capture_workspace(id, move display, viewport, scale, workspace, exclude_desktop, mut fx),
             .RefreshSnapshot { display, viewport, scale, workspace } => {
                 let id = CaptureId.new(wm.tokens.issue())
-                fx.push(.CaptureWorkspace {
-                    id: id,
-                    display: move display,
-                    viewport: viewport,
-                    scale: scale,
-                    workspace: workspace,
-                })
+                wm.push_capture_workspace(id, move display, viewport, scale, workspace, exclude_desktop, mut fx)
             }
-            .ArmTimeout { token, after } => {
-                fx.push(.Timer(.Arm { id: TimerId { kind: .SwipeTransitionTimeout, token: token }, after: after }))
-            }
+            .Overlay(cmd) => fx.push(.SwipeOverlay(move cmd)),
+            .StartPreCommit { workspace } => { let _ = wm.show_workspace_inner(workspace, .None, false, mut fx) }
+            .InstantFallback { workspace } => { let _ = wm.show_workspace(workspace, .None, mut fx) }
+            .ArmTimeout { token, after } => fx.push(.Timer(.Arm { id: TimerId { kind: .SwipeTransitionTimeout, token: token }, after: after })),
             .CancelTimeout(tok) => cancel_timer(mut fx, .SwipeTransitionTimeout, tok),
         }
     }
@@ -307,57 +215,33 @@ priv fn Wm.swipe_apply_transition_effects(
 }
 
 priv fn Wm.swipe_sync_timeout(mut wm: Wm, mut fx: Vec<Effect>) {
-    let now_ms = wm.now.as_nanos() / 1_000_000
-    if wm.swipe.sync_timer(now_ms, mut wm.tokens) is .Some(eff) {
+    if wm.swipe.sync_timer(wm.now.as_nanos() / 1_000_000, mut wm.tokens) is .Some(eff) {
         push_swipe_timer_effect(eff, mut fx)
     }
 }
 
 priv fn Wm.swipe_switch_workspace(mut wm: Wm, dir: SwipeDir, mut fx: Vec<Effect>) needs { Observe } {
     let Some(session) = wm.build_swipe_session(mut fx) else { return }
-    let target = match dir {
-        .Prev => session.prev,
-        .Next => session.next,
-    }
-    if target is .Some(ws) {
-        let _ = wm.show_workspace(ws, .None, mut fx)
-    }
+    let target = match dir { .Prev => session.prev, .Next => session.next }
+    if target is .Some(ws) { let _ = wm.show_workspace(ws, .None, mut fx) }
 }
 
-priv fn Wm.next_swipe_workspace(
-    wm: Wm,
-    assigned: [gary_wm.config.WorkspaceNumber],
-    pos: u64,
-    forward: bool,
-) -> Option<gary_wm.config.WorkspaceNumber> {
+priv fn Wm.next_swipe_workspace(wm: Wm, assigned: [gary_wm.config.WorkspaceNumber], pos: u64, forward: bool) -> Option<gary_wm.config.WorkspaceNumber> {
     let len = assigned.len()
-    if len <= 1 {
-        return .None
-    }
-    let wrap_around = wm.config.swipe.wrap_around
-    let skip_empty = wm.config.swipe.skip_empty
+    if len <= 1 { return .None }
     let idx = pos
     for _step in 1..len {
-        let next = if forward {
-            if idx + 1 < len {
-                idx + 1
-            } else if wrap_around {
-                0
-            } else {
-                return .None
-            }
+        idx = if forward {
+            if idx + 1 < len { idx + 1 } else if wm.config.swipe.wrap_around { 0 } else { return .None }
         } else if idx > 0 {
             idx - 1
-        } else if wrap_around {
+        } else if wm.config.swipe.wrap_around {
             len - 1
         } else {
             return .None
         }
-        idx = next
         let ws = assigned[idx]
-        if !skip_empty || !wm.virtual_ws.windows_on(ws).is_empty() {
-            return .Some(ws)
-        }
+        if !wm.config.swipe.skip_empty || !wm.virtual_ws.windows_on(ws).is_empty() { return .Some(ws) }
     }
     .None
 }

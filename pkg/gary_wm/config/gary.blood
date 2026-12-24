@@ -376,33 +376,18 @@ pub fn parse_gary_color(text: str) -> Option<GaryColorRef> fails { Error } {
 }
 
 pub fn parse_gary_bar_expr(text: str) -> Option<i64> {
-    if text == "gary-bar" {
-        return .Some(0i64)
+    if text == "gary-bar" { return .Some(0i64) }
+    let neg: bool = text.starts_with("gary-bar-")
+    if !neg && !text.starts_with("gary-bar+") { return .None }
+    let rest: view str = text[9u64..text.len()]
+    if !all_ascii_digits(rest) { return .None }
+    let val: i64 = std.num.parse_i64(rest) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if neg {
+        if val == std.i64.MIN { return .None }
+        .Some(-val)
+    } else {
+        .Some(val)
     }
-    if text.starts_with("gary-bar+") {
-        let rest: view str = text[9u64..text.len()]
-        if !all_ascii_digits(rest) {
-            return .None
-        }
-        let val: i64 = std.num.parse_i64(rest) catch {
-            std.Malformed { .. } | std.Overflow { .. } => return .None
-        }
-        return .Some(val)
-    }
-    if text.starts_with("gary-bar-") {
-        let rest: view str = text[9u64..text.len()]
-        if !all_ascii_digits(rest) {
-            return .None
-        }
-        let val: i64 = std.num.parse_i64(rest) catch {
-            std.Malformed { .. } | std.Overflow { .. } => return .None
-        }
-        if val == std.i64.MIN {
-            return .None
-        }
-        return .Some(-val)
-    }
-    .None
 }
 
 pub fn clamp_inset_edge(raw: f64) -> i64 {
@@ -413,9 +398,7 @@ pub fn clamp_inset_edge(raw: f64) -> i64 {
 }
 
 pub fn parse_bar_height(json_text: str) -> Option<i64> {
-    let doc: std.json.Value = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => return .None
-    }
+    let doc: std.json.Value = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .None }
     let .Some(bar) = doc.get_view("bar") else { return .None }
     let .Some(h_val) = bar.get_view("height") else { return .None }
     let .Some(height) = h_val.as_f64() else { return .None }
@@ -425,648 +408,49 @@ pub fn parse_bar_height(json_text: str) -> Option<i64> {
     .Some(std.f64.round(height).to_i64())
 }
 
-priv const MAX_JSON_DEPTH: u64 = 64u64
-
-@derive(std.Copy, std.Eq)
-priv enum PidSlot {
-    Missing,
-    Null,
-    Valid { pid: u32 },
-    Invalid,
-}
-
-@derive(std.Copy)
-priv struct JsonCursor {
-    pos: u64,
-    depth: u64,
-}
-
-priv enum ParsedStr {
-    Slice { start: u64, end: u64 },
-    Owned(str),
-}
-
-@inline(always)
-priv fn parsed_str_eq(src: str, key: ParsedStr, expected: str) -> bool {
-    match key {
-        .Slice { start, end } => src[start..end] == expected,
-        .Owned(s) => s == expected,
+priv fn json_inset_edge(obj: view std.json.Value, key: str) -> i64 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => clamp_inset_edge(f),
+            .None => 0i64,
+        },
+        .None => 0i64,
     }
-}
-
-@inline(always)
-priv fn parsed_str_is_empty(key: ParsedStr) -> bool {
-    match key {
-        .Slice { start, end } => start == end,
-        .Owned(s) => s.is_empty(),
-    }
-}
-
-priv fn json_skip_ws(src: str, mut cur: JsonCursor) {
-    let n = src.len()
-    let p = cur.pos
-    while p < n {
-        let c = src.byte(p)
-        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
-            p += 1u64
-        } else {
-            break
-        }
-    }
-    cur.pos = p
-}
-
-priv fn json_eat_lit(src: str, mut cur: JsonCursor, lit: str) -> bool {
-    let end = cur.pos + lit.len()
-    if end > src.len() {
-        return false
-    }
-    for i in 0u64..lit.len() {
-        if src.byte(cur.pos + i) != lit.byte(i) {
-            return false
-        }
-    }
-    cur.pos = end
-    true
-}
-
-priv fn json_parse_hex4(src: str, mut cur: JsonCursor) -> Option<u32> {
-    if cur.pos + 4u64 > src.len() {
-        return .None
-    }
-    let v: u32 = 0u32
-    for i in 0u64..4u64 {
-        let c = src.byte(cur.pos + i)
-        let d: u32 = if c >= 48u8 && c <= 57u8 {
-            (c - 48u8).to_u32()
-        } else if c >= 97u8 && c <= 102u8 {
-            (c - 97u8 + 10u8).to_u32()
-        } else if c >= 65u8 && c <= 70u8 {
-            (c - 65u8 + 10u8).to_u32()
-        } else {
-            return .None
-        }
-        v = (v << 4u32) | d
-    }
-    cur.pos += 4u64
-    .Some(v)
-}
-
-priv fn json_parse_escape(src: str, mut cur: JsonCursor, mut out: std.bytes.Bytes) -> bool {
-    if cur.pos >= src.len() {
-        return false
-    }
-    let c = src.byte(cur.pos)
-    cur.pos += 1u64
-    match c {
-        34u8 => out.push_byte(34u8),
-        92u8 => out.push_byte(92u8),
-        47u8 => out.push_byte(47u8),
-        98u8 => out.push_byte(8u8),
-        102u8 => out.push_byte(12u8),
-        110u8 => out.push_byte(10u8),
-        114u8 => out.push_byte(13u8),
-        116u8 => out.push_byte(9u8),
-        117u8 => {
-            let .Some(code) = json_parse_hex4(src, mut cur) else { return false }
-            if code >= 0xD800u32 && code <= 0xDBFFu32 {
-                if cur.pos + 2u64 > src.len() || src.byte(cur.pos) != 92u8 || src.byte(cur.pos + 1u64) != 117u8 {
-                    return false
-                }
-                cur.pos += 2u64
-                let .Some(low) = json_parse_hex4(src, mut cur) else { return false }
-                if low < 0xDC00u32 || low > 0xDFFFu32 {
-                    return false
-                }
-                let cp = 0x10000u32 + (((code - 0xD800u32) << 10u32) | (low - 0xDC00u32))
-                let _ = out.push_scalar(cp)
-            } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
-                return false
-            } else {
-                let _ = out.push_scalar(code)
-            }
-        }
-        _ => return false,
-    }
-    true
-}
-
-priv fn json_parse_string(src: str, mut cur: JsonCursor) -> Option<ParsedStr> {
-    let n = src.len()
-    if cur.pos >= n || src.byte(cur.pos) != 34u8 {
-        return .None
-    }
-    cur.pos += 1u64
-    let seg = cur.pos
-    let p = cur.pos
-    while p < n {
-        let c = src.byte(p)
-        if c == 34u8 {
-            cur.pos = p + 1u64
-            return .Some(.Slice { start: seg, end: p })
-        }
-        if c < 32u8 {
-            return .None
-        }
-        if c == 92u8 {
-            let out = std.bytes.Bytes.with_capacity(32u64)
-            out.push_str_range(src, seg, p - seg)
-            cur.pos = p + 1u64
-            if !json_parse_escape(src, mut cur, mut out) {
-                return .None
-            }
-            seg = cur.pos
-            p = cur.pos
-            while p < n {
-                let c2 = src.byte(p)
-                if c2 == 34u8 {
-                    out.push_str_range(src, seg, p - seg)
-                    cur.pos = p + 1u64
-                    let s = out.into_str() catch { std.Malformed { .. } => return .None }
-                    return .Some(.Owned(move s))
-                }
-                if c2 < 32u8 {
-                    return .None
-                }
-                if c2 == 92u8 {
-                    out.push_str_range(src, seg, p - seg)
-                    cur.pos = p + 1u64
-                    if !json_parse_escape(src, mut cur, mut out) {
-                        return .None
-                    }
-                    seg = cur.pos
-                    p = cur.pos
-                } else {
-                    p += 1u64
-                }
-            }
-            return .None
-        }
-        p += 1u64
-    }
-    .None
-}
-
-priv fn json_skip_string(src: str, mut cur: JsonCursor) -> bool {
-    let n = src.len()
-    if cur.pos >= n || src.byte(cur.pos) != 34u8 {
-        return false
-    }
-    cur.pos += 1u64
-    let p = cur.pos
-    while p < n {
-        let c = src.byte(p)
-        if c == 34u8 {
-            cur.pos = p + 1u64
-            return true
-        }
-        if c < 32u8 {
-            return false
-        }
-        if c == 92u8 {
-            cur.pos = p + 1u64
-            let scratch = std.bytes.Bytes.with_capacity(8u64)
-            if !json_parse_escape(src, mut cur, mut scratch) {
-                return false
-            }
-            p = cur.pos
-        } else {
-            p += 1u64
-        }
-    }
-    false
-}
-
-priv fn json_eat_digits(src: str, mut cur: JsonCursor) -> bool {
-    let start = cur.pos
-    let n = src.len()
-    let p = start
-    while p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
-        p += 1u64
-    }
-    cur.pos = p
-    p > start
-}
-
-priv fn json_scan_number(src: str, mut cur: JsonCursor) -> Option<(u64, u64)> {
-    let start = cur.pos
-    let n = src.len()
-    if cur.pos < n && src.byte(cur.pos) == 45u8 {
-        cur.pos += 1u64
-    }
-    if cur.pos >= n {
-        return .None
-    }
-    let first = src.byte(cur.pos)
-    cur.pos += 1u64
-    if first == 48u8 {
-    } else if first >= 49u8 && first <= 57u8 {
-        let _ = json_eat_digits(src, mut cur)
-    } else {
-        return .None
-    }
-    if cur.pos < n && src.byte(cur.pos) == 46u8 {
-        cur.pos += 1u64
-        if !json_eat_digits(src, mut cur) {
-            return .None
-        }
-    }
-    if cur.pos < n && (src.byte(cur.pos) == 101u8 || src.byte(cur.pos) == 69u8) {
-        cur.pos += 1u64
-        if cur.pos < n && (src.byte(cur.pos) == 43u8 || src.byte(cur.pos) == 45u8) {
-            cur.pos += 1u64
-        }
-        if !json_eat_digits(src, mut cur) {
-            return .None
-        }
-    }
-    .Some((start, cur.pos))
-}
-
-priv fn json_skip_value(src: str, mut cur: JsonCursor) -> bool {
-    json_skip_ws(src, mut cur)
-    if cur.pos >= src.len() {
-        return false
-    }
-    match src.byte(cur.pos) {
-        34u8 => json_skip_string(src, mut cur),
-        123u8 => {
-            if cur.depth >= MAX_JSON_DEPTH {
-                return false
-            }
-            cur.pos += 1u64
-            cur.depth += 1u64
-            json_skip_ws(src, mut cur)
-            if cur.pos < src.len() && src.byte(cur.pos) == 125u8 {
-                cur.pos += 1u64
-                cur.depth -= 1u64
-                return true
-            }
-            while true {
-                json_skip_ws(src, mut cur)
-                if !json_skip_string(src, mut cur) { return false }
-                json_skip_ws(src, mut cur)
-                if cur.pos >= src.len() || src.byte(cur.pos) != 58u8 { return false }
-                cur.pos += 1u64
-                if !json_skip_value(src, mut cur) { return false }
-                json_skip_ws(src, mut cur)
-                if cur.pos >= src.len() { return false }
-                if src.byte(cur.pos) == 44u8 {
-                    cur.pos += 1u64
-                    continue
-                }
-                if src.byte(cur.pos) == 125u8 {
-                    cur.pos += 1u64
-                    cur.depth -= 1u64
-                    return true
-                }
-                return false
-            }
-            false
-        }
-        91u8 => {
-            if cur.depth >= MAX_JSON_DEPTH {
-                return false
-            }
-            cur.pos += 1u64
-            cur.depth += 1u64
-            json_skip_ws(src, mut cur)
-            if cur.pos < src.len() && src.byte(cur.pos) == 93u8 {
-                cur.pos += 1u64
-                cur.depth -= 1u64
-                return true
-            }
-            while true {
-                if !json_skip_value(src, mut cur) { return false }
-                json_skip_ws(src, mut cur)
-                if cur.pos >= src.len() { return false }
-                if src.byte(cur.pos) == 44u8 {
-                    cur.pos += 1u64
-                    continue
-                }
-                if src.byte(cur.pos) == 93u8 {
-                    cur.pos += 1u64
-                    cur.depth -= 1u64
-                    return true
-                }
-                return false
-            }
-            false
-        }
-        116u8 => json_eat_lit(src, mut cur, "true"),
-        102u8 => json_eat_lit(src, mut cur, "false"),
-        110u8 => json_eat_lit(src, mut cur, "null"),
-        c if c == 45u8 || (c >= 48u8 && c <= 57u8) => json_scan_number(src, mut cur).is_some(),
-        _ => false,
-    }
-}
-
-priv fn json_parse_pid(src: str, mut cur: JsonCursor) -> Option<PidSlot> {
-    json_skip_ws(src, mut cur)
-    if cur.pos >= src.len() {
-        return .None
-    }
-    let c = src.byte(cur.pos)
-    if c == 110u8 {
-        if !json_eat_lit(src, mut cur, "null") {
-            return .None
-        }
-        return .Some(.Null)
-    }
-    if c >= 49u8 && c <= 57u8 {
-        let p = cur.pos
-        let n = src.len()
-        let val: u64 = 0u64
-        let overflow = false
-        while p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
-            if !overflow {
-                val = val * 10u64 + (src.byte(p) - 48u8).to_u64()
-                if val > 4294967295u64 {
-                    overflow = true
-                }
-            }
-            p += 1u64
-        }
-        if p < n && (src.byte(p) == 46u8 || src.byte(p) == 101u8 || src.byte(p) == 69u8) {
-            if json_scan_number(src, mut cur).is_none() {
-                return .None
-            }
-            return .Some(.Invalid)
-        }
-        cur.pos = p
-        if overflow || val == 0u64 {
-            return .Some(.Invalid)
-        }
-        return .Some(.Valid { pid: val.to_u32() })
-    }
-    if c == 45u8 || c == 48u8 {
-        if json_scan_number(src, mut cur).is_none() {
-            return .None
-        }
-        return .Some(.Invalid)
-    }
-    if !json_skip_value(src, mut cur) {
-        return .None
-    }
-    .Some(.Invalid)
-}
-
-priv fn json_parse_edge(src: str, mut cur: JsonCursor) -> Option<i64> {
-    json_skip_ws(src, mut cur)
-    if cur.pos >= src.len() {
-        return .None
-    }
-    let c = src.byte(cur.pos)
-    if c >= 48u8 && c <= 57u8 {
-        let start = cur.pos
-        let p = start
-        let n = src.len()
-        if c == 48u8 {
-            p += 1u64
-            if p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
-                return .None
-            }
-            if p < n && (src.byte(p) == 46u8 || src.byte(p) == 101u8 || src.byte(p) == 69u8) {
-                let .Some((s, e)) = json_scan_number(src, mut cur) else { return .None }
-                let f: f64 = std.num.parse_f64(src[s..e]) catch {
-                    std.Malformed { .. } => return .Some(0i64)
-                }
-                return .Some(clamp_inset_edge(f))
-            }
-            cur.pos = p
-            return .Some(0i64)
-        }
-        let val: i64 = 0i64
-        let capped = false
-        while p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8 {
-            if !capped {
-                val = val * 10i64 + (src.byte(p) - 48u8).to_i64()
-                if val > MAX_BAR_HEIGHT.to_i64() {
-                    capped = true
-                }
-            }
-            p += 1u64
-        }
-        if p < n && (src.byte(p) == 46u8 || src.byte(p) == 101u8 || src.byte(p) == 69u8) {
-            let .Some((s, e)) = json_scan_number(src, mut cur) else { return .None }
-            let f: f64 = std.num.parse_f64(src[s..e]) catch {
-                std.Malformed { .. } => return .Some(0i64)
-            }
-            return .Some(clamp_inset_edge(f))
-        }
-        cur.pos = p
-        return .Some(if capped { 0i64 } else { val })
-    }
-    if c == 45u8 {
-        if json_scan_number(src, mut cur).is_none() {
-            return .None
-        }
-        return .Some(0i64)
-    }
-    if !json_skip_value(src, mut cur) {
-        return .None
-    }
-    .Some(0i64)
-}
-
-priv fn json_parse_screen_insets(src: str, mut cur: JsonCursor) -> Option<Option<ScreenInsets>> {
-    json_skip_ws(src, mut cur)
-    if cur.pos >= src.len() {
-        return .None
-    }
-    if src.byte(cur.pos) != 123u8 {
-        if !json_skip_value(src, mut cur) {
-            return .None
-        }
-        return .Some(.None)
-    }
-    if cur.depth >= MAX_JSON_DEPTH {
-        return .None
-    }
-    cur.pos += 1u64
-    cur.depth += 1u64
-    let top: i64 = 0i64
-    let bottom: i64 = 0i64
-    let left: i64 = 0i64
-    let right: i64 = 0i64
-    json_skip_ws(src, mut cur)
-    if cur.pos < src.len() && src.byte(cur.pos) == 125u8 {
-        cur.pos += 1u64
-        cur.depth -= 1u64
-        return .Some(.Some(ScreenInsets { top: 0i64, bottom: 0i64, left: 0i64, right: 0i64 }))
-    }
-    while true {
-        json_skip_ws(src, mut cur)
-        let .Some(key) = json_parse_string(src, mut cur) else { return .None }
-        json_skip_ws(src, mut cur)
-        if cur.pos >= src.len() || src.byte(cur.pos) != 58u8 {
-            return .None
-        }
-        cur.pos += 1u64
-        if parsed_str_eq(src, key, "top") {
-            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
-            top = v
-        } else if parsed_str_eq(src, key, "bottom") {
-            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
-            bottom = v
-        } else if parsed_str_eq(src, key, "left") {
-            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
-            left = v
-        } else if parsed_str_eq(src, key, "right") {
-            let .Some(v) = json_parse_edge(src, mut cur) else { return .None }
-            right = v
-        } else {
-            if !json_skip_value(src, mut cur) {
-                return .None
-            }
-        }
-        json_skip_ws(src, mut cur)
-        if cur.pos >= src.len() {
-            return .None
-        }
-        if src.byte(cur.pos) == 44u8 {
-            cur.pos += 1u64
-            continue
-        }
-        if src.byte(cur.pos) == 125u8 {
-            cur.pos += 1u64
-            cur.depth -= 1u64
-            return .Some(.Some(ScreenInsets {
-                top: top,
-                bottom: bottom,
-                left: left,
-                right: right,
-            }))
-        }
-        return .None
-    }
-    .None
 }
 
 pub fn parse_insets(json_text: str) -> Option<GaryInsets> {
-    let cur = JsonCursor { pos: 0u64, depth: 0u64 }
-    json_skip_ws(json_text, mut cur)
-    if cur.pos >= json_text.len() || json_text.byte(cur.pos) != 123u8 {
-        return .None
+    let doc: std.json.Value = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .None }
+    if !doc.is_object() { return .None }
+    let pid: Option<u32> = match doc.get_view("pid") {
+        .None => .None,
+        .Some(v) if v.is_null() => .None,
+        .Some(v) => match v.as_u64() {
+            .Some(n) if n >= 1u64 && n <= std.u32.MAX.to_u64() => .Some(n.to_u32()),
+            _ => return .None,
+        },
     }
-    cur.pos += 1u64
-    cur.depth = 1u64
-    let pid_slot: PidSlot = .Missing
-    let displays: Option<std.OrderedMap<str, ScreenInsets>> = .None
-    json_skip_ws(json_text, mut cur)
-    if cur.pos < json_text.len() && json_text.byte(cur.pos) == 125u8 {
-        cur.pos += 1u64
-        cur.depth = 0u64
-    } else {
-        while true {
-            json_skip_ws(json_text, mut cur)
-            let .Some(key) = json_parse_string(json_text, mut cur) else { return .None }
-            json_skip_ws(json_text, mut cur)
-            if cur.pos >= json_text.len() || json_text.byte(cur.pos) != 58u8 {
-                return .None
+    let .Some(disp_val) = doc.get_view("displays") else { return .None }
+    let .Object { keys, values } = disp_val else { return .None }
+    let displays: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let dk: view str = keys[i]
+        if dk.is_empty() { continue }
+        let dv: view std.json.Value = values[i]
+        if dv.is_object() {
+            let ins = ScreenInsets {
+                top: json_inset_edge(dv, "top"),
+                bottom: json_inset_edge(dv, "bottom"),
+                left: json_inset_edge(dv, "left"),
+                right: json_inset_edge(dv, "right"),
             }
-            cur.pos += 1u64
-            if parsed_str_eq(json_text, key, "pid") {
-                let .Some(slot) = json_parse_pid(json_text, mut cur) else { return .None }
-                pid_slot = slot
-            } else if parsed_str_eq(json_text, key, "displays") {
-                json_skip_ws(json_text, mut cur)
-                if cur.pos < json_text.len() && json_text.byte(cur.pos) == 123u8 {
-                    if cur.depth >= MAX_JSON_DEPTH {
-                        return .None
-                    }
-                    cur.pos += 1u64
-                    cur.depth += 1u64
-                    let m: std.OrderedMap<str, ScreenInsets> = std.OrderedMap.with_capacity(4u64)
-                    json_skip_ws(json_text, mut cur)
-                    if cur.pos < json_text.len() && json_text.byte(cur.pos) == 125u8 {
-                        cur.pos += 1u64
-                        cur.depth -= 1u64
-                    } else {
-                        while true {
-                            json_skip_ws(json_text, mut cur)
-                            let .Some(dkey) = json_parse_string(json_text, mut cur) else { return .None }
-                            json_skip_ws(json_text, mut cur)
-                            if cur.pos >= json_text.len() || json_text.byte(cur.pos) != 58u8 {
-                                return .None
-                            }
-                            cur.pos += 1u64
-                            let .Some(ins_opt) = json_parse_screen_insets(json_text, mut cur) else { return .None }
-                            if !parsed_str_is_empty(dkey) {
-                                match ins_opt {
-                                    .Some(ins) if !ins.is_empty() => {
-                                        let owned_id: str = match move dkey {
-                                            .Slice { start, end } => json_text[start..end].clone(),
-                                            .Owned(s) => move s,
-                                        }
-                                        m.insert(move owned_id, ins)
-                                    }
-                                    _ => {
-                                        match dkey {
-                                            .Slice { start, end } => { let _ = m.remove(json_text[start..end]) }
-                                            .Owned(s) => { let _ = m.remove(s) }
-                                        }
-                                    }
-                                }
-                            }
-                            json_skip_ws(json_text, mut cur)
-                            if cur.pos >= json_text.len() {
-                                return .None
-                            }
-                            if json_text.byte(cur.pos) == 44u8 {
-                                cur.pos += 1u64
-                                continue
-                            }
-                            if json_text.byte(cur.pos) == 125u8 {
-                                cur.pos += 1u64
-                                cur.depth -= 1u64
-                                break
-                            }
-                            return .None
-                        }
-                    }
-                    displays = .Some(move m)
-                } else {
-                    if !json_skip_value(json_text, mut cur) {
-                        return .None
-                    }
-                    displays = .None
-                }
+            if !ins.is_empty() {
+                displays.insert(dk.to_owned(), ins)
             } else {
-                if !json_skip_value(json_text, mut cur) {
-                    return .None
-                }
+                let _ = displays.remove(dk)
             }
-            json_skip_ws(json_text, mut cur)
-            if cur.pos >= json_text.len() {
-                return .None
-            }
-            if json_text.byte(cur.pos) == 44u8 {
-                cur.pos += 1u64
-                continue
-            }
-            if json_text.byte(cur.pos) == 125u8 {
-                cur.pos += 1u64
-                cur.depth -= 1u64
-                break
-            }
-            return .None
+        } else {
+            let _ = displays.remove(dk)
         }
     }
-    json_skip_ws(json_text, mut cur)
-    if cur.pos != json_text.len() {
-        return .None
-    }
-    let pid: Option<u32> = match pid_slot {
-        .Missing | .Null => .None,
-        .Valid { pid: n } => .Some(n),
-        .Invalid => return .None,
-    }
-    let .Some(disp_map) = displays else {
-        return .None
-    }
-    .Some(GaryInsets {
-        pid: pid,
-        displays: move disp_map,
-    })
+    .Some(GaryInsets { pid: pid, displays: move displays })
 }

@@ -164,40 +164,36 @@ priv fn write_str_view(mut buf: std.bytes.Bytes, s: view str) {
 }
 
 @inline(always)
-priv fn finalize_frame(mut buf: std.bytes.Bytes, start: u64) {
-    let payload_len: u64 = buf.len() - start - HEADER_BYTES
-    buf.put_u32_le(start, payload_len.to_u32())
+priv fn begin_bus_frame(tag: u8, cap: u64) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    buf.push_u32_le(0u32)
+    buf.push_byte(WIRE_VERSION)
+    buf.push_byte(tag)
+    buf
+}
+
+@inline(always)
+priv fn finish_bus_frame(move buf: std.bytes.Bytes) -> Vec<u8> {
+    let payload_len: u64 = buf.len() - HEADER_BYTES
+    buf.put_u32_le(0u64, payload_len.to_u32())
+    buf.into_vec()
 }
 
 pub fn encode_hello(name: str) -> Vec<u8> {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    buf.push_u32_le(0u32)
-    buf.push_byte(WIRE_VERSION)
-    buf.push_byte(TAG_REQ_HELLO)
+    let buf = begin_bus_frame(TAG_REQ_HELLO, 32u64)
     write_str_view(mut buf, name)
-    finalize_frame(mut buf, 0u64)
-    buf.into_vec()
+    finish_bus_frame(move buf)
 }
 
 pub fn encode_subscribe_wm() -> Vec<u8> {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
-    buf.push_u32_le(0u32)
-    buf.push_byte(WIRE_VERSION)
-    buf.push_byte(TAG_REQ_SET_SUBSCRIPTIONS)
+    let buf = begin_bus_frame(TAG_REQ_SET_SUBSCRIPTIONS, 16u64)
     buf.push_u32_le(4u32)
-    buf.push_byte(TOPIC_THEME)
-    buf.push_byte(TOPIC_DISPLAYS)
-    buf.push_byte(TOPIC_INSETS)
-    buf.push_byte(TOPIC_WALLPAPER)
-    finalize_frame(mut buf, 0u64)
-    buf.into_vec()
+    buf.push_bytes([TOPIC_THEME, TOPIC_DISPLAYS, TOPIC_INSETS, TOPIC_WALLPAPER])
+    finish_bus_frame(move buf)
 }
 
 pub fn encode_update_workspaces(entries: [GaryBusWorkspaceEntry]) -> Vec<u8> {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
-    buf.push_u32_le(0u32)
-    buf.push_byte(WIRE_VERSION)
-    buf.push_byte(TAG_REQ_UPDATE_WORKSPACES)
+    let buf = begin_bus_frame(TAG_REQ_UPDATE_WORKSPACES, 64u64)
     buf.push_u32_le(entries.len().to_u32())
     for i in 0u64..entries.len() {
         let ws: GaryBusWorkspaceEntry = entries[i]
@@ -207,15 +203,11 @@ pub fn encode_update_workspaces(entries: [GaryBusWorkspaceEntry]) -> Vec<u8> {
         write_bool(mut buf, ws.visible)
         write_bool(mut buf, ws.occupied)
     }
-    finalize_frame(mut buf, 0u64)
-    buf.into_vec()
+    finish_bus_frame(move buf)
 }
 
 pub fn encode_update_focus(focus: Option<GaryBusFocusInfo>) -> Vec<u8> {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
-    buf.push_u32_le(0u32)
-    buf.push_byte(WIRE_VERSION)
-    buf.push_byte(TAG_REQ_UPDATE_FOCUS)
+    let buf = begin_bus_frame(TAG_REQ_UPDATE_FOCUS, 64u64)
     match focus {
         .None => buf.push_byte(0u8),
         .Some(f) => {
@@ -227,8 +219,7 @@ pub fn encode_update_focus(focus: Option<GaryBusFocusInfo>) -> Vec<u8> {
             write_str_view(mut buf, f.title)
         }
     }
-    finalize_frame(mut buf, 0u64)
-    buf.into_vec()
+    finish_bus_frame(move buf)
 }
 
 @derive(std.Copy, std.Eq, std.Show)
@@ -254,77 +245,40 @@ pub fn GaryBusDecoder.new() -> GaryBusDecoder {
     }
 }
 
-pub fn GaryBusDecoder.with_max_frame_bytes(max_frame_bytes: u32) -> Result<GaryBusDecoder, BusWireError> {
-    if max_frame_bytes < MIN_PAYLOAD_BYTES {
-        return .Err(.FrameTooShort)
-    }
-    if max_frame_bytes > MAX_FRAME_BYTES {
-        return .Err(.FrameTooLarge)
-    }
-    let max_total: u64 = HEADER_BYTES + max_frame_bytes.to_u64()
-    .Ok(GaryBusDecoder {
-        buf: std.bytes.Bytes.new(),
-        max_frame_bytes: max_frame_bytes,
-        max_buffer_bytes: max_total * 2u64,
-        state: .Active,
-    })
-}
+pub fn GaryBusDecoder.buffered_len(dec: GaryBusDecoder) -> u64 { dec.buf.len() }
 
-pub fn GaryBusDecoder.buffered_len(dec: GaryBusDecoder) -> u64 {
-    dec.buf.len()
-}
-
-pub fn GaryBusDecoder.is_failed(dec: GaryBusDecoder) -> bool {
-    dec.state is .Failed { .. }
-}
+pub fn GaryBusDecoder.is_failed(dec: GaryBusDecoder) -> bool { dec.state is .Failed { .. } }
 
 pub fn GaryBusDecoder.reset(mut dec: GaryBusDecoder) {
     dec.buf.clear()
     dec.state = .Active
 }
 
+priv fn GaryBusDecoder.fail_with(mut dec: GaryBusDecoder, err: BusWireError) -> BusWireError {
+    dec.buf.clear()
+    dec.state = .Failed { error: err }
+    err
+}
+
 pub fn GaryBusDecoder.push_bytes(mut dec: GaryBusDecoder, bytes: [u8]) -> Result<(), BusWireError> {
-    match dec.state {
-        .Failed { error } => return .Err(error),
-        .Active => {}
-    }
-    if bytes.is_empty() {
-        return .Ok(())
-    }
-    let cur: u64 = dec.buf.len()
-    if bytes.len() > dec.max_buffer_bytes - cur {
-        dec.buf.clear()
-        dec.state = .Failed { error: .FrameTooLarge }
-        return .Err(.FrameTooLarge)
+    if dec.state is .Failed { error } { return .Err(error) }
+    if bytes.is_empty() { return .Ok(()) }
+    if bytes.len() > dec.max_buffer_bytes - dec.buf.len() {
+        return .Err(dec.fail_with(.FrameTooLarge))
     }
     dec.buf.push_bytes(bytes)
     .Ok(())
 }
 
 pub fn GaryBusDecoder.next_frame(mut dec: GaryBusDecoder) -> Result<Option<Vec<u8>>, BusWireError> {
-    match dec.state {
-        .Failed { error } => return .Err(error),
-        .Active => {}
-    }
+    if dec.state is .Failed { error } { return .Err(error) }
     let avail: u64 = dec.buf.len()
-    if avail < HEADER_BYTES {
-        return .Ok(.None)
-    }
+    if avail < HEADER_BYTES { return .Ok(.None) }
     let payload_len: u32 = std.bytes.load_u32_le(dec.buf.view_of(), 0u64)
-    if payload_len < MIN_PAYLOAD_BYTES {
-        dec.buf.clear()
-        dec.state = .Failed { error: .FrameTooShort }
-        return .Err(.FrameTooShort)
-    }
-    if payload_len > dec.max_frame_bytes {
-        dec.buf.clear()
-        dec.state = .Failed { error: .FrameTooLarge }
-        return .Err(.FrameTooLarge)
-    }
+    if payload_len < MIN_PAYLOAD_BYTES { return .Err(dec.fail_with(.FrameTooShort)) }
+    if payload_len > dec.max_frame_bytes { return .Err(dec.fail_with(.FrameTooLarge)) }
     let total_len: u64 = HEADER_BYTES + payload_len.to_u64()
-    if avail < total_len {
-        return .Ok(.None)
-    }
+    if avail < total_len { return .Ok(.None) }
     let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
     frame.push_bytes(dec.buf.view_range(0u64, total_len))
     dec.buf.consume(total_len)
@@ -367,45 +321,26 @@ pub fn GaryBusDecoder.check_invariants(dec: GaryBusDecoder) -> Result<(), gary_w
 }
 
 @inline(always)
-priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { BusWireError } {
-    match r.u8() {
-        .Some(v) => v,
-        .None => fail .Truncated,
-    }
+priv fn req<T: std.Copy>(move v: Option<T>) -> T fails { BusWireError } {
+    match move v { .Some(x) => x, .None => fail .Truncated }
 }
+
+@inline(always)
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { BusWireError } { req(r.u8())? }
 
 @inline(always)
 priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { BusWireError } {
-    match read_u8(mut r)? {
-        0u8 => false,
-        1u8 => true,
-        _ => fail .InvalidField,
-    }
+    match read_u8(mut r)? { 0u8 => false, 1u8 => true, _ => fail .InvalidField }
 }
 
 @inline(always)
-priv fn read_u16_le(mut r: std.bytes.Reader) -> u16 fails { BusWireError } {
-    match r.u16_le() {
-        .Some(v) => v,
-        .None => fail .Truncated,
-    }
-}
+priv fn read_u16_le(mut r: std.bytes.Reader) -> u16 fails { BusWireError } { req(r.u16_le())? }
 
 @inline(always)
-priv fn read_u32_le(mut r: std.bytes.Reader) -> u32 fails { BusWireError } {
-    match r.u32_le() {
-        .Some(v) => v,
-        .None => fail .Truncated,
-    }
-}
+priv fn read_u32_le(mut r: std.bytes.Reader) -> u32 fails { BusWireError } { req(r.u32_le())? }
 
 @inline(always)
-priv fn read_u64_le(mut r: std.bytes.Reader) -> u64 fails { BusWireError } {
-    match r.u64_le() {
-        .Some(v) => v,
-        .None => fail .Truncated,
-    }
-}
+priv fn read_u64_le(mut r: std.bytes.Reader) -> u64 fails { BusWireError } { req(r.u64_le())? }
 
 @inline(always)
 priv fn read_f64_le(mut r: std.bytes.Reader) -> f64 fails { BusWireError } {
@@ -415,35 +350,21 @@ priv fn read_f64_le(mut r: std.bytes.Reader) -> f64 fails { BusWireError } {
 @inline(always)
 priv fn read_count(mut r: std.bytes.Reader) -> u64 fails { BusWireError } {
     let n: u32 = read_u32_le(mut r)?
-    if n > MAX_COLLECTION_ITEMS {
-        fail .TooManyItems
-    }
+    if n > MAX_COLLECTION_ITEMS { fail .TooManyItems }
     let count: u64 = n.to_u64()
-    if count > r.remaining() {
-        fail .Truncated
-    }
+    if count > r.remaining() { fail .Truncated }
     count
 }
 
 priv fn read_str(mut r: std.bytes.Reader) -> str fails { BusWireError } {
     let n: u32 = read_u32_le(mut r)?
-    if n > MAX_STRING_BYTES {
-        fail .TooManyItems
-    }
-    let .Some(raw) = r.take(n.to_u64()) else {
-        fail .Truncated
-    }
-    std.text.from_utf8_slice(raw) catch {
-        std.Malformed { .. } => fail .InvalidUtf8
-    }
+    if n > MAX_STRING_BYTES { fail .TooManyItems }
+    let .Some(raw) = r.take(n.to_u64()) else { fail .Truncated }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .InvalidUtf8 }
 }
 
 priv fn read_opt_str(mut r: std.bytes.Reader) -> Option<str> fails { BusWireError } {
-    if read_bool(mut r)? {
-        .Some(read_str(mut r)?)
-    } else {
-        .None
-    }
+    if read_bool(mut r)? { .Some(read_str(mut r)?) } else { .None }
 }
 
 @inline(always)

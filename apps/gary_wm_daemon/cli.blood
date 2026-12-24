@@ -1,97 +1,37 @@
 namespace gary_wm_daemon
 
 priv const LOG_LIMIT_BYTES: u64 = 5_000_000u64
-
-priv const LOCAL_COMMANDS: [str; 10] = [
-    "app",
-    "recover",
-    "debug",
-    "doctor",
-    "help",
-    "--help",
-    "-h",
-    "version",
-    "--version",
-    "-v",
-]
-
+priv const LOCAL_COMMANDS: [str; 10] = ["app", "recover", "debug", "doctor", "help", "--help", "-h", "version", "--version", "-v"]
 priv const DEBUG_USAGE: str = "usage: gary-wm debug events|windows|ax-close <id>|ax-minimize <id>|ax-unminimize <id>|ax-frame <id> <x> <y> <w> <h>|hide-app <pid>|unhide-app <pid>\n"
 priv const NOT_REGISTERED: str = "debug: could not register for WindowServer notifications\n"
-
-priv const DEBUG_ACTIONS: [str; 6] = [
-    "ax-close",
-    "ax-minimize",
-    "ax-unminimize",
-    "ax-frame",
-    "hide-app",
-    "unhide-app",
-]
+priv const DEBUG_ACTIONS: [str; 6] = ["ax-close", "ax-minimize", "ax-unminimize", "ax-frame", "hide-app", "unhide-app"]
 
 priv fn word_of(arg: str, words: [str]) -> Option<str> {
-    for w in words {
-        if gary_wm.types.text_equal(arg, w) {
-            return .Some(w.clone())
-        }
-    }
+    for w in words { if arg == w { return .Some(w.clone()) } }
     .None
 }
 
-priv fn other_tilers(names: [str]) -> Vec<str> {
-    gary_wm.core.tilers_named(names)
-}
+priv fn other_tilers(names: [str]) -> Vec<str> { gary_wm.core.tilers_named(names) }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
-pub enum ExitStatus {
-    Success,
-    Failure,
-    Usage,
-}
+pub enum ExitStatus { Success, Failure, Usage }
 
-pub fn ExitStatus.code(s: ExitStatus) -> u8 {
-    match s {
-        .Success => 0u8,
-        .Failure => 1u8,
-        .Usage => 64u8,
-    }
-}
+pub fn ExitStatus.code(s: ExitStatus) -> u8 { match s { .Success => 0u8, .Failure => 1u8, .Usage => 64u8 } }
 
 @derive(std.Eq, std.Show)
-pub struct Bundle {
-    identifier: Option<str>,
-    short_version: Option<str>,
-    build: Option<str>,
-}
+pub struct Bundle { identifier: Option<str> = .None, short_version: Option<str> = .None, build: Option<str> = .None }
 
-priv fn empty_bundle() -> Bundle {
-    Bundle {
-        identifier: .None,
-        short_version: .None,
-        build: .None,
-    }
-}
+priv fn empty_bundle() -> Bundle { Bundle {} }
 
 @derive(std.Eq, std.Show)
-pub struct Environment {
-    home: str,
-    temp_dir: str,
-    current_dir: str,
-    bundle: Bundle,
-}
+pub struct Environment { home: str, temp_dir: str, current_dir: str, bundle: Bundle }
 
 @derive(std.Eq, std.Show)
-pub struct Paths {
-    socket: str,
-    config: str,
-    log: str,
-}
+pub struct Paths { socket: str, config: str, log: str }
 
 pub fn Paths.new(env: Environment) -> Paths {
     let trimmed = trim_trailing_slashes(env.temp_dir)
-    let base = if trimmed.is_empty() && env.temp_dir.starts_with("/") {
-        "/"
-    } else {
-        trimmed
-    }
+    let base = if trimmed.is_empty() && env.temp_dir.starts_with("/") { "/" } else { trimmed }
     Paths {
         socket: std.path.join(base, "gary-wm.sock"),
         config: gary_wm.config.default_config_path(env.home),
@@ -99,11 +39,7 @@ pub fn Paths.new(env: Environment) -> Paths {
     }
 }
 
-priv fn version_text(b: Bundle) -> str {
-    let ver = b.short_version ?? "dev"
-    let build = b.build ?? "0"
-    "gary-wm $ver ($build)\n"
-}
+priv fn version_text(b: Bundle) -> str { "gary-wm ${b.short_version ?? "dev"} (${b.build ?? "0"})\n" }
 
 priv service CliHost {
     fn stdout(text: str) -> bool
@@ -115,40 +51,20 @@ priv service CliHost {
     fn launch(paths: Paths) -> ExitStatus
 }
 
-priv fn fail_cli(text: str) -> ExitStatus needs { CliHost } {
-    CliHost.stderr(text)
-    .Failure
-}
+priv fn fail_cli(text: str) -> ExitStatus needs { CliHost } { CliHost.stderr(text); .Failure }
 
 priv fn deliver_reply(reply: gary_wm.socket.Reply) -> ExitStatus needs { CliHost } {
     match reply {
-        .Ok(t) => {
-            if !t.is_empty() {
-                let _ = CliHost.stdout("$t\n")
-            }
-            .Success
-        }
-        .Error(t) => {
-            if !t.is_empty() {
-                CliHost.stderr("$t\n")
-            }
-            .Failure
-        }
+        .Ok(t) => { if !t.is_empty() { let _ = CliHost.stdout("$t\n") }; .Success }
+        .Error(t) => { if !t.is_empty() { CliHost.stderr("$t\n") }; .Failure }
     }
 }
 
-priv enum CliOutcome {
-    Done(ExitStatus),
-    LaunchDaemon(Paths),
-}
+priv enum CliOutcome { Done(ExitStatus), LaunchDaemon(Paths) }
 
 priv fn prepare_launch_app(paths: Paths) -> CliOutcome needs { CliHost, std.os.Libc, std.sys.Fs } {
-    if gary_wm.socket.app_is_running(paths.socket) {
-        return .Done(fail_cli("gary-wm: already running (${paths.socket})\n"))
-    }
-    provide { FsSource } {
-        gary_wm.config.write_default_if_missing(paths.config)
-    }
+    if gary_wm.socket.app_is_running(paths.socket) { return .Done(fail_cli("gary-wm: already running (${paths.socket})\n")) }
+    provide { FsSource } { gary_wm.config.write_default_if_missing(paths.config) }
     .LaunchDaemon(paths.clone())
 }
 
@@ -160,25 +76,15 @@ priv fn send_cli(line: str, paths: Paths) -> ExitStatus needs { CliHost, std.os.
 }
 
 priv fn subscribe_cli(line: str, paths: Paths) -> ExitStatus needs { CliHost, std.os.Libc } {
-    let sub = gary_wm.socket.subscribe(line, paths.socket)
-    match move sub {
+    match move gary_wm.socket.subscribe(line, paths.socket) {
         .None => fail_cli("gary-wm: app is not running (${paths.socket})\n"),
         .Some(.Err(r)) => deliver_reply(r),
-        .Some(.Ok(lines)) => {
-            let l = move lines
+        .Some(.Ok(l)) => {
             loop {
                 match l.next_line() {
                     .None => break,
-                    .Some(.Ok(text)) => {
-                        if !CliHost.stdout("$text\n") {
-                            l.close()
-                            return .Success
-                        }
-                    }
-                    .Some(.Err(e)) => {
-                        l.close()
-                        return fail_cli("gary-wm: ${std.text.show(e)}\n")
-                    }
+                    .Some(.Ok(text)) => if !CliHost.stdout("$text\n") { l.close(); return .Success },
+                    .Some(.Err(e)) => { l.close(); return fail_cli("gary-wm: ${std.text.show(e)}\n") }
                 }
             }
             l.close()
@@ -187,53 +93,32 @@ priv fn subscribe_cli(line: str, paths: Paths) -> ExitStatus needs { CliHost, st
     }
 }
 
-priv fn run_cli_outcome(
-    args: [str],
-    env: Environment,
-) -> CliOutcome needs { CliHost, std.sys.Fs, std.sys.Clock, std.os.Libc, gary_wm.macos.MacBridges } {
-    if args.len() == 2u64 && gary_wm.types.text_equal(args[0u64], "--recover-parked") {
-        return .Done(run_recover_parked(args[1u64]))
-    }
+priv fn run_cli_outcome(args: [str], env: Environment) -> CliOutcome needs { CliHost, std.sys.Fs, std.sys.Clock, std.os.Libc, gary_wm.macos.MacBridges } {
+    if args.len() == 2u64 && args[0u64] == "--recover-parked" { return .Done(run_recover_parked(args[1u64])) }
     let paths = Paths.new(env)
     if args.is_empty() {
-        if env.bundle.identifier.is_none() {
-            CliHost.stderr(gary_wm.commands.USAGE)
-            return .Done(.Usage)
-        }
+        if env.bundle.identifier.is_none() { CliHost.stderr(gary_wm.commands.USAGE); return .Done(.Usage) }
         if CliHost.stdout_is_discarded() {
             let sz: u64 = try {
                 let meta = std.sys.Fs.lstat(paths.log)?
                 if meta.kind == .File || meta.kind == .Symlink { meta.len } else { 0u64 }
-            } catch {
-                std.sys.IoError { .. } => 0u64
-            }
-            if sz > LOG_LIMIT_BYTES {
-                let _ = remove_file_best_effort(paths.log)
-            }
+            } catch { std.sys.IoError { .. } => 0u64 }
+            if sz > LOG_LIMIT_BYTES { let _ = remove_file_best_effort(paths.log) }
             CliHost.redirect_output(paths.log)
         }
         return prepare_launch_app(paths)
     }
-    let command = args[0u64]
     let rest: [str] = args[1u64..args.len()]
-    let matched = word_of(command, LOCAL_COMMANDS) ?? ""
-    match matched {
+    match word_of(args[0u64], LOCAL_COMMANDS) ?? "" {
         "app" => prepare_launch_app(paths),
         "recover" => .Done(send_cli("recover", paths)),
         "debug" => .Done(run_debug(rest)),
         "doctor" => .Done(run_doctor(rest, paths, env)),
-        "help" | "--help" | "-h" => {
-            let _ = CliHost.stdout(gary_wm.commands.help_text(paths.socket))
-            .Done(.Success)
-        }
-        "version" | "--version" | "-v" => {
-            let _ = CliHost.stdout(version_text(env.bundle))
-            .Done(.Success)
-        }
+        "help" | "--help" | "-h" => { let _ = CliHost.stdout(gary_wm.commands.help_text(paths.socket)); .Done(.Success) }
+        "version" | "--version" | "-v" => { let _ = CliHost.stdout(version_text(env.bundle)); .Done(.Success) }
         _ => {
             let line = gary_wm.commands.line(args)
-            let parsed = try gary_wm.commands.Command.parse(line)
-            match parsed {
+            match try gary_wm.commands.Command.parse(line) {
                 .Ok(.Subscribe(_)) => .Done(subscribe_cli(line, paths)),
                 .Ok(_) => .Done(send_cli(line, paths)),
                 .Err(e) => .Done(fail_cli("gary-wm: ${std.text.show(e)}\n")),
@@ -242,20 +127,12 @@ priv fn run_cli_outcome(
     }
 }
 
-priv fn run_cli(
-    args: [str],
-    env: Environment,
-) -> ExitStatus needs { CliHost, std.sys.Fs, std.sys.Clock, std.os.Libc, gary_wm.macos.MacBridges } {
-    match run_cli_outcome(args, env) {
-        .Done(s) => s,
-        .LaunchDaemon(p) => CliHost.launch(p),
-    }
+priv fn run_cli(args: [str], env: Environment) -> ExitStatus needs { CliHost, std.sys.Fs, std.sys.Clock, std.os.Libc, gary_wm.macos.MacBridges } {
+    match run_cli_outcome(args, env) { .Done(s) => s, .LaunchDaemon(p) => CliHost.launch(p) }
 }
 
 priv fn window_el(number: i32) -> Option<gary_wm.macos.AxElement> needs { gary_wm.macos.MacSpi, gary_wm.macos.MacAx, gary_wm.macos.MacSys } {
-    if number <= 0i32 {
-        return .None
-    }
+    if number <= 0i32 { return .None }
     let .Some(id) = gary_wm.types.WindowId.new(number.to_u32()) else { return .None }
     let .Some(info) = gary_wm.macos.Connection.query().window_info(id) else { return .None }
     let .Some(pid) = info.pid else { return .None }
@@ -269,25 +146,19 @@ priv fn perform_debug(name: str, n: i32, vals: [f64]) -> bool needs { gary_wm.ma
             let .Some(el) = window_el(n) else { return false }
             let btn_res = try el.element(.CloseButton)
             el.close()
-            let btn = match move btn_res {
-                .Ok(.Some(b)) => move b,
-                .Ok(.None) | .Err(_) => return false,
-            }
+            let btn = match move btn_res { .Ok(.Some(b)) => move b, .Ok(.None) | .Err(_) => return false }
             let ok = (try btn.perform(.Press)).is_ok()
             btn.close()
             ok
         }
         "ax-minimize" | "ax-unminimize" => {
             let .Some(el) = window_el(n) else { return false }
-            let want = name == "ax-minimize"
-            let ok = (try el.set_bool(.Minimized, want)).is_ok()
+            let ok = (try el.set_bool(.Minimized, name == "ax-minimize")).is_ok()
             el.close()
             ok
         }
         "ax-frame" => {
-            if vals.len() != 4u64 {
-                return false
-            }
+            if vals.len() != 4u64 { return false }
             let .Some(el) = window_el(n) else { return false }
             let f = gary_wm.types.Rect.new(vals[0u64], vals[1u64], vals[2u64], vals[3u64])
             let ok = (try el.set_position(f.origin)).is_ok() && (try el.set_size(f.size)).is_ok()
@@ -297,8 +168,7 @@ priv fn perform_debug(name: str, n: i32, vals: [f64]) -> bool needs { gary_wm.ma
         "hide-app" | "unhide-app" => {
             let .Some(p) = gary_wm.types.Pid.new(n) else { return false }
             let app = gary_wm.macos.AxElement.application(p)
-            let want = name == "hide-app"
-            let ok = (try app.set_bool(.Hidden, want)).is_ok()
+            let ok = (try app.set_bool(.Hidden, name == "hide-app")).is_ok()
             app.close()
             ok
         }
@@ -308,27 +178,15 @@ priv fn perform_debug(name: str, n: i32, vals: [f64]) -> bool needs { gary_wm.ma
 
 priv fn sky_kind_name(kind: gary_wm.core.SkyKind) -> str {
     match kind {
-        .WindowUpdate => "update",
-        .WindowClose => "close",
-        .WindowMove => "move",
-        .WindowResize => "resize",
-        .WindowReorder => "reorder",
-        .WindowLevel => "level",
-        .WindowUnhide => "unhide",
-        .WindowHide => "hide",
-        .WindowTitle => "title",
-        .WindowCreate => "create",
-        .WindowDestroy => "destroy",
-        .SpaceCreated => "space-created",
-        .SpaceDestroyed => "space-destroyed",
-        .SpaceChange => "space-change",
-        .FrontApp => "front-app",
+        .WindowUpdate => "update", .WindowClose => "close", .WindowMove => "move",
+        .WindowResize => "resize", .WindowReorder => "reorder", .WindowLevel => "level",
+        .WindowUnhide => "unhide", .WindowHide => "hide", .WindowTitle => "title",
+        .WindowCreate => "create", .WindowDestroy => "destroy", .SpaceCreated => "space-created",
+        .SpaceDestroyed => "space-destroyed", .SpaceChange => "space-change", .FrontApp => "front-app",
     }
 }
 
-priv fn safe_f64_to_i64(v: f64) -> i64 {
-    if v.is_nan() { 0i64 } else { v.to_i64() }
-}
+priv fn safe_f64_to_i64(v: f64) -> i64 { if v.is_nan() { 0i64 } else { v.to_i64() } }
 
 priv fn describe_window(w: gary_wm.core.Window) -> str {
     let flags: Vec<str> = []
@@ -338,47 +196,34 @@ priv fn describe_window(w: gary_wm.core.Window) -> str {
     if !w.visible { flags.push("non-visible") }
     if !w.document { flags.push("non-document") }
     let f = w.frame
-    let sp = gary_wm.types.SpaceId.raw(w.space)
-    let rad = safe_f64_to_i64(w.corner_radius)
-    let x = safe_f64_to_i64(f.min_x())
-    let y = safe_f64_to_i64(f.min_y())
-    let wi = safe_f64_to_i64(f.width())
-    let h = safe_f64_to_i64(f.height())
-    let app = w.app_name ?? "?"
-    let bid = w.bundle_id ?? ""
-    let flag_s = std.text.join(flags, ",")
-    "wid=${w.id.get()} pid=${w.pid.get()} space=$sp level=${w.level} radius=$rad $x,$y ${wi}x$h [$flag_s] $app $bid"
+    "wid=${w.id.get()} pid=${w.pid.get()} space=${gary_wm.types.SpaceId.raw(w.space)} level=${w.level} radius=${safe_f64_to_i64(w.corner_radius)} ${safe_f64_to_i64(f.min_x())},${safe_f64_to_i64(f.min_y())} ${safe_f64_to_i64(f.width())}x${safe_f64_to_i64(f.height())} [${std.text.join(flags, ",")}] ${w.app_name ?? "?"} ${w.bundle_id ?? ""}"
 }
 
 priv fn event_line(time: str, p: gary_wm.core.WindowEvent) -> str {
-    let ch = match p.change {
-        .Added(_) => "added",
-        .Removed(_) => "removed",
-        .Updated(_) => "updated",
-        .None => "none",
-    }
+    let ch = match p.change { .Added(_) => "added", .Removed(_) => "removed", .Updated(_) => "updated", .None => "none" }
     let kind_s = sky_kind_name(p.cause)
     let out = std.bytes.Bytes.new()
-    out.push_str(time)
-    out.push_byte(32u8)
-    out.push_str(kind_s)
-    if kind_s.len() < 14u64 {
-        for _ in kind_s.len()..14u64 {
-            out.push_byte(32u8)
-        }
-    }
-    out.push_byte(32u8)
-    out.push_str(ch)
-    if p.pid is .Some(pid) {
-        out.push_str(" pid=${pid.get()}")
-    }
-    if p.space is .Some(sp) {
-        out.push_str(" space=${sp.get()}")
-    }
-    if p.window() is .Some(w) {
-        out.push_str("  ${describe_window(w)}")
-    }
+    out.push_str(time); out.push_byte(32u8); out.push_str(kind_s)
+    if kind_s.len() < 14u64 { for _ in kind_s.len()..14u64 { out.push_byte(32u8) } }
+    out.push_byte(32u8); out.push_str(ch)
+    if p.pid is .Some(pid) { out.push_str(" pid=${pid.get()}") }
+    if p.space is .Some(sp) { out.push_str(" space=${sp.get()}") }
+    if p.window() is .Some(w) { out.push_str("  ${describe_window(w)}") }
     bytes_into_str(move out)
+}
+
+priv fn debug_table_step(
+    obs_state: view MacObserveState,
+    mut table: gary_wm.core.WindowTable,
+    mut tokens: gary_wm.core.Tokens,
+    conn: gary_wm.macos.Connection,
+    move input: gary_wm.core.TableInput,
+) -> gary_wm.core.TableStep needs { std.sys.Clock, gary_wm.macos.MacBridges } {
+    let step = provide { MacWindowServer(obs_state), MacApps(obs_state) } {
+        table.step(gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos()), current_wall_time(), mut tokens, move input)
+    }
+    for eff in step.effects { if eff is .WatchWindows(ids) { conn.watch_windows(ids) } }
+    step
 }
 
 priv fn run_debug(args: [str]) -> ExitStatus needs { CliHost, std.sys.Clock, gary_wm.macos.MacBridges } {
@@ -386,98 +231,42 @@ priv fn run_debug(args: [str]) -> ExitStatus needs { CliHost, std.sys.Clock, gar
         let parsed_n: Option<i32> = try {
             let v = std.num.parse_i64(args[1u64])?
             if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None }
-        } catch {
-            std.Malformed { .. } | std.Overflow { .. } => .None
-        }
-        if parsed_n is .Some(n) {
-            if word_of(args[0u64], DEBUG_ACTIONS) is .Some(action) {
-                let vals: Vec<f64> = []
-                for i in 2u64..args.len() {
-                    let parsed_f: Option<f64> = try {
-                        .Some(std.num.parse_f64(args[i])?)
-                    } catch {
-                        std.Malformed { .. } => .None
-                    }
-                    if parsed_f is .Some(v) {
-                        vals.push(v)
-                    }
-                }
-                if perform_debug(action, n, vals) {
-                    return .Success
-                }
-                return fail_cli("debug: $action $n failed\n")
+        } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if parsed_n is .Some(n) && word_of(args[0u64], DEBUG_ACTIONS) is .Some(action) {
+            let vals: Vec<f64> = []
+            for i in 2u64..args.len() {
+                let parsed_f: Option<f64> = try { .Some(std.num.parse_f64(args[i])?) } catch { std.Malformed { .. } => .None }
+                if parsed_f is .Some(v) { vals.push(v) }
             }
+            return if perform_debug(action, n, vals) { .Success } else { fail_cli("debug: $action $n failed\n") }
         }
     }
-    let watch = if args.len() == 1u64 && gary_wm.types.text_equal(args[0u64], "events") {
-        true
-    } else if args.len() == 1u64 && gary_wm.types.text_equal(args[0u64], "windows") {
-        false
-    } else {
-        CliHost.stderr(DEBUG_USAGE)
-        return .Usage
-    }
+    let watch = if args.len() == 1u64 && args[0u64] == "events" { true }
+        else if args.len() == 1u64 && args[0u64] == "windows" { false }
+        else { CliHost.stderr(DEBUG_USAGE); return .Usage }
     let _ = gary_wm.macos.set_activation_policy(.Prohibited)
-    let sky_res = try gary_wm.macos.SkyObserverSession.start()
-    let .Ok(sky) = move sky_res else {
-        return fail_cli(NOT_REGISTERED)
-    }
-    let .Some(obs_state) = MacObserveState.new() else {
-        sky.close()
-        return fail_cli(NOT_REGISTERED)
-    }
+    let .Ok(sky) = move (try gary_wm.macos.SkyObserverSession.start()) else { return fail_cli(NOT_REGISTERED) }
+    let .Some(obs_state) = MacObserveState.new() else { sky.close(); return fail_cli(NOT_REGISTERED) }
     let table = gary_wm.core.WindowTable.new()
     let tokens = gary_wm.core.Tokens.new()
     let conn = gary_wm.macos.Connection.main_connection()
-    let step_seed = provide {
-        MacWindowServer(obs_state),
-        MacApps(obs_state),
-    } {
-        let now = gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos())
-        let wall = current_wall_time()
-        table.step(now, wall, mut tokens, .Seed)
-    }
-    for eff in step_seed.effects {
-        if eff is .WatchWindows(ids) {
-            conn.watch_windows(ids)
-        }
-    }
+    let _ = debug_table_step(obs_state, mut table, mut tokens, conn, .Seed)
     if !watch {
-        let wins = table.values_sorted()
-        for w in wins {
-            let _ = CliHost.stdout("${describe_window(w)}\n")
-        }
+        for w in table.values_sorted() { let _ = CliHost.stdout("${describe_window(w)}\n") }
         sky.close()
         return .Success
     }
-    let count = table.values_sorted().len()
-    let _ = CliHost.stdout("watching $count windows, ctrl-c to stop\n")
+    let _ = CliHost.stdout("watching ${table.values_sorted().len()} windows, ctrl-c to stop\n")
     gary_wm.macos.finish_launching()
     loop {
         gary_wm.macos.pump_events_once(0.05)
         while sky.pop() is .Some(item) {
             if item is .Event(ev) {
-                let core_ev = map_sky_event(ev)
-                let res = provide {
-                    MacWindowServer(obs_state),
-                    MacApps(obs_state),
-                } {
-                    let now = gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos())
-                    let wall = current_wall_time()
-                    table.step(now, wall, mut tokens, .Sky(core_ev))
-                }
-                for eff in res.effects {
-                    if eff is .WatchWindows(ids) {
-                        conn.watch_windows(ids)
-                    }
-                }
+                let res = debug_table_step(obs_state, mut table, mut tokens, conn, .Sky(map_sky_event(ev)))
                 if !res.published.is_empty() {
                     let t = gary_wm.macos.local_time_stamp()
                     for p in res.published {
-                        if !CliHost.stdout("${event_line(t, p)}\n") {
-                            sky.close()
-                            return .Success
-                        }
+                        if !CliHost.stdout("${event_line(t, p)}\n") { sky.close(); return .Success }
                     }
                 }
             }

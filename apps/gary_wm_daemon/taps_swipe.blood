@@ -1,25 +1,27 @@
 namespace gary_wm_daemon
 
-priv linear enum HotkeyTapLifecycle {
+priv linear enum TapState {
     Off,
     Running(gary_wm.macos.EventTapSession),
     Shut,
 }
 
+priv fn close_tap_state(move st: TapState) needs { gary_wm.macos.MacTaps } {
+    match move st {
+        .Running(sess) => { sess.disable(); sess.close() }
+        .Off | .Shut => {}
+    }
+}
+
 pub linear struct HotkeyTaps {
-    priv lifecycle: HotkeyTapLifecycle,
+    priv lifecycle: TapState,
     priv keymap: gary_wm.core.Keymap,
     priv filters: Vec<gary_wm.macos.HotkeyFilter>,
     priv enabled: bool,
 }
 
 pub fn HotkeyTaps.new() -> HotkeyTaps {
-    HotkeyTaps {
-        lifecycle: .Off,
-        keymap: gary_wm.core.Keymap.new(),
-        filters: [],
-        enabled: true,
-    }
+    HotkeyTaps { lifecycle: .Off, keymap: gary_wm.core.Keymap.new(), filters: [], enabled: true }
 }
 
 priv const HOTKEY_MOD_MASK: u64 = gary_wm.core.EventFlags.ALTERNATE
@@ -30,73 +32,36 @@ priv const HOTKEY_MOD_MASK: u64 = gary_wm.core.EventFlags.ALTERNATE
 priv fn filters_from_bindings(bindings: gary_wm.core.Bindings) -> Vec<gary_wm.macos.HotkeyFilter> {
     let out: Vec<gary_wm.macos.HotkeyFilter> = []
     bindings.entries.for_each { press, _cmds =>
-        let val: u64 = 0u64
-        if press.modifiers.contains(gary_wm.config.Modifiers.ALT) {
-            val = val | gary_wm.core.EventFlags.ALTERNATE
-        }
-        if press.modifiers.contains(gary_wm.config.Modifiers.CTRL) {
-            val = val | gary_wm.core.EventFlags.CONTROL
-        }
-        if press.modifiers.contains(gary_wm.config.Modifiers.CMD) {
-            val = val | gary_wm.core.EventFlags.COMMAND
-        }
-        if press.modifiers.contains(gary_wm.config.Modifiers.SHIFT) {
-            val = val | gary_wm.core.EventFlags.SHIFT
-        }
-        out.push(gary_wm.macos.HotkeyFilter {
-            keycode: press.code.to_u32(),
-            mod_mask: HOTKEY_MOD_MASK,
-            mod_value: val,
-        })
+        let val: u64 = (if press.modifiers.contains(gary_wm.config.Modifiers.ALT) { gary_wm.core.EventFlags.ALTERNATE } else { 0u64 })
+            | (if press.modifiers.contains(gary_wm.config.Modifiers.CTRL) { gary_wm.core.EventFlags.CONTROL } else { 0u64 })
+            | (if press.modifiers.contains(gary_wm.config.Modifiers.CMD) { gary_wm.core.EventFlags.COMMAND } else { 0u64 })
+            | (if press.modifiers.contains(gary_wm.config.Modifiers.SHIFT) { gary_wm.core.EventFlags.SHIFT } else { 0u64 })
+        out.push(gary_wm.macos.HotkeyFilter { keycode: press.code.to_u32(), mod_mask: HOTKEY_MOD_MASK, mod_value: val })
     }
     out
 }
 
 priv fn sync_hotkey_filters(t: HotkeyTaps) needs { gary_wm.macos.MacTaps } {
     if t.lifecycle is .Running(sess) {
-        if t.enabled {
-            sess.set_hotkey_filters(t.filters)
-        } else {
-            let empty: [gary_wm.macos.HotkeyFilter; 0] = []
-            sess.set_hotkey_filters(empty)
-        }
+        if t.enabled { sess.set_hotkey_filters(t.filters) }
+        else { let empty: [gary_wm.macos.HotkeyFilter; 0] = []; sess.set_hotkey_filters(empty) }
     }
 }
 
-priv fn close_hotkey_lifecycle(move l: HotkeyTapLifecycle) needs { gary_wm.macos.MacTaps } {
-    match move l {
-        .Running(sess) => {
-            sess.disable()
-            sess.close()
-        }
-        .Off | .Shut => {}
-    }
-}
-
-pub fn HotkeyTaps.start(
-    mut t: HotkeyTaps,
-    mut out_events: Vec<gary_wm.core.Event>,
-) needs { gary_wm.macos.MacTaps } {
+pub fn HotkeyTaps.start(mut t: HotkeyTaps, mut out_events: Vec<gary_wm.core.Event>) needs { gary_wm.macos.MacTaps } {
     match t.lifecycle {
-        .Running(_) => {
-            out_events.push(.TapStarted { running: true })
-            return
-        }
+        .Running(_) => { out_events.push(.TapStarted { running: true }); return }
         .Shut => return,
         .Off => {}
     }
-    let res = try gary_wm.macos.EventTapSession.start(gary_wm.macos.TapSpec.hotkeys(), .ReEnable)
-    match move res {
+    match move (try gary_wm.macos.EventTapSession.start(gary_wm.macos.TapSpec.hotkeys(), .ReEnable)) {
         .Ok(sess) => {
             sess.enable()
-            let prev = std.mem.replace(mut t.lifecycle, .Running(move sess))
-            close_hotkey_lifecycle(move prev)
+            close_tap_state(std.mem.replace(mut t.lifecycle, .Running(move sess)))
             sync_hotkey_filters(t)
             out_events.push(.TapStarted { running: true })
         }
-        .Err(_) => {
-            out_events.push(.TapStarted { running: false })
-        }
+        .Err(_) => out_events.push(.TapStarted { running: false }),
     }
 }
 
@@ -109,165 +74,85 @@ pub fn HotkeyTaps.apply(mut t: HotkeyTaps, move cmd: gary_wm.core.KeymapCommand)
     sync_hotkey_filters(t)
 }
 
-pub fn HotkeyTaps.poll(
-    mut t: HotkeyTaps,
-    mut out_events: Vec<gary_wm.core.Event>,
-) needs { gary_wm.macos.MacTaps } {
-    if t.lifecycle is .Running(sess) {
-        while sess.pop() is .Some(notice) {
-            let input_opt: Option<gary_wm.core.KeyInput> = match notice {
-                .Disabled(_) => .Some(.TapDisabled),
-                .Input(i) => {
-                    let flags = gary_wm.core.EventFlags { raw: i.flags.bits() }
-                    let code = gary_wm.core.KeyCode { raw: i.keycode }
-                    match i.kind {
-                        .KeyDown => .Some(.KeyDown { code: code, flags: flags, autorepeat: i.autorepeat }),
-                        .KeyUp => .Some(.KeyUp { code: code, flags: flags }),
-                        .FlagsChanged => .Some(.FlagsChanged { flags: flags }),
-                        .LeftMouseUp => .Some(.LeftMouseUp { at: i.location }),
-                        _ => .None,
-                    }
-                }
-                .Gesture { .. } | .Unknown(_) => .None,
-            }
-            if input_opt is .Some(inp) {
-                let dec = t.keymap.decide(inp)
-                if dec.into_event() is .Some(ev) {
-                    out_events.push(move ev)
+pub fn HotkeyTaps.poll(mut t: HotkeyTaps, mut out_events: Vec<gary_wm.core.Event>) needs { gary_wm.macos.MacTaps } {
+    let .Running(sess) = t.lifecycle else { return }
+    while sess.pop() is .Some(notice) {
+        let input_opt: Option<gary_wm.core.KeyInput> = match notice {
+            .Disabled(_) => .Some(.TapDisabled),
+            .Input(i) => {
+                let flags = gary_wm.core.EventFlags { raw: i.flags.bits() }
+                let code = gary_wm.core.KeyCode { raw: i.keycode }
+                match i.kind {
+                    .KeyDown => .Some(.KeyDown { code: code, flags: flags, autorepeat: i.autorepeat }),
+                    .KeyUp => .Some(.KeyUp { code: code, flags: flags }),
+                    .FlagsChanged => .Some(.FlagsChanged { flags: flags }),
+                    .LeftMouseUp => .Some(.LeftMouseUp { at: i.location }),
+                    _ => .None,
                 }
             }
+            .Gesture { .. } | .Unknown(_) => .None,
+        }
+        if input_opt is .Some(inp) && t.keymap.decide(inp).into_event() is .Some(ev) {
+            out_events.push(move ev)
         }
     }
 }
 
 pub fn HotkeyTaps.close(move t: HotkeyTaps) needs { gary_wm.macos.MacTaps } {
     let HotkeyTaps { lifecycle, .. } = move t
-    close_hotkey_lifecycle(move lifecycle)
+    close_tap_state(move lifecycle)
 }
 
-priv linear enum SwipeTapState {
-    Off,
-    Running(gary_wm.macos.EventTapSession),
-    Shut,
-}
+pub linear struct SwipeTap { priv state: TapState }
 
-pub linear struct SwipeTap {
-    priv state: SwipeTapState,
-}
+pub fn SwipeTap.new() -> SwipeTap { SwipeTap { state: .Off } }
 
-pub fn SwipeTap.new() -> SwipeTap {
-    SwipeTap { state: .Off }
-}
-
-priv fn close_swipe_tap_state(move st: SwipeTapState) needs { gary_wm.macos.MacTaps } {
-    match move st {
-        .Running(sess) => {
-            sess.disable()
-            sess.close()
-        }
-        .Off | .Shut => {}
-    }
-}
-
-pub fn SwipeTap.set_enabled(
-    mut s: SwipeTap,
-    enabled: bool,
-    mut out_warnings: Vec<str>,
-) needs { gary_wm.macos.MacTaps } {
+pub fn SwipeTap.set_enabled(mut s: SwipeTap, enabled: bool, mut out_warnings: Vec<str>) needs { gary_wm.macos.MacTaps } {
     match (s.state, enabled) {
-        (.Off, true) => {
-            let res = try gary_wm.macos.EventTapSession.start(gary_wm.macos.TapSpec.gestures(), .ReEnable)
-            match move res {
-                .Ok(sess) => {
-                    sess.enable()
-                    let prev = std.mem.replace(mut s.state, .Running(move sess))
-                    close_swipe_tap_state(move prev)
-                }
-                .Err(err) => {
-                    out_warnings.push("swipe: could not create the trackpad gesture event tap: ${std.text.show(err)}")
-                }
-            }
-        }
-        (.Running(_), false) => {
-            let prev = std.mem.replace(mut s.state, .Off)
-            close_swipe_tap_state(move prev)
-        }
+        (.Off, true) => match move (try gary_wm.macos.EventTapSession.start(gary_wm.macos.TapSpec.gestures(), .ReEnable)) {
+            .Ok(sess) => { sess.enable(); close_tap_state(std.mem.replace(mut s.state, .Running(move sess))) }
+            .Err(err) => out_warnings.push("swipe: could not create the trackpad gesture event tap: ${std.text.show(err)}"),
+        },
+        (.Running(_), false) => close_tap_state(std.mem.replace(mut s.state, .Off)),
         _ => {}
     }
 }
 
-pub fn SwipeTap.poll(
-    mut s: SwipeTap,
-    mut out_events: Vec<gary_wm.core.Event>,
-) needs { gary_wm.macos.MacTaps } {
-    if s.state is .Running(sess) {
-        while sess.pop() is .Some(notice) {
-            match notice {
-                .Disabled(_) => out_events.push(.SwipeTapDisabled),
-                .Gesture { touches, .. } => {
-                    if !touches.is_empty() {
-                        let first_dev = touches[0u64].device_id
-                        let single_device = for i in 1u64..touches.len() {
-                            if touches[i].device_id != first_dev {
-                                break false
-                            }
-                        } else { true }
-                        if single_device {
-                            let list: Vec<gary_wm.core.SwipeTouch> = Vec.with_capacity<gary_wm.core.SwipeTouch>(touches.len())
-                            for t in touches {
-                                let phase: gary_wm.core.SwipeTouchPhase = match t.phase {
-                                    .Active => .Active,
-                                    .Ended => .Ended,
-                                    .Cancelled => .Cancelled,
-                                }
-                                list.push(gary_wm.core.SwipeTouch {
-                                    id: gary_wm.core.SwipeTouchId { raw: t.touch_id },
-                                    x: t.x,
-                                    y: t.y,
-                                    phase: phase,
-                                    resting: t.resting,
-                                })
-                            }
-                            out_events.push(.SwipeFrame {
-                                device: gary_wm.core.SwipeDeviceId { raw: first_dev },
-                                touches: move list,
-                            })
-                        } else {
-                            let by_device: std.OrderedMap<u64, Vec<gary_wm.core.SwipeTouch>> = std.OrderedMap.new()
-                            for t in touches {
-                                let phase: gary_wm.core.SwipeTouchPhase = match t.phase {
-                                    .Active => .Active,
-                                    .Ended => .Ended,
-                                    .Cancelled => .Cancelled,
-                                }
-                                let list = by_device.get_cloned(t.device_id) ?? []
-                                list.push(gary_wm.core.SwipeTouch {
-                                    id: gary_wm.core.SwipeTouchId { raw: t.touch_id },
-                                    x: t.x,
-                                    y: t.y,
-                                    phase: phase,
-                                    resting: t.resting,
-                                })
-                                by_device.insert(t.device_id, list)
-                            }
-                            by_device.for_each { dev, ts =>
-                                out_events.push(.SwipeFrame {
-                                    device: gary_wm.core.SwipeDeviceId { raw: dev },
-                                    touches: ts.clone(),
-                                })
-                            }
-                        }
+priv fn map_swipe_touch(t: gary_wm.macos.GestureTouch) -> gary_wm.core.SwipeTouch {
+    let phase: gary_wm.core.SwipeTouchPhase = match t.phase { .Active => .Active, .Ended => .Ended, .Cancelled => .Cancelled }
+    gary_wm.core.SwipeTouch { id: gary_wm.core.SwipeTouchId { raw: t.touch_id }, x: t.x, y: t.y, phase: phase, resting: t.resting }
+}
+
+pub fn SwipeTap.poll(mut s: SwipeTap, mut out_events: Vec<gary_wm.core.Event>) needs { gary_wm.macos.MacTaps } {
+    let .Running(sess) = s.state else { return }
+    while sess.pop() is .Some(notice) {
+        match notice {
+            .Disabled(_) => out_events.push(.SwipeTapDisabled),
+            .Gesture { touches, .. } if !touches.is_empty() => {
+                let first_dev = touches[0u64].device_id
+                let single = for i in 1u64..touches.len() { if touches[i].device_id != first_dev { break false } } else { true }
+                if single {
+                    let list: Vec<gary_wm.core.SwipeTouch> = Vec.with_capacity(touches.len())
+                    for t in touches { list.push(map_swipe_touch(t)) }
+                    out_events.push(.SwipeFrame { device: gary_wm.core.SwipeDeviceId { raw: first_dev }, touches: move list })
+                } else {
+                    let by_device: std.OrderedMap<u64, Vec<gary_wm.core.SwipeTouch>> = std.OrderedMap.new()
+                    for t in touches {
+                        let list = by_device.get_cloned(t.device_id) ?? []
+                        list.push(map_swipe_touch(t))
+                        by_device.insert(t.device_id, list)
                     }
+                    by_device.for_each { dev, ts => out_events.push(.SwipeFrame { device: gary_wm.core.SwipeDeviceId { raw: dev }, touches: ts.clone() }) }
                 }
-                .Input(_) | .Unknown(_) => {}
             }
+            _ => {}
         }
     }
 }
 
 pub fn SwipeTap.close(move s: SwipeTap) needs { gary_wm.macos.MacTaps } {
     let SwipeTap { state } = move s
-    close_swipe_tap_state(move state)
+    close_tap_state(move state)
 }
 
 priv linear struct WorkspaceCaptureEntry {
@@ -284,14 +169,8 @@ priv linear struct WallpaperCaptureEntry {
 }
 
 priv enum PendingCapture {
-    Workspace {
-        id: gary_wm.core.CaptureId,
-        display: gary_wm.core.DisplayUuid,
-        workspace: gary_wm.config.WorkspaceNumber,
-    },
-    Wallpaper {
-        display: gary_wm.core.DisplayUuid,
-    },
+    Workspace { id: gary_wm.core.CaptureId, display: gary_wm.core.DisplayUuid, workspace: gary_wm.config.WorkspaceNumber },
+    Wallpaper { display: gary_wm.core.DisplayUuid },
 }
 
 pub linear struct SwipeCompositor {
@@ -307,23 +186,31 @@ pub fn SwipeCompositor.new() -> SwipeCompositor needs { gary_wm.macos.MacOverlay
         overlay: gary_wm.macos.SwipeOverlaySession.new(),
         workspaces: Vec.new_linear<WorkspaceCaptureEntry>(),
         wallpapers: Vec.new_linear<WallpaperCaptureEntry>(),
-        pending: std.OrderedMap.new<u64, PendingCapture>(),
+        pending: std.OrderedMap.new(),
         next_token: 1u64,
     }
+}
+
+priv fn SwipeCompositor.issue_token(mut c: SwipeCompositor) -> u64 {
+    let tok = c.next_token
+    c.next_token = sat_add_u64(c.next_token, 1u64)
+    tok
 }
 
 pub fn SwipeCompositor.capture_workspace(
     mut c: SwipeCompositor,
     id: gary_wm.core.CaptureId,
     display: gary_wm.core.DisplayUuid,
+    display_id: u32,
+    display_frame: gary_wm.types.Rect,
     viewport: gary_wm.types.Rect,
     scale: f64,
     workspace: gary_wm.config.WorkspaceNumber,
+    exclude_desktop: bool,
 ) needs { gary_wm.macos.MacOverlays } {
-    let tok = c.next_token
-    c.next_token = sat_add_u64(c.next_token, 1u64)
+    let tok = c.issue_token()
     c.pending.insert(tok, .Workspace { id: id, display: display.clone(), workspace: workspace })
-    gary_wm.macos.capture_rect_async(tok, viewport, scale)
+    gary_wm.macos.capture_rect_async(tok, display_id, display_frame, viewport, scale, exclude_desktop)
 }
 
 pub fn SwipeCompositor.capture_wallpaper(
@@ -334,23 +221,15 @@ pub fn SwipeCompositor.capture_wallpaper(
     viewport: gary_wm.types.Rect,
     scale: f64,
 ) needs { gary_wm.macos.MacOverlays } {
-    let tok = c.next_token
-    c.next_token = sat_add_u64(c.next_token, 1u64)
+    let tok = c.issue_token()
     c.pending.insert(tok, .Wallpaper { display: display.clone() })
     gary_wm.macos.capture_wallpaper_async(tok, display_id, display_frame, viewport, scale)
 }
 
-pub fn SwipeCompositor.load_wallpaper_image(
-    mut c: SwipeCompositor,
-    display: gary_wm.core.DisplayUuid,
-    path: str,
-    generation: u64,
-) needs { gary_wm.macos.MacOverlays } {
+pub fn SwipeCompositor.load_wallpaper_image(mut c: SwipeCompositor, display: gary_wm.core.DisplayUuid, path: str, generation: u64) needs { gary_wm.macos.MacOverlays } {
     for i in 0u64..c.wallpapers.len() {
-        let entry = c.wallpapers[i]
-        if entry.display == display && entry.generation == .Some(generation) && entry.path == path {
-            return
-        }
+        let e = c.wallpapers[i]
+        if e.display == display && e.generation == .Some(generation) && e.path == path { return }
     }
     if gary_wm.macos.load_image_file(path) is .Some(img) {
         store_wallpaper_capture(mut c.wallpapers, display, .Some(generation), path, move img)
@@ -358,17 +237,11 @@ pub fn SwipeCompositor.load_wallpaper_image(
 }
 
 priv fn close_ws_entries(move entries: Vec<WorkspaceCaptureEntry>) needs { gary_wm.macos.MacOverlays } {
-    for entry in move entries {
-        let WorkspaceCaptureEntry { image, .. } = move entry
-        image.close()
-    }
+    for entry in move entries { let WorkspaceCaptureEntry { image, .. } = move entry; image.close() }
 }
 
 priv fn close_wp_entries(move entries: Vec<WallpaperCaptureEntry>) needs { gary_wm.macos.MacOverlays } {
-    for entry in move entries {
-        let WallpaperCaptureEntry { image, .. } = move entry
-        image.close()
-    }
+    for entry in move entries { let WallpaperCaptureEntry { image, .. } = move entry; image.close() }
 }
 
 priv fn store_workspace_capture(
@@ -378,18 +251,13 @@ priv fn store_workspace_capture(
     move img: gary_wm.macos.CapturedImage,
 ) needs { gary_wm.macos.MacOverlays } {
     let kept: Vec<WorkspaceCaptureEntry> = Vec.new_linear<WorkspaceCaptureEntry>()
-    let old = std.mem.replace(mut list, Vec.new_linear<WorkspaceCaptureEntry>())
-    for entry in move old {
+    for entry in move std.mem.replace(mut list, Vec.new_linear<WorkspaceCaptureEntry>()) {
         let WorkspaceCaptureEntry { display: d, workspace: ws, image } = move entry
-        if d == display && ws == workspace {
-            image.close()
-        } else {
-            kept.push_linear(WorkspaceCaptureEntry { display: d, workspace: ws, image: move image })
-        }
+        if d == display && ws == workspace { image.close() }
+        else { kept.push_linear(WorkspaceCaptureEntry { display: d, workspace: ws, image: move image }) }
     }
     kept.push_linear(WorkspaceCaptureEntry { display: display.clone(), workspace: workspace, image: move img })
-    let empty_old = std.mem.replace(mut list, move kept)
-    close_ws_entries(move empty_old)
+    close_ws_entries(std.mem.replace(mut list, move kept))
 }
 
 priv fn store_wallpaper_capture(
@@ -400,38 +268,24 @@ priv fn store_wallpaper_capture(
     move img: gary_wm.macos.CapturedImage,
 ) needs { gary_wm.macos.MacOverlays } {
     let kept: Vec<WallpaperCaptureEntry> = Vec.new_linear<WallpaperCaptureEntry>()
-    let old = std.mem.replace(mut list, Vec.new_linear<WallpaperCaptureEntry>())
-    for entry in move old {
+    for entry in move std.mem.replace(mut list, Vec.new_linear<WallpaperCaptureEntry>()) {
         let WallpaperCaptureEntry { display: d, generation: g, path: p, image } = move entry
-        if d == display {
-            image.close()
-        } else {
-            kept.push_linear(WallpaperCaptureEntry { display: d, generation: g, path: move p, image: move image })
-        }
+        if d == display { image.close() }
+        else { kept.push_linear(WallpaperCaptureEntry { display: d, generation: g, path: move p, image: move image }) }
     }
     kept.push_linear(WallpaperCaptureEntry { display: display.clone(), generation: generation, path: path.clone(), image: move img })
-    let empty_old = std.mem.replace(mut list, move kept)
-    close_wp_entries(move empty_old)
+    close_wp_entries(std.mem.replace(mut list, move kept))
 }
 
-pub fn SwipeCompositor.poll(
-    mut c: SwipeCompositor,
-    mut out_events: Vec<gary_wm.core.Event>,
-) needs { gary_wm.macos.MacOverlays } {
-    while gary_wm.macos.capture_pop_result() is .Some(pair) {
-        let (tok, img_opt) = move pair
-        let pend_opt = c.pending.remove(tok)
-        match (pend_opt, move img_opt) {
+pub fn SwipeCompositor.poll(mut c: SwipeCompositor, mut out_events: Vec<gary_wm.core.Event>) needs { gary_wm.macos.MacOverlays } {
+    while gary_wm.macos.capture_pop_result() is .Some((tok, img_opt)) {
+        match (c.pending.remove(tok), move img_opt) {
             (.Some(.Workspace { id, display, workspace }), .Some(img)) => {
                 store_workspace_capture(mut c.workspaces, display, workspace, move img)
                 out_events.push(.WorkspaceCaptured { id: id, ok: true })
             }
-            (.Some(.Workspace { id, .. }), .None) => {
-                out_events.push(.WorkspaceCaptured { id: id, ok: false })
-            }
-            (.Some(.Wallpaper { display }), .Some(img)) => {
-                store_wallpaper_capture(mut c.wallpapers, display, .None, "", move img)
-            }
+            (.Some(.Workspace { id, .. }), .None) => out_events.push(.WorkspaceCaptured { id: id, ok: false }),
+            (.Some(.Wallpaper { display }), .Some(img)) => store_wallpaper_capture(mut c.wallpapers, display, .None, "", move img),
             (.Some(.Wallpaper { .. }), .None) => {}
             (.None, .Some(img)) => img.close(),
             (.None, .None) => {}
@@ -439,63 +293,43 @@ pub fn SwipeCompositor.poll(
     }
 }
 
-priv fn lookup_swipe_slot(
-    c: SwipeCompositor,
-    display: gary_wm.core.DisplayUuid,
-    ws_opt: Option<gary_wm.config.WorkspaceNumber>,
-    transparent_background: bool,
-) -> gary_wm.macos.SwipeSlot {
+priv fn lookup_wallpaper_handle(c: SwipeCompositor, display: gary_wm.core.DisplayUuid) -> u64 {
+    for i in 0u64..c.wallpapers.len() {
+        if c.wallpapers[i].display == display { return c.wallpapers[i].image.raw_handle() }
+    }
+    0u64
+}
+
+priv fn lookup_swipe_slot(c: SwipeCompositor, display: gary_wm.core.DisplayUuid, ws_opt: Option<gary_wm.config.WorkspaceNumber>, transparent_background: bool) -> gary_wm.macos.SwipeSlot {
     let .Some(ws) = ws_opt else { return .Absent }
     for i in 0u64..c.workspaces.len() {
-        let entry = c.workspaces[i]
-        if entry.display == display && entry.workspace == ws {
-            return .ImageHandle(entry.image.raw_handle())
-        }
+        let e = c.workspaces[i]
+        if e.display == display && e.workspace == ws { return .ImageHandle(e.image.raw_handle()) }
     }
     if !transparent_background {
-        for i in 0u64..c.wallpapers.len() {
-            let entry = c.wallpapers[i]
-            if entry.display == display {
-                return .ImageHandle(entry.image.raw_handle())
-            }
-        }
+        let h = lookup_wallpaper_handle(c, display)
+        if h != 0u64 { return .ImageHandle(h) }
     }
     .Backdrop
 }
 
-pub fn SwipeCompositor.execute_overlay(
-    mut c: SwipeCompositor,
-    cmd: gary_wm.core.SwipeOverlayCommand,
-) needs { gary_wm.macos.MacOverlays } {
-    let prev_slot_h: gary_wm.macos.SwipeSlot = match cmd {
-        .Show { display, prev, transparent_background, .. } => lookup_swipe_slot(c, display, prev, transparent_background),
-        .Update { .. } | .Hide => .Absent,
-    }
-    let curr_slot_h: gary_wm.macos.SwipeSlot = match cmd {
-        .Show { display, origin, transparent_background, .. } => lookup_swipe_slot(c, display, .Some(origin), transparent_background),
-        .Update { .. } | .Hide => .Absent,
-    }
-    let next_slot_h: gary_wm.macos.SwipeSlot = match cmd {
-        .Show { display, next, transparent_background, .. } => lookup_swipe_slot(c, display, next, transparent_background),
-        .Update { .. } | .Hide => .Absent,
-    }
-    if c.overlay is .Some(ov) {
-        match cmd {
-            .Show { viewport, scale, offset, transparent_background, .. } => {
-                ov.show(viewport, scale, prev_slot_h, curr_slot_h, next_slot_h, offset, transparent_background)
-            }
-            .Update { offset } => ov.update(offset),
-            .Hide => ov.hide(),
+pub fn SwipeCompositor.execute_overlay(mut c: SwipeCompositor, cmd: gary_wm.core.SwipeOverlayCommand) needs { gary_wm.macos.MacOverlays } {
+    match cmd {
+        .Show { display, viewport, scale, origin, prev, next, offset, transparent_background } => {
+            let p_slot = lookup_swipe_slot(c, display, prev, transparent_background)
+            let c_slot = lookup_swipe_slot(c, display, .Some(origin), transparent_background)
+            let n_slot = lookup_swipe_slot(c, display, next, transparent_background)
+            let fixed_wp_h = if transparent_background { lookup_wallpaper_handle(c, display) } else { 0u64 }
+            if c.overlay is .Some(ov) { ov.show(viewport, scale, p_slot, c_slot, n_slot, offset, transparent_background, fixed_wp_h) }
         }
+        .Update { offset } => if c.overlay is .Some(ov) { ov.update(offset) },
+        .Hide => if c.overlay is .Some(ov) { ov.hide() },
     }
 }
 
 pub fn SwipeCompositor.close(move c: SwipeCompositor) needs { gary_wm.macos.MacOverlays } {
     let SwipeCompositor { overlay, workspaces, wallpapers, .. } = move c
-    if move overlay is .Some(ov) {
-        ov.hide()
-        ov.close()
-    }
+    if move overlay is .Some(ov) { ov.hide(); ov.close() }
     close_ws_entries(move workspaces)
     close_wp_entries(move wallpapers)
 }

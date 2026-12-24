@@ -160,7 +160,7 @@ pub fn Wm.active_workspace_on(wm: Wm, uuid: DisplayUuid) -> Option<gary_wm.confi
 
 pub fn Wm.workspace_label(wm: Wm, uuid: DisplayUuid) -> str {
     match wm.active_workspace_on(uuid) {
-        .Some(n) => "${n.value}",
+        .Some(n) => "${n.get()}",
         .None => "",
     }
 }

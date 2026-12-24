@@ -6,8 +6,7 @@ priv fn current_frame_time() -> gary_wm.frames.Time needs { gary_wm.macos.MacSys
 
 priv fn elapsed_since(start_ns: u64) -> std.time.Duration needs { gary_wm.macos.MacSys } {
     let now = gary_wm.macos.uptime_nanos()
-    let diff = if now > start_ns { now - start_ns } else { 0u64 }
-    std.time.Duration { ns: diff.to_i64() }
+    std.time.Duration { ns: (if now > start_ns { now - start_ns } else { 0u64 }).to_i64() }
 }
 
 priv fn should_evict_handle(err: gary_wm.macos.AxError, elapsed: std.time.Duration) -> bool {
@@ -18,40 +17,16 @@ priv fn should_evict_handle(err: gary_wm.macos.AxError, elapsed: std.time.Durati
 }
 
 priv fn record_ax_outcome(
-    mut responsiveness: gary_wm.frames.Responsiveness,
-    pid: gary_wm.types.Pid,
-    now: gary_wm.frames.Time,
-    elapsed: std.time.Duration,
-    err: Option<gary_wm.macos.AxError>,
-) -> bool {
-    let timed_out = err == .Some(.CannotComplete)
-    responsiveness.record_call(pid, now, elapsed, timed_out)
-    responsiveness.should_skip(pid, now)
-}
-
-priv fn record_ax_outcome_shared(
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
     pid: gary_wm.types.Pid,
     now: gary_wm.frames.Time,
     elapsed: std.time.Duration,
     err: Option<gary_wm.macos.AxError>,
 ) -> bool {
-    shared_resp.with { mut r => record_ax_outcome(mut r, pid, now, elapsed, err) }
-}
-
-priv fn should_skip_shared(
-    shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
-    pid: gary_wm.types.Pid,
-    now: gary_wm.frames.Time,
-) -> bool {
-    shared_resp.with { r => r.should_skip(pid, now) }
-}
-
-priv fn writes_allow_shared(
-    shared_writes: view std.sync.Mutex<gary_wm.frames.FrameWrites>,
-    permit: gary_wm.frames.Permit,
-) -> bool {
-    shared_writes.with { w => w.allows(permit) }
+    shared_resp.with { mut r =>
+        r.record_call(pid, now, elapsed, err == .Some(.CannotComplete))
+        r.should_skip(pid, now)
+    }
 }
 
 priv fn resolve_window_lookup_with_manual_ax<E>(
@@ -63,53 +38,35 @@ priv fn resolve_window_lookup_with_manual_ax<E>(
     let (res0, e0) = list_windows()
     match move res0 {
         .Ok(.Some(list)) if !list.is_empty() => {
-            for item in move list {
-                if matches_window(item) {
-                    return .Ok(.Some(move item))
-                }
-            }
+            for item in move list { if matches_window(item) { return .Ok(.Some(move item)) } }
         }
-        .Ok(.Some(_)) => {
-            if try_enable_manual_ax() {
-                let (res1, e1) = list_windows()
-                match move res1 {
-                    .Ok(.Some(list)) => {
-                        for item in move list {
-                            if matches_window(item) {
-                                return .Ok(.Some(move item))
-                            }
-                        }
-                    }
-                    .Err(.CannotComplete) => return .Err((.CannotComplete, e1)),
-                    .Ok(.None) | .Err(_) => {}
+        .Ok(.Some(_)) => if try_enable_manual_ax() {
+            let (res1, e1) = list_windows()
+            match move res1 {
+                .Ok(.Some(list)) => {
+                    for item in move list { if matches_window(item) { return .Ok(.Some(move item)) } }
                 }
+                .Err(.CannotComplete) => return .Err((.CannotComplete, e1)),
+                .Ok(.None) | .Err(_) => {}
             }
-        }
-        .Ok(.None) => {}
+        },
         .Err(.CannotComplete) => return .Err((.CannotComplete, e0)),
-        .Err(_) => {}
+        .Ok(.None) | .Err(_) => {}
     }
     let fallbacks: [gary_wm.macos.Attribute; 2] = [.MainWindow, .FocusedWindow]
     for attr in fallbacks {
         let (fb_res, ef) = read_fallback(attr)
         match fb_res {
-            .Ok(.Some(el)) => {
-                if matches_window(el) {
-                    return .Ok(.Some(el))
-                }
-            }
-            .Ok(.None) => {}
+            .Ok(.Some(el)) => if matches_window(el) { return .Ok(.Some(el)) },
             .Err(.CannotComplete) => return .Err((.CannotComplete, ef)),
-            .Err(_) => {}
+            .Ok(.None) | .Err(_) => {}
         }
     }
     .Ok(.None)
 }
 
 priv fn ax_err(pid: gary_wm.types.Pid, err: Option<gary_wm.macos.AxError>) -> gary_wm.core.AxError needs { gary_wm.macos.MacSys } {
-    if !gary_wm.macos.is_process_alive(pid) {
-        return .AppGone
-    }
+    if !gary_wm.macos.is_process_alive(pid) { return .AppGone }
     match err {
         .None => .NoElement,
         .Some(.CannotComplete) => .Timeout,
@@ -119,16 +76,7 @@ priv fn ax_err(pid: gary_wm.types.Pid, err: Option<gary_wm.macos.AxError>) -> ga
     }
 }
 
-priv fn close_ax_elements(move list: Vec<gary_wm.macos.AxElement>) needs { gary_wm.macos.MacAx } {
-    for el in move list {
-        el.close()
-    }
-}
-
-priv fn find_in_ax_list(
-    move list: Vec<gary_wm.macos.AxElement>,
-    want: u32,
-) -> Option<gary_wm.macos.AxElement> needs { gary_wm.macos.MacAx } {
+priv fn find_in_ax_list(move list: Vec<gary_wm.macos.AxElement>, want: u32) -> Option<gary_wm.macos.AxElement> needs { gary_wm.macos.MacAx } {
     let found: Option<gary_wm.macos.AxElement> = .None
     for el in move list {
         if found.is_none() && el.window_number() == .Some(want) {
@@ -148,85 +96,69 @@ priv fn find_window_timed_with(
     try_enable_manual_ax: (gary_wm.macos.AxElement) -> bool,
 ) -> Result<Option<gary_wm.macos.AxElement>, (gary_wm.macos.AxError, std.time.Duration)> needs { gary_wm.macos.MacAx, gary_wm.macos.MacSys } {
     let app = gary_wm.macos.AxElement.application(pid)
-    let _t = (try app.set_messaging_timeout(timeout)).is_ok()
+    let _ = (try app.set_messaging_timeout(timeout)).is_ok()
     let want = window.get()
-
-    let t0 = gary_wm.macos.uptime_nanos()
-    let list_res = try app.windows()
-    let e0 = elapsed_since(t0)
-
-    match move list_res {
-        .Ok(.Some(list)) => {
-            if !list.is_empty() {
-                if find_in_ax_list(move list, want) is .Some(el) {
-                    let _t = (try el.set_messaging_timeout(timeout)).is_ok()
-                    app.close()
-                    return .Ok(.Some(move el))
-                }
-            } else {
-                close_ax_elements(move list)
-                if try_enable_manual_ax(app) {
-                    let t1 = gary_wm.macos.uptime_nanos()
-                    let retry_res = try app.windows()
-                    let e1 = elapsed_since(t1)
-                    match move retry_res {
-                        .Ok(.Some(rlist)) => {
-                            if find_in_ax_list(move rlist, want) is .Some(el) {
-                                let _t = (try el.set_messaging_timeout(timeout)).is_ok()
-                                app.close()
-                                return .Ok(.Some(move el))
-                            }
+    let found_list: Option<gary_wm.macos.AxElement> = .None
+    let found_fb: Option<gary_wm.macos.AxElement> = .None
+    let lookup = resolve_window_lookup_with_manual_ax<u32>(
+        { =>
+            let t0 = gary_wm.macos.uptime_nanos()
+            let res = try app.windows()
+            let dur = elapsed_since(t0)
+            match move res {
+                .Ok(.Some(list)) => if list.is_empty() {
+                    for el in move list { el.close() }
+                    (.Ok(.Some([])), dur)
+                } else {
+                    match find_in_ax_list(move list, want) {
+                        .Some(el) => {
+                            let prev = std.mem.replace(mut found_list, .Some(move el))
+                            if move prev is .Some(old) { old.close() }
+                            (.Ok(.Some([want])), dur)
                         }
-                        .Err(.CannotComplete) => {
-                            app.close()
-                            return .Err((.CannotComplete, e1))
-                        }
-                        .Ok(.None) | .Err(_) => {}
+                        .None => (.Ok(.Some([0u32])), dur),
                     }
-                }
+                },
+                .Ok(.None) => (.Ok(.None), dur),
+                .Err(e) => (.Err(e), dur),
             }
-        }
-        .Ok(.None) => {}
-        .Err(.CannotComplete) => {
-            app.close()
-            return .Err((.CannotComplete, e0))
-        }
-        .Err(_) => {}
-    }
-
-    let fallbacks: [gary_wm.macos.Attribute; 2] = [.MainWindow, .FocusedWindow]
-    for attr in fallbacks {
-        let tf = gary_wm.macos.uptime_nanos()
-        let fb_res = try app.element(attr)
-        let ef = elapsed_since(tf)
-        match move fb_res {
-            .Ok(.Some(el)) => {
-                if el.window_number() == .Some(want) {
-                    let _t = (try el.set_messaging_timeout(timeout)).is_ok()
-                    app.close()
-                    return .Ok(.Some(move el))
-                }
-                el.close()
+        },
+        { => try_enable_manual_ax(app) },
+        { attr =>
+            let tf = gary_wm.macos.uptime_nanos()
+            let res = try app.element(attr)
+            let ef = elapsed_since(tf)
+            match move res {
+                .Ok(.Some(el)) => if el.window_number() == .Some(want) {
+                    let prev = std.mem.replace(mut found_fb, .Some(move el))
+                    if move prev is .Some(old) { old.close() }
+                    (.Ok(.Some(want)), ef)
+                } else {
+                    el.close()
+                    (.Ok(.None), ef)
+                },
+                .Ok(.None) => (.Ok(.None), ef),
+                .Err(e) => (.Err(e), ef),
             }
-            .Ok(.None) => {}
-            .Err(.CannotComplete) => {
-                app.close()
-                return .Err((.CannotComplete, ef))
-            }
-            .Err(_) => {}
-        }
-    }
-
+        },
+        { id => id == want },
+    )
     app.close()
-    .Ok(.None)
-}
-
-priv fn find_window_timed(
-    pid: gary_wm.types.Pid,
-    window: gary_wm.types.WindowId,
-    timeout: gary_wm.macos.MessagingTimeout,
-) -> Result<Option<gary_wm.macos.AxElement>, (gary_wm.macos.AxError, std.time.Duration)> needs { gary_wm.macos.MacAx, gary_wm.macos.MacSys } {
-    find_window_timed_with(pid, window, timeout, { _app => false })
+    let found: Option<gary_wm.macos.AxElement> = match move found_list {
+        .Some(el) => { if move found_fb is .Some(extra) { extra.close() }; .Some(move el) }
+        .None => move found_fb,
+    }
+    match lookup {
+        .Ok(.Some(_)) => match move found {
+            .Some(el) => {
+                let _ = (try el.set_messaging_timeout(timeout)).is_ok()
+                .Ok(.Some(move el))
+            }
+            .None => .Ok(.None),
+        },
+        .Ok(.None) => { if move found is .Some(el) { el.close() }; .Ok(.None) }
+        .Err(pair) => { if move found is .Some(el) { el.close() }; .Err(pair) }
+    }
 }
 
 priv fn find_window(
@@ -234,7 +166,7 @@ priv fn find_window(
     window: gary_wm.types.WindowId,
     timeout: gary_wm.macos.MessagingTimeout,
 ) -> Option<gary_wm.macos.AxElement> needs { gary_wm.macos.MacAx, gary_wm.macos.MacSys } {
-    match find_window_timed(pid, window, timeout) {
+    match find_window_timed_with(pid, window, timeout, { _app => false }) {
         .Ok(opt) => move opt,
         .Err(_) => .None,
     }
@@ -246,19 +178,13 @@ priv fn window_answer_shared(
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) -> gary_wm.core.AxAnswer<Option<gary_wm.types.WindowId>> needs { gary_wm.macos.MacAx, gary_wm.macos.MacSys } {
     let now = current_frame_time()
-    if should_skip_shared(shared_resp, pid, now) {
-        return .Unknown
-    }
+    if (shared_resp.with { r => r.should_skip(pid, now) }) { return .Unknown }
     let app = gary_wm.macos.AxElement.application(pid)
-    let _t = (try app.set_messaging_timeout(gary_wm.macos.MessagingTimeout.QUICK)).is_ok()
+    let _ = (try app.set_messaging_timeout(gary_wm.macos.MessagingTimeout.QUICK)).is_ok()
     let t0 = gary_wm.macos.uptime_nanos()
-    let el_res = try app.element(attr)
-    let res: Result<Option<gary_wm.types.WindowId>, gary_wm.macos.AxError> = match move el_res {
+    let res: Result<Option<gary_wm.types.WindowId>, gary_wm.macos.AxError> = match move (try app.element(attr)) {
         .Ok(.Some(el)) => {
-            let w: Option<gary_wm.types.WindowId> = match el.window_number() {
-                .Some(raw) => gary_wm.types.WindowId.new(raw),
-                .None => .None,
-            }
+            let w: Option<gary_wm.types.WindowId> = match el.window_number() { .Some(raw) => gary_wm.types.WindowId.new(raw), .None => .None }
             el.close()
             .Ok(w)
         }
@@ -267,11 +193,8 @@ priv fn window_answer_shared(
     }
     let elapsed = elapsed_since(t0)
     app.close()
-    let err: Option<gary_wm.macos.AxError> = match res {
-        .Err(e) => .Some(e),
-        .Ok(_) => .None,
-    }
-    let _ = record_ax_outcome_shared(shared_resp, pid, current_frame_time(), elapsed, err)
+    let err: Option<gary_wm.macos.AxError> = match res { .Err(e) => .Some(e), .Ok(_) => .None }
+    let _ = record_ax_outcome(shared_resp, pid, current_frame_time(), elapsed, err)
     match res {
         .Ok(.Some(wid)) => .Known(.Some(wid)),
         .Err(.NoValue) => .Known(.None),
@@ -291,104 +214,43 @@ pub linear struct ElementCache {
 }
 
 pub fn ElementCache.new() -> ElementCache {
-    ElementCache {
-        entries: Vec.new_linear<CachedAxEntry>(),
-        manual_ax_enabled: Set.new(),
-    }
+    ElementCache { entries: Vec.new_linear<CachedAxEntry>(), manual_ax_enabled: Set.new() }
 }
 
 priv fn close_cached_entries(move entries: Vec<CachedAxEntry>) needs { gary_wm.macos.MacAx } {
-    for entry in move entries {
-        let CachedAxEntry { el, .. } = move entry
-        el.close()
-    }
+    for entry in move entries { let CachedAxEntry { el, .. } = move entry; el.close() }
 }
 
-pub fn ElementCache.try_enable_manual_ax_with(
-    mut c: ElementCache,
-    pid: gary_wm.types.Pid,
-    has_live_layer0: () -> bool,
-    enable_ax: () -> (),
-) -> bool {
-    if c.manual_ax_enabled.contains(pid) {
-        return false
+priv fn ElementCache.retain(mut c: ElementCache, keep: (gary_wm.types.Pid, gary_wm.types.WindowId) -> bool) needs { gary_wm.macos.MacAx } {
+    let kept: Vec<CachedAxEntry> = Vec.new_linear<CachedAxEntry>()
+    let old = std.mem.replace(mut c.entries, Vec.new_linear<CachedAxEntry>())
+    for entry in move old {
+        if keep(entry.pid, entry.window) {
+            kept.push_linear(move entry)
+        } else {
+            let CachedAxEntry { el, .. } = move entry
+            el.close()
+        }
     }
-    if !has_live_layer0() {
-        return false
-    }
-    if !c.manual_ax_enabled.insert(pid) {
-        return false
-    }
-    enable_ax()
-    true
+    close_cached_entries(std.mem.replace(mut c.entries, move kept))
 }
 
 pub fn ElementCache.evict(mut c: ElementCache, pid: gary_wm.types.Pid, w: gary_wm.types.WindowId) needs { gary_wm.macos.MacAx } {
-    let kept: Vec<CachedAxEntry> = Vec.new_linear<CachedAxEntry>()
-    let old = std.mem.replace(mut c.entries, Vec.new_linear<CachedAxEntry>())
-    for entry in move old {
-        if entry.pid == pid && entry.window == w {
-            let CachedAxEntry { el, .. } = move entry
-            el.close()
-        } else {
-            kept.push_linear(move entry)
-        }
-    }
-    let empty_old = std.mem.replace(mut c.entries, move kept)
-    close_cached_entries(move empty_old)
+    c.retain({ ep, ew => !(ep == pid && ew == w) })
 }
 
 pub fn ElementCache.forget_window(mut c: ElementCache, w: gary_wm.types.WindowId) needs { gary_wm.macos.MacAx } {
-    let kept: Vec<CachedAxEntry> = Vec.new_linear<CachedAxEntry>()
-    let old = std.mem.replace(mut c.entries, Vec.new_linear<CachedAxEntry>())
-    for entry in move old {
-        if entry.window == w {
-            let CachedAxEntry { el, .. } = move entry
-            el.close()
-        } else {
-            kept.push_linear(move entry)
-        }
-    }
-    let empty_old = std.mem.replace(mut c.entries, move kept)
-    close_cached_entries(move empty_old)
+    c.retain({ _ep, ew => ew != w })
 }
 
 pub fn ElementCache.forget_pid(mut c: ElementCache, pid: gary_wm.types.Pid) needs { gary_wm.macos.MacAx } {
     let _ = c.manual_ax_enabled.remove(pid)
-    let kept: Vec<CachedAxEntry> = Vec.new_linear<CachedAxEntry>()
-    let old = std.mem.replace(mut c.entries, Vec.new_linear<CachedAxEntry>())
-    for entry in move old {
-        if entry.pid == pid {
-            let CachedAxEntry { el, .. } = move entry
-            el.close()
-        } else {
-            kept.push_linear(move entry)
-        }
-    }
-    let empty_old = std.mem.replace(mut c.entries, move kept)
-    close_cached_entries(move empty_old)
+    c.retain({ ep, _ew => ep != pid })
 }
 
 pub fn ElementCache.close(move c: ElementCache) needs { gary_wm.macos.MacAx } {
     let ElementCache { entries, .. } = move c
     close_cached_entries(move entries)
-}
-
-priv fn element_cache_lookup_cached(
-    c: ElementCache,
-    pid: gary_wm.types.Pid,
-    w: gary_wm.types.WindowId,
-    timeout: gary_wm.macos.MessagingTimeout,
-) -> Option<gary_wm.macos.AxElement> needs { gary_wm.macos.MacAx } {
-    for i in 0u64..c.entries.len() {
-        let entry = c.entries[i]
-        if entry.pid == pid && entry.window == w {
-            let cloned = entry.el.clone_handle()
-            let _t = (try cloned.set_messaging_timeout(timeout)).is_ok()
-            return .Some(move cloned)
-        }
-    }
-    .None
 }
 
 pub fn ElementCache.get_or_lookup(
@@ -398,20 +260,21 @@ pub fn ElementCache.get_or_lookup(
     timeout: gary_wm.macos.MessagingTimeout,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) -> Result<Option<gary_wm.macos.AxElement>, gary_wm.macos.AxError> needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
-    if element_cache_lookup_cached(c, pid, w, timeout) is .Some(hit) {
-        return .Ok(.Some(move hit))
+    for i in 0u64..c.entries.len() {
+        let entry = c.entries[i]
+        if entry.pid == pid && entry.window == w {
+            let cloned = entry.el.clone_handle()
+            let _ = (try cloned.set_messaging_timeout(timeout)).is_ok()
+            return .Ok(.Some(move cloned))
+        }
     }
     let lookup = find_window_timed_with(pid, w, timeout, { app =>
-        c.try_enable_manual_ax_with(
-            pid,
-            { =>
-                let conn = gary_wm.macos.Connection.query()
-                conn.window_pid(w) == .Some(pid) && conn.window_level(w) == .Some(0i32)
-            },
-            { =>
-                let _m = (try app.set_manual_accessibility(true)).is_ok()
-            },
-        )
+        if c.manual_ax_enabled.contains(pid) { return false }
+        let conn = gary_wm.macos.Connection.query()
+        if conn.window_pid(w) != .Some(pid) || conn.window_level(w) != .Some(0i32) { return false }
+        if !c.manual_ax_enabled.insert(pid) { return false }
+        let _ = (try app.set_manual_accessibility(true)).is_ok()
+        true
     })
     match move lookup {
         .Ok(.Some(found)) => {
@@ -421,60 +284,35 @@ pub fn ElementCache.get_or_lookup(
         }
         .Ok(.None) => .Ok(.None),
         .Err((err, elapsed)) => {
-            let _ = record_ax_outcome_shared(shared_resp, pid, current_frame_time(), elapsed, .Some(err))
+            let _ = record_ax_outcome(shared_resp, pid, current_frame_time(), elapsed, .Some(err))
             .Err(err)
         }
     }
 }
 
+priv fn read_button_enabled(el: gary_wm.macos.AxElement, attr: gary_wm.macos.Attribute) -> Option<bool> needs { gary_wm.macos.MacAx } {
+    let btn = match move (try el.element(attr)) { .Ok(.Some(b)) => move b, .Ok(.None) | .Err(_) => return .None }
+    let _ = (try btn.set_messaging_timeout(gary_wm.macos.MessagingTimeout.FRAME)).is_ok()
+    let enabled: Option<bool> = match try btn.bool_attr(.Enabled) { .Ok(v) => v, .Err(_) => .None }
+    btn.close()
+    .Some(enabled == .Some(true))
+}
+
 priv fn classify_element(el: gary_wm.macos.AxElement) -> Result<gary_wm.core.AxSnapshot, gary_wm.macos.AxError> needs { gary_wm.macos.MacAx } {
     let subrole_attr: [gary_wm.macos.Attribute; 1] = [.Subrole]
-    let attrs_res = try el.attributes(subrole_attr)
-    let vals = match attrs_res {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    let subrole: Option<str> = if vals.is_empty() {
-        .None
-    } else {
-        match vals[0u64] {
-            .Some(.String(s)) => .Some(s.clone()),
-            _ => .None,
-        }
-    }
-    let settable_res = try el.is_settable(.Size)
-    let resizable: bool = match settable_res {
+    let vals = match try el.attributes(subrole_attr) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let subrole: Option<str> = if !vals.is_empty() && vals[0u64] is .Some(.String(s)) { .Some(s.clone()) } else { .None }
+    let resizable: bool = match try el.is_settable(.Size) {
         .Ok(s) => s,
         .Err(.InvalidUiElement) => return .Err(.InvalidUiElement),
         .Err(_) => false,
     }
-    let fs_btn = read_button_enabled(el, .FullScreenButton)
-    let close_btn = read_button_enabled(el, .CloseButton)
     .Ok(gary_wm.core.AxSnapshot {
         subrole: subrole,
         resizable: resizable,
-        fullscreen_button: fs_btn,
-        close_button: close_btn,
+        fullscreen_button: read_button_enabled(el, .FullScreenButton),
+        close_button: read_button_enabled(el, .CloseButton),
     })
-}
-
-priv fn read_button_enabled(
-    el: gary_wm.macos.AxElement,
-    attr: gary_wm.macos.Attribute,
-) -> Option<bool> needs { gary_wm.macos.MacAx } {
-    let btn_res = try el.element(attr)
-    let btn = match move btn_res {
-        .Ok(.Some(b)) => move b,
-        .Ok(.None) | .Err(_) => return .None,
-    }
-    let _t = (try btn.set_messaging_timeout(gary_wm.macos.MessagingTimeout.FRAME)).is_ok()
-    let enabled_res = try btn.bool_attr(.Enabled)
-    let enabled: Option<bool> = match enabled_res {
-        .Ok(v) => v,
-        .Err(_) => .None,
-    }
-    btn.close()
-    .Some(enabled == .Some(true))
 }
 
 priv fn execute_ax_request(
@@ -482,55 +320,26 @@ priv fn execute_ax_request(
     mut cache: ElementCache,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) -> gary_wm.core.Completion needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
-    let pid = req.pid
-    let w = req.window
-    if should_skip_shared(shared_resp, pid, current_frame_time()) {
-        return .Ax { id: req.id, result: .Err(.Timeout) }
-    }
-    let el_res = cache.get_or_lookup(pid, w, gary_wm.macos.MessagingTimeout.FRAME, shared_resp)
-    let el = match move el_res {
+    let (pid, w) = (req.pid, req.window)
+    let now = current_frame_time()
+    if (shared_resp.with { r => r.should_skip(pid, now) }) { return .Ax { id: req.id, result: .Err(.Timeout) } }
+    let el = match move cache.get_or_lookup(pid, w, gary_wm.macos.MessagingTimeout.FRAME, shared_resp) {
         .Ok(.Some(e)) => move e,
         .Ok(.None) => return .Ax { id: req.id, result: .Err(ax_err(pid, .None)) },
         .Err(e) => return .Ax { id: req.id, result: .Err(ax_err(pid, .Some(e))) },
     }
     let t0 = gary_wm.macos.uptime_nanos()
     let reply_res: Result<gary_wm.core.AxReply, gary_wm.macos.AxError> = match req.op {
-        .Classify => match classify_element(el) {
-            .Ok(snap) => .Ok(.Snapshot(snap)),
-            .Err(e) => .Err(e),
-        }
-        .ReadTitle => {
-            let t_res = try el.string(.Title)
-            match t_res {
-                .Ok(t) => .Ok(.Title(t.clone())),
-                .Err(.NoValue) => .Ok(.Title(.None)),
-                .Err(e) => .Err(e),
-            }
-        }
-        .SetPosition(pt) => {
-            let p_res = try el.set_position(pt)
-            match p_res {
-                .Ok(_) => .Ok(.Done),
-                .Err(e) => .Err(e),
-            }
-        }
+        .Classify => match classify_element(el) { .Ok(snap) => .Ok(.Snapshot(snap)), .Err(e) => .Err(e) },
+        .ReadTitle => match try el.string(.Title) { .Ok(t) => .Ok(.Title(t.clone())), .Err(.NoValue) => .Ok(.Title(.None)), .Err(e) => .Err(e) },
+        .SetPosition(pt) => match try el.set_position(pt) { .Ok(_) => .Ok(.Done), .Err(e) => .Err(e) },
     }
     let elapsed = elapsed_since(t0)
     el.close()
-    let err_opt: Option<gary_wm.macos.AxError> = match reply_res {
-        .Err(e) => .Some(e),
-        .Ok(_) => .None,
-    }
-    if err_opt is .Some(e) {
-        if should_evict_handle(e, elapsed) {
-            cache.evict(pid, w)
-        }
-    }
-    let _ = record_ax_outcome_shared(shared_resp, pid, current_frame_time(), elapsed, err_opt)
-    let mapped: Result<gary_wm.core.AxReply, gary_wm.core.AxError> = match reply_res {
-        .Ok(r) => .Ok(r),
-        .Err(e) => .Err(ax_err(pid, .Some(e))),
-    }
+    let err_opt: Option<gary_wm.macos.AxError> = match reply_res { .Err(e) => .Some(e), .Ok(_) => .None }
+    if err_opt is .Some(e) && should_evict_handle(e, elapsed) { cache.evict(pid, w) }
+    let _ = record_ax_outcome(shared_resp, pid, current_frame_time(), elapsed, err_opt)
+    let mapped: Result<gary_wm.core.AxReply, gary_wm.core.AxError> = match reply_res { .Ok(r) => .Ok(r), .Err(e) => .Err(ax_err(pid, .Some(e))) }
     .Ax { id: req.id, result: mapped }
 }
 
@@ -542,15 +351,8 @@ priv fn resolve_raise_targets(
     gary_wm.core.raise_at_turn(plan, writes, passes) {
         let conn = gary_wm.macos.Connection.query()
         let focused = conn.focused_window()
-        let owner: Option<gary_wm.types.Pid> = match focused {
-            .Some(w) => conn.window_pid(w),
-            .None => .None,
-        }
-        gary_wm.core.Turn {
-            on_screen: conn.on_screen_window_ids(),
-            focused: focused,
-            focused_owner: owner,
-        }
+        let owner: Option<gary_wm.types.Pid> = match focused { .Some(w) => conn.window_pid(w), .None => .None }
+        gary_wm.core.Turn { on_screen: conn.on_screen_window_ids(), focused: focused, focused_owner: owner }
     }
 }
 
@@ -561,81 +363,47 @@ priv fn execute_raise_targets(
     mut cache: ElementCache,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
-    for pair in windows {
-        if !writes_allow_shared(shared_writes, permit) {
-            return
-        }
-        let pid = pair.0
-        let wid = pair.1
-        let el_res = cache.get_or_lookup(pid, wid, gary_wm.macos.MessagingTimeout.FRAME, shared_resp)
-        let el = match move el_res {
+    for (pid, wid) in windows {
+        if !(shared_writes.with { w => w.allows(permit) }) { return }
+        let el = match move cache.get_or_lookup(pid, wid, gary_wm.macos.MessagingTimeout.FRAME, shared_resp) {
             .Ok(.Some(e)) => move e,
             .Ok(.None) | .Err(_) => continue,
         }
-        let min_res = try el.bool_attr(.Minimized)
-        let evict: bool = false
-        let minimized: Option<bool> = match min_res {
+        let evict = false
+        let minimized: Option<bool> = match try el.bool_attr(.Minimized) {
             .Ok(v) => v,
-            .Err(.InvalidUiElement) => {
-                evict = true
-                .None
-            }
+            .Err(.InvalidUiElement) => { evict = true; .None }
             .Err(_) => .None,
         }
-        if !evict && minimized != .Some(true) && writes_allow_shared(shared_writes, permit) {
-            if (try el.perform(.Raise)) is .Err(.InvalidUiElement) {
-                evict = true
-            }
+        if !evict && minimized != .Some(true) && (shared_writes.with { w => w.allows(permit) }) {
+            if (try el.perform(.Raise)) is .Err(.InvalidUiElement) { evict = true }
         }
         el.close()
-        if evict {
-            cache.evict(pid, wid)
-        }
+        if evict { cache.evict(pid, wid) }
     }
+}
+
+priv fn rect_finite(r: gary_wm.types.Rect) -> bool {
+    r.origin.x.is_finite() && r.origin.y.is_finite() && r.size.width.is_finite() && r.size.height.is_finite()
 }
 
 priv fn step_write_ops(prev_opt: Option<gary_wm.types.Rect>, raw_target: gary_wm.types.Rect) -> gary_wm.frames.WritePlan {
     let target = raw_target.standardized()
-    if !(target.origin.x.is_finite()
-        && target.origin.y.is_finite()
-        && target.size.width.is_finite()
-        && target.size.height.is_finite())
-    {
-        return gary_wm.frames.WritePlan.empty()
-    }
+    if !rect_finite(target) { return gary_wm.frames.WritePlan.empty() }
     let valid_prev: Option<gary_wm.types.Rect> = match prev_opt {
-        .Some(p) => {
-            let s = p.standardized()
-            if s.origin.x.is_finite()
-                && s.origin.y.is_finite()
-                && s.size.width.is_finite()
-                && s.size.height.is_finite()
-            {
-                .Some(s)
-            } else {
-                .None
-            }
-        }
+        .Some(p) => { let s = p.standardized(); if rect_finite(s) { .Some(s) } else { .None } }
         .None => .None,
     }
     let .Some(prev) = valid_prev else {
         return gary_wm.frames.WritePlan.two(.Position(target.origin), .Size(target.size))
     }
     let tol = gary_wm.frames.FRAME_NOOP_TOLERANCE
-    let same_origin = f64_abs(target.origin.x - prev.origin.x) <= tol
-        && f64_abs(target.origin.y - prev.origin.y) <= tol
-    let same_size = f64_abs(target.size.width - prev.size.width) <= tol
-        && f64_abs(target.size.height - prev.size.height) <= tol
-    if same_origin && same_size {
-        return gary_wm.frames.WritePlan.empty()
-    }
-    if same_size {
-        return gary_wm.frames.WritePlan.one(.Position(target.origin))
-    }
-    if same_origin {
-        return gary_wm.frames.WritePlan.one(.Size(target.size))
-    }
-    if target.size.width <= prev.size.width && target.size.height <= prev.size.height {
+    let same_origin = (target.origin.x - prev.origin.x).abs() <= tol && (target.origin.y - prev.origin.y).abs() <= tol
+    let same_size = (target.size.width - prev.size.width).abs() <= tol && (target.size.height - prev.size.height).abs() <= tol
+    if same_origin && same_size { gary_wm.frames.WritePlan.empty() }
+    else if same_size { gary_wm.frames.WritePlan.one(.Position(target.origin)) }
+    else if same_origin { gary_wm.frames.WritePlan.one(.Size(target.size)) }
+    else if target.size.width <= prev.size.width && target.size.height <= prev.size.height {
         gary_wm.frames.WritePlan.two(.Size(target.size), .Position(target.origin))
     } else {
         gary_wm.frames.WritePlan.two(.Position(target.origin), .Size(target.size))
@@ -651,48 +419,31 @@ priv fn execute_write_plan(
     mut cache: ElementCache,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) -> gary_wm.frames.WriteOutcome needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
-    if ops.is_empty() {
-        return .Applied
-    }
-    if should_skip_shared(shared_resp, job.pid, current_frame_time()) {
-        return .Skipped
-    }
-    let el_res = cache.get_or_lookup(job.pid, job.id, gary_wm.macos.MessagingTimeout.FRAME, shared_resp)
-    let el = match move el_res {
+    if ops.is_empty() { return .Applied }
+    let now = current_frame_time()
+    if (shared_resp.with { r => r.should_skip(job.pid, now) }) { return .Skipped }
+    let el = match move cache.get_or_lookup(job.pid, job.id, gary_wm.macos.MessagingTimeout.FRAME, shared_resp) {
         .Ok(.Some(e)) => move e,
         .Ok(.None) | .Err(_) => return .Skipped,
     }
     for op in ops {
-        if !writes_allow_shared(shared_writes, permit) {
-            el.close()
-            return .Skipped
-        }
+        if !(shared_writes.with { w => w.allows(permit) }) { el.close(); return .Skipped }
         let t0 = gary_wm.macos.uptime_nanos()
         let res: Result<(), gary_wm.macos.AxError> = match op {
             .Position(pt) => try el.set_position(pt),
             .Size(sz) => try el.set_size(sz),
         }
         let elapsed = elapsed_since(t0)
-        let err_opt: Option<gary_wm.macos.AxError> = match res {
-            .Err(e) => .Some(e),
-            .Ok(_) => .None,
-        }
+        let err_opt: Option<gary_wm.macos.AxError> = match res { .Err(e) => .Some(e), .Ok(_) => .None }
         let in_backoff = if allow_backoff {
-            record_ax_outcome_shared(shared_resp, job.pid, current_frame_time(), elapsed, err_opt)
+            record_ax_outcome(shared_resp, job.pid, current_frame_time(), elapsed, err_opt)
         } else {
             shared_resp.with { mut r => r.record_call(job.pid, current_frame_time(), elapsed, false) }
             false
         }
         if err_opt is .Some(e) {
-            if should_evict_handle(e, elapsed) {
-                cache.evict(job.pid, job.id)
-                el.close()
-                return .Skipped
-            }
-            if in_backoff || (!allow_backoff && e == .CannotComplete) {
-                el.close()
-                return .Skipped
-            }
+            if should_evict_handle(e, elapsed) { cache.evict(job.pid, job.id); el.close(); return .Skipped }
+            if in_backoff || (!allow_backoff && e == .CannotComplete) { el.close(); return .Skipped }
         }
     }
     el.close()
