@@ -122,13 +122,6 @@ priv fn execute_scan_request(req: gary_wm.core.ScanRequest) -> gary_wm.core.Comp
     }
 }
 
-priv fn with_socket(mut opt: Option<SocketBridge>, f: (mut SocketBridge) -> ()) {
-    if move std.mem.replace(mut opt, .None) is .Some(sb) {
-        f(mut sb)
-        if move std.mem.replace(mut opt, .Some(move sb)) is .Some(old) { old.close() }
-    }
-}
-
 priv fn apply_app_actions(
     acts: [AppAction],
     now_ns: u64,
@@ -345,10 +338,11 @@ priv fn launch_daemon(
                 if cw.poll() is .Some(res) { events.push(.ConfigChanged(move res)) }
                 if move std.mem.replace(mut cfg_watch, .Some(move cw)) is .Some(old) { old.close() }
             }
-            with_socket(mut socket_opt, { mut sb =>
+            if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
                 sb.poll_commands(req_ch, left_ch, mut cmd_tokens, mut events)
                 for line in sb.warnings() { write_log_line(line) }
-            })
+                if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
+            }
             for w_msg in move warnings { write_log_line(gary_wm.core.LogLine.plain(.Warning, move w_msg)) }
             for tid in timers.drain_due(now_ns) { events.push(.Timer(tid)) }
 
@@ -420,7 +414,10 @@ priv fn launch_daemon(
                                     if bus_wake_tx is .Some(wtx) { notify_bus_wake(wtx) }
                                 }
                             }
-                            with_socket(mut socket_opt, { mut sb => sb.publish(n) })
+                            if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
+                                sb.publish(n)
+                                if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
+                            }
                         }
                         .FrameGate(gate) => shared_writes.with { mut w => w = gate },
                         .FramePasses(p) => passes = p,
