@@ -379,7 +379,17 @@ void gary_wm_mac_swipe_overlay_show(
 
         ov->width = w;
         ov->height = h;
-        [panel setFrame:cg_to_appkit_rect(x, y, w, h) display:NO];
+        NSRect panel_r = cg_to_appkit_rect(x, y, w, h);
+        [panel setFrame:panel_r display:NO];
+        NSScreen *scr = panel.screen;
+        CGRect wp_r = CGRectMake(0.0, 0.0, w, h);
+        if (scr != nil) {
+            NSRect sf = scr.frame;
+            wp_r = CGRectMake(sf.origin.x - panel_r.origin.x,
+                              sf.origin.y - panel_r.origin.y,
+                              sf.size.width,
+                              sf.size.height);
+        }
 
         bool has_fixed_wp = (transparent_bg != 0u && fixed_wp_img != 0u);
         CGColorRef black = NULL;
@@ -401,7 +411,7 @@ void gary_wm_mac_swipe_overlay_show(
         CGRect root_r = CGRectMake(0.0, 0.0, w, h);
         root.frame = root_r;
         root.backgroundColor = (transparent_bg != 0u && !has_fixed_wp) ? NULL : black;
-        wp_l.frame = root_r;
+        wp_l.frame = wp_r;
         if (has_fixed_wp) {
             wp_l.contents = (__bridge id)(CGImageRef)(uintptr_t)fixed_wp_img;
             wp_l.contentsScale = s;
