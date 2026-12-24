@@ -640,21 +640,7 @@ test "recover_journal_file_with removes journal when confirmed and keeps on mism
     }
 }
 
-test "socket_bridge desk transitions and subscriber cap" {
-    let desk: Desk<u64> = .NotYet
-    let (dropped0, wake0) = desk_hand(mut desk, "retile", 1u64)
-    assert dropped0 == .Some(1u64) && !wake0
-
-    desk_open(mut desk)
-    let (dropped1, wake1) = desk_hand(mut desk, "retile", 2u64)
-    assert dropped1.is_none() && wake1
-
-    let tokens = gary_wm.core.Tokens.new()
-    let cid = gary_wm.core.CommandId { token: tokens.issue() }
-    assert desk_take(mut desk, cid) == .Some("retile")
-    assert desk_answer(mut desk, cid) == .Some(2u64)
-    assert desk_close(mut desk).is_none()
-
+test "socket_bridge subscriber cap" {
     let subs = Subscribers.new()
     assert subscribers_is_empty(subs)
     for i in 0u64..MAX_SUBSCRIBERS {

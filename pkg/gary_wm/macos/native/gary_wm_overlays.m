@@ -26,9 +26,29 @@ extern void gary_wm_mac_wake_main_runloop(void);
 }
 @end
 
+static double g_cached_primary_height = -1.0;
+
+static void overlay_ensure_screen_observer(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        g_cached_primary_height = -1.0;
+                    }];
+    });
+}
+
 static double overlay_primary_screen_height(void) {
+    if (g_cached_primary_height >= 0.0) {
+        return g_cached_primary_height;
+    }
+    overlay_ensure_screen_observer();
     NSScreen *first = [[NSScreen screens] firstObject];
-    return first != nil ? first.frame.size.height : 0.0;
+    g_cached_primary_height = first != nil ? first.frame.size.height : 0.0;
+    return g_cached_primary_height;
 }
 
 static NSRect cg_to_appkit_rect(double x, double y, double w, double h) {
@@ -536,25 +556,9 @@ uint8_t gary_wm_mac_capture_request_access(void) {
     return CGRequestScreenCaptureAccess() ? 1u : 0u;
 }
 
-uint64_t gary_wm_mac_capture_image_retain(uint64_t handle) {
-    if (handle == 0u) return 0u;
-    CGImageRetain((CGImageRef)(uintptr_t)handle);
-    return handle;
-}
-
 void gary_wm_mac_capture_image_release(uint64_t handle) {
     if (handle == 0u) return;
     CGImageRelease((CGImageRef)(uintptr_t)handle);
-}
-
-uint64_t gary_wm_mac_capture_image_width(uint64_t handle) {
-    if (handle == 0u) return 0u;
-    return (uint64_t)CGImageGetWidth((CGImageRef)(uintptr_t)handle);
-}
-
-uint64_t gary_wm_mac_capture_image_height(uint64_t handle) {
-    if (handle == 0u) return 0u;
-    return (uint64_t)CGImageGetHeight((CGImageRef)(uintptr_t)handle);
 }
 
 enum {
@@ -572,27 +576,6 @@ static CaptureResult g_cap_ring[CAPTURE_RING_CAP];
 static uint32_t g_cap_head = 0u;
 static uint32_t g_cap_tail = 0u;
 static uint32_t g_cap_len = 0u;
-static int g_cap_wake_read_fd = -1;
-static int g_cap_wake_write_fd = -1;
-
-static void set_fd_nonblock_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-}
-
-static void ensure_capture_pipe(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        int fds[2] = { -1, -1 };
-        if (pipe(fds) == 0) {
-            set_fd_nonblock_cloexec(fds[0]);
-            set_fd_nonblock_cloexec(fds[1]);
-            g_cap_wake_read_fd = fds[0];
-            g_cap_wake_write_fd = fds[1];
-        }
-    });
-}
 
 static SCScreenshotConfiguration *make_screenshot_config(
     double w, double h, double scale, bool has_src, CGRect src
@@ -614,7 +597,6 @@ static SCScreenshotConfiguration *make_screenshot_config(
 }
 
 static void capture_push_result(uint64_t token, CGImageRef img) {
-    ensure_capture_pipe();
     uint64_t h = 0u;
     if (img != NULL) {
         CGImageRetain(img);
@@ -627,20 +609,9 @@ static void capture_push_result(uint64_t token, CGImageRef img) {
         g_cap_len++;
         h = 0u;
     }
-    int wfd = g_cap_wake_write_fd;
     os_unfair_lock_unlock(&g_cap_lock);
     if (h != 0u) CGImageRelease((CGImageRef)(uintptr_t)h);
-    if (wfd >= 0) {
-        uint8_t b = 1u;
-        ssize_t w = write(wfd, &b, 1u);
-        (void)w;
-    }
     gary_wm_mac_wake_main_runloop();
-}
-
-int32_t gary_wm_mac_capture_wake_fd(void) {
-    ensure_capture_pipe();
-    return g_cap_wake_read_fd;
 }
 
 uint8_t gary_wm_mac_capture_pop_result(uint64_t *out_token, uint64_t *out_image) {
@@ -664,7 +635,6 @@ void gary_wm_mac_capture_rect_async(
     double x, double y, double w, double h,
     double scale
 ) {
-    ensure_capture_pipe();
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0 ||
         !CGPreflightScreenCaptureAccess()) {
         capture_push_result(token, NULL);
@@ -695,7 +665,6 @@ void gary_wm_mac_capture_wallpaper_async(
     double vp_x, double vp_y, double vp_w, double vp_h,
     double scale
 ) {
-    ensure_capture_pipe();
     if (display_id == 0u ||
         !isfinite(df_x) || !isfinite(df_y) || !isfinite(df_w) || !isfinite(df_h) || df_w <= 0.0 || df_h <= 0.0 ||
         !isfinite(vp_x) || !isfinite(vp_y) || !isfinite(vp_w) || !isfinite(vp_h) || vp_w <= 0.0 || vp_h <= 0.0 ||

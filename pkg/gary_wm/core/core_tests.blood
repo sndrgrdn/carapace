@@ -357,10 +357,6 @@ priv layer CountingWindowServer(win_frame: gary_wm.types.Rect): WindowServer {
         let n = bump_cell(calls)
         [wid(n.to_u32())]
     }
-    fn is_window_sticky(_w: gary_wm.types.WindowId) -> bool {
-        let n = bump_cell(calls)
-        n % 2 == 1
-    }
 }
 
 priv layer CountingDisplays(): Displays {

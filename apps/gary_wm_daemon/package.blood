@@ -3,7 +3,6 @@ Package {
     entry: "gary_wm_daemon.main"
     deps: [
         Dep { name: "gary_wm.types" },
-        Dep { name: "gary_wm.layout" },
         Dep { name: "gary_wm.frames" },
         Dep { name: "gary_wm.config" },
         Dep { name: "gary_wm.commands" },

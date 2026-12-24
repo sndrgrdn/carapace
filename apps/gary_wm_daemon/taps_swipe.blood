@@ -206,28 +206,56 @@ pub fn SwipeTap.poll(
                 .Disabled(_) => out_events.push(.SwipeTapDisabled),
                 .Gesture { touches, .. } => {
                     if !touches.is_empty() {
-                        let by_device: std.OrderedMap<u64, Vec<gary_wm.core.SwipeTouch>> = std.OrderedMap.new()
-                        for t in touches {
-                            let phase: gary_wm.core.SwipeTouchPhase = match t.phase {
-                                .Active => .Active,
-                                .Ended => .Ended,
-                                .Cancelled => .Cancelled,
+                        let first_dev = touches[0u64].device_id
+                        let single_device = for i in 1u64..touches.len() {
+                            if touches[i].device_id != first_dev {
+                                break false
                             }
-                            let list = by_device.get_cloned(t.device_id) ?? []
-                            list.push(gary_wm.core.SwipeTouch {
-                                id: gary_wm.core.SwipeTouchId { raw: t.touch_id },
-                                x: t.x,
-                                y: t.y,
-                                phase: phase,
-                                resting: t.resting,
-                            })
-                            by_device.insert(t.device_id, list)
-                        }
-                        by_device.for_each { dev, ts =>
+                        } else { true }
+                        if single_device {
+                            let list: Vec<gary_wm.core.SwipeTouch> = Vec.with_capacity<gary_wm.core.SwipeTouch>(touches.len())
+                            for t in touches {
+                                let phase: gary_wm.core.SwipeTouchPhase = match t.phase {
+                                    .Active => .Active,
+                                    .Ended => .Ended,
+                                    .Cancelled => .Cancelled,
+                                }
+                                list.push(gary_wm.core.SwipeTouch {
+                                    id: gary_wm.core.SwipeTouchId { raw: t.touch_id },
+                                    x: t.x,
+                                    y: t.y,
+                                    phase: phase,
+                                    resting: t.resting,
+                                })
+                            }
                             out_events.push(.SwipeFrame {
-                                device: gary_wm.core.SwipeDeviceId { raw: dev },
-                                touches: ts.clone(),
+                                device: gary_wm.core.SwipeDeviceId { raw: first_dev },
+                                touches: move list,
                             })
+                        } else {
+                            let by_device: std.OrderedMap<u64, Vec<gary_wm.core.SwipeTouch>> = std.OrderedMap.new()
+                            for t in touches {
+                                let phase: gary_wm.core.SwipeTouchPhase = match t.phase {
+                                    .Active => .Active,
+                                    .Ended => .Ended,
+                                    .Cancelled => .Cancelled,
+                                }
+                                let list = by_device.get_cloned(t.device_id) ?? []
+                                list.push(gary_wm.core.SwipeTouch {
+                                    id: gary_wm.core.SwipeTouchId { raw: t.touch_id },
+                                    x: t.x,
+                                    y: t.y,
+                                    phase: phase,
+                                    resting: t.resting,
+                                })
+                                by_device.insert(t.device_id, list)
+                            }
+                            by_device.for_each { dev, ts =>
+                                out_events.push(.SwipeFrame {
+                                    device: gary_wm.core.SwipeDeviceId { raw: dev },
+                                    touches: ts.clone(),
+                                })
+                            }
                         }
                     }
                 }

@@ -62,11 +62,7 @@ pub extern service MacOverlays {
 
     fn capture_authorized() -> u8 = "gary_wm_mac_capture_authorized"
     fn capture_request_access() -> u8 = "gary_wm_mac_capture_request_access"
-    fn capture_image_retain(handle: u64) -> u64 = "gary_wm_mac_capture_image_retain"
     fn capture_image_release(handle: u64) = "gary_wm_mac_capture_image_release"
-    fn capture_image_width(handle: u64) -> u64 = "gary_wm_mac_capture_image_width"
-    fn capture_image_height(handle: u64) -> u64 = "gary_wm_mac_capture_image_height"
-    fn capture_wake_fd() -> i32 = "gary_wm_mac_capture_wake_fd"
     fn capture_pop_result(mut out_token: u64, mut out_image: u64) -> u8 = "gary_wm_mac_capture_pop_result"
     fn capture_rect_async(token: u64, x: f64, y: f64, w: f64, h: f64, scale: f64) = "gary_wm_mac_capture_rect_async"
     fn capture_wallpaper_async(

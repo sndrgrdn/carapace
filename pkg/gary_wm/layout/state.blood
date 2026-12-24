@@ -382,14 +382,22 @@ priv fn ws_transact<T>(
     mut ws: Workspace,
     change: |mut Workspace| -> Option<T>,
 ) -> Result<T, Lost> {
-    let next: Workspace = ws.clone()
-    match change(mut next) {
+    let saved_settings: Settings = ws.settings.clone()
+    let saved_default: gary_wm.types.LayoutMode = ws.default_layout
+    let saved_root: Container = ws.root.clone()
+    let saved_focus: Focus = ws.focus
+    match change(mut ws) {
         .Some(v) => {
-            next.refresh_cache()
-            ws = move next
+            ws.refresh_cache()
             .Ok(move v)
         },
-        .None => .Err(Lost {}),
+        .None => {
+            ws.settings = move saved_settings
+            ws.default_layout = saved_default
+            ws.root = move saved_root
+            ws.focus = saved_focus
+            .Err(Lost {})
+        },
     }
 }
 

@@ -13,13 +13,6 @@
 #import <string.h>
 #import <unistd.h>
 
-static void appkit_set_nonblock_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int fd_fl = fcntl(fd, F_GETFD, 0);
-    if (fd_fl >= 0) (void)fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
-}
-
 static uint64_t copy_nsstring_utf8(NSString *s, uint8_t *buf, uint64_t cap) {
     if (s == nil || buf == NULL || cap == 0u) return 0u;
     NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
@@ -173,18 +166,17 @@ static void drain_appkit_events_nonblocking(void) {
 
 uint8_t gary_wm_mac_wait_runloop_once(double timeout_secs) {
     ensure_main_wake_source_installed();
-    drain_appkit_events_nonblocking();
-    (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, false);
-    drain_appkit_events_nonblocking();
+    double wait_s = (isfinite(timeout_secs) && timeout_secs > 0.0) ? timeout_secs : 0.0;
     if (atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel)) {
+        drain_appkit_events_nonblocking();
         return 1u;
     }
-    double wait_s = (isfinite(timeout_secs) && timeout_secs > 0.0) ? timeout_secs : 0.0;
     if (wait_s <= 0.0) {
-        return 0u;
+        (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, false);
+        drain_appkit_events_nonblocking();
+        return atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel) ? 1u : 0u;
     }
     CFRunLoopRunResult res = CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait_s, true);
-    (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, false);
     bool woke = atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
     drain_appkit_events_nonblocking();
     return (woke || res == kCFRunLoopRunHandledSource || res == kCFRunLoopRunStopped) ? 1u : 0u;
@@ -781,19 +773,11 @@ typedef struct {
         _wake_read_fd = -1;
         _wake_write_fd = -1;
         _stopped = false;
-        int fds[2] = { -1, -1 };
-        if (pipe(fds) == 0) {
-            appkit_set_nonblock_cloexec(fds[0]);
-            appkit_set_nonblock_cloexec(fds[1]);
-            _wake_read_fd = fds[0];
-            _wake_write_fd = fds[1];
-        }
     }
     return self;
 }
 
 - (void)pushKind:(uint32_t)kind auxU32:(uint32_t)auxU32 auxI32:(int32_t)auxI32 {
-    int wfd = -1;
     bool pushed = false;
     os_unfair_lock_lock(&_lock);
     if (!_stopped) {
@@ -802,15 +786,9 @@ typedef struct {
             _tail = (_tail + 1u) & OBS_RING_MASK;
             _len++;
         }
-        wfd = _wake_write_fd;
         pushed = true;
     }
     os_unfair_lock_unlock(&_lock);
-    if (wfd >= 0) {
-        uint8_t b = 1u;
-        ssize_t w = write(wfd, &b, 1u);
-        (void)w;
-    }
     if (pushed) {
         gary_wm_mac_wake_main_runloop();
     }

@@ -5,7 +5,6 @@ pub shareable extern service MacSpi {
     fn main_connection() -> i32 = "gary_wm_mac_spi_main_connection"
     fn query_connection() -> i32 = "gary_wm_mac_spi_query_connection"
     fn window_level(cid: i32, wid: u32, mut out_level: i32) -> u8 = "gary_wm_mac_spi_window_level"
-    fn window_tags(cid: i32, wid: u32, mut out_tags: u64) -> u8 = "gary_wm_mac_spi_window_tags"
     fn window_frame(cid: i32, wid: u32, mut out_rect: [f64]) -> u8 = "gary_wm_mac_spi_window_frame"
     fn window_alpha(cid: i32, wid: u32, mut out_alpha: f64) -> u8 = "gary_wm_mac_spi_window_alpha"
     fn window_pid(cid: i32, wid: u32, mut out_pid: i32) -> u8 = "gary_wm_mac_spi_window_pid"
@@ -52,6 +51,11 @@ pub shareable extern service MacSpi {
         mut out_attrs: u64,
         mut out_flags: u8,
     ) -> u8 = "gary_wm_mac_spi_window_info"
+    fn window_infos_batch(
+        cid: i32,
+        wids: [u32],
+        mut out_rows: [NativeSpiWindowInfoRow],
+    ) -> u32 = "gary_wm_mac_spi_window_infos_batch"
     fn watch_windows(cid: i32, wids: [u32]) = "gary_wm_mac_spi_watch_windows"
     fn point_hits_dock(cid: i32, x: f64, y: f64, dock_pid: i32) -> u8 = "gary_wm_mac_spi_point_hits_dock"
     fn move_overlay(cid: i32, wid: u32, x: f64, y: f64) = "gary_wm_mac_spi_move_overlay"
@@ -169,6 +173,25 @@ pub struct Display {
     pub current_space: Option<gary_wm.types.SpaceId>,
 }
 
+@repr(C)
+priv struct NativeSpiWindowInfoRow {
+    wid: u32,
+    pid: i32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    level: i32,
+    parent: u32,
+    tags: u64,
+    attrs: u64,
+    corner_radius: i32,
+    flags: u8,
+    pad0: u8,
+    pad1: u8,
+    pad2: u8,
+}
+
 @derive(std.Eq, std.Show)
 pub struct SpiWindowInfo {
     pub id: gary_wm.types.WindowId,
@@ -178,6 +201,7 @@ pub struct SpiWindowInfo {
     pub parent: Option<gary_wm.types.WindowId>,
     pub tags: u64,
     pub attributes: u64,
+    pub corner_radius: i32,
     pub is_ordered_in: bool,
     pub is_document: bool,
     pub is_visible: bool,
@@ -415,19 +439,6 @@ pub fn Connection.window_level(c: Connection, window: gary_wm.types.WindowId) ->
     .Some(level)
 }
 
-pub fn Connection.window_tags(c: Connection, window: gary_wm.types.WindowId) -> Option<u64> needs { MacSpi } {
-    let tags: u64 = 0u64
-    if MacSpi.window_tags(c.cid, window.get(), mut tags) == 0u8 {
-        return .None
-    }
-    .Some(tags)
-}
-
-pub fn Connection.is_window_sticky(c: Connection, window: gary_wm.types.WindowId) -> bool needs { MacSpi } {
-    let tags: u64 = c.window_tags(window) ?? 0u64
-    is_sticky_window(tags, 0u64) || is_sticky_window(tags, c.window_spaces(window).len())
-}
-
 pub fn Connection.desktop_role_windows(c: Connection, display_uuid: str) -> Vec<gary_wm.types.WindowId> needs { MacSpi } {
     let b: [u8] = display_uuid
     let buf: [u32; 128] = [0u32; 128]
@@ -530,6 +541,7 @@ pub fn Connection.window_info(c: Connection, window: gary_wm.types.WindowId) -> 
         parent: gary_wm.types.WindowId.new(parent),
         tags: tags,
         attributes: attrs,
+        corner_radius: -1i32,
         is_ordered_in: (flags & 1u8) != 0u8,
         is_document: (flags & 2u8) != 0u8,
         is_visible: (flags & 4u8) != 0u8,
@@ -538,11 +550,54 @@ pub fn Connection.window_info(c: Connection, window: gary_wm.types.WindowId) -> 
 }
 
 pub fn Connection.window_infos(c: Connection, windows: [gary_wm.types.WindowId]) -> Vec<SpiWindowInfo> needs { MacSpi } {
-    let out: Vec<SpiWindowInfo> = Vec.with_capacity<SpiWindowInfo>(windows.len())
+    if windows.is_empty() {
+        return []
+    }
+    let raw_ids: Vec<u32> = Vec.with_capacity<u32>(windows.len())
     for w in windows {
-        if c.window_info(w) is .Some(info) {
-            out.push(info)
+        raw_ids.push(w.get())
+    }
+    let rows: Vec<NativeSpiWindowInfoRow> = Vec.with_capacity<NativeSpiWindowInfoRow>(windows.len())
+    for _ in 0u64..windows.len() {
+        rows.push(NativeSpiWindowInfoRow {
+            wid: 0u32,
+            pid: 0i32,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            level: 0i32,
+            parent: 0u32,
+            tags: 0u64,
+            attrs: 0u64,
+            corner_radius: 0i32,
+            flags: 0u8,
+            pad0: 0u8,
+            pad1: 0u8,
+            pad2: 0u8,
+        })
+    }
+    let count: u64 = MacSpi.window_infos_batch(c.cid, raw_ids, mut rows).to_u64()
+    let out: Vec<SpiWindowInfo> = Vec.with_capacity<SpiWindowInfo>(count)
+    for i in 0u64..count {
+        if i >= rows.len() {
+            break
         }
+        let .Some(wid) = gary_wm.types.WindowId.new(rows[i].wid) else { continue }
+        out.push(SpiWindowInfo {
+            id: wid,
+            pid: gary_wm.types.Pid.new(rows[i].pid),
+            frame: gary_wm.types.Rect.new(rows[i].x, rows[i].y, rows[i].w, rows[i].h),
+            level: rows[i].level,
+            parent: gary_wm.types.WindowId.new(rows[i].parent),
+            tags: rows[i].tags,
+            attributes: rows[i].attrs,
+            corner_radius: rows[i].corner_radius,
+            is_ordered_in: (rows[i].flags & 1u8) != 0u8,
+            is_document: (rows[i].flags & 2u8) != 0u8,
+            is_visible: (rows[i].flags & 4u8) != 0u8,
+            is_minimized: (rows[i].flags & 8u8) != 0u8,
+        })
     }
     out
 }

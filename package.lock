@@ -1,15 +1,6 @@
 Lock {
   deps: [
     LockedDep {
-      name: "regex"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.21"
-      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
-      hash: "blake3:1600775bc9c6924a394a8f544fa6cff30806f789688640cd02c9d9d86bae07dd"
-      path: "pkg/regex"
-    }
-    LockedDep {
       name: "toml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

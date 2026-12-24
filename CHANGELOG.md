@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Performance
+
+- Batched `Connection.window_infos` and window corner-radius queries into a single `SLSWindowQueryWindows` Mach IPC (`80 -> 1` IPC on 40-window reconcile).
+- Eliminated the 20 Hz idle sleep loop in `gary_bus_task` using `poll(2)`, removed 12 unused wake `pipe(2)` pairs (`-24` FDs and `-240+` wasted `write(2)` syscalls/sec), merged `raise_task` into `ax_task`, and lowered `io_task` QoS to `.Utility`.
+- Optimized 240 Hz+ frame and swipe paths: skipped per-frame `ObserveCache` mutex/map churn on active `SwipeFrame` and `DisplayFrame` ticks, cached swipe availability until idle, added a zero-alloc single-device `SwipeTap.poll` fast path, cached primary screen height for border overlays, trimmed `wait_runloop_once` from 3x to 1x AppKit drain, and avoided cloning `CachedLayouts` in `ws_transact`.
+- Removed unused `regex` and `gary_wm.layout` direct dependencies, dead `WindowServer.is_window_sticky` and `Desk<C>` code, and switched release builds to `--release --lto=thin --opt=s` (`gary-wm`: 263 KB -> 215 KB; `gary-wm-daemon`: 4.3 MB -> 3.8 MB).
+
 ## 0.2.0
 
 ### Changed

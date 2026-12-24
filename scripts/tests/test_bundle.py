@@ -84,13 +84,13 @@ class BundleTests(unittest.TestCase):
     def commands(self):
         return [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
 
-    def test_release_builds_with_thin_lto(self):
+    def test_release_builds_with_thin_lto_opt_s(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [cmd for cmd in self.commands() if cmd[0] == "blood"]
         self.assertEqual(builds, [
-            ["blood", "build", "gary_wm_cli.main", "--release", "--lto=thin", "-o", "build/gary-wm"],
-            ["blood", "build", "gary_wm_daemon.main", "--release", "--lto=thin", "-o", "build/gary-wm-daemon"],
+            ["blood", "build", "gary_wm_cli.main", "--release", "--lto=thin", "--opt=s", "-o", "build/gary-wm"],
+            ["blood", "build", "gary_wm_daemon.main", "--release", "--lto=thin", "--opt=s", "-o", "build/gary-wm-daemon"],
         ])
         app = self.root / "build/GaryWM.app/Contents"
         self.assertEqual((app / "MacOS/gary-wm").read_text(), "arm64")

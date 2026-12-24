@@ -231,6 +231,26 @@ pub fn GaryBusSource.poll(
     close_bus_conn(move prev)
 }
 
+pub fn GaryBusSource.wait_next(src: GaryBusSource, now_ns: u64, max_ms: i32) needs { std.os.Libc, std.sys.Clock } {
+    match src.conn {
+        .Connected { fd, .. } => {
+            let batch: std.os.PollBatch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+            let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), max_ms)? } catch { std.os.Errno { .. } => 0i32 }
+        }
+        .Disconnected => {
+            let sleep_ms: i64 = if src.next_attempt_ns > now_ns {
+                let rem_ms: u64 = (src.next_attempt_ns - now_ns) / 1_000_000u64
+                let cap_ms: u64 = if max_ms > 0i32 { max_ms.to_u64() } else { 250u64 }
+                let clamped: u64 = if rem_ms < 50u64 { 50u64 } else if rem_ms > cap_ms { cap_ms } else { rem_ms }
+                clamped.to_i64()
+            } else {
+                50i64
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
+        }
+    }
+}
+
 pub fn GaryBusSource.close(move src: GaryBusSource) needs { std.os.Libc } {
     let GaryBusSource { conn, .. } = move src
     close_bus_conn(move conn)

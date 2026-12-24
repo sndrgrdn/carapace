@@ -29,9 +29,9 @@ priv enum FrameLaneMsg {
     Cancel,
 }
 
-@derive(std.Copy)
 priv enum AxWorkerMsg {
     Request(gary_wm.core.AxRequest),
+    Raise(RaiseJob),
     ForgetPid(gary_wm.types.Pid),
     ForgetWindow(gary_wm.types.WindowId),
 }
@@ -39,12 +39,6 @@ priv enum AxWorkerMsg {
 @derive(std.Copy)
 priv enum FocusWorkerMsg {
     Job(FocusJob),
-    ForgetPid(gary_wm.types.Pid),
-    ForgetWindow(gary_wm.types.WindowId),
-}
-
-priv enum RaiseWorkerMsg {
-    Job(RaiseJob),
     ForgetPid(gary_wm.types.Pid),
     ForgetWindow(gary_wm.types.WindowId),
 }
@@ -562,6 +556,7 @@ priv fn dispatch_frame_step(
 priv fn run_ax_worker(
     rx: view std.sync.Channel<AxWorkerMsg>,
     out_ch: view std.sync.Channel<WorkerMsg>,
+    shared_writes: view std.sync.Mutex<gary_wm.frames.FrameWrites>,
     shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
 ) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
@@ -576,6 +571,9 @@ priv fn run_ax_worker(
             .Request(req) => {
                 let comp = execute_ax_request(req, mut cache, shared_resp)
                 push_worker_msg(out_ch, .Completed(move comp))
+            }
+            .Raise(job) => {
+                execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp)
             }
             .ForgetPid(pid) => cache.forget_pid(pid),
             .ForgetWindow(wid) => cache.forget_window(wid),
@@ -638,33 +636,11 @@ priv fn run_focus_worker(
     cache.close()
 }
 
-priv fn run_raise_worker(
-    rx: view std.sync.Channel<RaiseWorkerMsg>,
-    shared_writes: view std.sync.Mutex<gary_wm.frames.FrameWrites>,
-    shared_resp: view std.sync.Mutex<gary_wm.frames.Responsiveness>,
-) needs { gary_wm.macos.MacAx, gary_wm.macos.MacSpi, gary_wm.macos.MacSys } {
-    let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
-    let cache = ElementCache.new()
-    while true {
-        let msg_res = try rx.recv()
-        let msg = match move msg_res {
-            .Ok(m) => move m,
-            .Err(_) => break,
-        }
-        match move msg {
-            .Job(job) => execute_raise_targets(job.permit, job.targets, shared_writes, mut cache, shared_resp),
-            .ForgetPid(pid) => cache.forget_pid(pid),
-            .ForgetWindow(wid) => cache.forget_window(wid),
-        }
-    }
-    cache.close()
-}
-
 priv fn run_io_worker(
     rx: view std.sync.Channel<IoJob>,
     out_ch: view std.sync.Channel<WorkerMsg>,
 ) needs { std.sys.Fs, gary_wm.macos.MacSys } {
-    let _ = gary_wm.macos.set_thread_qos(.UserInteractive)
+    let _ = gary_wm.macos.set_thread_qos(.Utility)
     while true {
         let job_res = try rx.recv()
         let job = match move job_res {
@@ -685,8 +661,6 @@ priv fn run_io_worker(
     }
 }
 
-priv const GARY_BUS_POLL_INTERVAL: std.time.Duration = std.time.Duration { ns: 50_000_000i64 }
-
 priv fn run_gary_bus_worker(
     socket_path: str,
     stop_flag: std.sync.Atomic<bool>,
@@ -694,18 +668,23 @@ priv fn run_gary_bus_worker(
 ) needs { std.os.Libc, std.sys.Clock, gary_wm.macos.MacSys } {
     let _ = gary_wm.macos.set_thread_qos(.Utility)
     let src = GaryBusSource.new(socket_path.clone())
+    let evs: Vec<gary_wm.core.Event> = []
+    let warns: Vec<str> = []
     while !stop_flag.load(.Relaxed) {
-        let evs: Vec<gary_wm.core.Event> = []
-        let warns: Vec<str> = []
-        src.poll(gary_wm.macos.uptime_nanos(), mut evs, mut warns)
-        for ev in move evs {
+        evs.clear()
+        warns.clear()
+        let now_ns = gary_wm.macos.uptime_nanos()
+        src.poll(now_ns, mut evs, mut warns)
+        let taken_evs = std.mem.take(mut evs)
+        for ev in move taken_evs {
             push_worker_msg(out_ch, .Event(move ev))
         }
-        for w in move warns {
+        let taken_warns = std.mem.take(mut warns)
+        for w in move taken_warns {
             push_worker_msg(out_ch, .Warning(move w))
         }
         if !stop_flag.load(.Relaxed) {
-            std.sys.Clock.sleep(GARY_BUS_POLL_INTERVAL)
+            src.wait_next(gary_wm.macos.uptime_nanos(), 1000i32)
         }
     }
     src.close()

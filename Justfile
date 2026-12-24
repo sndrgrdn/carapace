@@ -15,8 +15,8 @@ lint *args='pkg/gary_wm apps/':
 
 build:
     mkdir -p build
-    blood build gary_wm_cli.main --release --lto=thin -o build/gary-wm
-    blood build gary_wm_daemon.main --release --lto=thin -o build/gary-wm-daemon
+    blood build gary_wm_cli.main --release --lto=thin --opt=s -o build/gary-wm
+    blood build gary_wm_daemon.main --release --lto=thin --opt=s -o build/gary-wm-daemon
 
 build-dev:
     mkdir -p build

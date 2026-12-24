@@ -81,8 +81,8 @@ jobs:
       - name: Release build and otool-check
         run: |
           mkdir -p build
-          blood build gary_wm_cli.main --release --lto=thin -o build/gary-wm
-          blood build gary_wm_daemon.main --release --lto=thin -o build/gary-wm-daemon
+          blood build gary_wm_cli.main --release --lto=thin --opt=s -o build/gary-wm
+          blood build gary_wm_daemon.main --release --lto=thin --opt=s -o build/gary-wm-daemon
           for bin in build/gary-wm build/gary-wm-daemon; do
             bad=$(otool -L "$bin" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)
             if [ -n "$bad" ]; then echo "disallowed dylib in $bin: $bad"; exit 1; fi

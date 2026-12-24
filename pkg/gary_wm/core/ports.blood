@@ -97,7 +97,6 @@ pub service WindowServer {
     fn space_window_ids(space: gary_wm.types.SpaceId, include_minimized: bool) -> Vec<gary_wm.types.WindowId> fails { ObserveError }
     fn focused_window() -> Option<gary_wm.types.WindowId>
     fn desktop_role_windows(display_uuid: view str) -> Vec<gary_wm.types.WindowId>
-    fn is_window_sticky(w: gary_wm.types.WindowId) -> bool
 }
 
 pub service Displays {

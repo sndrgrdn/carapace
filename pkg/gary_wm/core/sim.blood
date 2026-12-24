@@ -1545,7 +1545,6 @@ pub layer SimWindowServer(world: view SimWorld): WindowServer {
     fn desktop_role_windows(display_uuid: view str) -> Vec<gary_wm.types.WindowId> {
         world.desktop_windows.get_cloned(DisplayUuid.new(display_uuid.to_owned())) ?? []
     }
-    fn is_window_sticky(w: gary_wm.types.WindowId) -> bool { world.sticky_windows.contains(w) }
 }
 
 pub layer SimDisplays(world: view SimWorld): Displays {

@@ -24,8 +24,8 @@ export MACOSX_DEPLOYMENT_TARGET
 
 mkdir -p build
 if [[ "$CONFIG" == release ]]; then
-  blood build gary_wm_cli.main --release --lto=thin -o build/gary-wm
-  blood build gary_wm_daemon.main --release --lto=thin -o build/gary-wm-daemon
+  blood build gary_wm_cli.main --release --lto=thin --opt=s -o build/gary-wm
+  blood build gary_wm_daemon.main --release --lto=thin --opt=s -o build/gary-wm-daemon
 else
   blood build gary_wm_cli.main --dev -o build/gary-wm
   blood build gary_wm_daemon.main --dev -o build/gary-wm-daemon

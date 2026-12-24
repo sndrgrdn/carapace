@@ -143,6 +143,9 @@ pub fn TimerWheel.execute(mut w: TimerWheel, cmd: gary_wm.core.TimerCommand, now
 
 pub fn TimerWheel.drain_due(mut w: TimerWheel, now_ns: u64) -> Vec<gary_wm.core.TimerId> {
     let due: Vec<gary_wm.core.TimerId> = []
+    if w.armed.is_empty() {
+        return due
+    }
     w.armed.for_each { id, at =>
         if at <= now_ns {
             due.push(id)
@@ -152,6 +155,15 @@ pub fn TimerWheel.drain_due(mut w: TimerWheel, now_ns: u64) -> Vec<gary_wm.core.
         let _ = w.armed.remove(id)
     }
     due
+}
+
+priv fn TimerWheel.drain_due_into(mut w: TimerWheel, now_ns: u64, mut out_events: Vec<gary_wm.core.Event>) {
+    if w.armed.is_empty() {
+        return
+    }
+    for tid in w.drain_due(now_ns) {
+        out_events.push(.Timer(tid))
+    }
 }
 
 pub fn TimerWheel.next_deadline_ns(w: TimerWheel) -> Option<u64> {
@@ -423,7 +435,6 @@ priv fn launch_daemon(
     let frame_ch3: std.sync.Channel<FrameLaneMsg> = std.sync.Channel.unbounded()
     let ax_ch: std.sync.Channel<AxWorkerMsg> = std.sync.Channel.unbounded()
     let focus_ch: std.sync.Channel<FocusWorkerMsg> = std.sync.Channel.unbounded()
-    let raise_ch: std.sync.Channel<RaiseWorkerMsg> = std.sync.Channel.unbounded()
     let io_ch: std.sync.Channel<IoJob> = std.sync.Channel.unbounded()
 
     let shared_writes = std.sync.Mutex.new(gary_wm.frames.FrameWrites.new())
@@ -456,13 +467,10 @@ priv fn launch_daemon(
             run_frame_lane_worker(frame_ch3, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen)
         }
         let ax_task = fork {
-            run_ax_worker(ax_ch, worker_out_ch, shared_resp)
+            run_ax_worker(ax_ch, worker_out_ch, shared_writes, shared_resp)
         }
         let focus_task = fork {
             run_focus_worker(focus_ch, worker_out_ch, focus_gen, shared_resp, shared_breaker)
-        }
-        let raise_task = fork {
-            run_raise_worker(raise_ch, shared_writes, shared_resp)
         }
         let io_task = fork {
             run_io_worker(io_ch, worker_out_ch)
@@ -518,7 +526,6 @@ priv fn launch_daemon(
                     cfg_dl = cw.next_deadline_ns()
                 }
                 let wait_s = next_wait_timeout_secs(gary_wm.macos.uptime_nanos(), timers, quit_deadline_ns, cfg_dl)
-                gary_wm.macos.schedule_next_wake(wait_s)
                 let _ = gary_wm.macos.wait_runloop_once(wait_s)
             } else {
                 let _ = gary_wm.macos.wait_runloop_once(0.0)
@@ -673,9 +680,7 @@ priv fn launch_daemon(
                 write_log_line(gary_wm.core.LogLine.plain(.Warning, move w_msg))
             }
 
-            for tid in timers.drain_due(now_ns) {
-                events.push(.Timer(tid))
-            }
+            timers.drain_due_into(now_ns, mut events)
 
             while worker_out_ch.try_recv() is .Ok(wmsg) {
                 match move wmsg {
@@ -689,13 +694,14 @@ priv fn launch_daemon(
             }
 
             let batch = std.mem.take(mut events)
+            let batch_wall = if batch.is_empty() { gary_wm.core.WallTime.from_micros(0i64) } else { current_wall_time() }
             for ev in move batch {
                 if !running {
                     break
                 }
                 let input = gary_wm.core.Input {
                     now: gary_wm.core.Instant.from_nanos(gary_wm.macos.uptime_nanos()),
-                    wall: current_wall_time(),
+                    wall: batch_wall,
                     event: move ev,
                 }
                 let effects = provide {
@@ -796,7 +802,7 @@ priv fn launch_daemon(
                                     let cur_writes = read_shared_writes(shared_writes)
                                     let targets = resolve_raise_targets(plan, cur_writes, passes)
                                     if !targets.is_empty() {
-                                        let _ = raise_ch.try_send(.Job(RaiseJob { permit: permit, targets: move targets }))
+                                        let _ = ax_ch.try_send(.Raise(RaiseJob { permit: permit, targets: move targets }))
                                     }
                                 }
                                 .Frames(.Apply(pass)) => {
@@ -827,13 +833,11 @@ priv fn launch_daemon(
                                     send_frame_lane(lane_for_pid(pid), frame_ch0, frame_ch1, frame_ch2, frame_ch3, .ForgetPid(pid))
                                     let _ = ax_ch.try_send(.ForgetPid(pid))
                                     let _ = focus_ch.try_send(.ForgetPid(pid))
-                                    let _ = raise_ch.try_send(.ForgetPid(pid))
                                 }
                                 .Frames(.ForgetWindow(w)) => {
                                     broadcast_forget_window(frame_ch0, frame_ch1, frame_ch2, frame_ch3, w)
                                     let _ = ax_ch.try_send(.ForgetWindow(w))
                                     let _ = focus_ch.try_send(.ForgetWindow(w))
-                                    let _ = raise_ch.try_send(.ForgetWindow(w))
                                 }
                                 .Frames(.ForgetMinimums) => {
                                     broadcast_forget_minimums(frame_ch0, frame_ch1, frame_ch2, frame_ch3)
@@ -872,7 +876,6 @@ priv fn launch_daemon(
         std.sync.Channel.close(frame_ch3)
         std.sync.Channel.close(ax_ch)
         std.sync.Channel.close(focus_ch)
-        std.sync.Channel.close(raise_ch)
         std.sync.Channel.close(io_ch)
         hotkeys.close()
         swipe_tap.close()
@@ -900,7 +903,6 @@ priv fn launch_daemon(
         frame_task3.join()
         ax_task.join()
         focus_task.join()
-        raise_task.join()
         io_task.join()
         gary_bus_task.join()
     }
@@ -915,7 +917,6 @@ priv fn launch_daemon(
     std.sync.Channel.release(move frame_ch3)
     std.sync.Channel.release(move ax_ch)
     std.sync.Channel.release(move focus_ch)
-    std.sync.Channel.release(move raise_ch)
     std.sync.Channel.release(move io_ch)
     std.sync.Channel.close_drain(move ready_ch, { move r =>
         let SocketReady { stopper: s0, publisher: p0 } = move r

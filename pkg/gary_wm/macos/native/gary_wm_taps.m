@@ -84,13 +84,6 @@ typedef struct {
     uint32_t filter_count;
 } TapSessionCtx;
 
-static void tap_set_nonblock_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int fd_fl = fcntl(fd, F_GETFD, 0);
-    if (fd_fl >= 0) (void)fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
-}
-
 static void tap_push_event(TapSessionCtx *ctx, const NativeTapEvent *ev) {
     os_unfair_lock_lock(&ctx->ring_lock);
     if (ctx->len < TAP_RING_CAP) {
@@ -98,13 +91,7 @@ static void tap_push_event(TapSessionCtx *ctx, const NativeTapEvent *ev) {
         ctx->tail = (ctx->tail + 1u) & TAP_RING_MASK;
         ctx->len++;
     }
-    int wfd = ctx->wake_write_fd;
     os_unfair_lock_unlock(&ctx->ring_lock);
-    if (wfd >= 0) {
-        uint8_t b = 1u;
-        ssize_t w = write(wfd, &b, 1u);
-        (void)w;
-    }
     gary_wm_mac_wake_main_runloop();
 }
 
@@ -144,7 +131,7 @@ static CGEventRef wm_tap_callback(
     }
 
     NativeTapEvent ev;
-    memset(&ev, 0, sizeof(ev));
+    memset(&ev, 0, offsetof(NativeTapEvent, touches));
     ev.notice_kind = 0u;
     ev.event_code = (uint32_t)type;
     ev.flags = (uint64_t)CGEventGetFlags(event);
@@ -296,14 +283,6 @@ uint64_t gary_wm_mac_tap_create(
     ctx->wake_write_fd = -1;
     atomic_store_explicit(&ctx->stop_requested, false, memory_order_relaxed);
     atomic_store_explicit(&ctx->enabled, false, memory_order_relaxed);
-
-    int fds[2] = { -1, -1 };
-    if (pipe(fds) == 0) {
-        tap_set_nonblock_cloexec(fds[0]);
-        tap_set_nonblock_cloexec(fds[1]);
-        ctx->wake_read_fd = fds[0];
-        ctx->wake_write_fd = fds[1];
-    }
 
     if (mode == 1u || (mask & (1ULL << 29u)) != 0u) {
         CFMachPortRef port = CGEventTapCreate(
@@ -584,7 +563,6 @@ typedef struct {
     double dur_ns = round(dur * 1000000000.0);
     uint64_t dur_u64 = (isnan(dur_ns) || dur_ns <= 0.0) ? 0u : (uint64_t)dur_ns;
 
-    int wfd = -1;
     os_unfair_lock_lock(&_lock);
     if (!_stopped) {
         if (_len < DL_RING_CAP) {
@@ -592,14 +570,8 @@ typedef struct {
             _tail = (_tail + 1u) & DL_RING_MASK;
             _len++;
         }
-        wfd = _wake_write_fd;
     }
     os_unfair_lock_unlock(&_lock);
-    if (wfd >= 0) {
-        uint8_t b = 1u;
-        ssize_t w = write(wfd, &b, 1u);
-        (void)w;
-    }
     gary_wm_mac_wake_main_runloop();
 }
 @end
@@ -661,13 +633,6 @@ uint64_t gary_wm_mac_display_link_create(void) {
     if (h == NULL) return 0u;
     h->wake_read_fd = -1;
     h->wake_write_fd = -1;
-    int fds[2] = { -1, -1 };
-    if (pipe(fds) == 0) {
-        tap_set_nonblock_cloexec(fds[0]);
-        tap_set_nonblock_cloexec(fds[1]);
-        h->wake_read_fd = fds[0];
-        h->wake_write_fd = fds[1];
-    }
     @autoreleasepool {
         GaryWmDisplayLinkTarget *target = [[GaryWmDisplayLinkTarget alloc] initWithWakeFd:h->wake_write_fd];
         target->_owner = h;

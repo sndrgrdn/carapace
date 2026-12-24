@@ -896,6 +896,119 @@ uint8_t gary_wm_mac_spi_window_info(
     return 1u;
 }
 
+typedef struct {
+    uint32_t wid;
+    int32_t pid;
+    double x;
+    double y;
+    double w;
+    double h;
+    int32_t level;
+    uint32_t parent;
+    uint64_t tags;
+    uint64_t attrs;
+    int32_t corner_radius;
+    uint8_t flags;
+    uint8_t _pad[3];
+} NativeSpiWindowInfoRow;
+
+uint32_t gary_wm_mac_spi_window_infos_batch(
+    int32_t cid,
+    const uint32_t *wids,
+    uint64_t wids_len,
+    NativeSpiWindowInfoRow *out_rows,
+    uint64_t out_cap
+) {
+    const SpiTable *t = spi_table();
+    if (wids == NULL || wids_len == 0u || out_rows == NULL || out_cap == 0u ||
+        t->window_query_windows == NULL || t->window_query_result_copy_windows == NULL ||
+        t->iter_get_count == NULL || t->iter_advance == NULL || t->iter_get_window_id == NULL) {
+        return 0u;
+    }
+    uint64_t n = wids_len < out_cap ? wids_len : out_cap;
+    int64_t stack_ids[128];
+    int64_t *id_buf = stack_ids;
+    if (n > 128u) {
+        id_buf = (int64_t *)calloc((size_t)n, sizeof(int64_t));
+        if (id_buf == NULL) return 0u;
+    }
+    for (uint64_t i = 0u; i < n; i++) {
+        id_buf[i] = (int64_t)wids[i];
+    }
+    CFArrayRef arr = make_i64_cf_array(id_buf, n);
+    if (id_buf != stack_ids) free(id_buf);
+    if (arr == NULL) return 0u;
+    CFTypeRef q = t->window_query_windows(cid, arr, (int)n);
+    CFRelease(arr);
+    if (q == NULL) return 0u;
+    CFTypeRef it = t->window_query_result_copy_windows(q);
+    CFRelease(q);
+    if (it == NULL) return 0u;
+
+    uint32_t count = 0u;
+    while (count < out_cap && t->iter_advance(it) != 0u) {
+        uint32_t wid = t->iter_get_window_id(it);
+        if (wid == 0u) continue;
+        uint32_t parent = t->iter_get_parent_id(it);
+        uint64_t tags = t->iter_get_tags(it);
+        uint64_t attrs = t->iter_get_attributes(it);
+        int32_t level = t->iter_get_level(it);
+        int32_t raw_pid = (int32_t)t->iter_get_pid(it);
+        CGRect f = t->iter_get_bounds(it);
+        bool is_doc = is_doc_tags(parent, tags);
+        int32_t radius = 0;
+        if (is_doc && t->iter_get_corner_radii != NULL) {
+            CFArrayRef radii = t->iter_get_corner_radii(it);
+            if (radii != NULL) {
+                if (CFGetTypeID(radii) == CFArrayGetTypeID() && CFArrayGetCount(radii) > 0) {
+                    int64_t r64 = 0;
+                    if (cf_i64_val(CFArrayGetValueAtIndex(radii, 0), &r64)) {
+                        radius = (int32_t)r64;
+                    }
+                }
+                CFRelease(radii);
+            }
+        }
+        bool ordered_in = false;
+        if (attrs == 0ULL) {
+            uint8_t ord = 0u;
+            if (t->window_is_ordered_in != NULL && t->window_is_ordered_in(cid, wid, &ord) == 0 && ord != 0u) {
+                ordered_in = true;
+            }
+        } else {
+            ordered_in = (attrs & 0x2ULL) != 0ULL;
+        }
+        if (raw_pid <= 0) {
+            int32_t fallback_pid = 0;
+            if (gary_wm_mac_spi_window_pid(cid, wid, &fallback_pid) != 0u) {
+                raw_pid = fallback_pid;
+            }
+        }
+        uint8_t flags = 0u;
+        if (ordered_in) flags |= 1u;
+        if (is_doc) flags |= 2u;
+        if (is_visible_row(attrs, tags, ordered_in)) flags |= 4u;
+        if (is_minimized_row(attrs, tags, ordered_in)) flags |= 8u;
+        out_rows[count++] = (NativeSpiWindowInfoRow){
+            .wid = wid,
+            .pid = raw_pid,
+            .x = f.origin.x,
+            .y = f.origin.y,
+            .w = f.size.width,
+            .h = f.size.height,
+            .level = level,
+            .parent = parent,
+            .tags = tags,
+            .attrs = attrs,
+            .corner_radius = radius,
+            .flags = flags,
+            ._pad = { 0u, 0u, 0u },
+        };
+    }
+    CFRelease(it);
+    return count;
+}
+
 void gary_wm_mac_spi_watch_windows(int32_t cid, const uint32_t *wids, uint64_t len) {
     const SpiTable *t = spi_table();
     if (t->request_notifications_for_windows == NULL) return;
@@ -1007,7 +1120,6 @@ typedef struct {
 static os_unfair_lock g_sky_ev_lock = OS_UNFAIR_LOCK_INIT;
 static bool g_sky_ev_active = false;
 static int g_sky_wake_read_fd = -1;
-static int g_sky_wake_write_fd = -1;
 static QueuedSkyEvent g_sky_ring[SKY_EVENT_RING_CAP];
 static uint32_t g_sky_head = 0u;
 static uint32_t g_sky_tail = 0u;
@@ -1054,33 +1166,23 @@ static void sky_notify_handler(uint32_t raw_kind, void *data, size_t length, voi
         }
     }
 
-    int wake_fd = -1;
+    bool pushed = false;
     os_unfair_lock_lock(&g_sky_ev_lock);
     if (g_sky_ev_active) {
         if (g_sky_len < SKY_EVENT_RING_CAP) {
             g_sky_ring[g_sky_tail] = (QueuedSkyEvent){ raw_kind, wid, pid, sid };
             g_sky_tail = (g_sky_tail + 1u) & SKY_EVENT_RING_MASK;
             g_sky_len++;
-            wake_fd = g_sky_wake_write_fd;
+            pushed = true;
         } else {
             if (g_sky_dropped == 0u) g_sky_first_dropped_kind = raw_kind;
             g_sky_dropped++;
         }
     }
     os_unfair_lock_unlock(&g_sky_ev_lock);
-    if (wake_fd >= 0) {
-        uint8_t b = 1u;
-        ssize_t w = write(wake_fd, &b, 1u);
-        (void)w;
+    if (pushed) {
         gary_wm_mac_wake_main_runloop();
     }
-}
-
-static void set_nonblock_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int fd_fl = fcntl(fd, F_GETFD, 0);
-    if (fd_fl >= 0) (void)fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
 }
 
 int32_t gary_wm_mac_spi_events_start(void) {
@@ -1090,15 +1192,6 @@ int32_t gary_wm_mac_spi_events_start(void) {
     if (g_sky_ev_active) {
         os_unfair_lock_unlock(&g_sky_ev_lock);
         return -2;
-    }
-    if (g_sky_wake_read_fd < 0) {
-        int fds[2] = { -1, -1 };
-        if (pipe(fds) == 0) {
-            set_nonblock_cloexec(fds[0]);
-            set_nonblock_cloexec(fds[1]);
-            g_sky_wake_read_fd = fds[0];
-            g_sky_wake_write_fd = fds[1];
-        }
     }
     g_sky_head = 0u;
     g_sky_tail = 0u;

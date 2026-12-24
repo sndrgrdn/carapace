@@ -407,15 +407,24 @@ pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
 
     wm.chain.runs = 0
     wm.chain.flood_said = false
-    provide {
-        CachedWindowServer(),
-        CachedDisplays(),
-        CachedPointer(),
-        CachedApps(),
-        CachedSettings(),
-        CachedAxQuery(),
-    } {
+    let skip_observe_cache = match input.event {
+        .SwipeFrame { .. } => !wm.swipe.is_idle(),
+        .DisplayFrame { .. } => wm.frames.running.is_none(),
+        _ => false,
+    }
+    if skip_observe_cache {
         wm.step_body(move input.event, prev_claim, mut fx)
+    } else {
+        provide {
+            CachedWindowServer(),
+            CachedDisplays(),
+            CachedPointer(),
+            CachedApps(),
+            CachedSettings(),
+            CachedAxQuery(),
+        } {
+            wm.step_body(move input.event, prev_claim, mut fx)
+        }
     }
 
     let claim = wm.focus.claimed(wm.now)
