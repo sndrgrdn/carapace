@@ -117,7 +117,7 @@ pub fn Connection.step_read_bytes(mut conn: Connection, chunk: [u8], now: Tick, 
             if chunk.len() > cap || buf.len() > cap - chunk.len() {
                 start_writing(mut conn, Reply.error(too_large_error(policy.limit).message), now, policy)
             } else {
-                for b in chunk { buf.push(b) }
+                buf.push_bytes(chunk)
                 conn.state = .Reading { buf: move buf, deadline }
                 .Wait
             }

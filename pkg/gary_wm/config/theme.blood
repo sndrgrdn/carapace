@@ -435,7 +435,6 @@ priv fn read_themes(
     mut t: TableReader,
     spans: SpanIndex,
 ) -> Themes fails { Error } {
-    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY))
     let raw: std.OrderedMap<ThemeName, ThemeTable> = std.OrderedMap.new()
     let keys: Vec<str> = table_keys(t, spans)
     for i in 0u64..keys.len() {
@@ -450,13 +449,9 @@ priv fn read_themes(
             }
             fail table_err(t, spans, w, move msg)
         }
-        let canon: str = gary_wm.types.nfc(w)
-        if !seen.contains_str(canon) {
-            if table_sub(mut t, spans, w)? is .Some(sub) {
-                let tbl: ThemeTable = read_theme_table(mut sub, spans)?
-                raw.insert(move name, move tbl)
-                seen.insert(move canon, true)
-            }
+        if table_sub(mut t, spans, w)? is .Some(sub) {
+            let tbl: ThemeTable = read_theme_table(mut sub, spans)?
+            raw.insert(move name, move tbl)
         }
     }
     table_done(t, spans)?

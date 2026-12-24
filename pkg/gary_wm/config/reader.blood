@@ -12,13 +12,44 @@ priv struct OffsetPair {
 }
 
 priv struct SpanIndex {
+    priv src_len: u64,
+    priv line_starts: Vec<u64>,
     priv offsets: std.SecureMap<str, OffsetPair>,
 }
 
-priv fn SpanIndex.new() -> SpanIndex {
+priv fn build_line_starts(src: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    for i in 0u64..src.len() {
+        if src[i] == '\n' {
+            starts.push(i + 1u64)
+        }
+    }
+    starts
+}
+
+priv fn SpanIndex.new(src: [u8]) -> SpanIndex {
     SpanIndex {
+        src_len: src.len(),
+        line_starts: build_line_starts(src),
         offsets: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY)),
     }
+}
+
+priv fn SpanIndex.line_at(idx: SpanIndex, offset: u64) -> Option<u64> {
+    if offset > idx.src_len {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = idx.line_starts.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.line_starts[mid] <= offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo)
 }
 
 priv fn SpanIndex.record_if_missing(mut idx: SpanIndex, move path: str, pair: OffsetPair) {
@@ -94,8 +125,8 @@ priv fn index_key_chain(
     }
 }
 
-priv fn build_span_index(doc: toml.CstDoc) -> SpanIndex {
-    let idx: SpanIndex = SpanIndex.new()
+priv fn build_span_index(src: [u8], doc: toml.CstDoc) -> SpanIndex {
+    let idx: SpanIndex = SpanIndex.new(src)
     for s_i in 0u64..doc.sections.len() {
         let sec: toml.CstSection = doc.sections[s_i]
         let base: str = ""
@@ -138,27 +169,12 @@ priv fn build_span_index(doc: toml.CstDoc) -> SpanIndex {
     idx
 }
 
-priv fn line_at(src: str, offset: u64) -> Option<u64> {
-    let b: [u8] = src
-    if offset > b.len() {
-        return .None
-    }
-    let lines: u64 = 1u64
-    for i in 0u64..offset {
-        if b[i] == '\n' {
-            lines += 1u64
-        }
-    }
-    .Some(lines)
-}
-
 priv enum IntOrString {
     Int { value: i64 },
     Str { value: str },
 }
 
 priv struct ParsedDoc {
-    priv src: str,
     priv spans: SpanIndex,
     priv root_entries: Vec<toml.Entry>,
 }
@@ -169,7 +185,7 @@ priv fn toml_syntax_error(line: u64, msg: str) -> Error {
     Error.new("${pre}Syntax error: ${trimmed}.")
 }
 
-priv fn parse_toml_root(move src: str) -> ParsedDoc from {} fails { Error } {
+priv fn parse_toml_root(src: view str) -> ParsedDoc from {} fails { Error } {
     let bytes: [u8] = src
     let val: toml.Value = toml.parse_bytes_with(bytes, toml.Spec.V1_0) catch {
         toml.Error { line, msg, .. } => fail toml_syntax_error(line, msg)
@@ -177,53 +193,85 @@ priv fn parse_toml_root(move src: str) -> ParsedDoc from {} fails { Error } {
     let cst: toml.CstDoc = toml.parse_cst_bytes_with(bytes, toml.Spec.V1_0) catch {
         toml.Error { line, msg, .. } => fail toml_syntax_error(line, msg)
     }
-    let spans: SpanIndex = build_span_index(cst)
+    let spans: SpanIndex = build_span_index(bytes, cst)
     let root_entries: Vec<toml.Entry> = match val {
         .Table { entries } => move entries,
         _ => [],
     }
     ParsedDoc {
-        src: move src,
         spans: move spans,
         root_entries: move root_entries,
     }
 }
 
+priv fn is_ascii_str(s: view str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
 priv struct TableReader {
-    priv src: str,
     priv path: str,
     priv nfc_path: str,
     priv line: Option<u64>,
     priv entries: Vec<toml.Entry>,
-    priv used: std.SecureMap<str, bool>,
+    priv index: std.SecureMap<str, u64>,
+    priv used: Vec<bool>,
 }
 
-priv fn table_root(move src: str, move root_entries: Vec<toml.Entry>) -> TableReader {
-    TableReader {
-        src: move src,
-        path: "",
-        nfc_path: "",
-        line: .None,
-        entries: move root_entries,
-        used: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY)),
-    }
-}
-
-priv fn TableReader.child(
-    parent: TableReader,
+priv fn table_new(
+    spans: SpanIndex,
     move path: str,
     move nfc_path: str,
     line: Option<u64>,
     move entries: Vec<toml.Entry>,
-) -> TableReader {
+) -> TableReader fails { Error } {
+    let n: u64 = entries.len()
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY))
+    for i in 0u64..n {
+        let key: str = entries[i].key
+        let canon: str = gary_wm.types.nfc(key)
+        if index.get_cloned_str(canon) is .Some(prev_i) {
+            let full_nfc: str = join_dotted(nfc_path, canon)
+            let err_line: Option<u64> = match spans.get(full_nfc) {
+                .Some(p) => match spans.line_at(p.key_start) {
+                    .Some(l) => .Some(l),
+                    .None => line,
+                },
+                .None => line,
+            }
+            let prev_key: str = entries[prev_i].key
+            fail Error.at(join_dotted(path, key), "duplicate key (same as '${prev_key}')").on_line(err_line)
+        }
+        index.insert(move canon, i)
+    }
     TableReader {
-        src: parent.src.clone(),
         path: move path,
         nfc_path: move nfc_path,
         line: line,
         entries: move entries,
-        used: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(READER_SIP_KEY)),
+        index: move index,
+        used: Vec.filled<bool>(n, false),
     }
+}
+
+priv fn table_root(spans: SpanIndex, move root_entries: Vec<toml.Entry>) -> TableReader fails { Error } {
+    table_new(spans, "", "", .None, move root_entries)?
+}
+
+priv fn TableReader.child(
+    _parent: TableReader,
+    spans: SpanIndex,
+    move path: str,
+    move nfc_path: str,
+    line: Option<u64>,
+    move entries: Vec<toml.Entry>,
+) -> TableReader fails { Error } {
+    table_new(spans, move path, move nfc_path, line, move entries)?
 }
 
 priv fn value_group(v: toml.Value) -> u8 {
@@ -282,12 +330,16 @@ priv fn table_keys(t: TableReader, spans: SpanIndex) -> Vec<str> {
 }
 
 priv fn TableReader.find_index(t: TableReader, key: str) -> Option<u64> {
-    for i in 0u64..t.entries.len() {
-        if gary_wm.types.text_equal(t.entries[i].key, key) {
-            return .Some(i)
-        }
+    if t.entries.is_empty() {
+        return .None
     }
-    .None
+    if t.index.get_cloned_str(key) is .Some(i) {
+        return .Some(i)
+    }
+    if is_ascii_str(key) {
+        return .None
+    }
+    t.index.get_cloned_str(gary_wm.types.nfc(key))
 }
 
 priv fn TableReader.key_offsets(t: TableReader, spans: SpanIndex, key: str) -> Option<OffsetPair> {
@@ -297,7 +349,7 @@ priv fn TableReader.key_offsets(t: TableReader, spans: SpanIndex, key: str) -> O
 
 priv fn TableReader.key_line(t: TableReader, spans: SpanIndex, key: str) -> Option<u64> {
     match t.key_offsets(spans, key) {
-        .Some(p) => match line_at(t.src, p.key_start) {
+        .Some(p) => match spans.line_at(p.key_start) {
             .Some(l) => .Some(l),
             .None => t.line,
         },
@@ -309,7 +361,7 @@ priv fn TableReader.value_line(t: TableReader, spans: SpanIndex, key: str, is_ne
     match t.key_offsets(spans, key) {
         .Some(p) => {
             let off: u64 = if is_nested { p.key_start } else { p.value_start }
-            match line_at(t.src, off) {
+            match spans.line_at(off) {
                 .Some(l) => .Some(l),
                 .None => t.line,
             }
@@ -340,7 +392,7 @@ priv fn TableReader.take_index(mut t: TableReader, key: str) -> Option<u64> {
     let .Some(idx) = t.find_index(key) else {
         return .None
     }
-    t.used.insert(gary_wm.types.nfc(key), true)
+    t.used[idx] = true
     .Some(idx)
 }
 
@@ -485,7 +537,7 @@ priv fn table_sub(
     let np: str = join_dotted(t.nfc_path, gary_wm.types.nfc(key))
     let l: Option<u64> = t.key_line(spans, key)
     match t.entries[idx].value {
-        .Table { entries } => .Some(t.child(move p, move np, l, entries.clone())),
+        .Table { entries } => .Some(t.child(spans, move p, move np, l, entries.clone())?),
         _ => fail Error.at(move p, "expected a table").on_line(l),
     }
 }
@@ -505,12 +557,12 @@ priv fn table_tables(
                 let p: str = join_index(base, i)
                 let np: str = join_index(nfc_base, i)
                 let l: Option<u64> = match spans.get(np) {
-                    .Some(pair) => line_at(t.src, pair.key_start),
+                    .Some(pair) => spans.line_at(pair.key_start),
                     .None => t.line,
                 }
                 match items[i] {
                     .Table { entries } => {
-                        out.push(t.child(move p, move np, l, entries.clone()))
+                        out.push(t.child(spans, move p, move np, l, entries.clone())?)
                     }
                     _ => fail Error.at(move p, "expected a table").on_line(l),
                 }
@@ -525,12 +577,23 @@ priv fn table_done(
     t: TableReader,
     spans: SpanIndex,
 ) fails { Error } {
+    let has_unused: bool = for i in 0u64..t.used.len() {
+        if !t.used[i] {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_unused {
+        return
+    }
     let order: Vec<u64> = t.sorted_entry_indices(spans)
     for i in 0u64..order.len() {
-        let key: str = t.entries[order[i]].key
-        if t.used.contains_str(gary_wm.types.nfc(key)) {
+        let idx: u64 = order[i]
+        if t.used[idx] {
             continue
         }
+        let key: str = t.entries[idx].key
         let p: str = join_dotted(t.path, key)
         let l: Option<u64> = t.key_line(spans, key)
         fail Error.at(move p, "unknown key").on_line(l)

@@ -160,7 +160,8 @@ pub fn Wm.frames_timer(mut wm: Wm, id: TimerId, mut fx: Vec<Effect>) needs { Obs
 priv fn Wm.frames_step_anim(mut wm: Wm, dt: f64, mut fx: Vec<Effect>) needs { Observe } {
     let Some(run) = std.mem.replace(mut wm.frames.running, .None) else { return }
     run.last_step_at = wm.now
-    let steps: Vec<gary_wm.frames.FrameJob> = []
+    let permit_opt = wm.frames.gate.permit()
+    let jobs: Vec<gary_wm.frames.FrameJob> = if permit_opt.is_some() { Vec.with_capacity(run.entries.len()) } else { [] }
     let arrived: Vec<gary_wm.types.WindowId> = []
     let spring = wm.frames.spring
     let timeout = wm.frames.timeout
@@ -169,16 +170,16 @@ priv fn Wm.frames_step_anim(mut wm: Wm, dt: f64, mut fx: Vec<Effect>) needs { Ob
         let frame = entry.anim.frame()
         if entry.last != .Some(frame) {
             entry.last = .Some(frame)
-            steps.push(gary_wm.frames.FrameJob.new(entry.pid, wid, frame))
+            if permit_opt is .Some(permit) {
+                jobs.push(gary_wm.frames.FrameJob.new(entry.pid, wid, frame).with_permit(permit).with_learn_minimums(false))
+            }
         }
         if done { arrived.push(wid) }
     }
     for wid in arrived { let _ = run.entries.remove(wid) }
     let finished = if arrived.is_empty() { [] } else { take_arrived_finishes(run.entries, mut run.finishes) }
     if run.entries.is_empty() { run.stop(mut fx) } else { wm.frames.running = .Some(move run) }
-    if !steps.is_empty() && wm.frames.gate.permit() is .Some(permit) {
-        let jobs: Vec<gary_wm.frames.FrameJob> = Vec.with_capacity(steps.len())
-        for job in move steps { jobs.push(job.with_permit(permit).with_learn_minimums(false)) }
+    if !jobs.is_empty() && permit_opt is .Some(permit) {
         fx.push(.Request(.Frames(.Step { permit: permit, jobs: move jobs })))
     }
     for f in move finished { wm.frames_write(move f, mut fx) }

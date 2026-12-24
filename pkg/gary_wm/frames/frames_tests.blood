@@ -1693,3 +1693,40 @@ test "verify FrameScheduler DPOR fail-first mutation gates" {
     ]
     verify.assert_all_break(checks)
 }
+
+test "spring step MAX_SUBSTEPS instant snap and negative dt no-op" {
+    let spring: Spring = Spring.new(0.15, 1.0)
+
+    let v_neg: f64 = 10.0
+    let vel_neg: f64 = 5.0
+    spring.step(mut v_neg, mut vel_neg, 200.0, -0.5)
+    assert v_neg == 10.0 && vel_neg == 5.0
+
+    let v_zero: f64 = 10.0
+    let vel_zero: f64 = 5.0
+    spring.step(mut v_zero, mut vel_zero, 200.0, 0.0)
+    assert v_zero == 10.0 && vel_zero == 5.0
+
+    let v_ninf: f64 = 10.0
+    let vel_ninf: f64 = 5.0
+    spring.step(mut v_ninf, mut vel_ninf, 200.0, std.f64.NEG_INFINITY)
+    assert v_ninf == 10.0 && vel_ninf == 5.0
+
+    let v_nan: f64 = 10.0
+    let vel_nan: f64 = 5.0
+    spring.step(mut v_nan, mut vel_nan, 200.0, std.f64.NAN)
+    assert v_nan == 200.0 && vel_nan == 0.0
+
+    let v_pinf: f64 = 10.0
+    let vel_pinf: f64 = 5.0
+    spring.step(mut v_pinf, mut vel_pinf, 200.0, std.f64.INFINITY)
+    assert v_pinf == 200.0 && vel_pinf == 0.0
+
+    let stiff: Spring = Spring.new(0.001, 1.0)
+    for _ in 0u64..100u64 {
+        let v_big: f64 = 0.0
+        let vel_big: f64 = 42.0
+        stiff.step(mut v_big, mut vel_big, 500.0, 1000.0)
+        assert v_big == 500.0 && vel_big == 0.0
+    }
+}

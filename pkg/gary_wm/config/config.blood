@@ -515,6 +515,7 @@ priv fn read_ws_displays(
     }
     let keys: Vec<str> = table_keys(a, spans)
     let items: Vec<(WorkspaceNumber, str)> = Vec.with_capacity(keys.len())
+    let last_and_count: Map<WorkspaceNumber, (u64, u64)> = Map.new()
     for i in 0u64..keys.len() {
         let key: str = keys[i]
         let parsed: Option<u64> = try { .Some(std.num.parse_u64(key)?) } catch {
@@ -530,6 +531,11 @@ priv fn read_ws_displays(
         let .Some(wn) = valid else {
             fail table_err(a, spans, key, "'$key' is not a workspace number from 1 to ${c.workspaces.get()}")
         }
+        let prev_count: u64 = match last_and_count.get_view(wn) {
+            .Some(p) => p.1,
+            .None => 0u64,
+        }
+        last_and_count.insert(wn, (i, prev_count + 1u64))
         items.push((wn, key.clone()))
     }
     let pairs: Vec<(WorkspaceNumber, NonEmpty<MonitorPattern>)> = []
@@ -545,13 +551,9 @@ priv fn read_ws_displays(
                 fail table_err(a, spans, key, "a display pattern can't be empty")
             }
         }
-        let last_idx: u64 = i
-        let dup_count: u64 = 0u64
-        for j in 0u64..items.len() {
-            if items[j].0 == wn {
-                last_idx = j
-                dup_count += 1u64
-            }
+        let (last_idx, dup_count): (u64, u64) = match last_and_count.get_view(wn) {
+            .Some(p) => (p.0, p.1),
+            .None => (i, 1u64),
         }
         if last_idx != i {
             let win_key: str = items[last_idx].1
@@ -583,10 +585,10 @@ priv fn read_ws_displays(
 }
 
 pub fn Config.parse(toml_text: str) -> Config fails { Error } {
-    let clean: str = gary_wm.types.strip_utf8_bom(toml_text).to_owned()
-    let doc: ParsedDoc = parse_toml_root(move clean)?
+    let clean: view str = gary_wm.types.strip_utf8_bom(toml_text)
+    let doc: ParsedDoc = parse_toml_root(clean)?
     let spans: SpanIndex = move doc.spans
-    let t: TableReader = table_root(move doc.src, move doc.root_entries)
+    let t: TableReader = table_root(spans, move doc.root_entries)?
     let warnings: Vec<Warning> = []
 
     let c: Config = Config.default()

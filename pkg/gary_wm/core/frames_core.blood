@@ -259,7 +259,7 @@ pub fn encode_minimums(apps: std.OrderedMap<str, gary_wm.types.Size>) -> Option<
 
 pub fn decode_minimums(bytes: [u8]) -> std.OrderedMap<str, gary_wm.types.Size> {
     let out: std.OrderedMap<str, gary_wm.types.Size> = std.OrderedMap.new()
-    let c = std.json.Cursor.new(bytes)
+    let c = std.json.Cursor.new(gary_wm.types.strip_utf8_bom_bytes(bytes))
     let is_obj = try { c.kind()? == .Object } catch { std.json.Bad { .. } => false }
     if !is_obj {
         return out

@@ -61,6 +61,16 @@ pub fn Spring.new(response: f64, damping: f64) -> Spring {
 }
 
 pub fn Spring.step(spring: Spring, mut value: f64, mut velocity: f64, target: f64, dt: f64) {
+    if !dt.is_finite() {
+        if dt.is_nan() || dt > 0.0 {
+            value = target
+            velocity = 0.0
+        }
+        return
+    }
+    if dt <= 0.0 {
+        return
+    }
     let limit: f64 = 0.5 / std.f64.max(std.f64.sqrt(spring.stiffness), spring.friction)
     let count: f64 = std.f64.ceil(dt / limit)
     if count.is_nan() || !(count >= -INT_LIMIT && count < INT_LIMIT) {
@@ -69,9 +79,13 @@ pub fn Spring.step(spring: Spring, mut value: f64, mut velocity: f64, target: f6
         return
     }
     let steps: u64 = if count < 1.0 { 1u64 } else { count.to_u64() }
+    if steps > MAX_SUBSTEPS {
+        value = target
+        velocity = 0.0
+        return
+    }
     let h: f64 = dt / steps.to_f64()
-    let capped: u64 = std.num.min<u64>(steps, MAX_SUBSTEPS)
-    for _ in 0u64..capped {
+    for _ in 0u64..steps {
         let before_v: u64 = value.to_bits()
         let before_vel: u64 = velocity.to_bits()
         velocity += (spring.stiffness * (target - value) - spring.friction * velocity) * h
@@ -79,10 +93,6 @@ pub fn Spring.step(spring: Spring, mut value: f64, mut velocity: f64, target: f6
         if value.to_bits() == before_v && velocity.to_bits() == before_vel {
             return
         }
-    }
-    if steps > MAX_SUBSTEPS {
-        value = target
-        velocity = 0.0
     }
 }
 

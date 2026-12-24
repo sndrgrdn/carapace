@@ -1288,3 +1288,61 @@ test "hot path zero heap allocation budgets" {
     let insets = GaryInsets { pid: .None, displays: move displays }
     assert hot_insets_lookup_budget(insets) == 48i64
 }
+
+test "GaryBusDecoder pipelined multi-frame cursor and compaction invariants" {
+    let dec: GaryBusDecoder = GaryBusDecoder.new()
+    let expected: Vec<Vec<u8>> = []
+    let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = 64u64
+    for i in 0u64..count {
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        body.push_u64_le(i + 1u64)
+        let frame: Vec<u8> = test_build_frame(TAG_MSG_WELCOME, body.view_of())
+        batch.push_bytes(frame.view_of())
+        expected.push(move frame)
+    }
+    let total_bytes: u64 = batch.len()
+    assert dec.push_bytes(batch.view_of()).is_ok()
+    assert dec.buffered_len() == total_bytes && dec.check_invariants().is_ok()
+
+    let remaining: u64 = total_bytes
+    for i in 0u64..count {
+        let exp: Vec<u8> = expected[i]
+        let got = dec.next_frame()
+        assert got == .Ok(.Some(exp.clone()))
+        remaining -= exp.len()
+        assert dec.buffered_len() == remaining && dec.check_invariants().is_ok()
+    }
+    assert dec.next_frame() == .Ok(.None) && dec.buffered_len() == 0u64 && dec.check_invariants().is_ok()
+
+    let partial_frame: Vec<u8> = expected[0u64]
+    let split_at: u64 = 5u64
+    let first_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    first_chunk.push_bytes(expected[1u64].view_of())
+    first_chunk.push_bytes(expected[2u64].view_of())
+    first_chunk.push_bytes(partial_frame[0u64..split_at])
+    assert dec.push_bytes(first_chunk.view_of()).is_ok()
+    assert dec.next_frame() == .Ok(.Some(expected[1u64].clone())) && dec.check_invariants().is_ok()
+    assert dec.push_bytes(partial_frame[split_at..partial_frame.len()]).is_ok() && dec.check_invariants().is_ok()
+    assert dec.next_frame() == .Ok(.Some(expected[2u64].clone()))
+    assert dec.next_frame() == .Ok(.Some(partial_frame.clone()))
+    assert dec.next_frame() == .Ok(.None) && dec.buffered_len() == 0u64 && dec.check_invariants().is_ok()
+}
+
+test "Config.parse rejects NFC-colliding duplicate keys" {
+    let disp_toml: str = "[display.\"e\u{0301}\"]\ngaps.outer.top = 4\n[display.\"\u{00e9}\"]\ngaps.outer.top = 8\n"
+    let disp_err: Error = parse_err(disp_toml)
+    assert disp_err.message.contains("duplicate key")
+
+    let theme_toml: str = "[themes.\"e\u{0301}\"]\nwidth = 2\n[themes.\"\u{00e9}\"]\nwidth = 4\n"
+    let theme_err: Error = parse_err(theme_toml)
+    assert theme_err.message.contains("duplicate key")
+
+    let root_toml: str = "\"e\u{0301}\" = 1\n\"\u{00e9}\" = 2\n"
+    let root_err: Error = parse_err(root_toml)
+    assert root_err.message.contains("duplicate key")
+
+    let rule_toml: str = "[[rules]]\napp-id = 'com.a'\nrun = 'float'\n\"e\u{0301}\" = 1\n\"\u{00e9}\" = 2\n"
+    let rule_err: Error = parse_err(rule_toml)
+    assert rule_err.message.contains("duplicate key")
+}

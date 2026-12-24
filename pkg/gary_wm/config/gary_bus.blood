@@ -216,6 +216,7 @@ priv enum BusDecoderState {
 
 pub struct GaryBusDecoder {
     priv buf: std.bytes.Bytes,
+    priv read_off: u64,
     priv max_frame_bytes: u32,
     priv max_buffer_bytes: u64,
     priv state: BusDecoderState,
@@ -225,23 +226,26 @@ pub fn GaryBusDecoder.new() -> GaryBusDecoder {
     let max_total: u64 = HEADER_BYTES + MAX_FRAME_BYTES.to_u64()
     GaryBusDecoder {
         buf: std.bytes.Bytes.new(),
+        read_off: 0u64,
         max_frame_bytes: MAX_FRAME_BYTES,
         max_buffer_bytes: max_total * 2u64,
         state: .Active,
     }
 }
 
-pub fn GaryBusDecoder.buffered_len(dec: GaryBusDecoder) -> u64 { dec.buf.len() }
+pub fn GaryBusDecoder.buffered_len(dec: GaryBusDecoder) -> u64 { dec.buf.len() - dec.read_off }
 
 pub fn GaryBusDecoder.is_failed(dec: GaryBusDecoder) -> bool { dec.state is .Failed { .. } }
 
 pub fn GaryBusDecoder.reset(mut dec: GaryBusDecoder) {
     dec.buf.clear()
+    dec.read_off = 0u64
     dec.state = .Active
 }
 
 priv fn GaryBusDecoder.fail_with(mut dec: GaryBusDecoder, err: BusWireError) -> BusWireError {
     dec.buf.clear()
+    dec.read_off = 0u64
     dec.state = .Failed { error: err }
     err
 }
@@ -249,8 +253,13 @@ priv fn GaryBusDecoder.fail_with(mut dec: GaryBusDecoder, err: BusWireError) -> 
 pub fn GaryBusDecoder.push_bytes(mut dec: GaryBusDecoder, bytes: [u8]) -> Result<(), BusWireError> {
     if dec.state is .Failed { error } { return .Err(error) }
     if bytes.is_empty() { return .Ok(()) }
-    if bytes.len() > dec.max_buffer_bytes - dec.buf.len() {
+    let unread: u64 = dec.buf.len() - dec.read_off
+    if bytes.len() > dec.max_buffer_bytes - unread {
         return .Err(dec.fail_with(.FrameTooLarge))
+    }
+    if dec.read_off > 0u64 && bytes.len() > dec.max_buffer_bytes - dec.buf.len() {
+        dec.buf.consume(dec.read_off)
+        dec.read_off = 0u64
     }
     dec.buf.push_bytes(bytes)
     .Ok(())
@@ -258,16 +267,23 @@ pub fn GaryBusDecoder.push_bytes(mut dec: GaryBusDecoder, bytes: [u8]) -> Result
 
 pub fn GaryBusDecoder.next_frame(mut dec: GaryBusDecoder) -> Result<Option<Vec<u8>>, BusWireError> {
     if dec.state is .Failed { error } { return .Err(error) }
-    let avail: u64 = dec.buf.len()
+    let avail: u64 = dec.buf.len() - dec.read_off
     if avail < HEADER_BYTES { return .Ok(.None) }
-    let payload_len: u32 = std.bytes.load_u32_le(dec.buf.view_of(), 0u64)
+    let payload_len: u32 = std.bytes.load_u32_le(dec.buf.view_of(), dec.read_off)
     if payload_len < MIN_PAYLOAD_BYTES { return .Err(dec.fail_with(.FrameTooShort)) }
     if payload_len > dec.max_frame_bytes { return .Err(dec.fail_with(.FrameTooLarge)) }
     let total_len: u64 = HEADER_BYTES + payload_len.to_u64()
     if avail < total_len { return .Ok(.None) }
     let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
-    frame.push_bytes(dec.buf.view_range(0u64, total_len))
-    dec.buf.consume(total_len)
+    frame.push_bytes(dec.buf.view_range(dec.read_off, dec.read_off + total_len))
+    dec.read_off += total_len
+    if dec.read_off == dec.buf.len() {
+        dec.buf.clear()
+        dec.read_off = 0u64
+    } else if dec.read_off >= dec.buf.len() / 2u64 {
+        dec.buf.consume(dec.read_off)
+        dec.read_off = 0u64
+    }
     .Ok(.Some(frame.into_vec()))
 }
 
@@ -285,6 +301,18 @@ pub fn GaryBusDecoder.check_invariants(dec: GaryBusDecoder) -> Result<(), gary_w
             "max_buffer_bytes smaller than one maximum frame",
         ))
     }
+    if dec.read_off > dec.buf.len() {
+        return .Err(gary_wm.types.InvariantViolation.new(
+            "GaryBusDecoder",
+            "read cursor exceeded buffer length",
+        ))
+    }
+    if dec.read_off > 0u64 && dec.read_off == dec.buf.len() {
+        return .Err(gary_wm.types.InvariantViolation.new(
+            "GaryBusDecoder",
+            "exhausted buffer was not compacted",
+        ))
+    }
     if dec.buf.len() > dec.max_buffer_bytes {
         return .Err(gary_wm.types.InvariantViolation.new(
             "GaryBusDecoder",
@@ -294,7 +322,7 @@ pub fn GaryBusDecoder.check_invariants(dec: GaryBusDecoder) -> Result<(), gary_w
     match dec.state {
         .Active => .Ok(()),
         .Failed { .. } => {
-            if dec.buf.is_empty() {
+            if dec.buf.is_empty() && dec.read_off == 0u64 {
                 .Ok(())
             } else {
                 .Err(gary_wm.types.InvariantViolation.new(
