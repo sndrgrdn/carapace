@@ -11,6 +11,11 @@ pub fn Wm.swipe_interactive_available(wm: Wm) -> bool needs { Observe } {
     wm.config.swipe.enabled && wm.config.swipe.animate && !Settings.reduce_motion() && Settings.screen_capture_authorized()
 }
 
+pub fn Wm.swipe_clear_snapshots(mut wm: Wm, mut fx: Vec<Effect>) {
+    wm.swipe_transition_abort(mut fx)
+    fx.push(.ClearSwipeSnapshots)
+}
+
 pub fn Wm.swipe_sync_config(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     let cfg = SwipeConfig.from_config(wm.config.swipe)
     cfg.interactive = wm.swipe_interactive_available()

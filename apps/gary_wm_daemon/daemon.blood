@@ -392,6 +392,7 @@ priv fn launch_daemon(
                             swipe_comp.capture_wallpaper(display, display_id, display_frame, viewport, scale)
                         }
                         .LoadWallpaperImage { display, path, generation } => swipe_comp.load_wallpaper_image(display, path, generation),
+                        .ClearSwipeSnapshots => swipe_comp.clear_workspace_snapshots(),
                         .RequestScreenCaptureAccess => { let _ = gary_wm.macos.request_screen_capture_access() }
                         .WatchWindows(ids) => gary_wm.macos.Connection.main_connection().watch_windows(ids),
                         .Status(view) => ui.status(view),

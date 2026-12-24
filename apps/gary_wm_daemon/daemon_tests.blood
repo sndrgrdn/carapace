@@ -708,3 +708,54 @@ test "gary_bus binary socket round-trip, wallpaper delivery, outbound updates, a
         std.os.close_quiet(move listener)
     }
 }
+
+test "SwipeCompositor evicts stale wallpaper on load failure and clears workspace snapshots" {
+    provide { std.sys.Host, gary_wm.macos.MacBridges } {
+        let tmp_dir: str = gary_wm.macos.temp_directory()
+        let stamp: u64 = gary_wm.macos.uptime_nanos()
+        let img_path: str = std.path.join(tmp_dir, "gary-wm-swipe-comp-${stamp}.png")
+        let png_bytes: [u8; 69] = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+            0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x90u8, 0x77u8, 0x53u8,
+            0xDEu8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x49u8, 0x44u8, 0x41u8,
+            0x54u8, 0x08u8, 0xD7u8, 0x63u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8,
+            0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8, 0x27u8, 0x34u8, 0x27u8,
+            0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8,
+            0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+        ]
+        std.sys.Fs.write(img_path, png_bytes.to_vec())?
+        defer { let _ = try std.sys.Fs.remove(img_path) }
+
+        let .Some(ws1) = gary_wm.config.WorkspaceNumber.new(1u64) else { assert false; return }
+        let comp = SwipeCompositor {
+            overlay: .None,
+            workspaces: Vec.new_linear<WorkspaceCaptureEntry>(),
+            wallpapers: Vec.new_linear<WallpaperCaptureEntry>(),
+            pending: std.OrderedMap.new(),
+            next_token: 1u64,
+            workspace_gen: 0u64,
+        }
+        let disp = gary_wm.core.DisplayUuid.new("DISP-TEST")
+
+        comp.load_wallpaper_image(disp, img_path, 1u64)
+        assert lookup_wallpaper_handle(comp, disp) != 0u64
+
+        comp.load_wallpaper_image(disp, "/nonexistent/gary-wm-missing-theme.png", 2u64)
+        assert lookup_wallpaper_handle(comp, disp) == 0u64
+
+        match move gary_wm.macos.load_image_file(img_path) {
+            .Some(img) => store_workspace_capture(mut comp.workspaces, disp, ws1, move img),
+            .None => assert false,
+        }
+        assert lookup_swipe_slot(comp, disp, .Some(ws1), true) is .ImageHandle(_)
+
+        let before_gen = comp.workspace_gen
+        comp.clear_workspace_snapshots()
+        assert comp.workspace_gen == before_gen + 1u64
+        assert lookup_swipe_slot(comp, disp, .Some(ws1), true) == .Backdrop
+
+        comp.close()
+    }
+}

@@ -446,11 +446,18 @@ test "swipe wallpaper fixed vs slide modes and garyd wallpaper generation cachin
     let slide_cfg = gary_wm.config.Config.parse("workspaces = 3\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
     let slide_no_garyd_fx = d.step_wm(.ConfigChanged(.Ok(slide_cfg)))
     let saw_capture_fallback = false
+    let saw_clear_on_mode_switch = false
     for eff in slide_no_garyd_fx {
         if eff is .CaptureWallpaper { .. } { saw_capture_fallback = true }
+        if eff is .ClearSwipeSnapshots { saw_clear_on_mode_switch = true }
         assert !(eff is .LoadWallpaperImage { .. })
     }
-    assert saw_capture_fallback
+    assert saw_capture_fallback && saw_clear_on_mode_switch
+
+    let same_mode_cfg = gary_wm.config.Config.parse("workspaces = 4\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'slide'\n")?
+    for eff in d.step_wm(.ConfigChanged(.Ok(same_mode_cfg))) {
+        assert !(eff is .ClearSwipeSnapshots)
+    }
 
     let wp1 = gary_wm.config.GaryWallpaper { static_path: "/tmp/wall-default.png", video_path: .None, fit: .Fill, displays: std.OrderedMap.new(), generation: 1u64 }
     let wp1_fx = d.step_wm(.GaryWallpaper(wp1.clone()))
@@ -476,7 +483,30 @@ test "swipe wallpaper fixed vs slide modes and garyd wallpaper generation cachin
     for eff in d.step_wm(.GaryBusDisconnected) {
         if eff is .CaptureWallpaper { .. } { saw_fallback_after_disc = true }
     }
-    assert saw_fallback_after_disc && d.wm.check_invariants().is_ok()
+    assert saw_fallback_after_disc
+
+    let back_fixed_cfg = gary_wm.config.Config.parse("workspaces = 4\n[swipe]\nenabled = true\nanimate = true\nwallpaper = 'fixed'\n")?
+    let saw_clear_back_fixed = false
+    for eff in d.step_wm(.ConfigChanged(.Ok(back_fixed_cfg))) {
+        if eff is .ClearSwipeSnapshots { saw_clear_back_fixed = true }
+    }
+    assert saw_clear_back_fixed
+
+    let ins_map: std.OrderedMap<str, gary_wm.config.ScreenInsets> = std.OrderedMap.new()
+    ins_map.insert("*", gary_wm.config.ScreenInsets { top: 40i64, bottom: 0i64, left: 0i64, right: 0i64 })
+    let saw_clear_on_insets = false
+    for eff in d.step_wm(.GaryInsets(gary_wm.config.GaryInsets { pid: .None, displays: move ins_map })) {
+        if eff is .ClearSwipeSnapshots { saw_clear_on_insets = true }
+    }
+    assert saw_clear_on_insets
+
+    let saw_fixed_disc_capture = false
+    let saw_fixed_disc_clear = false
+    for eff in d.step_wm(.GaryBusDisconnected) {
+        if eff is .CaptureWallpaper { .. } { saw_fixed_disc_capture = true }
+        if eff is .ClearSwipeSnapshots { saw_fixed_disc_clear = true }
+    }
+    assert saw_fixed_disc_capture && saw_fixed_disc_clear && d.wm.check_invariants().is_ok()
 }
 
 test "garyd bus theme and insets survive wm.toml reload and reset on disconnect" {

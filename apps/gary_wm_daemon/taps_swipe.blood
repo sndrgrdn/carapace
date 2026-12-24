@@ -169,7 +169,7 @@ priv linear struct WallpaperCaptureEntry {
 }
 
 priv enum PendingCapture {
-    Workspace { id: gary_wm.core.CaptureId, display: gary_wm.core.DisplayUuid, workspace: gary_wm.config.WorkspaceNumber },
+    Workspace { id: gary_wm.core.CaptureId, display: gary_wm.core.DisplayUuid, workspace: gary_wm.config.WorkspaceNumber, gen: u64 },
     Wallpaper { display: gary_wm.core.DisplayUuid },
 }
 
@@ -179,6 +179,7 @@ pub linear struct SwipeCompositor {
     priv wallpapers: Vec<WallpaperCaptureEntry>,
     priv pending: std.OrderedMap<u64, PendingCapture>,
     priv next_token: u64,
+    priv workspace_gen: u64,
 }
 
 pub fn SwipeCompositor.new() -> SwipeCompositor needs { gary_wm.macos.MacOverlays } {
@@ -188,6 +189,7 @@ pub fn SwipeCompositor.new() -> SwipeCompositor needs { gary_wm.macos.MacOverlay
         wallpapers: Vec.new_linear<WallpaperCaptureEntry>(),
         pending: std.OrderedMap.new(),
         next_token: 1u64,
+        workspace_gen: 0u64,
     }
 }
 
@@ -209,8 +211,13 @@ pub fn SwipeCompositor.capture_workspace(
     exclude_desktop: bool,
 ) needs { gary_wm.macos.MacOverlays } {
     let tok = c.issue_token()
-    c.pending.insert(tok, .Workspace { id: id, display: display.clone(), workspace: workspace })
+    c.pending.insert(tok, .Workspace { id: id, display: display.clone(), workspace: workspace, gen: c.workspace_gen })
     gary_wm.macos.capture_rect_async(tok, display_id, display_frame, viewport, scale, exclude_desktop)
+}
+
+pub fn SwipeCompositor.clear_workspace_snapshots(mut c: SwipeCompositor) needs { gary_wm.macos.MacOverlays } {
+    c.workspace_gen = sat_add_u64(c.workspace_gen, 1u64)
+    close_ws_entries(std.mem.replace(mut c.workspaces, Vec.new_linear<WorkspaceCaptureEntry>()))
 }
 
 pub fn SwipeCompositor.capture_wallpaper(
@@ -231,8 +238,9 @@ pub fn SwipeCompositor.load_wallpaper_image(mut c: SwipeCompositor, display: gar
         let e = c.wallpapers[i]
         if e.display == display && e.generation == .Some(generation) && e.path == path { return }
     }
-    if gary_wm.macos.load_image_file(path) is .Some(img) {
-        store_wallpaper_capture(mut c.wallpapers, display, .Some(generation), path, move img)
+    match move gary_wm.macos.load_image_file(path) {
+        .Some(img) => store_wallpaper_capture(mut c.wallpapers, display, .Some(generation), path, move img),
+        .None => evict_wallpaper_capture(mut c.wallpapers, display),
     }
 }
 
@@ -260,12 +268,9 @@ priv fn store_workspace_capture(
     close_ws_entries(std.mem.replace(mut list, move kept))
 }
 
-priv fn store_wallpaper_capture(
+priv fn evict_wallpaper_capture(
     mut list: Vec<WallpaperCaptureEntry>,
     display: gary_wm.core.DisplayUuid,
-    generation: Option<u64>,
-    path: str,
-    move img: gary_wm.macos.CapturedImage,
 ) needs { gary_wm.macos.MacOverlays } {
     let kept: Vec<WallpaperCaptureEntry> = Vec.new_linear<WallpaperCaptureEntry>()
     for entry in move std.mem.replace(mut list, Vec.new_linear<WallpaperCaptureEntry>()) {
@@ -273,16 +278,31 @@ priv fn store_wallpaper_capture(
         if d == display { image.close() }
         else { kept.push_linear(WallpaperCaptureEntry { display: d, generation: g, path: move p, image: move image }) }
     }
-    kept.push_linear(WallpaperCaptureEntry { display: display.clone(), generation: generation, path: path.clone(), image: move img })
     close_wp_entries(std.mem.replace(mut list, move kept))
+}
+
+priv fn store_wallpaper_capture(
+    mut list: Vec<WallpaperCaptureEntry>,
+    display: gary_wm.core.DisplayUuid,
+    generation: Option<u64>,
+    path: str,
+    move img: gary_wm.macos.CapturedImage,
+) needs { gary_wm.macos.MacOverlays } {
+    evict_wallpaper_capture(mut list, display)
+    list.push_linear(WallpaperCaptureEntry { display: display.clone(), generation: generation, path: path.clone(), image: move img })
 }
 
 pub fn SwipeCompositor.poll(mut c: SwipeCompositor, mut out_events: Vec<gary_wm.core.Event>) needs { gary_wm.macos.MacOverlays } {
     while gary_wm.macos.capture_pop_result() is .Some((tok, img_opt)) {
         match (c.pending.remove(tok), move img_opt) {
-            (.Some(.Workspace { id, display, workspace }), .Some(img)) => {
-                store_workspace_capture(mut c.workspaces, display, workspace, move img)
-                out_events.push(.WorkspaceCaptured { id: id, ok: true })
+            (.Some(.Workspace { id, display, workspace, gen }), .Some(img)) => {
+                if gen == c.workspace_gen {
+                    store_workspace_capture(mut c.workspaces, display, workspace, move img)
+                    out_events.push(.WorkspaceCaptured { id: id, ok: true })
+                } else {
+                    img.close()
+                    out_events.push(.WorkspaceCaptured { id: id, ok: false })
+                }
             }
             (.Some(.Workspace { id, .. }), .None) => out_events.push(.WorkspaceCaptured { id: id, ok: false }),
             (.Some(.Wallpaper { display }), .Some(img)) => store_wallpaper_capture(mut c.wallpapers, display, .None, "", move img),

@@ -302,13 +302,14 @@ uint64_t gary_wm_mac_swipe_overlay_create(int32_t level) {
                                    NSWindowCollectionBehaviorFullScreenAuxiliary;
 
         NSView *view = [[NSView alloc] initWithFrame:NSZeroRect];
-        view.wantsLayer = YES;
-        panel.contentView = view;
-        CALayer *root = view.layer;
+        CALayer *root = [CALayer layer];
         if (root == nil) {
             [panel close];
             return 0u;
         }
+        view.layer = root;
+        view.wantsLayer = YES;
+        panel.contentView = view;
         CGColorRef black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
         CGColorRef backdrop = CGColorCreateGenericRGB(0.07, 0.07, 0.085, 1.0);
         CALayer *wp_l = [CALayer layer];
@@ -636,7 +637,16 @@ uint64_t gary_wm_mac_load_image_file(const uint8_t *path_ptr, uint64_t path_len)
         if (src == NULL) {
             return 0u;
         }
-        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0u, NULL);
+        NSDictionary *opts = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+            (__bridge id)kCGImageSourceShouldCacheImmediately : @YES,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @3840,
+        };
+        CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0u, (__bridge CFDictionaryRef)opts);
+        if (img == NULL) {
+            img = CGImageSourceCreateImageAtIndex(src, 0u, NULL);
+        }
         CFRelease(src);
         if (img == NULL) {
             return 0u;
@@ -661,18 +671,45 @@ static uint32_t g_cap_head = 0u;
 static uint32_t g_cap_tail = 0u;
 static uint32_t g_cap_len = 0u;
 
+typedef enum {
+    CAPTURE_MODE_WINDOWS_ONLY = 0,
+    CAPTURE_MODE_SLIDE_WORKSPACE = 1,
+    CAPTURE_MODE_WALLPAPER_ONLY = 2,
+} CaptureMode;
+
+static double clamp_capture_dim(double pts, double scale) {
+    double px = round(pts * scale);
+    if (px < 1.0) px = 1.0;
+    if (px > 16384.0) px = 16384.0;
+    return px;
+}
+
+static CGImageRef create_transparent_1x1_image(void) {
+    uint8_t px[4] = { 0u, 0u, 0u, 0u };
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs == NULL) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(
+        px,
+        1u,
+        1u,
+        8u,
+        4u,
+        cs,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(cs);
+    if (ctx == NULL) return NULL;
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
 static SCScreenshotConfiguration *make_screenshot_config(
     double w, double h, double scale, bool has_src, CGRect src
 ) API_AVAILABLE(macos(26.0)) {
     SCScreenshotConfiguration *cfg = [[SCScreenshotConfiguration alloc] init];
-    double pw = round(w * scale);
-    double ph = round(h * scale);
-    if (pw < 1.0) pw = 1.0;
-    if (pw > 16384.0) pw = 16384.0;
-    if (ph < 1.0) ph = 1.0;
-    if (ph > 16384.0) ph = 16384.0;
-    cfg.width = (NSInteger)pw;
-    cfg.height = (NSInteger)ph;
+    cfg.width = (NSInteger)clamp_capture_dim(w, scale);
+    cfg.height = (NSInteger)clamp_capture_dim(h, scale);
     cfg.showsCursor = NO;
     cfg.displayIntent = SCScreenshotDisplayIntentLocal;
     cfg.dynamicRange = SCScreenshotDynamicRangeSDR;
@@ -714,6 +751,124 @@ uint8_t gary_wm_mac_capture_pop_result(uint64_t *out_token, uint64_t *out_image)
     return 1u;
 }
 
+static void capture_filtered_async(
+    uint64_t token,
+    uint32_t display_id,
+    double df_x, double df_y, double df_w, double df_h,
+    double vp_x, double vp_y, double vp_w, double vp_h,
+    double scale,
+    CaptureMode mode
+) {
+    double cap_w = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? df_w : vp_w;
+    double cap_h = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? df_h : vp_h;
+    double lx = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? 0.0 : (vp_x - df_x);
+    double ly = (mode == CAPTURE_MODE_WALLPAPER_ONLY) ? 0.0 : (vp_y - df_y);
+    if (lx < 0.0) lx = 0.0;
+    if (ly < 0.0) ly = 0.0;
+    CGRect local_rect = CGRectMake(lx, ly, cap_w, cap_h);
+    size_t pw = (size_t)clamp_capture_dim(cap_w, scale);
+    size_t ph = (size_t)clamp_capture_dim(cap_h, scale);
+    pid_t my_pid = getpid();
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                               onScreenWindowsOnly:YES
+                                                 completionHandler:^(SCShareableContent *content, NSError *error) {
+        (void)error;
+        if (content == nil) {
+            capture_push_result(token, NULL);
+            return;
+        }
+        SCDisplay *target_disp = nil;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == display_id) {
+                target_disp = d;
+                break;
+            }
+        }
+        if (target_disp == nil) {
+            capture_push_result(token, NULL);
+            return;
+        }
+        if (mode == CAPTURE_MODE_WINDOWS_ONLY) {
+            NSMutableArray<SCWindow *> *included = [NSMutableArray array];
+            for (SCWindow *win in content.windows) {
+                if (win.windowLayer < 0 || win.windowLayer >= 20) continue;
+                if (win.owningApplication != nil) {
+                    if (win.owningApplication.processID == my_pid) continue;
+                    if ([win.owningApplication.bundleIdentifier isEqualToString:@"com.apple.dock"]) continue;
+                }
+                if (!CGRectIntersectsRect(win.frame, target_disp.frame)) continue;
+                [included addObject:win];
+            }
+            if (included.count == 0u) {
+                CGImageRef empty_img = create_transparent_1x1_image();
+                capture_push_result(token, empty_img);
+                if (empty_img != NULL) CGImageRelease(empty_img);
+                return;
+            }
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp includingWindows:included];
+            if (@available(macOS 14.2, *)) {
+                filter.includeMenuBar = NO;
+            }
+            SCStreamConfiguration *scfg = [[SCStreamConfiguration alloc] init];
+            scfg.width = pw;
+            scfg.height = ph;
+            scfg.sourceRect = local_rect;
+            scfg.showsCursor = NO;
+            scfg.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+            scfg.scalesToFit = NO;
+            if (@available(macOS 14.0, *)) {
+                scfg.captureResolution = SCCaptureResolutionBest;
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:scfg
+                                          completionHandler:^(CGImageRef img, NSError *shot_err) {
+                    (void)shot_err;
+                    capture_push_result(token, img);
+                }];
+            } else {
+                capture_push_result(token, NULL);
+            }
+            return;
+        }
+
+        NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+        for (SCWindow *win in content.windows) {
+            bool drop = (mode == CAPTURE_MODE_WALLPAPER_ONLY)
+                ? (win.windowLayer >= 0)
+                : (win.owningApplication != nil && win.owningApplication.processID == my_pid);
+            if (drop) [excluded addObject:win];
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
+        if (@available(macOS 14.2, *)) {
+            filter.includeMenuBar = NO;
+        }
+        if (@available(macOS 26.0, *)) {
+            SCScreenshotConfiguration *cfg = make_screenshot_config(cap_w, cap_h, scale, true, local_rect);
+            [SCScreenshotManager captureScreenshotWithFilter:filter
+                                               configuration:cfg
+                                           completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
+                (void)shot_err;
+                capture_push_result(token, output != nil ? output.sdrImage : NULL);
+            }];
+        } else if (@available(macOS 14.0, *)) {
+            SCStreamConfiguration *scfg = [[SCStreamConfiguration alloc] init];
+            scfg.width = pw;
+            scfg.height = ph;
+            scfg.sourceRect = local_rect;
+            scfg.showsCursor = NO;
+            scfg.scalesToFit = NO;
+            scfg.captureResolution = SCCaptureResolutionBest;
+            [SCScreenshotManager captureImageWithFilter:filter
+                                          configuration:scfg
+                                      completionHandler:^(CGImageRef img, NSError *shot_err) {
+                (void)shot_err;
+                capture_push_result(token, img);
+            }];
+        } else {
+            capture_push_result(token, NULL);
+        }
+    }];
+}
+
 void gary_wm_mac_capture_rect_async(
     uint64_t token,
     uint32_t display_id,
@@ -729,67 +884,22 @@ void gary_wm_mac_capture_rect_async(
     }
     double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
     @autoreleasepool {
-        if (exclude_desktop != 0u && display_id != 0u &&
+        if (display_id != 0u &&
             isfinite(df_x) && isfinite(df_y) && isfinite(df_w) && isfinite(df_h) &&
             df_w > 0.0 && df_h > 0.0) {
-            double lx = x - df_x;
-            double ly = y - df_y;
-            if (lx < 0.0) lx = 0.0;
-            if (ly < 0.0) ly = 0.0;
-            CGRect local_rect = CGRectMake(lx, ly, w, h);
-            pid_t my_pid = getpid();
-            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                       onScreenWindowsOnly:YES
-                                                         completionHandler:^(SCShareableContent *content, NSError *error) {
-                (void)error;
-                if (content == nil) {
-                    capture_push_result(token, NULL);
-                    return;
-                }
-                SCDisplay *target_disp = nil;
-                for (SCDisplay *d in content.displays) {
-                    if (d.displayID == display_id) {
-                        target_disp = d;
-                        break;
-                    }
-                }
-                if (target_disp == nil) {
-                    capture_push_result(token, NULL);
-                    return;
-                }
-                NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
-                for (SCWindow *win in content.windows) {
-                    if (win.windowLayer < 0 ||
-                        (win.owningApplication != nil && win.owningApplication.processID == my_pid)) {
-                        [excluded addObject:win];
-                    }
-                }
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
-                filter.includeMenuBar = NO;
-                if (@available(macOS 26.0, *)) {
-                    SCScreenshotConfiguration *cfg = make_screenshot_config(w, h, s, true, local_rect);
-                    [SCScreenshotManager captureScreenshotWithFilter:filter
-                                                       configuration:cfg
-                                                   completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
-                        (void)shot_err;
-                        CGImageRef img = output != nil ? output.sdrImage : NULL;
-                        capture_push_result(token, img);
-                    }];
-                } else {
-                    capture_push_result(token, NULL);
-                }
-            }];
+            CaptureMode mode = (exclude_desktop != 0u)
+                ? CAPTURE_MODE_WINDOWS_ONLY
+                : CAPTURE_MODE_SLIDE_WORKSPACE;
+            capture_filtered_async(token, display_id, df_x, df_y, df_w, df_h, x, y, w, h, s, mode);
             return;
         }
         if (@available(macOS 26.0, *)) {
             SCScreenshotConfiguration *cfg = make_screenshot_config(w, h, s, false, CGRectZero);
-            CGRect rect = CGRectMake(x, y, w, h);
-            [SCScreenshotManager captureScreenshotWithRect:rect
+            [SCScreenshotManager captureScreenshotWithRect:CGRectMake(x, y, w, h)
                                              configuration:cfg
                                          completionHandler:^(SCScreenshotOutput *output, NSError *error) {
                 (void)error;
-                CGImageRef img = output != nil ? output.sdrImage : NULL;
-                capture_push_result(token, img);
+                capture_push_result(token, output != nil ? output.sdrImage : NULL);
             }];
         } else {
             capture_push_result(token, NULL);
@@ -804,59 +914,18 @@ void gary_wm_mac_capture_wallpaper_async(
     double vp_x, double vp_y, double vp_w, double vp_h,
     double scale
 ) {
+    (void)vp_x;
+    (void)vp_y;
+    (void)vp_w;
+    (void)vp_h;
     if (display_id == 0u ||
         !isfinite(df_x) || !isfinite(df_y) || !isfinite(df_w) || !isfinite(df_h) || df_w <= 0.0 || df_h <= 0.0 ||
-        !isfinite(vp_x) || !isfinite(vp_y) || !isfinite(vp_w) || !isfinite(vp_h) || vp_w <= 0.0 || vp_h <= 0.0 ||
         !CGPreflightScreenCaptureAccess()) {
         capture_push_result(token, NULL);
         return;
     }
     double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
-    double lx = vp_x - df_x;
-    double ly = vp_y - df_y;
-    if (lx < 0.0) lx = 0.0;
-    if (ly < 0.0) ly = 0.0;
-    CGRect local_rect = CGRectMake(lx, ly, vp_w, vp_h);
     @autoreleasepool {
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:YES
-                                                     completionHandler:^(SCShareableContent *content, NSError *error) {
-            (void)error;
-            if (content == nil) {
-                capture_push_result(token, NULL);
-                return;
-            }
-            SCDisplay *target_disp = nil;
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == display_id) {
-                    target_disp = d;
-                    break;
-                }
-            }
-            if (target_disp == nil) {
-                capture_push_result(token, NULL);
-                return;
-            }
-            NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
-            for (SCWindow *w in content.windows) {
-                if (w.windowLayer >= 0) {
-                    [excluded addObject:w];
-                }
-            }
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
-            filter.includeMenuBar = NO;
-            if (@available(macOS 26.0, *)) {
-                SCScreenshotConfiguration *cfg = make_screenshot_config(vp_w, vp_h, s, true, local_rect);
-                [SCScreenshotManager captureScreenshotWithFilter:filter
-                                                   configuration:cfg
-                                               completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
-                    (void)shot_err;
-                    CGImageRef img = output != nil ? output.sdrImage : NULL;
-                    capture_push_result(token, img);
-                }];
-            } else {
-                capture_push_result(token, NULL);
-            }
-        }];
+        capture_filtered_async(token, display_id, df_x, df_y, df_w, df_h, df_x, df_y, df_w, df_h, s, CAPTURE_MODE_WALLPAPER_ONLY);
     }
 }

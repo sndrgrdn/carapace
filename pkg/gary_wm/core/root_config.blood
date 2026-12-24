@@ -24,6 +24,9 @@ pub fn Wm.apply_config(
             let e = wm.theme_config()
             let theme = wm.theme_input(move e, mut fx)
             wm.hotkeys_step(.ConfigApplied, mut fx)
+            if started && wm.config.swipe.wallpaper != previous.swipe.wallpaper {
+                wm.swipe_clear_snapshots(mut fx)
+            }
             wm.swipe_sync_config(mut fx)
             if started {
                 let ws_plan_changed = wm.config.workspaces != previous.workspaces
@@ -84,6 +87,7 @@ priv fn Wm.set_gary_insets(
     wm.config.gary_insets = move insets
     if wm.lifecycle.started() {
         let _ = wm.coord_update_config(previous, mut fx)
+        wm.swipe_clear_snapshots(mut fx)
     }
 }
 
@@ -125,7 +129,7 @@ pub fn Wm.handle_gary_bus_disconnected(mut wm: Wm, mut fx: Vec<Effect>) needs { 
     wm.loaded_wallpaper_gen = std.OrderedMap.new()
     wm.set_gary_palette(gary_wm.config.GaryPalette.default(), mut fx)
     wm.set_gary_insets(gary_wm.config.GaryInsets.default(), mut fx)
-    if wm.lifecycle.started() && wm.config.swipe.wallpaper == .Slide {
+    if wm.lifecycle.started() {
         wm.swipe_capture_wallpapers(mut fx)
     }
 }
