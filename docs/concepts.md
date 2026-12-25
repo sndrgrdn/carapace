@@ -1,14 +1,14 @@
 # Concepts
 
-Gary WM is built around six concepts. Every entry in [Commands](commands.md) and [Configuration](configuration.md) acts on them.
+Carapace is built around six concepts. Every entry in [Commands](commands.md) and [Configuration](configuration.md) acts on them.
 
 ## Why virtual workspaces
 
-Native macOS Spaces impose slow swoosh transitions and no longer support reliable programmatic switching on macOS 27.3 and later while System Integrity Protection is on. Gary WM keeps one native Desktop Space per display and manages numbered virtual workspaces inside the window manager. Switching workspaces shows the incoming workspace's windows first and parks outgoing windows off-screen without disabling System Integrity Protection.
+Native macOS Spaces impose slow swoosh transitions and no longer support reliable programmatic switching on macOS 27.3 and later while System Integrity Protection is on. Carapace keeps one native Desktop Space per display and manages numbered virtual workspaces inside the window manager. Switching workspaces shows the incoming workspace's windows first and parks outgoing windows off-screen without disabling System Integrity Protection.
 
 ## Workspace
 
-A workspace is a numbered virtual desktop managed by Gary WM. Setting `workspaces = 5` creates workspaces 1 through 5 across your displays. Running `workspace 3` switches to workspace 3 immediately. Each workspace owns an independent [layout](layouts.md). When a display enters a native macOS full-screen Space, Gary WM suspends tiling and workspace switching on that display until you exit full screen.
+A workspace is a numbered virtual desktop managed by Carapace. Setting `workspaces = 5` creates workspaces 1 through 5 across your displays. Running `workspace 3` switches to workspace 3 immediately. Each workspace owns an independent [layout](layouts.md). When a display enters a native macOS full-screen Space, Carapace suspends tiling and workspace switching on that display until you exit full screen.
 
 ![Two displays, five workspaces, two showing](assets/figures/workspaces.svg)
 
@@ -54,7 +54,7 @@ Use `focus`, `move`, and `join-with` to navigate and restructure the tree. Use `
 
 ## Display
 
-Displays match by pattern: `main`, `secondary`, or a substring of the display name printed by `gary-wm list-displays`. Patterns determine workspace ownership and per-display outer gaps.
+Displays match by pattern: `main`, `secondary`, or a substring of the display name printed by `carapace list-displays`. Patterns determine workspace ownership and per-display outer gaps.
 
 ```toml
 [workspace-to-display]
@@ -68,12 +68,12 @@ gaps.outer.top = 44
 
 One window holds focus, highlighted by the active border. Commands such as `focus left` move focus to the nearest window in that direction. Adding `--boundaries all-monitors-outer-frame` crosses display edges.
 
-When the focused window closes or minimizes and macOS leaves no key window, Gary WM focuses the next tile on that workspace. On a window close, Gary WM also repairs a macOS redirect that sent focus to another window of the same app on a different display. Any later key press, click, focus command, or workspace switch cancels pending repair. Dragging windows, merging native tabs, and hiding an app do not pull focus back.
+When the focused window closes or minimizes and macOS leaves no key window, Carapace focuses the next tile on that workspace. On a window close, Carapace also repairs a macOS redirect that sent focus to another window of the same app on a different display. Any later key press, click, focus command, or workspace switch cancels pending repair. Dragging windows, merging native tabs, and hiding an app do not pull focus back.
 
 Known macOS 27 limits:
 
-- Gary WM leaves a minimize that macOS redirects to another display alone, because a late minimize notification cannot distinguish that redirect from a user click.
-- When a window closes through a separate discard sheet or alert, macOS may assign key focus to the alert rather than the document. Gary WM leaves focus where macOS placed it when departure ownership cannot be confirmed.
+- Carapace leaves a minimize that macOS redirects to another display alone, because a late minimize notification cannot distinguish that redirect from a user click.
+- When a window closes through a separate discard sheet or alert, macOS may assign key focus to the alert rather than the document. Carapace leaves focus where macOS placed it when departure ownership cannot be confirmed.
 
 ## Rule
 

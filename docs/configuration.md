@@ -1,21 +1,21 @@
 # Configuration
 
-Gary WM reads `~/.config/gary/wm.toml`, writes it on first run, and reloads it on save. Symlinks in the file or its parent directories are followed, including chains of links. Moving a directory or retargeting a link reloads the config at that path. A link to a missing file is left alone, and the read error shows in the menu.
+Carapace reads `~/.config/carapace/carapace.toml`, writes it on first run, and reloads it on save. Symlinks in the file or its parent directories are followed, including chains of links. Moving a directory or retargeting a link reloads the config at that path. A link to a missing file is left alone, and the read error shows in the menu.
 
 - Every key is optional. A missing key keeps the default below. Without `[bindings]` there are no bindings, and without `[[rules]]` there are no rules.
 - Unknown keys are errors. A broken config does not load. The previous config stays active and the error shows in the menu.
-- A deprecated legacy key or table (listed in `gary_wm_config::REMOVED_KEYS`) is ignored with a warning in `gary-wm doctor` and the menu, such as `line 1, follow-space-order: no longer supported; ignored`. A `[[rules]]` entry that uses a removed selector is skipped whole with `no longer supported; this rule is skipped`. The schema marks removed keys as deprecated so editors do not flag them as unknown.
+- A deprecated legacy key or table is ignored with a warning in `carapace doctor` and the menu, such as `line 1, follow-space-order: no longer supported; ignored`. A `[[rules]]` entry that uses a removed selector is skipped whole with `no longer supported; this rule is skipped`. The schema marks removed keys as deprecated so editors do not flag them as unknown.
 - An unsupported value for a key is an error. For example, `default-layout = 'master'` returns `'master' is not one of 'tiles', 'dwindle', 'accordion'`, `[follow-app-activation]` returns `expected true or false`, and a binding written as a table returns `expected a command string or a list of them`.
-- `gary-wm doctor [--config <path>]` also checks commands and key names.
-- The [JSON Schema](schemas/gary-wm.json) provides completion in editors that read Taplo's `#:schema` line, such as Zed or VS Code with Even Better TOML.
+- `carapace doctor [--config <path>]` also checks commands and key names.
+- The [JSON Schema](schemas/carapace.json) provides completion in editors that read Taplo's `#:schema` line, such as Zed or VS Code with Even Better TOML.
 
 ## Top level
 
 | Key | Default | Description |
 |---|---|---|
 | `start-at-login` | `true` | Register as a login item. |
-| `status-item` | `false` | Show the native macOS menu bar icon and menu. Off by default because Gary renders workspaces and controls in its own bar. |
-| `workspaces` | `5` | Virtual workspaces across all displays, numbered from `1` to `10000`. Gary WM shows the active workspace per display and parks hidden workspace windows off-screen without creating or switching native Spaces. |
+| `status-item` | `false` | Show the native macOS menu bar icon and menu. |
+| `workspaces` | `5` | Virtual workspaces across all displays, numbered from `1` to `10000`. Carapace shows the active workspace per display and parks hidden workspace windows off-screen without creating or switching native Spaces. |
 | `default-layout` | `'tiles'` | `'tiles'` (dwindle), `'dwindle'`, or `'accordion'`. |
 | `default-tiling` | `true` | Set `false` to leave workspaces untiled. |
 | `follow-app-activation` | `true` | Cmd-Tab and Dock clicks switch directly to the virtual workspace holding that app's window. Works without changing persistent macOS Dock preferences. |
@@ -37,11 +37,11 @@ Gary WM reads `~/.config/gary/wm.toml`, writes it on first run, and reloads it o
 | `inner` | `8` | Points between windows, `0` or more, or `{ horizontal = 8, vertical = 6 }`. A negative value logs a warning and is still read as written. |
 | `outer` | `8` | Points to the screen edge, `0` or more, or `{ top = 44, bottom = 8, left = 8, right = 8 }`, or `outer.top = 44`. A negative value logs a warning and is still read as written. |
 
-Outer gaps apply on top of each display's usable area, which takes the per-edge maximum of macOS's `visibleFrame` and Gary's live `~/.config/gary/insets.json` (watched for changes and ignored if its `pid` is no longer running). `outer.top` also accepts `'gary-bar'`, `'gary-bar+<n>'`, or `'gary-bar-<n>'` to follow `bar.height` in `~/.config/gary/theme.json` (default `32`), reloading when `theme.json` changes.
+Outer gaps apply on top of each display's usable area (macOS `visibleFrame`).
 
 ## `[workspace-to-display]`
 
-Assign each workspace by number from `1` to `workspaces`. A display pattern is `main`, `secondary` (the other display when there are two), or a substring of the name from `gary-wm list-displays`. A list tries each pattern in turn. Unlisted workspaces, and listed ones whose display is disconnected, live on the main display.
+Assign each workspace by number from `1` to `workspaces`. A display pattern is `main`, `secondary` (the other display when there are two), or a substring of the name from `carapace list-displays`. A list tries each pattern in turn. Unlisted workspaces, and listed ones whose display is disconnected, live on the main display.
 
 Keys are plain workspace numbers. `01` or `+1` is still read as workspace `1` with a warning. When two keys name the same workspace, the last key wins and the earlier key is ignored with a warning.
 
@@ -51,7 +51,7 @@ Keys are plain workspace numbers. `01` or `+1` is still read as workspace `1` wi
 4 = ['dell', 'lg']
 ```
 
-`gary-wm doctor` prints where each workspace lives now, one line per display: `display 1 (Main): workspaces 1, 2, 3`, `display 2 (Side): workspace 4`, or `display 2: no workspaces`.
+`carapace doctor` prints where each workspace lives now, one line per display: `display 1 (Main): workspaces 1, 2, 3`, `display 2 (Side): workspace 4`, or `display 2: no workspaces`.
 
 When a display disconnects, its virtual workspaces move to the main display with their windows and layout intact and are recorded as orphaned for that display UUID. When the display reconnects, those workspaces return to their original display. Changing `[workspace-to-display]` reassigns workspaces immediately without touching native macOS Spaces.
 
@@ -71,8 +71,8 @@ gaps.outer.top = 44
 | `enabled` | `true` | Draw window borders. |
 | `width` | `4` | Border width in points, from `0` to `100` (fractional values allowed). Values above `100` return `must be 100 or less`. Negative values warn and apply as written. `inf` or `nan` falls back to the default with a warning. `-0` reads as `0`. Used for inactive windows, and for active windows when `active-width` is omitted. `0` hides the border. |
 | `active-width` | `width` | Focused window border width in points, from `0` to `100` (fractional values allowed). Negative or out-of-range values return an error. Set `width = 0` and `active-width = 4` to border only the focused window. |
-| `active-color` | `'#e1e3e4'` | `'#rrggbb'`, `'#rrggbbaa'`, `'accent'`, `'accent/<opacity>'`, `'gary:<key>'`, or `'gary:<key>/<opacity>'`. See [Colors](themes.md#colors). |
-| `inactive-color` | `'#494d64'` | Same formats as `active-color`. |
+| `active-color` | `'#dc1f3a'` | `'#rrggbb'`, `'#rrggbbaa'`, `'accent'`, or `'accent/<opacity>'`. See [Colors](themes.md#colors). |
+| `inactive-color` | `'#736e69'` | Same formats as `active-color`. |
 | `order` | `'below'` | `'below'` or `'above'` (a click-through ring over the window). |
 | `exclude-apps` | `[]` | Bundle IDs that get no border. |
 
@@ -89,7 +89,7 @@ Changes to a hidden workspace appear without gliding when you next show that wor
 
 ## `[drag]`
 
-Drag a tiled window's edge to resize it, and the other tiles make room. Drag the window itself and drop it on another tile to swap the two. Dropping it elsewhere returns it to its slot. While Gary WM is off, dragging neither swaps nor resizes tiles and shows no outlines.
+Drag a tiled window's edge to resize it, and the other tiles make room. Drag the window itself and drop it on another tile to swap the two. Dropping it elsewhere returns it to its slot. While Carapace is off, dragging neither swaps nor resizes tiles and shows no outlines.
 
 | Key | Default | Description |
 |---|---|---|
@@ -101,17 +101,17 @@ Commands run on events. See [Hook environment variables](commands.md#hook-enviro
 
 | Key | Runs |
 |---|---|
-| `startup` | Once, after Gary WM has read the windows and displays. |
-| `workspace-changing` | Immediately before a Gary WM workspace switch updates visible windows. |
+| `startup` | Once, after Carapace has read the windows and displays. |
+| `workspace-changing` | Immediately before a Carapace workspace switch updates visible windows. |
 | `workspace-changed` | When a display's active virtual workspace changes. |
 | `focus-changed` | When focus changes, debounced 50 ms. |
-| `focused-display-changed` | When focus moves to another display, debounced 50 ms. Sets `GARY_WM_DISPLAY` and `GARY_WM_PREV_DISPLAY`, numbered as `list-monitors` numbers them. |
-| `display-changed` | When a display connects or disconnects and virtual workspaces finish reconciling across displays. Sets `GARY_WM_DISPLAYS` and `GARY_WM_PREV_DISPLAYS`. |
+| `focused-display-changed` | When focus moves to another display, debounced 50 ms. Sets `CARAPACE_DISPLAY` and `CARAPACE_PREV_DISPLAY`, numbered as `list-monitors` numbers them. |
+| `display-changed` | When a display connects or disconnects and virtual workspaces finish reconciling across displays. Sets `CARAPACE_DISPLAYS` and `CARAPACE_PREV_DISPLAYS`. |
 | `theme-changed` | When border styling changes: the active theme, a resolved color or width, or its source layer. See [the hook](events.md#the-theme-changed-hook). |
 
 During a workspace switch, `workspace-changing` fires immediately before visible windows update, followed by `workspace-changed`.
 
-Every hook is also available as a live JSON stream through [`gary-wm subscribe`](events.md#subscribe), without starting a process per event.
+Every hook is also available as a live JSON stream through [`carapace subscribe`](events.md#subscribe), without starting a process per event.
 
 ## `[theme]` and `[themes.<name>]`
 
@@ -127,14 +127,14 @@ inactive-color = '#00000030'
 
 [themes.night]
 active-color = 'accent'
-inactive-color = '#494d6480'
+inactive-color = '#736e6980'
 ```
 
 See [Themes](themes.md).
 
 ## `[swipe]`
 
-Opt-in multi-finger horizontal trackpad swipe to switch virtual workspaces on the focused display. Off by default. Disable or move macOS's native horizontal swipe for the same finger count in **System Settings > Trackpad > More Gestures** so macOS does not intercept it (`gary-wm doctor` warns on conflict).
+Opt-in multi-finger horizontal trackpad swipe to switch virtual workspaces on the focused display. Off by default. Disable or move macOS's native horizontal swipe for the same finger count in **System Settings > Trackpad > More Gestures** so macOS does not intercept it (`carapace doctor` warns on conflict).
 
 | Key | Default | Description |
 |---|---|---|
@@ -155,7 +155,7 @@ natural = true
 
 ## `[triggers]`
 
-Commands run by `gary-wm trigger <name>`. Each name maps to a command or a list of commands, like a hook.
+Commands run by `carapace trigger <name>`. Each name maps to a command or a list of commands, like a hook.
 
 ```toml
 [triggers]
@@ -166,11 +166,11 @@ See [Triggers](events.md#triggers).
 
 ## `[[rules]]`
 
-Every rule whose conditions match a new window runs in order. Dialogs, sheets, panels, and fixed-size windows always float. Windows that cannot go full screen float while `float-windows-without-fullscreen` is on, unless a `layout tiling` rule tiles them. A window an app keeps above all others, such as picture-in-picture, is left alone and never takes Gary WM's focus.
+Every rule whose conditions match a new window runs in order. Dialogs, sheets, panels, and fixed-size windows always float. Windows that cannot go full screen float while `float-windows-without-fullscreen` is on, unless a `layout tiling` rule tiles them. A window an app keeps above all others, such as picture-in-picture, is left alone and never takes Carapace's focus.
 
 A rule that is `layout floating` or `layout tiling` decides placement before the window is placed, with the last match winning. Every other rule command runs after the window is placed, targeting that window.
 
-New windows that have not yet exposed their Accessibility window or resize capability get up to one second to settle before Gary WM decides. This lets Finder folders opened from the Desktop tile normally. Rules run once after that wait, and fixed-size windows still float. A `layout floating` or `layout tiling` command during the wait takes precedence over the rule's layout choice.
+New windows that have not yet exposed their Accessibility window or resize capability get up to one second to settle before Carapace decides. This lets Finder folders opened from the Desktop tile normally. Rules run once after that wait, and fixed-size windows still float. A `layout floating` or `layout tiling` command during the wait takes precedence over the rule's layout choice.
 
 New windows open on the focused display, regardless of which display the app picked. A rule that moves the window, such as `move-window-to-workspace`, overrides that placement.
 
@@ -208,28 +208,28 @@ The default `alt-` bindings take over Option-letter characters.
 ## Default config
 
 ```toml
-# ~/.config/gary/wm.toml. Saved changes take effect at once.
+# ~/.config/carapace/carapace.toml. Saved changes take effect at once.
 # A key you leave out keeps the value shown here.
 
 start-at-login = true
-status-item = false             # show the native macOS menu bar icon (off by default for Gary)
+status-item = false             # show the native macOS menu bar icon
 workspaces = 5                  # virtual workspaces across all displays
 default-layout = 'tiles'        # tiles (dwindle) | dwindle | accordion
 default-tiling = true           # false leaves workspaces untiled
 follow-app-activation = true    # Cmd-Tab and Dock clicks switch directly to the app's workspace
 float-windows-without-fullscreen = true   # progress windows, About, Calculator and the like float
-fullscreen-width = 1.0          # share of the width a fullscreen window, or a window alone, takes, centred
+fullscreen-width = 1.0          # share of the width a fullscreen window, or a window alone, takes, centered
 # lone-window-width = 0.75      # lone windows only; omitted uses fullscreen-width
 
 [accordion]
-padding = 30                    # maximum points the neighbours peek out by
+padding = 30                    # maximum points the neighbors peek out by
 orientation = 'auto'            # auto: run along the container's longer side | keep
 
 [gaps]
 inner = 8                       # or { horizontal = 8, vertical = 8 }
 outer = 8                       # or { top = 8, bottom = 8, left = 8, right = 8 }
 
-# Display patterns: main, secondary, or part of a name as `gary-wm list-displays` prints it.
+# Display patterns: main, secondary, or part of a name as `carapace list-displays` prints it.
 # A workspace lives on the first display its patterns match, else on the main display.
 # [workspace-to-display]
 # 5 = 'secondary'
@@ -242,13 +242,13 @@ outer = 8                       # or { top = 8, bottom = 8, left = 8, right = 8 
 enabled = true
 width = 4
 # active-width = 4              # focused window only; omitted uses width
-active-color = '#e1e3e4'        # '#rrggbb', '#rrggbbaa', 'accent', 'gary:<key>', or '<token>/<opacity>'
-inactive-color = '#494d64'
+active-color = '#dc1f3a'        # '#rrggbb', '#rrggbbaa', 'accent', or 'accent/<opacity>'
+inactive-color = '#736e69'
 order = 'below'                 # below | above (a click-through ring over the window)
 exclude-apps = []               # bundle IDs whose windows get no border
 
-# Themes: named looks over [borders], picked per appearance; `gary-wm theme <name>` switches by hand.
-# A key a theme leaves out keeps its [borders] value. Colours take the same forms as [borders].
+# Themes: named looks over [borders], picked per appearance; `carapace theme <name>` switches by hand.
+# A key a theme leaves out keeps its [borders] value. Colors take the same forms as [borders].
 # [theme]
 # light = 'paper'
 # dark = 'night'
@@ -258,8 +258,8 @@ exclude-apps = []               # bundle IDs whose windows get no border
 # inactive-color = '#c0c0c080'
 #
 # [themes.night]
-# active-color = 'gary:accent/0.8'
-# inactive-color = '#494d6480'
+# active-color = 'accent/0.8'
+# inactive-color = '#736e6980'
 # width = 3
 
 [animations]
@@ -276,20 +276,20 @@ natural = true                  # swipe right goes to previous workspace, swipe 
 threshold = 0.08                # minimum horizontal travel as a share of trackpad width (0.02 to 0.5)
 wrap-around = false             # wrap past the first/last workspace on a display
 skip-empty = false              # skip workspaces with no windows
-animate = true                  # 120 fps sliding curtain (needs Screen Recording; falls back to instant)
+animate = true                  # sliding GPU overlay (needs Screen Recording; falls back to instant)
 
-# gary-wm commands run on events. exec-and-forget gets $GARY_WM_WORKSPACE, $GARY_WM_PREV_WORKSPACE and $GARY_WM_DISPLAY
-# in the workspace hooks, $GARY_WM_DISPLAY and $GARY_WM_PREV_DISPLAY in focused-display-changed, and $GARY_WM_DISPLAYS,
-# $GARY_WM_PREV_DISPLAYS (how many displays) in display-changed.
+# carapace commands run on events. exec-and-forget gets $CARAPACE_WORKSPACE, $CARAPACE_PREV_WORKSPACE and $CARAPACE_DISPLAY
+# in the workspace hooks, $CARAPACE_DISPLAY and $CARAPACE_PREV_DISPLAY in focused-display-changed, and $CARAPACE_DISPLAYS,
+# $CARAPACE_PREV_DISPLAYS (how many displays) in display-changed.
 # [hooks]
 # startup = []
 # workspace-changed = []
 # focus-changed = []
 # focused-display-changed = []
 # display-changed = []
-# theme-changed = []            # $GARY_WM_THEME, $GARY_WM_PREV_THEME, $GARY_WM_APPEARANCE, $GARY_WM_THEME_REASON
+# theme-changed = []            # $CARAPACE_THEME, $CARAPACE_PREV_THEME, $CARAPACE_APPEARANCE, $CARAPACE_THEME_REASON
 
-# Commands `gary-wm trigger <name> [KEY=VALUE...]` runs; each pair reaches exec-and-forget as $GARY_WM_TRIGGER_<KEY>.
+# Commands `carapace trigger <name> [KEY=VALUE...]` runs; each pair reaches exec-and-forget as $CARAPACE_TRIGGER_<KEY>.
 # [triggers]
 # focus-time = ['theme night']
 

@@ -1,6 +1,6 @@
 # Events and triggers
 
-Gary WM reports state changes through [hooks](configuration.md#hooks), which run commands on each event, and through `subscribe`, which streams JSON lines to a persistent reader. Triggers work in the opposite direction: an external tool calls `gary-wm trigger <name>`, and Gary WM runs any bound commands and forwards the trigger to subscribers.
+Carapace reports state changes through [hooks](configuration.md#hooks), which run commands on each event, and through `subscribe`, which streams JSON lines to a persistent reader. Triggers work in the opposite direction: an external tool calls `carapace trigger <name>`, and Carapace runs any bound commands and forwards the trigger to subscribers.
 
 For status bar setup examples, see [How-to guides](how-to.md#connect-a-status-bar-with-zero-polling).
 
@@ -17,25 +17,25 @@ theme-changed = ['exec-and-forget ~/bin/recolor-bar.sh']
 
 | Variable | Description |
 |---|---|
-| `GARY_WM_THEME` | Active theme name, or empty when `[borders]` applies directly. |
-| `GARY_WM_PREV_THEME` | Previous theme name. |
-| `GARY_WM_APPEARANCE` | `light` or `dark`. |
-| `GARY_WM_ACCENT` | System accent color in `#rrggbbaa` format. |
-| `GARY_WM_THEME_REASON` | Cause of the change: `appearance`, `accent`, `contrast`, `command`, or `config`. When one macOS update changes multiple attributes, priority order is `appearance`, `contrast`, `accent`. |
-| `GARY_WM_THEME_ACTIVE_COLOR`, `GARY_WM_THEME_INACTIVE_COLOR` | Resolved border colors in `#rrggbbaa` format. |
-| `GARY_WM_THEME_WIDTH`, `GARY_WM_THEME_ACTIVE_WIDTH` | Resolved border widths in points, such as `2` or `2.5`. `GARY_WM_THEME_ACTIVE_WIDTH` falls back to `width` when `active-width` is unset. |
+| `CARAPACE_THEME` | Active theme name, or empty when `[borders]` applies directly. |
+| `CARAPACE_PREV_THEME` | Previous theme name. |
+| `CARAPACE_APPEARANCE` | `light` or `dark`. |
+| `CARAPACE_ACCENT` | System accent color in `#rrggbbaa` format. |
+| `CARAPACE_THEME_REASON` | Cause of the change: `appearance`, `accent`, `contrast`, `command`, or `config`. When one macOS update changes multiple attributes, priority order is `appearance`, `contrast`, `accent`. |
+| `CARAPACE_THEME_ACTIVE_COLOR`, `CARAPACE_THEME_INACTIVE_COLOR` | Resolved border colors in `#rrggbbaa` format. |
+| `CARAPACE_THEME_WIDTH`, `CARAPACE_THEME_ACTIVE_WIDTH` | Resolved border widths in points, such as `2` or `2.5`. `CARAPACE_THEME_ACTIVE_WIDTH` falls back to `width` when `active-width` is unset. |
 
-Because every resolved value is in the environment, a status bar can update colors without calling `gary-wm theme --json`. Check `GARY_WM_THEME_REASON` to ignore updates caused by `theme set` (`command`).
+Because every resolved value is in the environment, a status bar can update colors without calling `carapace theme --json`. Check `CARAPACE_THEME_REASON` to ignore updates caused by `theme set` (`command`).
 
 ## Subscribe
 
 ```sh
-gary-wm subscribe [--all] [--no-send-initial] [<event>...]
+carapace subscribe [--all] [--no-send-initial] [<event>...]
 ```
 
-`gary-wm subscribe` writes one JSON object per line as events occur, until Gary WM quits or the reader closes the stream.
+`carapace subscribe` writes one JSON object per line as events occur, until Carapace quits or the reader closes the stream.
 
-- With no event names, or with `--all`, Gary WM sends every event.
+- With no event names, or with `--all`, Carapace sends every event.
 - Passing `--all` with event names returns `--all and event names cannot be used together`.
 - Passing an unknown event name returns `unknown event '<name>', expected one of: ...`.
 
@@ -53,14 +53,14 @@ Example stream lines:
 ### Line format
 
 - `_event` appears first, followed by fields sorted by key.
-- For hook events and `trigger`, field names match the hook variables without `GARY_WM_`, lowercased with hyphens instead of underscores (`GARY_WM_PREV_WORKSPACE=2` becomes `"prev-workspace":"2"`). Every value in hook and `trigger` lines is a string. Events with no variables, such as `focus-changed`, contain only `_event`.
-- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key). Its `workspaces` field is a JSON array ordered by workspace number across connected displays. Each workspace object contains `id` (string), `focused` (boolean), `visible` (boolean), `occupied` (boolean, true when at least one managed window belongs to that workspace), and `monitor` (string, 1-based monitor ID matching `list-monitors`). Gary WM deduplicates `workspaces` lines and writes a new line only when the snapshot changes.
+- For hook events and `trigger`, field names match the hook variables without `CARAPACE_`, lowercased with hyphens instead of underscores (`CARAPACE_PREV_WORKSPACE=2` becomes `"prev-workspace":"2"`). Every value in hook and `trigger` lines is a string. Events with no variables, such as `focus-changed`, contain only `_event`.
+- `workspaces` is a subscribe-only snapshot stream (not a `[hooks]` key). Its `workspaces` field is a JSON array ordered by workspace number across connected displays. Each workspace object contains `id` (string), `focused` (boolean), `visible` (boolean), `occupied` (boolean, true when at least one managed window belongs to that workspace), and `monitor` (string, 1-based monitor ID matching `list-monitors`). Carapace deduplicates `workspaces` lines and writes a new line only when the snapshot changes.
 
-Gary WM publishes every event to subscribers whether or not `[hooks]` binds commands to that event.
+Carapace publishes every event to subscribers whether or not `[hooks]` binds commands to that event.
 
 ### Initial lines
 
-Before streaming live events, Gary WM sends one initial snapshot for each subscribed stateful event, in the order listed on the command line (or in the canonical order above when subscribing to all events). Initial lines omit `prev-` fields and include `"_initial":"true"`.
+Before streaming live events, Carapace sends one initial snapshot for each subscribed stateful event, in the order listed on the command line (or in the canonical order above when subscribing to all events). Initial lines omit `prev-` fields and include `"_initial":"true"`.
 
 | Event | Initial output |
 |---|---|
@@ -75,24 +75,24 @@ Before streaming live events, Gary WM sends one initial snapshot for each subscr
 
 ### Backpressure and limits
 
-Gary WM never blocks on a slow subscriber.
+Carapace never blocks on a slow subscriber.
 
 - **Per-subscriber queue.** 256 lines or 1 MiB. A subscriber that falls behind receives a final line `{"_event":"overflow","dropped":"<n>"}` (where `<n>` is the dropped line count as a string) and is disconnected. Reconnecting restores current state via initial lines.
 - **Line size limit.** 65,536 bytes (64 KiB). A notice exceeding the limit is skipped and logged with `socket: a <event> notice reached no subscriber: ...`.
 - **Maximum subscribers.** 64 concurrent connections. Additional connections receive `too many subscribers (64)`.
-- **Disconnect detection.** Gary WM detects closed subscribers within one second.
+- **Disconnect detection.** Carapace detects closed subscribers within one second.
 
 ### CLI behavior and exit codes
 
-`gary-wm subscribe` prints only JSON lines and omits the socket protocol's `ok` header.
+`carapace subscribe` prints only JSON lines and omits the socket protocol's `ok` header.
 
-- Exits `0` when Gary WM closes the stream or the downstream reader closes stdout.
-- Exits `1` with an error on stderr when arguments are invalid, Gary WM is not running (`gary-wm: app is not running (<socket path>)`), Gary WM refuses the subscription, or the connection drops mid-stream.
+- Exits `0` when Carapace closes the stream or the downstream reader closes stdout.
+- Exits `1` with an error on stderr when arguments are invalid, Carapace is not running (`carapace: app is not running (<socket path>)`), Carapace refuses the subscription, or the connection drops mid-stream.
 
 Read events line by line in a shell script:
 
 ```sh
-gary-wm subscribe --no-send-initial workspace-changed trigger |
+carapace subscribe --no-send-initial workspace-changed trigger |
 while IFS= read -r line; do
 	printf 'got %s\n' "$line"
 done
@@ -101,24 +101,24 @@ done
 Fetch one current state snapshot and exit:
 
 ```sh
-gary-wm subscribe workspaces | head -1
+carapace subscribe workspaces | head -1
 ```
 
 ### Raw socket protocol
 
-`subscribe` runs over the Unix socket (`$TMPDIR/gary-wm.sock`). Write the command, half-close the write side (`shutdown(SHUT_WR)`), and read lines until EOF. Raw socket clients receive an initial `ok` line before the JSON lines:
+`subscribe` runs over the Unix socket (`$TMPDIR/carapace.sock`). Write the command, half-close the write side (`shutdown(SHUT_WR)`), and read lines until EOF. Raw socket clients receive an initial `ok` line before the JSON lines:
 
 ```sh
-printf 'subscribe workspaces\n' | nc -U "$TMPDIR/gary-wm.sock"
+printf 'subscribe workspaces\n' | nc -U "$TMPDIR/carapace.sock"
 ```
 
 Calling `subscribe` from a key binding, hook, rule, menu item, or trigger returns `subscribe works only over the socket`.
 
 ### Differences from AeroSpace `subscribe`
 
-Gary WM uses AeroSpace's one-JSON-object-per-line stream shape with `_event` and initial state lines, with these differences:
+Carapace uses AeroSpace's one-JSON-object-per-line stream shape with `_event` and initial state lines, with these differences:
 
-- Event names match Gary WM's hooks (`workspace-changed` instead of `focused-workspace-changed`, `focused-display-changed` instead of `focused-monitor-changed`, plus `workspace-changing`, `display-changed`, `theme-changed`, `trigger`, `startup`, and `workspaces`).
+- Event names match Carapace's hooks (`workspace-changed` instead of `focused-workspace-changed`, `focused-display-changed` instead of `focused-monitor-changed`, plus `workspace-changing`, `display-changed`, `theme-changed`, `trigger`, `startup`, and `workspaces`).
 - Field names use kebab-case (`prev-workspace`, `display`) rather than camelCase (`prevWorkspace`, `monitorId`).
 - Hook and trigger values are strings (`"display":"1"`). The `workspaces` event uses structured JSON booleans and an array.
 - Initial lines include `"_initial":"true"`.
@@ -126,10 +126,10 @@ Gary WM uses AeroSpace's one-JSON-object-per-line stream shape with `_event` and
 ## Triggers
 
 ```sh
-gary-wm trigger <name> [KEY=VALUE...]
+carapace trigger <name> [KEY=VALUE...]
 ```
 
-A trigger runs any commands bound under `[triggers]` in `~/.config/gary/wm.toml` and broadcasts a `trigger` event to all subscribers.
+A trigger runs any commands bound under `[triggers]` in `~/.config/carapace/carapace.toml` and broadcasts a `trigger` event to all subscribers.
 
 ```toml
 [triggers]
@@ -144,11 +144,11 @@ present = 'theme paper'
 - **Value.** All characters after the first `=`, parsed with standard command quoting.
 - **Unbound names.** A trigger with no `[triggers]` entry still broadcasts to subscribers and replies `ok` with `no commands bound`.
 
-`exec-and-forget` receives `GARY_WM_TRIGGER` and one `GARY_WM_TRIGGER_<KEY>` variable per pair:
+`exec-and-forget` receives `CARAPACE_TRIGGER` and one `CARAPACE_TRIGGER_<KEY>` variable per pair:
 
 ```sh
-gary-wm trigger build STATUS=failed PROJECT=docs
-# GARY_WM_TRIGGER=build GARY_WM_TRIGGER_STATUS=failed GARY_WM_TRIGGER_PROJECT=docs
+carapace trigger build STATUS=failed PROJECT=docs
+# CARAPACE_TRIGGER=build CARAPACE_TRIGGER_STATUS=failed CARAPACE_TRIGGER_PROJECT=docs
 ```
 
 Subscribers receive:
@@ -162,4 +162,4 @@ Subscribers receive:
 - **Chain depth limit.** 8 nested triggers, tracked across async completions, timers, workspace switches, and focus claims. Deeper triggers are refused and logged: `hook trigger loop: trigger loop: more than 8 triggers deep; not run`.
 - **Per-step limit.** 64 triggers per event step.
 - **Notice size limit.** Triggers whose JSON line exceeds 65,536 bytes are refused and logged.
-- Spawning `exec-and-forget gary-wm trigger ...` starts a new process outside the in-process depth counter.
+- Spawning `exec-and-forget carapace trigger ...` starts a new process outside the in-process depth counter.

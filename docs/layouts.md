@@ -1,6 +1,6 @@
 # Layouts
 
-Gary WM separates where new windows land from how each container displays its windows:
+Carapace separates where new windows land from how each container displays its windows:
 
 - **Dwindle** places each newly opened window by splitting the focused tile along its longer side.
 - **Layout modes** control how a container displays its children: `tiles` (side by side) or `accordion` (stacked with peeking edges).
