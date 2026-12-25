@@ -67,8 +67,6 @@ See [Getting started](docs/getting-started.md) for a step-by-step walkthrough of
 
 ## Documentation
 
-Documentation follows the [Diataxis](https://diataxis.fr/) structure.
-
 ### Tutorial
 
 - [Getting started](docs/getting-started.md): Install Carapace, grant macOS permissions, arrange two windows, switch virtual workspaces, and edit `carapace.toml`.
