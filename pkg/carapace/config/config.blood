@@ -443,6 +443,25 @@ pub fn Config.overrides(c: Config, monitor: Monitor) -> Vec<DisplayOverride> {
 }
 
 pub fn Config.gaps_for(c: Config, monitor: Monitor) -> Gaps {
+    if c.displays.is_empty() {
+        return c.gaps
+    }
+    let first_idx: u64 = 0u64
+    let match_count: u64 = 0u64
+    for i in 0u64..c.displays.len() {
+        if c.displays[i].pattern.matches(monitor) {
+            if match_count == 0u64 {
+                first_idx = i
+            }
+            match_count += 1u64
+        }
+    }
+    if match_count == 0u64 {
+        return c.gaps
+    }
+    if match_count == 1u64 {
+        return c.gaps.applying(c.displays[first_idx].gaps)
+    }
     let ovs: Vec<DisplayOverride> = c.overrides(monitor)
     let g: Gaps = c.gaps
     for i in 0u64..ovs.len() {

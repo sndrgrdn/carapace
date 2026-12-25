@@ -79,7 +79,7 @@ pub layer CachedWindowServer(c: view ObserveCache): WindowServer needs { WindowS
     }
     fn windows_batch(ids: [carapace.types.WindowId]) -> std.OrderedMap<carapace.types.WindowId, WindowInfo> fails { ObserveError } {
         unwrap_obs(c.state.with { s =>
-            let missing: Vec<carapace.types.WindowId> = []
+            let missing: Vec<carapace.types.WindowId> = Vec.with_capacity(ids.len())
             for id in ids { if !s.windows.contains(id) { missing.push(id) } }
             if !missing.is_empty() {
                 let fetched = match try WindowServer.windows_batch(missing.view_of()) {
@@ -87,6 +87,9 @@ pub layer CachedWindowServer(c: view ObserveCache): WindowServer needs { WindowS
                     .Err(e) => return Result.Err(e),
                 }
                 for id in missing { s.windows.insert(id, .Ok(fetched.get_cloned(id))) }
+                if missing.len() == ids.len() {
+                    return Result.Ok(move fetched)
+                }
             }
             let out: std.OrderedMap<carapace.types.WindowId, WindowInfo> = std.OrderedMap.new()
             for id in ids {

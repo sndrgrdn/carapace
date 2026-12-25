@@ -189,6 +189,9 @@ pub linear struct Server {
     priv subs: Map<u64, SubEntry>,
     priv left_subs: Vec<SubscriberId>,
     priv poll_events: Vec<std.sys.PollEvent>,
+    priv pending_ids: Vec<u64>,
+    priv conn_events: Vec<std.sys.PollEvent>,
+    priv sub_events: Vec<std.sys.PollEvent>,
     priv read_scratch: Vec<u8>,
 }
 
@@ -256,7 +259,11 @@ pub fn Server.bind(move config: ServerConfig, exclusive: bool) -> Server needs {
         waker: move waker, stopped: std.sync.Shared.new_mutex(false), inbox: std.sync.Shared.new_mutex([]),
         pending: PendingTable.new(policy, MAX_PENDING_CONNECTIONS), accept_gate: .Ready,
         next_sub_id: 1u64, subs: Map.new(), left_subs: [],
-        poll_events: Vec.with_capacity(64u64), read_scratch: Vec.filled(4096u64, 0u8),
+        poll_events: Vec.with_capacity(64u64),
+        pending_ids: Vec.with_capacity(16u64),
+        conn_events: Vec.with_capacity(16u64),
+        sub_events: Vec.with_capacity(16u64),
+        read_scratch: Vec.filled(4096u64, 0u8),
     }
 }
 
@@ -395,6 +402,7 @@ priv fn drain_publish_inbox(mut s: Server) needs { std.os.Libc, std.sys.Poll } {
 }
 
 priv fn probe_idle_subscribers(mut s: Server) needs { std.os.Libc, std.sys.Poll } {
+    if s.subs.is_empty() { return }
     let idle_ids: Vec<u64> = []
     let idle_fds: Vec<i32> = []
     s.subs.for_each({ sid, sub => if sub.raw_fd >= 0i32 && !sub.watching_write { idle_ids.push(sid); idle_fds.push(sub.raw_fd) } })
@@ -577,6 +585,11 @@ priv fn notify_left_subscribers<H: Handler + ?Discard>(mut s: Server, mut handle
     }
 }
 
+priv fn collect_pending_ids(entries: Map<u64, PendingEntry>, mut out: Vec<u64>) {
+    out.clear()
+    entries.for_each({ id, _ => out.push(id) })
+}
+
 priv fn step_poll_cycle<H: Handler + ?Discard>(mut s: Server, timer: std.time.Timer, mut handler: H) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock } {
     notify_left_subscribers(mut s, mut handler)
     if is_stopped(s) { return false }
@@ -584,9 +597,11 @@ priv fn step_poll_cycle<H: Handler + ?Discard>(mut s: Server, timer: std.time.Ti
     notify_left_subscribers(mut s, mut handler)
 
     let now = Tick.from_nanos(timer.elapsed_ns())
-    let pending_ids: Vec<u64> = []
-    s.pending.entries.for_each({ id, _ => pending_ids.push(id) })
-    for id in pending_ids { finish_conn_step(mut s, id, .TimeoutCheck { now }) }
+    collect_pending_ids(s.pending.entries, mut s.pending_ids)
+    for i in 0u64..s.pending_ids.len() {
+        let id: u64 = s.pending_ids[i]
+        finish_conn_step(mut s, id, .TimeoutCheck { now })
+    }
     s.accept_gate.refresh(now)
     sync_listener_watch(mut s)
 
@@ -599,25 +614,30 @@ priv fn step_poll_cycle<H: Handler + ?Discard>(mut s: Server, timer: std.time.Ti
 
     let got_wake = false
     let got_accept = false
-    let conn_events: Vec<std.sys.PollEvent> = []
-    let sub_events: Vec<std.sys.PollEvent> = []
-    for ev in s.poll_events {
+    s.conn_events.clear()
+    s.sub_events.clear()
+    for i in 0u64..s.poll_events.len() {
+        let ev: std.sys.PollEvent = s.poll_events[i]
         let tok = ev.token.raw
         if tok == TOKEN_WAKE { got_wake = true }
         else if tok == TOKEN_LISTENER { got_accept = true }
-        else if (tok & TAG_MASK) == TAG_CONN { conn_events.push(ev) }
-        else if (tok & TAG_MASK) == TAG_SUB { sub_events.push(ev) }
+        else if (tok & TAG_MASK) == TAG_CONN { s.conn_events.push(ev) }
+        else if (tok & TAG_MASK) == TAG_SUB { s.sub_events.push(ev) }
     }
     if is_stopped(s) { return false }
     if got_wake { drain_publish_inbox(mut s) }
-    for ev in sub_events {
+    for i in 0u64..s.sub_events.len() {
+        let ev: std.sys.PollEvent = s.sub_events[i]
         let sid = ev.token.raw >> 2u64
         if peer_left_poll_event(ev) { remove_subscriber(mut s, sid) } else { flush_subscriber(mut s, sid) }
     }
     probe_idle_subscribers(mut s)
 
     let after_now = Tick.from_nanos(timer.elapsed_ns())
-    for ev in conn_events { drive_connection(mut s, ev.token.raw >> 2u64, ev, after_now, mut handler) }
+    for i in 0u64..s.conn_events.len() {
+        let ev: std.sys.PollEvent = s.conn_events[i]
+        drive_connection(mut s, ev.token.raw >> 2u64, ev, after_now, mut handler)
+    }
     if got_accept { accept_pending(mut s, timer, mut handler) }
     notify_left_subscribers(mut s, mut handler)
     true

@@ -54,18 +54,30 @@ priv fn write_log_line(line: carapace.core.LogLine) needs { std.sys.Stdio, carap
     }
 }
 
-pub struct TimerWheel { priv armed: std.OrderedMap<carapace.core.TimerId, u64> = std.OrderedMap.new() }
+pub struct TimerWheel { priv armed: Vec<(carapace.core.TimerId, u64)> = [] }
 
 pub fn TimerWheel.new() -> TimerWheel { TimerWheel {} }
 
+priv fn TimerWheel.remove_id(mut w: TimerWheel, id: carapace.core.TimerId) {
+    for i in 0u64..w.armed.len() {
+        if w.armed[i].0 == id {
+            if (try w.armed.remove(i)) is .Ok(_) {}
+            return
+        }
+    }
+}
+
 pub fn TimerWheel.execute(mut w: TimerWheel, cmd: carapace.core.TimerCommand, now_ns: u64) -> Option<carapace.core.TimerId> {
     match cmd {
-        .Cancel(id) => { let _ = w.armed.remove(id); .None }
+        .Cancel(id) => { w.remove_id(id); .None }
         .Arm { id, after } => {
-            let _ = w.armed.remove(id)
+            w.remove_id(id)
             let delay_ns: u64 = if after.ns > 0i64 { after.ns.to_u64() } else { 0u64 }
             if delay_ns == 0u64 { return .Some(id) }
-            w.armed.insert(id, sat_add_u64(now_ns, delay_ns))
+            let at = sat_add_u64(now_ns, delay_ns)
+            let pos = w.armed.len()
+            while pos > 0u64 && w.armed[pos - 1u64].1 < at { pos -= 1u64 }
+            if (try w.armed.insert(pos, (id, at))) is .Ok(_) {}
             .None
         }
     }
@@ -73,9 +85,9 @@ pub fn TimerWheel.execute(mut w: TimerWheel, cmd: carapace.core.TimerCommand, no
 
 pub fn TimerWheel.drain_due(mut w: TimerWheel, now_ns: u64) -> Vec<carapace.core.TimerId> {
     let due: Vec<carapace.core.TimerId> = []
-    if w.armed.is_empty() { return due }
-    w.armed.for_each { id, at => if at <= now_ns { due.push(id) } }
-    for id in due { let _ = w.armed.remove(id) }
+    while !w.armed.is_empty() && w.armed[w.armed.len() - 1u64].1 <= now_ns {
+        if w.armed.try_pop() is .Some(entry) { due.push(entry.0) }
+    }
     due
 }
 
@@ -89,12 +101,10 @@ priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 pub fn TimerWheel.next_deadline_ns(w: TimerWheel) -> Option<u64> {
-    let earliest: Option<u64> = .None
-    w.armed.for_each { _id, at => earliest = min_opt_u64(earliest, .Some(at)) }
-    earliest
+    if w.armed.is_empty() { .None } else { .Some(w.armed[w.armed.len() - 1u64].1) }
 }
 
-pub fn TimerWheel.clear(mut w: TimerWheel) { w.armed = std.OrderedMap.new() }
+pub fn TimerWheel.clear(mut w: TimerWheel) { w.armed.clear() }
 
 priv fn next_wait_timeout_secs(now_ns: u64, timers: TimerWheel, quit_deadline_ns: Option<u64>, cfg_deadline_ns: Option<u64>) -> f64 {
     let .Some(dl) = min_opt_u64(min_opt_u64(timers.next_deadline_ns(), quit_deadline_ns), cfg_deadline_ns) else { return IDLE_WAIT_SECS }
@@ -200,23 +210,23 @@ priv fn launch_daemon(
     let focus_ch: std.sync.Channel<FocusWorkerMsg> = std.sync.Channel.unbounded()
     let io_ch: std.sync.Channel<IoJob> = std.sync.Channel.unbounded()
 
-    let shared_writes = std.sync.Mutex.new(carapace.frames.FrameWrites.new())
-    let shared_resp = std.sync.Mutex.new(carapace.frames.Responsiveness.new())
-    let shared_breaker = std.sync.Mutex.new(carapace.macos.FocusCircuitBreaker.new())
-    let pass_trackers = std.sync.Mutex.new(std.OrderedMap.new<u64, PassTracker>())
-    let focus_gen = std.sync.Atomic.new(0u64)
-    let cancel_gen = std.sync.Atomic.new(0u64)
+    let shared_writes = std.sync.CachePadded.new(std.sync.Mutex.new(carapace.frames.FrameWrites.new()))
+    let shared_resp = std.sync.CachePadded.new(std.sync.Mutex.new(carapace.frames.Responsiveness.new()))
+    let shared_breaker = std.sync.CachePadded.new(std.sync.Mutex.new(carapace.macos.FocusCircuitBreaker.new()))
+    let pass_trackers = std.sync.CachePadded.new(std.sync.Mutex.new(Map.new<u64, PassTracker>()))
+    let focus_gen = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    let cancel_gen = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
     let next_pass_token: u64 = 1u64
 
     scope {
         let socket_task = fork { run_socket_server_task(carapace.socket.ServerConfig.new(paths.socket.clone()), ready_ch.sink(), raw_req_ch.sink(), left_ch.sink()) }
         let socket_wake_task = fork { run_socket_wake_relay(raw_req_ch, req_ch) }
-        let frame_task0 = fork { run_frame_lane_worker(frame_ch0, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
-        let frame_task1 = fork { run_frame_lane_worker(frame_ch1, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
-        let frame_task2 = fork { run_frame_lane_worker(frame_ch2, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
-        let frame_task3 = fork { run_frame_lane_worker(frame_ch3, worker_out_ch, shared_writes, shared_resp, pass_trackers, cancel_gen) }
-        let ax_task = fork { run_ax_worker(ax_ch, worker_out_ch, shared_writes, shared_resp) }
-        let focus_task = fork { run_focus_worker(focus_ch, worker_out_ch, focus_gen, shared_resp, shared_breaker) }
+        let frame_task0 = fork { run_frame_lane_worker(frame_ch0, worker_out_ch, shared_writes.value, shared_resp.value, pass_trackers.value, cancel_gen.value) }
+        let frame_task1 = fork { run_frame_lane_worker(frame_ch1, worker_out_ch, shared_writes.value, shared_resp.value, pass_trackers.value, cancel_gen.value) }
+        let frame_task2 = fork { run_frame_lane_worker(frame_ch2, worker_out_ch, shared_writes.value, shared_resp.value, pass_trackers.value, cancel_gen.value) }
+        let frame_task3 = fork { run_frame_lane_worker(frame_ch3, worker_out_ch, shared_writes.value, shared_resp.value, pass_trackers.value, cancel_gen.value) }
+        let ax_task = fork { run_ax_worker(ax_ch, worker_out_ch, shared_writes.value, shared_resp.value) }
+        let focus_task = fork { run_focus_worker(focus_ch, worker_out_ch, focus_gen.value, shared_resp.value, shared_breaker.value) }
         let io_task = fork { run_io_worker(io_ch, worker_out_ch) }
 
         let socket_opt: Option<SocketBridge> = match ready_ch.recv_timeout(2_000_000_000u64) {
@@ -245,6 +255,7 @@ priv fn launch_daemon(
         let cmd_tokens = carapace.core.Tokens.new()
 
         let events: Vec<carapace.core.Event> = [.Launched(move launch)]
+        let worker_msgs: Vec<WorkerMsg> = []
         let running = true
         let quit_deadline_ns: Option<u64> = .None
         let last_housekeeping_ns: u64 = 0u64
@@ -310,7 +321,7 @@ priv fn launch_daemon(
             if appearance_obs is .Some(ao) {
                 while ao.pop_changed() is .Some(a) {
                     let (vo, sc) = carapace.macos.assistive_technology()
-                    assistive_flag.store(vo || sc, .SeqCst)
+                    assistive_flag.store(vo || sc, .Release)
                     events.push(.Appearance(appearance_sample(a)))
                 }
             }
@@ -342,11 +353,13 @@ priv fn launch_daemon(
             for w_msg in move warnings { write_log_line(carapace.core.LogLine.plain(.Warning, move w_msg)) }
             for tid in timers.drain_due(now_ns) { events.push(.Timer(tid)) }
 
-            while worker_out_ch.try_recv() is .Ok(wmsg) {
-                match move wmsg {
-                    .Completed(comp) => events.push(.Completed(move comp)),
-                    .Warning(msg) => write_log_line(carapace.core.LogLine.plain(.Warning, move msg)),
-                    .ActivateApp(pid) => { let _ = carapace.macos.activate_app(pid) }
+            if worker_out_ch.drain(mut worker_msgs) > 0u64 {
+                for wmsg in move std.mem.take(mut worker_msgs) {
+                    match move wmsg {
+                        .Completed(comp) => events.push(.Completed(move comp)),
+                        .Warning(msg) => write_log_line(carapace.core.LogLine.plain(.Warning, move msg)),
+                        .ActivateApp(pid) => { let _ = carapace.macos.activate_app(pid) }
+                    }
                 }
             }
 
@@ -357,7 +370,7 @@ priv fn launch_daemon(
                 let input = carapace.core.Input { now: carapace.core.Instant.from_nanos(now_ns), wall: batch_wall, event: move ev }
                 let effects = provide {
                     MacClock, MacWindowServer(obs_state), MacDisplays, MacPointer,
-                    MacApps(obs_state), MacSettings(obs_state), MacAxQuery(obs_state, shared_resp),
+                    MacApps(obs_state), MacSettings(obs_state), MacAxQuery(obs_state, shared_resp.value),
                 } { core.step(move input) }
 
                 for effect in move effects {
@@ -397,7 +410,7 @@ priv fn launch_daemon(
                                 if move std.mem.replace(mut socket_opt, .Some(move sb)) is .Some(old) { old.close() }
                             }
                         }
-                        .FrameGate(gate) => shared_writes.with { mut w => w = gate },
+                        .FrameGate(gate) => shared_writes.value.with { mut w => w = gate },
                         .FramePasses(p) => passes = p,
                         .Onboarding(view) => ui.onboarding(view),
                         .Open(target) => ui.open(target),
@@ -411,17 +424,17 @@ priv fn launch_daemon(
                         .Request(req) => match move req {
                             .Ax(r) => { let _ = ax_ch.try_send(.Request(r)) }
                             .Focus(.Window { id, pid, window, same_app }) => {
-                                let gen = focus_gen.fetch_add(1u64, .SeqCst) + 1u64
+                                let gen = focus_gen.value.fetch_add(1u64, .Release) + 1u64
                                 let _ = focus_ch.try_send(.Job(FocusJob { id: id, pid: pid, window: window, same_app: same_app, gen: gen }))
                             }
                             .Focus(.Activate(pid)) => { let _ = carapace.macos.activate_app(pid) }
                             .Focus(.Raise(plan)) => {
                                 let permit = plan.permit
-                                let targets = resolve_raise_targets(plan, shared_writes.with { w => w }, passes)
+                                let targets = resolve_raise_targets(plan, shared_writes.value.with { w => w }, passes)
                                 if !targets.is_empty() { let _ = ax_ch.try_send(.Raise(RaiseJob { permit: permit, targets: move targets })) }
                             }
-                            .Frames(.Apply(pass)) => dispatch_frame_apply(pass, shared_resp, pass_trackers, mut next_pass_token, lanes, mut events),
-                            .Frames(.Step { permit, jobs }) => dispatch_frame_step(permit, jobs, shared_resp, lanes),
+                            .Frames(.Apply(pass)) => dispatch_frame_apply(pass, shared_resp.value, pass_trackers.value, mut next_pass_token, lanes, mut events),
+                            .Frames(.Step { permit, jobs }) => dispatch_frame_step(permit, jobs, shared_resp.value, lanes),
                             .Frames(.Forget(pid)) => {
                                 lanes_send_pid(lanes, pid, .ForgetPid(pid))
                                 let _ = ax_ch.try_send(.ForgetPid(pid))
@@ -433,7 +446,7 @@ priv fn launch_daemon(
                                 let _ = focus_ch.try_send(.ForgetWindow(w))
                             }
                             .Frames(.ForgetMinimums) => lanes_broadcast_forget_minimums(lanes),
-                            .Frames(.Cancel) => { let _ = cancel_gen.fetch_add(1u64, .SeqCst); lanes_broadcast_cancel(lanes) }
+                            .Frames(.Cancel) => { let _ = cancel_gen.value.fetch_add(1u64, .Release); lanes_broadcast_cancel(lanes) }
                             .Border(breq) => if borders.execute(breq) is .Some(comp) { events.push(.Completed(move comp)) },
                             .Spawn(sreq) => events.push(.Completed(execute_spawn_request(sreq, exe_path))),
                             .File(freq) => { let _ = io_ch.try_send(.File(freq)) }
@@ -467,10 +480,10 @@ priv fn launch_daemon(
         frame_task0.join(); frame_task1.join(); frame_task2.join(); frame_task3.join()
         ax_task.join(); focus_task.join(); io_task.join()
     }
-    let _ = std.sync.Mutex.into_inner(move shared_writes)
-    let _ = std.sync.Mutex.into_inner(move shared_resp)
-    let _ = std.sync.Mutex.into_inner(move shared_breaker)
-    let _ = std.sync.Mutex.into_inner(move pass_trackers)
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shared_writes))
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shared_resp))
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shared_breaker))
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move pass_trackers))
     std.sync.Channel.release(move worker_out_ch)
     lanes_release(move lanes)
     std.sync.Channel.release(move frame_ch0); std.sync.Channel.release(move frame_ch1)

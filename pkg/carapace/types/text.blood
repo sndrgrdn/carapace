@@ -44,11 +44,18 @@ priv fn compose_pair(a: u32, b: u32) -> u32 {
 }
 
 priv fn nfc_fast_check_latin1(text: str) -> bool {
-    let at: u64 = 0u64
-    while at < text.len() {
-        let d: std.text.Decoded = std.text.decode_char(text, at)
-        if d.c >= 0x00C0u32 { return false }
-        at += d.len
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load_slice(bs, i)
+        let m: simd<bool, 16> = std.simd.u8x16.in_range(v, 0xC3u8, 0xFFu8)
+        if std.simd.boolx16.any(m) { return false }
+        i += 16u64
+    }
+    while i < n {
+        if bs[i] >= 0xC3u8 { return false }
+        i += 1u64
     }
     true
 }
@@ -128,10 +135,7 @@ pub fn scalar_is_whitespace(c: std.text.Char) -> bool {
 @inline(always)
 priv fn is_ascii_str(s: str) -> bool {
     let bs: [u8] = s
-    for i in 0u64..bs.len() {
-        if bs[i] >= 0x80u8 { return false }
-    }
-    true
+    std.bytes.find_non_ascii(bs, 0u64, bs.len()) == bs.len()
 }
 
 @inline(always)
@@ -186,7 +190,7 @@ priv fn neighbor_is_cased(scalars: Vec<std.text.Char>, idx: u64, forward: bool) 
 }
 
 pub fn lowercased(text: str) -> str {
-    if !text.contains("\u{0130}") && !text.contains("\u{03A3}") {
+    if is_ascii_str(text) || (!text.contains("\u{0130}") && !text.contains("\u{03A3}")) {
         return std.text.lower(text)
     }
     let scalars: Vec<std.text.Char> = Vec.with_capacity(text.len())

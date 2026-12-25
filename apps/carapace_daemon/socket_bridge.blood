@@ -153,6 +153,13 @@ priv fn close_waiting_clients(move items: Vec<WaitingClient>) {
     for item in move items { let WaitingClient { client, .. } = move item; reply_no_reply(move client) }
 }
 
+priv fn find_waiting_idx(waiting: Vec<WaitingClient>, id: carapace.core.CommandId) -> Option<u64> {
+    for i in 0u64..waiting.len() {
+        if waiting[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
 pub fn SocketBridge.reply(mut b: SocketBridge, id: carapace.core.CommandId, move reply: carapace.core.Reply) {
     let initial_lines: Vec<carapace.socket.Line> = match reply {
         .Stream(st) => {
@@ -162,19 +169,11 @@ pub fn SocketBridge.reply(mut b: SocketBridge, id: carapace.core.CommandId, move
         }
         .Ok(_) | .Error(_) | .Closed => [],
     }
-    let kept: Vec<WaitingClient> = Vec.new_linear<WaitingClient>()
-    let found: Option<SocketClient> = .None
-    for item in move std.mem.replace(mut b.waiting, Vec.new_linear<WaitingClient>()) {
-        let WaitingClient { id: cur_id, client } = move item
-        if cur_id == id && found.is_none() {
-            if move std.mem.replace(mut found, .Some(move client)) is .Some(c) { reply_no_reply(move c) }
-        } else {
-            kept.push_linear(WaitingClient { id: cur_id, client: move client })
-        }
+    let .Some(idx) = find_waiting_idx(b.waiting, id) else { return }
+    let client: SocketClient = match move (try b.waiting.swap_remove(idx)) {
+        .Ok(item) => { let WaitingClient { client: c, .. } = move item; move c }
+        .Err(_) => return,
     }
-    close_waiting_clients(std.mem.replace(mut b.waiting, move kept))
-
-    let .Some(client) = move found else { return }
     let sub = client.sub
     match move reply {
         .Ok(t) => { let _ = reply_and_close_client(move client, .Reply { reply: .Ok(move t) }) }

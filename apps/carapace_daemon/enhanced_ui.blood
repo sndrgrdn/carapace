@@ -104,7 +104,7 @@ priv fn classify_eui_err(e: carapace.macos.AxError) -> EnhancedUiDisableOutcome 
 
 priv layer MacEnhancedUiBackend(assistive: std.sync.Atomic<bool>): EnhancedUiBackend needs { carapace.macos.MacSys, carapace.macos.MacAx } {
     fn now_nanos() -> u64 { carapace.macos.uptime_nanos() }
-    fn assistive_active() -> bool { assistive.load(.SeqCst) }
+    fn assistive_active() -> bool { assistive.load(.Acquire) }
 
     fn disable_if_enabled(pid: carapace.types.Pid) -> EnhancedUiDisableOutcome {
         let app = carapace.macos.AxElement.application(pid)

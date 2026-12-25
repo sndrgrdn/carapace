@@ -35,30 +35,33 @@ pub fn Wm.focus_on_window(
     mut fx: Vec<Effect>,
 ) needs { Observe } {
     wm.check_release_fallback(mut fx)
-    let Some(w) = ev.window() else { return }
+    let (wid, w_pid, w_min, w_frame): (carapace.types.WindowId, carapace.types.Pid, bool, carapace.types.Rect) = match ev.change {
+        .Added(w) | .Removed(w) | .Updated(w) => (w.id, w.pid, w.minimized, w.frame),
+        .None => return,
+    }
     let removed = ev.change is .Removed(_)
-    let minimized = !removed && w.minimized && wm.focus.minimized.insert(w.id)
-    if removed || !w.minimized { let _ = wm.focus.minimized.remove(w.id) }
+    let minimized = !removed && w_min && wm.focus.minimized.insert(wid)
+    if removed || !w_min { let _ = wm.focus.minimized.remove(wid) }
     if !(removed || minimized) { return }
     let input = Pointer.input_counters()
     let owner: Option<carapace.types.WindowId> = match wm.focus.claimed(wm.now) { .Some(c) => .Some(c), .None => wm.focus.last }
-    let ignored = wm.focus.ignored is .Suppressed { window, input: ii } && window == w.id && ii == input
-    let lost = wm.focus.loss is .Lost { window, input: li } && window == w.id && li == input
-    let repair: Option<Repair> = if !input.dragged && !ignored && (Option.Some(w.id) == owner || lost) && before is .Some(p) {
+    let ignored = wm.focus.ignored is .Suppressed { window, input: ii } && window == wid && ii == input
+    let lost = wm.focus.loss is .Lost { window, input: li } && window == wid && li == input
+    let repair: Option<Repair> = if !input.dragged && !ignored && (Option.Some(wid) == owner || lost) && before is .Some(p) {
         let ws_opt: Option<carapace.config.WorkspaceNumber> = if p.workspace is .Some(ws) { .Some(ws) }
             else if before_ws is .Some(ws) { .Some(ws) }
-            else if wm.virtual_ws.workspace_of(w.id) is .Some(ws) { .Some(ws) }
-            else if wm.displays.display_containing(w.frame) is .Some(d) { wm.active_workspace_on(d.uuid) }
+            else if wm.virtual_ws.workspace_of(wid) is .Some(ws) { .Some(ws) }
+            else if wm.displays.display_containing(w_frame) is .Some(d) { wm.active_workspace_on(d.uuid) }
             else { .None }
         match ws_opt {
             .Some(ws) => {
                 let disp: Option<DisplayUuid> = match wm.virtual_ws.display_of(ws) { .Some(d) => .Some(d.to_owned()), .None => .None }
-                .Some(Repair { leaving: LeavingWin { id: w.id, pid: w.pid, workspace: ws, display: move disp }, removed: removed, input: input })
+                .Some(Repair { leaving: LeavingWin { id: wid, pid: w_pid, workspace: ws, display: move disp }, removed: removed, input: input })
             }
             .None => .None,
         }
     } else { .None }
-    if wm.focus.loss is .Lost { window, .. } && window == w.id { wm.focus.loss = .None }
+    if wm.focus.loss is .Lost { window, .. } && window == wid { wm.focus.loss = .None }
     if move repair is .Some(rep) {
         wm.clear_refocus(mut fx)
         let id = rep.leaving.id
@@ -273,7 +276,10 @@ pub fn Wm.follow_activated(mut wm: Wm, pid: carapace.types.Pid, mut fx: Vec<Effe
 pub fn Wm.follow_window(mut wm: Wm, ev: WindowEvent, mut fx: Vec<Effect>) needs { Observe } {
     if !wm.lifecycle.started() { return }
     if ev.cause is .WindowClose | .WindowDestroy {
-        let pid_opt: Option<carapace.types.Pid> = match ev.window() { .Some(w) => .Some(w.pid), .None => ev.pid }
+        let pid_opt: Option<carapace.types.Pid> = match ev.change {
+            .Added(w) | .Removed(w) | .Updated(w) => .Some(w.pid),
+            .None => ev.pid,
+        }
         if pid_opt is .Some(pid) {
             let now = wm.now
             wm.follower.last_gone = .Some((pid, now))
@@ -282,15 +288,18 @@ pub fn Wm.follow_window(mut wm: Wm, ev: WindowEvent, mut fx: Vec<Effect>) needs 
         }
     }
     if ev.is_removal() { return }
-    let Some(w) = ev.window() else { return }
     let .Polling(p) = wm.follower.phase else { return }
+    let (wid, w_pid, w_normal): (carapace.types.WindowId, carapace.types.Pid, bool) = match ev.change {
+        .Added(w) | .Removed(w) | .Updated(w) => (w.id, w.pid, w.is_normal()),
+        .None => return,
+    }
     let p_clone = p.clone()
     if !(wm.enablement.is_enabled() && wm.config.follow_app_activation) || wm.now > p_clone.deadline {
         let _ = wm.step_follow_phase(.Clear, mut fx)
         return
     }
-    let ws = wm.virtual_ws.workspace_of(w.id)
-    if w.pid == p_clone.pid && w.is_normal() && ws.is_some() {
+    let ws = wm.virtual_ws.workspace_of(wid)
+    if w_pid == p_clone.pid && w_normal && ws.is_some() {
         let _ = wm.step_follow_phase(.WindowArrived, mut fx)
         if ws != p_clone.origin { wm.do_follow(p_clone.pid, p_clone.name, .None, wm.now, p_clone.direct, mut fx) }
     }

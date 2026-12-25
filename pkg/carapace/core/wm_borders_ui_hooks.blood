@@ -231,6 +231,8 @@ pub fn Wm.borders_overview(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
 }
 
 pub fn Wm.borders_flush(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
+    let .Some(a) = wm.borders.active else { return }
+    if a.pending.is_empty() { return }
     let work_opt = with_opt(mut wm.borders.active, { mut a =>
         if a.pending.is_empty() { Option.None } else { Option.Some(std.mem.replace(mut a.pending, BorderPending.empty())) }
     })
@@ -611,30 +613,67 @@ priv fn Wm.focused_display_uuid(wm: Wm, hooks_focused: Option<DisplayUuid>) -> O
     match wm.displays.main_or_first() { .Some(d) => .Some(d.uuid.clone()), .None => .None }
 }
 
-priv fn Wm.workspace_is_occupied(wm: Wm, ws: carapace.config.WorkspaceNumber) -> bool {
-    let occupied = false
-    wm.virtual_ws.for_each_window { wid =>
-        if !occupied && wm.virtual_ws.workspace_of(wid) == .Some(ws) && wm.coordinator.table.get(wid) is .Some(w) {
+priv struct OccupiedWorkspaces {
+    low_mask: u64,
+    high: Set<carapace.config.WorkspaceNumber>,
+}
+
+priv fn OccupiedWorkspaces.contains(o: OccupiedWorkspaces, ws: carapace.config.WorkspaceNumber) -> bool {
+    let n = ws.get()
+    if n >= 1u64 && n <= 64u64 {
+        (o.low_mask & (1u64 << (n - 1u64))) != 0u64
+    } else {
+        o.high.contains(ws)
+    }
+}
+
+priv fn str_eq_u64(s: str, n: u64) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return false }
+    if bytes.len() > 1u64 && bytes[0u64] == 48u8 { return false }
+    let acc: u64 = 0u64
+    for b in bytes {
+        if b < 48u8 || b > 57u8 { return false }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return false }
+        acc = acc * 10u64 + d
+    }
+    acc == n
+}
+
+priv fn Wm.occupied_workspaces(wm: Wm) -> OccupiedWorkspaces {
+    let low_mask: u64 = 0u64
+    let high: Set<carapace.config.WorkspaceNumber> = Set.new()
+    wm.virtual_ws.for_each_membership { wid, ws =>
+        let n = ws.get()
+        let already = if n >= 1u64 && n <= 64u64 {
+            (low_mask & (1u64 << (n - 1u64))) != 0u64
+        } else {
+            high.contains(ws)
+        }
+        if !already && wm.coordinator.table.get_view(wid) is .Some(w) {
             if w.is_normal() && !w.minimized && !wm.is_excluded_native_space(w.space) && !wm.close_watch.is_closing(wid) {
-                occupied = true
+                if n >= 1u64 && n <= 64u64 {
+                    low_mask = low_mask | (1u64 << (n - 1u64))
+                } else {
+                    let _ = high.insert(ws)
+                }
             }
         }
     }
-    occupied
+    OccupiedWorkspaces { low_mask: low_mask, high: move high }
 }
 
-priv fn Wm.compute_workspaces_snapshot(wm: Wm, hooks_focused: Option<DisplayUuid>) -> WorkspacesSnapshot {
-    let ds = wm.displays.displays()
-    let focused_disp = wm.focused_display_uuid(hooks_focused)
-    let workspaces: Vec<WorkspaceItem> = []
+priv fn Wm.build_workspaces_snapshot(wm: Wm, ds: [DisplayInfo], focused_disp: Option<DisplayUuid>, occ: OccupiedWorkspaces) -> WorkspacesSnapshot {
+    let workspaces: Vec<WorkspaceItem> = Vec.with_capacity(wm.virtual_ws.workspaces().len())
     wm.virtual_ws.workspaces().for_each { n, disp_uuid =>
         if display_index_of(ds, disp_uuid) is .Some(i) {
             let visible = wm.virtual_ws.is_workspace_visible(n)
             workspaces.push(WorkspaceItem {
                 id: "${n.get()}",
-                focused: visible && focused_disp == .Some(disp_uuid.clone()),
+                focused: visible && focused_disp is .Some(fu) && fu == disp_uuid,
                 visible: visible,
-                occupied: wm.workspace_is_occupied(n),
+                occupied: occ.contains(n),
                 monitor: "${i + 1}",
             })
         }
@@ -642,10 +681,41 @@ priv fn Wm.compute_workspaces_snapshot(wm: Wm, hooks_focused: Option<DisplayUuid
     WorkspacesSnapshot { workspaces: move workspaces }
 }
 
+priv fn Wm.compute_workspaces_snapshot(wm: Wm, hooks_focused: Option<DisplayUuid>) -> WorkspacesSnapshot {
+    let ds = wm.displays.displays()
+    let focused_disp = wm.focused_display_uuid(hooks_focused)
+    let occ = wm.occupied_workspaces()
+    wm.build_workspaces_snapshot(ds, focused_disp, occ)
+}
+
 pub fn Wm.hooks_sync_workspaces(mut wm: Wm, mut fx: Vec<Effect>) {
     let Some(s) = wm.hooks.state else { return }
-    let next = wm.compute_workspaces_snapshot(s.focused)
-    if s.workspaces_snapshot == next { return }
+    let ds = wm.displays.displays()
+    let focused_disp = wm.focused_display_uuid(s.focused)
+    let occ = wm.occupied_workspaces()
+    let prev = s.workspaces_snapshot.workspaces
+    let idx: u64 = 0u64
+    let same = true
+    wm.virtual_ws.workspaces().for_each { n, disp_uuid =>
+        if same && display_index_of(ds, disp_uuid) is .Some(i) {
+            if idx >= prev.len() {
+                same = false
+            } else {
+                let item = prev[idx]
+                let visible = wm.virtual_ws.is_workspace_visible(n)
+                let focused = visible && focused_disp is .Some(fu) && fu == disp_uuid
+                let occupied = occ.contains(n)
+                if item.visible != visible || item.focused != focused || item.occupied != occupied
+                    || !str_eq_u64(item.id, n.get()) || !str_eq_u64(item.monitor, i + 1u64)
+                {
+                    same = false
+                }
+            }
+            idx = idx + 1u64
+        }
+    }
+    if same && idx == prev.len() { return }
+    let next = wm.build_workspaces_snapshot(ds, focused_disp, occ)
     if std.mem.replace(mut wm.hooks.state, .None) is .Some(state) {
         state.workspaces_snapshot = move next
         fx.push(.Notice(Notice.workspaces(state.workspaces_snapshot)))

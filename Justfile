@@ -15,8 +15,8 @@ lint *args='pkg/carapace apps/':
 
 build:
     mkdir -p build
-    blood build carapace_cli.main --release --lto=thin --opt=s -o build/carapace
-    blood build carapace_daemon.main --release --lto=thin -o build/carapace-daemon
+    BLOOD_CPU="${BLOOD_CPU:-native}" blood build carapace_cli.main --release --lto=full --opt=s -o build/carapace
+    BLOOD_CPU="${BLOOD_CPU:-native}" blood build carapace_daemon.main --release --lto=thin -o build/carapace-daemon
 
 build-dev:
     mkdir -p build

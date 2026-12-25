@@ -111,8 +111,7 @@ impl std.Show for ServerError {
 
 @derive(std.Eq, std.Hash)
 pub struct Line {
-    priv text: str,
-    priv wire: Vec<u8>,
+    priv wire: str,
 }
 
 pub fn Line.new(text: str) -> Line fails { LineError } {
@@ -120,24 +119,24 @@ pub fn Line.new(text: str) -> Line fails { LineError } {
     if raw.len() > MAX_LINE_BYTES {
         fail LineError { message: "line exceeds $MAX_LINE_BYTES bytes" }
     }
-    if text.contains("\n") {
+    if std.bytes.find_byte(raw, 0u64, raw.len(), '\n') < raw.len() {
         fail LineError { message: "a stream line cannot hold a line feed" }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
     out.push_bytes(raw)
     out.push_byte('\n')
     Line {
-        text: text.clone(),
-        wire: std.bytes.Bytes.into_vec(move out),
+        wire: out.into_str_lossy(),
     }
 }
 
 pub fn Line.as_str(line: Line) -> view str from { line } {
-    line.text
+    line.wire[0u64..line.wire.len() - 1u64]
 }
 
 pub fn Line.encoded(line: Line) -> [u8] from { line } {
-    line.wire.view_of()
+    let raw: [u8] = line.wire
+    raw
 }
 
 pub fn Line.encoded_len(line: Line) -> u64 {
@@ -146,7 +145,9 @@ pub fn Line.encoded_len(line: Line) -> u64 {
 
 impl std.Show for Line {
     fn show(line: Line, mut out: str) {
-        out.push("Line(\"${line.text}\")")
+        out.push("Line(\"")
+        out.push(line.as_str())
+        out.push("\")")
     }
 }
 
@@ -191,18 +192,20 @@ pub fn trim_request(text: view str) -> view str from { text } {
 }
 
 pub fn encode_reply(reply: Reply) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
     match reply {
         .Ok { text } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 3u64)
             out.push_str("ok\n")
             out.push_str(text)
+            std.bytes.Bytes.into_vec(move out)
         },
         .Error { text } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 6u64)
             out.push_str("error\n")
             out.push_str(text)
+            std.bytes.Bytes.into_vec(move out)
         },
     }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn overflow_line_bytes(dropped: u64) -> Vec<u8> {

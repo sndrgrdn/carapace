@@ -337,14 +337,11 @@ priv fn Wm.coord_key_of(mut wm: Wm, w: Window, mut fx: Vec<Effect>) -> Option<ca
 priv fn Wm.coord_configure_workspaces(mut wm: Wm, mut fx: Vec<Effect>) {
     let cfg = wm.config
     let mode = default_layout_mode(cfg)
-    for ws_num in wm.coordinator.workspaces.keys() {
-        if wm.coordinator.workspaces.remove(ws_num) is .Some(w) {
-            if w.set_accordion_padding(cfg.accordion.padding.to_f64()) is .Err(e) { coord_refused(mut fx, "accordion padding", ws_num, "$e") }
-            w.set_auto_orient_accordions(cfg.accordion.orientation == .Auto)
-            apply_workspace_widths(mut w, cfg, ws_num, mut fx)
-            if w.default_layout() != mode { w.set_default_layout(mode) }
-            wm.coordinator.workspaces.insert(ws_num, move w)
-        }
+    wm.coordinator.workspaces.for_each_mut { ws_num, mut w =>
+        if w.set_accordion_padding(cfg.accordion.padding.to_f64()) is .Err(e) { coord_refused(mut fx, "accordion padding", ws_num, "$e") }
+        w.set_auto_orient_accordions(cfg.accordion.orientation == .Auto)
+        apply_workspace_widths(mut w, cfg, ws_num, mut fx)
+        if w.default_layout() != mode { w.set_default_layout(mode) }
     }
 }
 
@@ -425,13 +422,15 @@ priv fn Wm.recover_frame(mut wm: Wm, id: carapace.types.WindowId) needs { Observ
 }
 
 priv fn Wm.coord_handle(mut wm: Wm, move event: WindowEvent, mut fx: Vec<Effect>) needs { Observe } {
-    let (check_overview, wid_opt): (bool, Option<carapace.types.WindowId>) = match event.change {
-        .Added(w) | .Removed(w) | .Updated(w) => (w.is_window_manager() || w.is_dock(), .Some(w.id)),
+    let (check_overview, need_before_wid): (bool, Option<carapace.types.WindowId>) = match event.change {
+        .Removed(w) => (w.is_window_manager() || w.is_dock(), .Some(w.id)),
+        .Updated(w) => (w.is_window_manager() || w.is_dock(), if w.minimized { .Some(w.id) } else { .None }),
+        .Added(w) => (w.is_window_manager() || w.is_dock(), .None),
         .None => (true, .None),
     }
     if check_overview { wm.coord_update_overview(mut fx) }
-    let before: Option<Placement> = match wid_opt { .Some(wid) => wm.coordinator.placement(wid), .None => .None }
-    let before_ws: Option<carapace.config.WorkspaceNumber> = match wid_opt { .Some(wid) => wm.virtual_ws.workspace_of(wid), .None => .None }
+    let before: Option<Placement> = match need_before_wid { .Some(wid) => wm.coordinator.placement(wid), .None => .None }
+    let before_ws: Option<carapace.config.WorkspaceNumber> = match need_before_wid { .Some(wid) => wm.virtual_ws.workspace_of(wid), .None => .None }
     let defer_park = false
     match event.change {
         .Removed(w) => {
@@ -494,7 +493,10 @@ priv fn Wm.is_fast_moved_placed(wm: Wm, w: Window) -> bool {
     if !park_ok { return false }
     match wm.coordinator.tracked.get_view(w.id) {
         .Some(.Tiling(.Tiled { workspace, departing: .None, .. })) =>
-            workspace == ws && wm.config.default_tiling && wm.workspace_display(ws) is .Some(d) && !wm.display_suspended(d.uuid),
+            workspace == ws && wm.config.default_tiling
+                && wm.virtual_ws.display_of(ws) is .Some(uuid)
+                && wm.displays.display_view(uuid).is_some()
+                && !wm.display_suspended(uuid),
         .Some(.Floating { .. }) => true,
         _ => false,
     }
@@ -907,14 +909,17 @@ priv fn Wm.drag_stop(mut wm: Wm, mut fx: Vec<Effect>) -> Option<(carapace.types.
 priv fn Wm.drag_follow(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     let .Active { window: id, start, .. } = wm.drag.state else { return }
     let view: PlaceholderView = match wm.coordinator.workspace_of(id) {
-        .Some(ws_num) => match (wm.coordinator.workspace_layout_clone(ws_num), wm.coordinator.table.get(id)) {
-            (.Some(layout), .Some(win)) => match layout.frames.get_cloned(id) {
-                .Some(home) if !(win.frame.is_close(start, 2.0) || moved_edges(start, win.frame).is_some() || !wm.config.drag.placeholders) => {
-                    let target: Option<carapace.types.Rect> = match drop_target(id, layout, Pointer.cursor()) { .Some(t) => layout.frames.get_cloned(t), .None => .None }
-                    .Shown { home: home, target: target, below: id, radius: win.corner_radius }
+        .Some(ws_num) => match (wm.coordinator.workspaces.get_view(ws_num), wm.coordinator.table.get_view(id)) {
+            (.Some(ws), .Some(win)) => {
+                let layout = ws.layout_view()
+                match layout.frames.get_cloned(id) {
+                    .Some(home) if !(win.frame.is_close(start, 2.0) || moved_edges(start, win.frame).is_some() || !wm.config.drag.placeholders) => {
+                        let target: Option<carapace.types.Rect> = match drop_target(id, layout, Pointer.cursor()) { .Some(t) => layout.frames.get_cloned(t), .None => .None }
+                        .Shown { home: home, target: target, below: id, radius: win.corner_radius }
+                    }
+                    _ => .Hidden,
                 }
-                _ => .Hidden,
-            },
+            }
             _ => .Hidden,
         },
         .None => .Hidden,

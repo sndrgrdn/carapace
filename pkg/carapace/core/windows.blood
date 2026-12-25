@@ -238,8 +238,11 @@ priv fn moved_window(mut t: WindowTable, mut tokens: Tokens, id: carapace.types.
     let snap = w.clone()
     t.windows.insert(id, move w)
     out.published.push(WindowEvent { cause: cause, change: .Updated(move snap), pid: .Some(pid), space: .None })
-    stop_settling(mut t, id, mut out)
-    t.settling.insert(id, arm_timer(mut tokens, mut out.effects, .MoveSettle(id), MOVE_SETTLE))
+    let tok = tokens.issue()
+    if t.settling.replace(id, tok) is .Some(old_tok) {
+        cancel_timer(mut out.effects, .MoveSettle(id), old_tok)
+    }
+    out.effects.push(.Timer(.Arm { id: TimerId { kind: .MoveSettle(id), token: tok }, after: MOVE_SETTLE }))
 }
 
 priv fn fetch_batch_opt(ids: [carapace.types.WindowId]) -> Option<std.OrderedMap<carapace.types.WindowId, WindowInfo>> needs { WindowServer } {

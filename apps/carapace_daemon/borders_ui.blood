@@ -47,13 +47,19 @@ priv fn close_border_entries(move entries: Vec<BorderEntry>) needs { carapace.ma
 }
 
 priv fn BorderWorker.with_panel(mut w: BorderWorker, target_h: carapace.core.BorderHandle, f: (mut carapace.macos.BorderPanel) -> ()) needs { carapace.macos.MacOverlays } {
-    let kept: Vec<BorderEntry> = Vec.new_linear<BorderEntry>()
-    for entry in move std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>()) {
-        let BorderEntry { handle, panel } = move entry
-        if handle == target_h { f(mut panel) }
-        kept.push_linear(BorderEntry { handle: handle, panel: move panel })
+    for i in 0u64..w.borders.len() {
+        if w.borders[i].handle == target_h {
+            f(mut w.borders[i].panel)
+            return
+        }
     }
-    close_border_entries(std.mem.replace(mut w.borders, move kept))
+}
+
+priv fn find_border_idx(borders: Vec<BorderEntry>, target_h: carapace.core.BorderHandle) -> Option<u64> {
+    for i in 0u64..borders.len() {
+        if borders[i].handle == target_h { return .Some(i) }
+    }
+    .None
 }
 
 pub fn BorderWorker.execute(mut w: BorderWorker, req: carapace.core.BorderRequest) -> Option<carapace.core.Completion> needs { carapace.macos.MacSpi, carapace.macos.MacOverlays } {
@@ -72,12 +78,12 @@ pub fn BorderWorker.execute(mut w: BorderWorker, req: carapace.core.BorderReques
             .Some(.BorderCreated { id: id, border: created })
         }
         .Destroy(target_h) => {
-            let kept: Vec<BorderEntry> = Vec.new_linear<BorderEntry>()
-            for entry in move std.mem.replace(mut w.borders, Vec.new_linear<BorderEntry>()) {
-                let BorderEntry { handle, panel } = move entry
-                if handle == target_h { panel.close() } else { kept.push_linear(BorderEntry { handle: handle, panel: move panel }) }
+            if find_border_idx(w.borders, target_h) is .Some(idx) {
+                match move (try w.borders.swap_remove(idx)) {
+                    .Ok(entry) => { let BorderEntry { panel, .. } = move entry; panel.close() }
+                    .Err(_) => {}
+                }
             }
-            close_border_entries(std.mem.replace(mut w.borders, move kept))
             .None
         }
         .Draw { border, target, frame, corner_radius, color, width, order } => {

@@ -130,14 +130,18 @@ pub fn border_backing_scale(
         []
     }
     let ds: [DisplayInfo] = if cached.is_empty() { owned } else { cached }
-    let .Some(primary) = main_or_first_display(ds) else { return 2.0 }
+    if ds.is_empty() { return 2.0 }
     let x = frame.mid_x()
     let y = frame.mid_y()
+    let fallback: Option<f64> = .None
     for i in 0..ds.len() {
         let d = ds[i]
         if d.frame.min_x() <= x && x < d.frame.max_x() && d.frame.min_y() < y && y <= d.frame.max_y() {
             return d.backing_scale
         }
+        if fallback.is_none() && d.main {
+            fallback = .Some(d.backing_scale)
+        }
     }
-    primary.backing_scale
+    fallback ?? ds[0].backing_scale
 }

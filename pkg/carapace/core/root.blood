@@ -241,6 +241,7 @@ pub fn Wm.step(mut wm: Wm, move input: Input) -> Vec<Effect> needs { Observe } {
         .DisplayFrame { .. } => wm.frames.running.is_none(),
         .ConfigChanged(_) => true,
         .WindowServer(sky) => sky.kind is .WindowMove | .WindowResize | .WindowReorder,
+        .Completed(.Focused { .. } | .BorderCreated { .. } | .File { .. } | .Spawned { .. } | .OtherTilers { .. }) => true,
         .Command { line, .. } => !wm.displays.displays().is_empty()
             && (line.starts_with("list-workspaces") || line.starts_with("list-monitors") || line.starts_with("list-themes")),
         _ => false,
@@ -359,10 +360,11 @@ priv fn Wm.settle(mut wm: Wm, mut fx: Vec<Effect>, mut work: std.VecDeque<Event>
     wm.sync_covers(mut fx)
     wm.borders_flush(mut fx)
     if check_workspaces { wm.hooks_sync_workspaces(mut fx) }
-    let outbox = std.mem.take(mut wm.outbox)
-    match std.mem.replace(mut wm.phase, .Idle) {
-        .Idle => send_outgoing(move outbox, mut fx),
-        .Busy { blocker, queued, replies } => {
+    if !wm.outbox.is_empty() {
+        let outbox = std.mem.take(mut wm.outbox)
+        if !wm.phase.is_busy() {
+            send_outgoing(move outbox, mut fx)
+        } else if std.mem.replace(mut wm.phase, .Idle) is .Busy { blocker, queued, replies } {
             for item in move outbox { replies.push(move item) }
             wm.phase = .Busy { blocker: move blocker, queued: move queued, replies: move replies }
         }

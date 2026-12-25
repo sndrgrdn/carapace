@@ -4,7 +4,7 @@ priv fn make_line(s: str) -> Line {
     try {
         Line.new(s)?
     } catch {
-        LineError { .. } => Line { text: "", wire: ['\n'] },
+        LineError { .. } => Line { wire: "\n" },
     }
 }
 

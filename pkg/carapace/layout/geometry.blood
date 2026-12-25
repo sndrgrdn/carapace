@@ -432,15 +432,18 @@ priv struct ExtentAcc {
     priv max: Option<f64>,
 }
 
+@inline(always)
 priv fn ExtentAcc.new() -> ExtentAcc {
     ExtentAcc { sum: 0.0, max: .None }
 }
 
+@inline(always)
 priv fn ExtentAcc.push(mut acc: ExtentAcc, x: f64) {
     acc.sum += x
     acc.max = opt_max(acc.max, x)
 }
 
+@inline(always)
 priv fn ExtentAcc.finish(
     acc: ExtentAcc,
     mode: carapace.types.LayoutMode,
@@ -676,18 +679,29 @@ priv fn fit_in_place(
             }
         }
         let left: f64 = total - pinned_sum
-        for i in 0u64..sizes.len() {
-            result[i] = if pinned[i] {
-                minimums[i]
-            } else if weight > 0.0 {
-                left * sizes[i] / weight
-            } else {
-                left / free_count.to_f64()
+        if weight > 0.0 {
+            let scale: f64 = left / weight
+            for i in 0u64..sizes.len() {
+                result[i] = if pinned[i] {
+                    minimums[i]
+                } else {
+                    scale * sizes[i]
+                }
+            }
+        } else {
+            let share: f64 = if free_count > 0u64 { left / free_count.to_f64() } else { 0.0 }
+            for i in 0u64..sizes.len() {
+                result[i] = if pinned[i] {
+                    minimums[i]
+                } else {
+                    share
+                }
             }
         }
     }
 }
 
+@inline(always)
 priv fn fit_small_in_place(
     sizes: [f64],
     minimums: [f64],
@@ -837,18 +851,29 @@ priv fn Container.push_tile_rects(
         }
         if pref_fits || num_sum(scratch.mins.view_of()) <= avail {
             scratch.fitted.clear()
-            scratch.pinned.clear()
             for i in 0u64..len {
                 scratch.fitted.push(scratch.sizes[i])
-                scratch.pinned.push(false)
             }
-            fit_in_place(
-                scratch.sizes.view_of(),
-                scratch.mins.view_of(),
-                avail,
-                mut scratch.fitted,
-                mut scratch.pinned,
-            )
+            if len <= 64u64 {
+                fit_small_in_place(
+                    scratch.sizes.view_of(),
+                    scratch.mins.view_of(),
+                    avail,
+                    mut scratch.fitted,
+                )
+            } else {
+                scratch.pinned.clear()
+                for _ in 0u64..len {
+                    scratch.pinned.push(false)
+                }
+                fit_in_place(
+                    scratch.sizes.view_of(),
+                    scratch.mins.view_of(),
+                    avail,
+                    mut scratch.fitted,
+                    mut scratch.pinned,
+                )
+            }
             use_fitted = true
         }
     }

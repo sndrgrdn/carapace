@@ -153,6 +153,7 @@ pub fn Cancel.close(move c: Cancel) {
 pub linear struct Lines {
     priv fd: std.os.Fd,
     priv buf: std.bytes.Bytes,
+    priv scanned: u64,
     priv scratch: Vec<u8>,
     priv done: bool,
     priv slot: std.sync.Shared<std.sync.Mutex<Option<i32>>>,
@@ -167,30 +168,28 @@ pub fn Lines.close(move lines: Lines) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
-priv fn find_byte(slice: [u8], needle: u8) -> Option<u64> {
-    for i in 0u64..slice.len() { if slice[i] == needle { return .Some(i) } }
-    .None
-}
-
 pub fn Lines.next_line(mut lines: Lines) -> Option<Result<str, Error>> needs { std.os.Libc } {
     if lines.done { return .None }
     let raw: i32 = lines.fd.borrow().raw_fd()
     let max_with_nl: u64 = MAX_LINE_BYTES + 1u64
     loop {
         let view: [u8] = lines.buf.view_of()
-        if find_byte(view, '\n') is .Some(nl_idx) {
+        let avail: u64 = view.len()
+        let nl_idx: u64 = std.bytes.find_byte(view, lines.scanned, avail, '\n')
+        if nl_idx < avail {
             if nl_idx > MAX_LINE_BYTES {
                 lines.done = true
                 return .Some(.Err(too_large_error(MAX_LINE_LIMIT)))
             }
             let decoded: Option<str> = decode_utf8(view[0u64..nl_idx])
             lines.buf.consume(nl_idx + 1u64)
+            lines.scanned = 0u64
             return match decoded {
                 .Some(text) => .Some(.Ok(move text)),
                 .None => { lines.done = true; .Some(.Err(bad_utf8_error())) },
             }
         }
-        let avail: u64 = view.len()
+        lines.scanned = avail
         if avail > MAX_LINE_BYTES {
             lines.done = true
             return .Some(.Err(too_large_error(MAX_LINE_LIMIT)))
@@ -230,7 +229,7 @@ pub fn subscribe(request: str, path: str) -> Option<Result<Lines, Reply>> needs 
             .Ok(0u64) => { saw_eof = true; break },
             .Ok(n) => {
                 resp.push_bytes(chunk.view_of()[0u64..n])
-                header_nl = find_byte(resp.view_of(), '\n')
+                header_nl = std.bytes.find_byte_opt(resp.view_of(), '\n')
             },
             .Err(e) => { std.os.close_quiet(move fd); return .Some(.Err(Reply.error(e.message))) },
         }
@@ -240,7 +239,7 @@ pub fn subscribe(request: str, path: str) -> Option<Result<Lines, Reply>> needs 
         if nl == 2u64 && v[0u64] == 'o' && v[1u64] == 'k' {
             resp.consume(nl + 1u64)
             return .Some(.Ok(Lines {
-                fd: move fd, buf: move resp, scratch: move chunk, done: false,
+                fd: move fd, buf: move resp, scanned: 0u64, scratch: move chunk, done: false,
                 slot: std.sync.Shared.new_mutex(.Some(raw)),
             }))
         }

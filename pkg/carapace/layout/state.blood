@@ -298,11 +298,36 @@ pub fn Workspace.new(spec: WorkspaceSpec) -> Result<Workspace, SettingError> {
     })
 }
 
+priv fn ws_refresh_cache(mut ws: Workspace) {
+    ws.refresh_cache()
+}
+
 priv fn Workspace.refresh_cache(mut ws: Workspace) {
     recompute_cached_layouts(ws.root, ws.settings, ws.focus, mut ws.cached)
 }
 
 priv fn ws_transact<T>(
+    mut ws: Workspace,
+    change: |mut Workspace| -> Option<T>,
+) -> Result<T, Lost> {
+    let saved_default: carapace.types.LayoutMode = ws.default_layout
+    let saved_root: Container = ws.root.clone()
+    let saved_focus: Focus = ws.focus
+    match change(mut ws) {
+        .Some(v) => {
+            ws.refresh_cache()
+            .Ok(move v)
+        },
+        .None => {
+            ws.default_layout = saved_default
+            ws.root = move saved_root
+            ws.focus = saved_focus
+            .Err(Lost {})
+        },
+    }
+}
+
+priv fn ws_transact_with_settings<T>(
     mut ws: Workspace,
     change: |mut Workspace| -> Option<T>,
 ) -> Result<T, Lost> {
@@ -317,6 +342,29 @@ priv fn ws_transact<T>(
         },
         .None => {
             ws.settings = move saved_settings
+            ws.default_layout = saved_default
+            ws.root = move saved_root
+            ws.focus = saved_focus
+            .Err(Lost {})
+        },
+    }
+}
+
+priv fn ws_transact_changed(
+    mut ws: Workspace,
+    change: |mut Workspace| -> Option<bool>,
+) -> Result<bool, Lost> {
+    let saved_default: carapace.types.LayoutMode = ws.default_layout
+    let saved_root: Container = ws.root.clone()
+    let saved_focus: Focus = ws.focus
+    match change(mut ws) {
+        .Some(changed) => {
+            if changed || ws.focus != saved_focus {
+                ws.refresh_cache()
+            }
+            .Ok(changed)
+        },
+        .None => {
             ws.default_layout = saved_default
             ws.root = move saved_root
             ws.focus = saved_focus

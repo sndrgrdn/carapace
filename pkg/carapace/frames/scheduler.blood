@@ -356,16 +356,18 @@ pub fn FrameScheduler.minimum_sizes_for(
 
 priv fn group_by_pid_ordered(move jobs: Vec<FrameJob>, priority: DispatchPriority) -> Vec<(carapace.types.Pid, Vec<FrameJob>)> {
     if jobs.is_empty() { return [] }
-    let raw_pids: Vec<carapace.types.Pid> = Vec.with_capacity(jobs.len())
-    let by_pid: std.OrderedMap<carapace.types.Pid, Vec<FrameJob>> = std.OrderedMap.new()
+    let by_pid: std.Map<carapace.types.Pid, Vec<FrameJob>> = std.Map.new()
     for job in move jobs {
         let p = job.pid
-        raw_pids.push(p)
-        let bucket: Vec<FrameJob> = by_pid.remove(p) ?? []
-        bucket.push(move job)
-        by_pid.insert(p, move bucket)
+        let pending: Option<FrameJob> = .Some(move job)
+        let idx = by_pid.ensure(p, [])
+        by_pid.with_value_mut(idx, { mut bucket =>
+            if std.mem.take(mut pending) is .Some(j) {
+                bucket.push(move j)
+            }
+        })
     }
-    let ordered_pids = dispatch_order(raw_pids.view_of(), priority.focus_first, priority.slow_pids)
+    let ordered_pids = dispatch_order(by_pid.keys_view(), priority.focus_first, priority.slow_pids)
     let out: Vec<(carapace.types.Pid, Vec<FrameJob>)> = Vec.with_capacity(ordered_pids.len())
     for p in ordered_pids {
         if by_pid.remove(p) is .Some(list) { out.push((p, move list)) }
@@ -527,10 +529,9 @@ priv fn settle_written(
         let carried: Vec<u64> = []
         for idx in queue {
             if idx >= results.len() { continue }
-            let job = results[idx].job.clone()
-            let live = lane_settle_live(sched, pid, idx, job.id)
+            let live = lane_settle_live(sched, pid, idx, results[idx].job.id)
             if live && !is_last && full.contains(idx) { carried.push(idx); continue }
-            let got = try { WindowIo.read(job)? } catch { IoFault { .. } => .None }
+            let got = try { WindowIo.read(results[idx].job)? } catch { IoFault { .. } => .None }
             results[idx].got = got
             if live && got.is_some() {
                 let ok = results[idx].matched()

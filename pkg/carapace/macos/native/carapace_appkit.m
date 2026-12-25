@@ -25,6 +25,7 @@ static _Atomic bool g_wake_pending = false;
 
 static void wm_wake_perform(void *info) {
     (void)info;
+    atomic_store_explicit(&g_wake_pending, false, memory_order_release);
 }
 
 static void wm_timer_fire(CFRunLoopTimerRef timer, void *info) {
@@ -77,7 +78,9 @@ static void ensure_main_wake_source_installed(void) {
 }
 
 void carapace_mac_wake_main_runloop(void) {
-    atomic_store_explicit(&g_wake_pending, true, memory_order_release);
+    if (atomic_exchange_explicit(&g_wake_pending, true, memory_order_acq_rel)) {
+        return;
+    }
     os_unfair_lock_lock(&g_wake_lock);
     CFRunLoopSourceRef src = g_wake_source;
     if (src != NULL) CFRetain(src);

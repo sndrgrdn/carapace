@@ -128,7 +128,7 @@ priv fn run_live_focus_pipeline(
     tripped: view std.sync.Atomic<bool>,
 ) -> FocusOutcome needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys, std.sys.Clock } {
     provide { LiveFocusOps(el, pid, window, shared_breaker, evict, tripped) } {
-        run_focus_pipeline(pid, same_app, { => focus_gen.load(.SeqCst) == my_gen })
+        run_focus_pipeline(pid, same_app, { => focus_gen.load(.Acquire) == my_gen })
     }
 }
 
@@ -143,7 +143,7 @@ priv fn execute_focus_window_async(
     shared_breaker: view std.sync.Mutex<carapace.macos.FocusCircuitBreaker>,
     mut warnings: Vec<str>,
 ) -> FocusOutcome needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys, std.sys.Clock } {
-    if focus_gen.load(.SeqCst) != my_gen { return .Done(.Some(.Superseded)) }
+    if focus_gen.load(.Acquire) != my_gen { return .Done(.Some(.Superseded)) }
     let el = match move cache.get_or_lookup(pid, window, carapace.macos.MessagingTimeout.FRAME, shared_resp) {
         .Ok(.Some(e)) => move e,
         .Ok(.None) => return .Done(.Some(ax_err(pid, .None))),

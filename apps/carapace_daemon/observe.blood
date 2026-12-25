@@ -135,44 +135,53 @@ priv layer MacDisplays: carapace.core.Displays needs { carapace.macos.MacSpi, ca
         if listed.is_empty() { fail .Unavailable }
         let online_ids: Vec<u32> = []
         let online_displays: Vec<(carapace.macos.DisplayId, carapace.macos.Display)> = []
-        for e in listed {
+        for e in move listed {
             if e.display_id is .Some(id) && carapace.macos.display_is_online(id) {
                 online_ids.push(id.get())
-                online_displays.push((id, e.clone()))
+                online_displays.push((id, move e))
             }
         }
         let (all_screens, _) = resolve_screens_with_retry(online_ids, { => carapace.macos.screens() }, { s => s.display_number }, { d => std.sys.Clock.sleep(d) })
         let fallback_scale = if all_screens.is_empty() { 2.0 } else { all_screens[0u64].backing_scale }
         let pframe: Option<carapace.types.Rect> = if all_screens.is_empty() { .None } else { .Some(all_screens[0u64].frame) }
-        let by_num: std.OrderedMap<u32, (carapace.types.Rect, str, f64)> = std.OrderedMap.new()
-        for s in all_screens {
-            if s.display_number is .Some(num) { by_num.insert(num, (s.visible_frame, s.name.clone(), s.backing_scale)) }
+        let by_num: Map<u32, (carapace.types.Rect, str, f64)> = Map.with_capacity(all_screens.len())
+        for s in move all_screens {
+            let carapace.macos.ScreenInfo { display_number, visible_frame, name, backing_scale, .. } = move s
+            if display_number is .Some(num) { by_num.insert(num, (visible_frame, move name, backing_scale)) }
         }
         let out: Vec<carapace.core.DisplayInfo> = Vec.with_capacity(online_displays.len())
-        for (id, e) in online_displays {
+        for (id, e) in move online_displays {
+            let carapace.macos.Display { uuid, spaces: raw_spaces, current_space, .. } = move e
             let bounds = carapace.macos.display_bounds(id)
-            let scr = by_num.get_cloned(id.get())
-            let visible_area = match (scr, pframe) {
-                (.Some(info), .Some(p)) => carapace.types.Rect.new(info.0.min_x(), p.max_y() - info.0.max_y(), info.0.width(), info.0.height()),
-                _ => bounds,
+            let scr = by_num.remove(id.get())
+            let (visible_area, name, backing_scale): (carapace.types.Rect, str, f64) = match move scr {
+                .Some((vf, scr_name, scale)) => (
+                    match pframe {
+                        .Some(p) => carapace.types.Rect.new(vf.min_x(), p.max_y() - vf.max_y(), vf.width(), vf.height()),
+                        .None => bounds,
+                    },
+                    move scr_name,
+                    scale,
+                ),
+                .None => (bounds, "", fallback_scale),
             }
-            let spaces: Vec<carapace.core.SpaceInfo> = []
-            for s in e.spaces {
+            let spaces: Vec<carapace.core.SpaceInfo> = Vec.with_capacity(raw_spaces.len())
+            for s in raw_spaces {
                 if s.id is .Some(sid) {
                     let kind: carapace.core.SpaceKind = match s.space_type { .User => .User, .Fullscreen => .Fullscreen, .System | .Other(_) => .System }
                     spaces.push(carapace.core.SpaceInfo { id: sid, kind: kind })
                 }
             }
             out.push(carapace.core.DisplayInfo {
-                uuid: carapace.core.DisplayUuid.new(e.uuid.clone()),
+                uuid: carapace.core.DisplayUuid.new(move uuid),
                 id: id.get(),
                 frame: bounds,
                 visible_area: visible_area,
                 main: carapace.macos.display_is_main(id),
-                spaces: spaces,
-                current: e.current_space,
-                name: match scr { .Some(info) => info.1.clone(), .None => "" },
-                backing_scale: match scr { .Some(info) => info.2, .None => fallback_scale },
+                spaces: move spaces,
+                current: current_space,
+                name: move name,
+                backing_scale: backing_scale,
             })
         }
         out

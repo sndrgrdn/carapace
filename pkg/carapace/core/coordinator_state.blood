@@ -227,7 +227,7 @@ pub fn Coordinator.edit<T>(mut c: Coordinator, ws_num: carapace.config.Workspace
     let ws = c.workspaces.remove(ws_num)?
     let before = ws.layout()
     let out = change(mut ws)
-    let needs_pass = ws.layout().requires_pass(before)
+    let needs_pass = ws.layout_view().requires_pass(before)
     c.workspaces.insert(ws_num, move ws)
     if needs_pass { c.mark_flush(ws_num, .Animate) }
     .Some(move out)
@@ -239,7 +239,7 @@ pub fn Coordinator.command_on<T>(mut c: Coordinator, id: carapace.types.WindowId
 
 pub fn Coordinator.workspace_focused(c: Coordinator, ws_num: carapace.config.WorkspaceNumber) -> Option<carapace.types.WindowId> { c.workspaces.get_view(ws_num)?.focused() }
 pub fn Coordinator.workspace_edge_window(c: Coordinator, ws_num: carapace.config.WorkspaceNumber, dir: carapace.types.Direction) -> Option<carapace.types.WindowId> { c.workspaces.get_view(ws_num)?.edge_window(dir) }
-pub fn Coordinator.workspace_layout_frame(c: Coordinator, ws_num: carapace.config.WorkspaceNumber, id: carapace.types.WindowId) -> Option<carapace.types.Rect> { c.workspaces.get_view(ws_num)?.layout().frames.get_cloned(id) }
+pub fn Coordinator.workspace_layout_frame(c: Coordinator, ws_num: carapace.config.WorkspaceNumber, id: carapace.types.WindowId) -> Option<carapace.types.Rect> { c.workspaces.get_view(ws_num)?.layout_view().frames.get_cloned(id) }
 pub fn Coordinator.workspace_layout_excluding(c: Coordinator, ws_num: carapace.config.WorkspaceNumber, excluding: Option<carapace.types.WindowId>) -> Option<carapace.layout.Layout> { .Some(c.workspaces.get_view(ws_num)?.layout_excluding(excluding)) }
 pub fn Coordinator.workspace_layout_clone(c: Coordinator, ws_num: carapace.config.WorkspaceNumber) -> Option<carapace.layout.Layout> { .Some(c.workspaces.get_view(ws_num)?.layout()) }
 pub fn Coordinator.layout_container(c: Coordinator, id: carapace.types.WindowId) -> Option<(carapace.layout.Container, carapace.types.Orientation)> { c.workspaces.get_view(c.workspace_of(id)?)?.layout_container_of(id) }

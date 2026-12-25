@@ -32,8 +32,15 @@ pub fn Format.parse<V: Variable>(src: str) -> Format<V> fails { FormatError } {
     let plain: std.bytes.Bytes = std.bytes.Bytes.new()
     let at: u64 = 0u64
     let bs: [u8] = src
-    while at < src.len() {
-        if at + 1u64 < src.len() && bs[at] == '%' && bs[at + 1u64] == '{' {
+    let n: u64 = bs.len()
+    while at < n {
+        let next_pct: u64 = std.bytes.find_byte(bs, at, n, '%')
+        if next_pct > at {
+            plain.push_bytes(bs[at..next_pct])
+            at = next_pct
+        }
+        if at >= n { break }
+        if at + 1u64 < n && bs[at + 1u64] == '{' {
             let name_start: u64 = at + 2u64
             let close_idx: u64 = src.find_from("}", name_start) catch {
                 NotFound { .. } => fail FormatError.new(src, "unclosed '%{' in format '$src'")
@@ -60,9 +67,8 @@ pub fn Format.parse<V: Variable>(src: str) -> Format<V> fails { FormatError } {
             parts.push(move part)
             at = close_idx + 1u64
         } else {
-            let d: std.text.Decoded = std.text.decode_char(src, at)
-            plain.push_str(src[at..at + d.len])
-            at += d.len
+            plain.push_byte('%')
+            at += 1u64
         }
     }
     if !plain.is_empty() { parts.push(.Text { text: plain.into_str_lossy() }) }
@@ -107,15 +113,36 @@ priv fn write_part<V: Variable + std.Copy>(
     }
 }
 
+priv fn cell_char_count(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    if std.bytes.find_non_ascii(bytes, 0u64, n) == n && std.bytes.find_byte(bytes, 0u64, n, '\r') == n {
+        return n
+    }
+    carapace.types.character_count(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    let spaces: [u8] = "        "
+    let rem: u64 = count
+    while rem >= 8u64 {
+        out.push_bytes(spaces)
+        rem -= 8u64
+    }
+    if rem > 0u64 {
+        out.push_bytes(spaces[0u64..rem])
+    }
+}
+
 pub fn Format.render_with<V: Variable + std.Copy>(
     fmt: Format<V>,
     row_count: u64,
     write_var: |u64, V, mut std.bytes.Bytes| -> (),
 ) -> str {
-    let has_pad: bool = for p in fmt.parts {
-        if p is .Special { special: .RightPadding } { break true }
-    } else { false }
-    if !has_pad {
+    let pad_count: u64 = 0u64
+    for p in fmt.parts {
+        if p is .Special { special: .RightPadding } { pad_count += 1u64 }
+    }
+    if pad_count == 0u64 {
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(row_count * 48u64)
         for r in 0u64..row_count {
             if r > 0u64 { out.push_byte('\n') }
@@ -123,39 +150,48 @@ pub fn Format.render_with<V: Variable + std.Copy>(
         }
         return out.into_str_lossy()
     }
-    let table: Vec<Vec<str>> = Vec.with_capacity(row_count)
-    let widths: Vec<u64> = []
-    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cols: u64 = pad_count + 1u64
+    let arena: std.bytes.Bytes = std.bytes.Bytes.with_capacity(row_count * 64u64)
+    let cells: Vec<(u64, u64, u64)> = Vec.with_capacity(row_count * cols)
+    let widths: Vec<u64> = Vec.filled<u64>(cols, 0u64)
     for r in 0u64..row_count {
-        let cells: Vec<str> = []
-        cur.clear()
+        let col: u64 = 0u64
+        let cell_start: u64 = arena.len()
         for p in 0u64..fmt.parts.len() {
             if fmt.parts[p] is .Special { special: .RightPadding } {
-                cells.push(std.text.from_utf8_lossy(cur.view_of()))
-                cur.clear()
+                let cell_end: u64 = arena.len()
+                let cell_len: u64 = cell_end - cell_start
+                let count: u64 = cell_char_count(arena.view_of()[cell_start..cell_end])
+                if count > widths[col] { widths[col] = count }
+                cells.push((cell_start, cell_len, count))
+                col += 1u64
+                cell_start = cell_end
             } else {
-                write_part(fmt.parts[p], r, mut cur, write_var)
+                write_part(fmt.parts[p], r, mut arena, write_var)
             }
         }
-        cells.push(std.text.from_utf8_lossy(cur.view_of()))
-        while widths.len() < cells.len() { widths.push(0u64) }
-        for c in 0u64..cells.len() {
-            let count: u64 = carapace.types.character_count(cells[c])
-            if count > widths[c] { widths[c] = count }
-        }
-        table.push(move cells)
+        let cell_end: u64 = arena.len()
+        let cell_len: u64 = cell_end - cell_start
+        cells.push((cell_start, cell_len, 0u64))
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for r in 0u64..table.len() {
+    let extra_bytes: u64 = if row_count > 1u64 { row_count - 1u64 } else { 0u64 }
+    for r in 0u64..row_count {
+        let base: u64 = r * cols
+        for c in 0u64..pad_count {
+            let count: u64 = cells[base + c].2
+            if widths[c] > count { extra_bytes += widths[c] - count }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(arena.len() + extra_bytes)
+    let arena_bytes: [u8] = arena.view_of()
+    for r in 0u64..row_count {
         if r > 0u64 { out.push_byte('\n') }
-        let row_len: u64 = table[r].len()
-        for c in 0u64..row_len {
-            out.push_str(table[r][c])
-            if c + 1u64 < row_len {
-                let count: u64 = carapace.types.character_count(table[r][c])
-                if widths[c] > count {
-                    for _ in 0u64..(widths[c] - count) { out.push_byte(' ') }
-                }
+        let base: u64 = r * cols
+        for c in 0u64..cols {
+            let (off, len, count): (u64, u64, u64) = cells[base + c]
+            out.push_bytes(arena_bytes[off..off + len])
+            if c + 1u64 < cols && widths[c] > count {
+                push_spaces(mut out, widths[c] - count)
             }
         }
     }

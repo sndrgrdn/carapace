@@ -413,20 +413,21 @@ priv fn step_write_ops(prev_opt: Option<carapace.types.Rect>, raw_target: carapa
 priv fn execute_write_plan(
     job: carapace.frames.FrameJob,
     permit: carapace.frames.Permit,
-    ops: [carapace.frames.WriteOp],
+    plan: carapace.frames.WritePlan,
     allow_backoff: bool,
     shared_writes: view std.sync.Mutex<carapace.frames.FrameWrites>,
     mut cache: ElementCache,
     shared_resp: view std.sync.Mutex<carapace.frames.Responsiveness>,
 ) -> carapace.frames.WriteOutcome needs { carapace.macos.MacAx, carapace.macos.MacSpi, carapace.macos.MacSys } {
-    if ops.is_empty() { return .Applied }
+    if plan.is_empty() { return .Applied }
     let now = current_frame_time()
     if (shared_resp.with { r => r.should_skip(job.pid, now) }) { return .Skipped }
     let el = match move cache.get_or_lookup(job.pid, job.id, carapace.macos.MessagingTimeout.FRAME, shared_resp) {
         .Ok(.Some(e)) => move e,
         .Ok(.None) | .Err(_) => return .Skipped,
     }
-    for op in ops {
+    for i in 0u64..plan.len() {
+        let .Some(op) = plan.get(i) else { continue }
         if !(shared_writes.with { w => w.allows(permit) }) { el.close(); return .Skipped }
         let t0 = carapace.macos.uptime_nanos()
         let res: Result<(), carapace.macos.AxError> = match op {

@@ -97,30 +97,35 @@ pub fn Workspace.apply(mut ws: Workspace, op: Op) -> Outcome {
         .Insert(id) => done_outcome(ws_transact(mut ws, { w => ws_insert_window(mut w, id) })),
         .Remove(id) => done_outcome(ws_transact(mut ws, { w => ws_remove_window(mut w, id) })),
         .Focus(id) => done_outcome(ws_transact(mut ws, { w => ws_focus_window(mut w, id) })),
-        .FocusToward { direction, wrapping } => changed_outcome(ws_transact(mut ws, { w => ws_focus_toward_inner(mut w, direction, wrapping) })),
-        .Move(dir) => changed_outcome(ws_transact(mut ws, { w => ws_move_in_tree(mut w, dir) })),
-        .Join(dir) => changed_outcome(ws_transact(mut ws, { w => ws_join_in_tree(mut w, dir) })),
-        .ResizeBy { delta, along } => changed_outcome(ws_transact(mut ws, { w => ws_resize_focused(mut w, delta, along) })),
-        .ResizeTo { id, size, edges } => changed_outcome(ws_transact(mut ws, { w => ws_resize_window_to(mut w, id, size, edges) })),
+        .FocusToward { direction, wrapping } => changed_outcome(ws_transact_changed(mut ws, { w => ws_focus_toward_inner(mut w, direction, wrapping) })),
+        .Move(dir) => changed_outcome(ws_transact_changed(mut ws, { w => ws_move_in_tree(mut w, dir) })),
+        .Join(dir) => changed_outcome(ws_transact_changed(mut ws, { w => ws_join_in_tree(mut w, dir) })),
+        .ResizeBy { delta, along } => changed_outcome(ws_transact_changed(mut ws, { w => ws_resize_focused(mut w, delta, along) })),
+        .ResizeTo { id, size, edges } => changed_outcome(ws_transact_changed(mut ws, { w => ws_resize_window_to(mut w, id, size, edges) })),
         .SetLayout { mode, orientation } => done_outcome(ws_transact(mut ws, { w => ws_set_layout_inner(mut w, mode, orientation) })),
-        .ToggleFullscreen => done_outcome(ws_transact(mut ws, { w =>
-            w.focus = match w.focus {
+        .ToggleFullscreen => {
+            let prev_focus: Focus = ws.focus
+            ws.focus = match ws.focus {
                 .Nothing => .Nothing,
                 .Window(id) => .Fullscreen(id),
                 .Fullscreen(id) => .Window(id),
             }
-            .Some(())
-        })),
-        .BalanceSizes => done_outcome(ws_transact(mut ws, { w =>
-            ws_end_fullscreen(mut w)
-            container_balance(mut w.root)
-            .Some(())
-        })),
-        .Swap(a, b) => changed_outcome(ws_transact(mut ws, { w => ws_swap_windows(mut w, a, b) })),
-        .Split { target, id, side } => changed_outcome(ws_transact(mut ws, { w => ws_split_window(mut w, target, id, side) })),
+            if ws.focus != prev_focus {
+                ws_refresh_cache(mut ws)
+            }
+            .Done
+        },
+        .BalanceSizes => {
+            ws_end_fullscreen(mut ws)
+            container_balance(mut ws.root)
+            ws_refresh_cache(mut ws)
+            .Done
+        },
+        .Swap(a, b) => changed_outcome(ws_transact_changed(mut ws, { w => ws_swap_windows(mut w, a, b) })),
+        .Split { target, id, side } => changed_outcome(ws_transact_changed(mut ws, { w => ws_split_window(mut w, target, id, side) })),
         .Flatten => done_outcome(ws_transact(mut ws, { w => ws_flatten_inner(mut w) })),
-        .Rotate(rotation) => changed_outcome(ws_transact(mut ws, { w => ws_rotate_tree(mut w, rotation) })),
-        .Replace { old, new } => done_outcome(ws_transact(mut ws, { w => ws_replace_window(mut w, old, new) })),
+        .Rotate(rotation) => changed_outcome(ws_transact_changed(mut ws, { w => ws_rotate_tree(mut w, rotation) })),
+        .Replace { old, new } => done_outcome(ws_transact_with_settings(mut ws, { w => ws_replace_window(mut w, old, new) })),
         .SetDefaultLayout(m) => done_outcome(ws_transact(mut ws, { w => ws_set_default_layout_inner(mut w, m) })),
         .SetBounds(b) => .Setting(ws.set_bounds(b)),
         .SetGaps(g) => .Setting(ws.set_gaps(g)),

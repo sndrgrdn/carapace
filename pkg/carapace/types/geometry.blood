@@ -113,14 +113,23 @@ pub fn Rect.standardized(r: Rect) -> Rect {
     Rect.new(r.min_x(), r.min_y(), r.width(), r.height())
 }
 
+@inline(always)
 pub fn Rect.intersection(a: Rect, b: Rect) -> Rect {
     if a.is_null() || b.is_null() {
         return Rect.NULL
     }
-    let x: f64 = std.f64.max(a.min_x(), b.min_x())
-    let y: f64 = std.f64.max(a.min_y(), b.min_y())
-    let rx: f64 = std.f64.min(a.max_x(), b.max_x())
-    let ry: f64 = std.f64.min(a.max_y(), b.max_y())
+    let ax0: f64 = a.min_x()
+    let ay0: f64 = a.min_y()
+    let ax1: f64 = ax0 + a.width()
+    let ay1: f64 = ay0 + a.height()
+    let bx0: f64 = b.min_x()
+    let by0: f64 = b.min_y()
+    let bx1: f64 = bx0 + b.width()
+    let by1: f64 = by0 + b.height()
+    let x: f64 = std.f64.max(ax0, bx0)
+    let y: f64 = std.f64.max(ay0, by0)
+    let rx: f64 = std.f64.min(ax1, bx1)
+    let ry: f64 = std.f64.min(ay1, by1)
     let w: f64 = rx - x
     let h: f64 = ry - y
     if w >= 0.0 && h >= 0.0 {
@@ -130,6 +139,7 @@ pub fn Rect.intersection(a: Rect, b: Rect) -> Rect {
     }
 }
 
+@inline(always)
 pub fn Rect.union(a: Rect, b: Rect) -> Rect {
     if a.is_null() {
         return b
@@ -137,13 +147,22 @@ pub fn Rect.union(a: Rect, b: Rect) -> Rect {
     if b.is_null() {
         return a
     }
-    let x: f64 = std.f64.min(a.min_x(), b.min_x())
-    let y: f64 = std.f64.min(a.min_y(), b.min_y())
-    let rx: f64 = std.f64.max(a.max_x(), b.max_x())
-    let ry: f64 = std.f64.max(a.max_y(), b.max_y())
+    let ax0: f64 = a.min_x()
+    let ay0: f64 = a.min_y()
+    let ax1: f64 = ax0 + a.width()
+    let ay1: f64 = ay0 + a.height()
+    let bx0: f64 = b.min_x()
+    let by0: f64 = b.min_y()
+    let bx1: f64 = bx0 + b.width()
+    let by1: f64 = by0 + b.height()
+    let x: f64 = std.f64.min(ax0, bx0)
+    let y: f64 = std.f64.min(ay0, by0)
+    let rx: f64 = std.f64.max(ax1, bx1)
+    let ry: f64 = std.f64.max(ay1, by1)
     Rect.new(x, y, rx - x, ry - y)
 }
 
+@inline(always)
 pub fn Rect.inset_by(r: Rect, dx: f64, dy: f64) -> Rect {
     if r.is_null() {
         return r
@@ -157,14 +176,19 @@ pub fn Rect.inset_by(r: Rect, dx: f64, dy: f64) -> Rect {
     Rect.new(s.origin.x + dx, s.origin.y + dy, w, h)
 }
 
+@inline(always)
 pub fn Rect.integral(r: Rect) -> Rect {
     if r.is_null() {
         return r
     }
-    let x: f64 = r.min_x().floor()
-    let y: f64 = r.min_y().floor()
-    let rx: f64 = r.max_x().ceil()
-    let ry: f64 = r.max_y().ceil()
+    let rx0: f64 = r.min_x()
+    let ry0: f64 = r.min_y()
+    let rx1: f64 = rx0 + r.width()
+    let ry1: f64 = ry0 + r.height()
+    let x: f64 = rx0.floor()
+    let y: f64 = ry0.floor()
+    let rx: f64 = rx1.ceil()
+    let ry: f64 = ry1.ceil()
     Rect.new(x, y, rx - x, ry - y)
 }
 

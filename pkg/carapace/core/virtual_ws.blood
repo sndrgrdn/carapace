@@ -209,6 +209,10 @@ pub fn VirtualWorkspaces.for_each_window(v: VirtualWorkspaces, f: |carapace.type
     v.membership.for_each { wid, _ws => f(wid) }
 }
 
+pub fn VirtualWorkspaces.for_each_membership(v: VirtualWorkspaces, f: |carapace.types.WindowId, carapace.config.WorkspaceNumber| -> ()) {
+    v.membership.for_each { wid, ws => f(wid, ws) }
+}
+
 pub fn VirtualWorkspaces.visible_window_ids(v: VirtualWorkspaces) -> Vec<carapace.types.WindowId> {
     let out: Vec<carapace.types.WindowId> = []
     v.membership.for_each { wid, ws => if v.is_workspace_visible(ws) { out.push(wid) } }

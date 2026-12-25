@@ -56,6 +56,7 @@ uint64_t carapace_mac_border_panel_create(uint32_t *out_wid) {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSMakeRect(-9999.0, -9999.0, 1.0, 1.0));
         if (panel == nil) return 0u;
         panel.opaque = NO;
+        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor clearColor];
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorStationary |
@@ -148,7 +149,6 @@ void carapace_mac_border_panel_apply_batch(
             if (order_out != 0u) [panel orderOut:nil];
             if (needs_ca) {
                 [CATransaction commit];
-                [CATransaction flush];
             }
         }
     }
@@ -205,7 +205,6 @@ void carapace_mac_cover_panel_update(
         panel.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
         if (show != 0u) [panel orderFrontRegardless];
         [CATransaction commit];
-        [CATransaction flush];
     }
 }
 
@@ -281,6 +280,7 @@ uint64_t carapace_mac_swipe_overlay_create(int32_t level) {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
         panel.opaque = YES;
+        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor blackColor];
         panel.level = (NSWindowLevel)level;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -310,6 +310,7 @@ uint64_t carapace_mac_swipe_overlay_create(int32_t level) {
             return 0u;
         }
         root.masksToBounds = YES;
+        root.opaque = YES;
         root.backgroundColor = black;
         strip.masksToBounds = NO;
         [root addSublayer:strip];
@@ -367,7 +368,6 @@ void carapace_mac_swipe_overlay_show(
         CGRect root_r = CGRectMake(0.0, 0.0, w, h);
         root.frame = root_r;
         root.backgroundColor = black;
-        strip.transform = CATransform3DMakeTranslation(0.0, 0.0, 0.0);
         strip.frame = root_r;
         apply_swipe_slot(prev_l, prev_kind, prev_img, scale, backdrop);
         apply_swipe_slot(curr_l, curr_kind, curr_img, scale, backdrop);
@@ -377,7 +377,6 @@ void carapace_mac_swipe_overlay_show(
         next_l.frame = CGRectMake(w, 0.0, w, h);
         strip.transform = CATransform3DMakeTranslation(-off * w, 0.0, 0.0);
         [CATransaction commit];
-        [CATransaction flush];
         CGColorRelease(black);
         CGColorRelease(backdrop);
 
@@ -404,7 +403,6 @@ void carapace_mac_swipe_overlay_update(uint64_t handle, double offset) {
         [CATransaction setDisableActions:YES];
         strip.transform = CATransform3DMakeTranslation(-off * ov->width, 0.0, 0.0);
         [CATransaction commit];
-        [CATransaction flush];
     }
 }
 
@@ -425,7 +423,6 @@ void carapace_mac_swipe_overlay_hide(uint64_t handle) {
         curr_l.contents = nil; curr_l.hidden = YES;
         next_l.contents = nil; next_l.hidden = YES;
         [CATransaction commit];
-        [CATransaction flush];
         [panel setFrame:NSMakeRect(-9999.0, -9999.0, 1.0, 1.0) display:NO];
     }
     malloc_zone_pressure_relief(NULL, 0u);
@@ -459,6 +456,7 @@ uint64_t carapace_mac_placeholder_create(uint8_t is_target) {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
         panel.opaque = NO;
+        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor clearColor];
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
@@ -472,7 +470,7 @@ uint64_t carapace_mac_placeholder_create(uint8_t is_target) {
         }
         layer.cornerCurve = kCACornerCurveContinuous;
         layer.borderWidth = 3.0;
-        layer.masksToBounds = YES;
+        layer.masksToBounds = NO;
         view.layer = layer;
         view.wantsLayer = YES;
         panel.contentView = view;
@@ -513,7 +511,6 @@ void carapace_mac_placeholder_place(
         layer.borderColor = [tint colorWithAlphaComponent:stroke_a].CGColor;
         [panel orderWindow:NSWindowBelow relativeTo:(NSInteger)below_wid];
         [CATransaction commit];
-        [CATransaction flush];
     }
 }
 
@@ -642,56 +639,62 @@ static void capture_filtered_async(
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent *content, NSError *error) {
-        (void)error;
-        if (content == nil) {
-            capture_push_result(token, NULL);
-            return;
-        }
-        SCDisplay *target_disp = nil;
-        for (SCDisplay *d in content.displays) {
-            if (d.displayID == display_id) {
-                target_disp = d;
-                break;
+        @autoreleasepool {
+            (void)error;
+            if (content == nil) {
+                capture_push_result(token, NULL);
+                return;
             }
-        }
-        if (target_disp == nil) {
-            capture_push_result(token, NULL);
-            return;
-        }
-        NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
-        for (SCWindow *win in content.windows) {
-            if (win.owningApplication != nil && win.owningApplication.processID == my_pid) {
-                [excluded addObject:win];
+            SCDisplay *target_disp = nil;
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == display_id) {
+                    target_disp = d;
+                    break;
+                }
             }
-        }
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
-        if (@available(macOS 14.2, *)) {
-            filter.includeMenuBar = NO;
-        }
-        if (@available(macOS 26.0, *)) {
-            SCScreenshotConfiguration *cfg = make_screenshot_config(vp_w, vp_h, scale, true, local_rect);
-            [SCScreenshotManager captureScreenshotWithFilter:filter
-                                               configuration:cfg
-                                           completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
-                (void)shot_err;
-                capture_push_result(token, output != nil ? output.sdrImage : NULL);
-            }];
-        } else if (@available(macOS 14.0, *)) {
-            SCStreamConfiguration *scfg = [[SCStreamConfiguration alloc] init];
-            scfg.width = pw;
-            scfg.height = ph;
-            scfg.sourceRect = local_rect;
-            scfg.showsCursor = NO;
-            scfg.scalesToFit = NO;
-            scfg.captureResolution = SCCaptureResolutionBest;
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:scfg
-                                      completionHandler:^(CGImageRef img, NSError *shot_err) {
-                (void)shot_err;
-                capture_push_result(token, img);
-            }];
-        } else {
-            capture_push_result(token, NULL);
+            if (target_disp == nil) {
+                capture_push_result(token, NULL);
+                return;
+            }
+            NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+            for (SCWindow *win in content.windows) {
+                if (win.owningApplication != nil && win.owningApplication.processID == my_pid) {
+                    [excluded addObject:win];
+                }
+            }
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target_disp excludingWindows:excluded];
+            if (@available(macOS 14.2, *)) {
+                filter.includeMenuBar = NO;
+            }
+            if (@available(macOS 26.0, *)) {
+                SCScreenshotConfiguration *cfg = make_screenshot_config(vp_w, vp_h, scale, true, local_rect);
+                [SCScreenshotManager captureScreenshotWithFilter:filter
+                                                   configuration:cfg
+                                               completionHandler:^(SCScreenshotOutput *output, NSError *shot_err) {
+                    @autoreleasepool {
+                        (void)shot_err;
+                        capture_push_result(token, output != nil ? output.sdrImage : NULL);
+                    }
+                }];
+            } else if (@available(macOS 14.0, *)) {
+                SCStreamConfiguration *scfg = [[SCStreamConfiguration alloc] init];
+                scfg.width = pw;
+                scfg.height = ph;
+                scfg.sourceRect = local_rect;
+                scfg.showsCursor = NO;
+                scfg.scalesToFit = NO;
+                scfg.captureResolution = SCCaptureResolutionBest;
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:scfg
+                                          completionHandler:^(CGImageRef img, NSError *shot_err) {
+                    @autoreleasepool {
+                        (void)shot_err;
+                        capture_push_result(token, img);
+                    }
+                }];
+            } else {
+                capture_push_result(token, NULL);
+            }
         }
     }];
 }
@@ -721,8 +724,10 @@ void carapace_mac_capture_rect_async(
             [SCScreenshotManager captureScreenshotWithRect:CGRectMake(x, y, w, h)
                                              configuration:cfg
                                          completionHandler:^(SCScreenshotOutput *output, NSError *error) {
-                (void)error;
-                capture_push_result(token, output != nil ? output.sdrImage : NULL);
+                @autoreleasepool {
+                    (void)error;
+                    capture_push_result(token, output != nil ? output.sdrImage : NULL);
+                }
             }];
         } else {
             capture_push_result(token, NULL);

@@ -154,17 +154,75 @@ pub fn FrameAnimation.step(mut anim: FrameAnimation, spring: Spring, dt: f64, ti
         anim.age += dt
     }
     let goal: [f64; 4] = rect_components(anim.target)
-    let settled: bool = true
-    for i in 0u64..4u64 {
-        let v: f64 = anim.value[i]
-        let vel: f64 = anim.velocity[i]
-        spring.step(mut v, mut vel, goal[i], dt)
-        anim.value[i] = v
-        anim.velocity[i] = vel
-        if (v - goal[i]).abs() >= 0.5 || vel.abs() >= 10.0 {
-            settled = false
+    if !dt.is_finite() {
+        if dt.is_nan() || dt > 0.0 {
+            anim.value = goal
+            anim.velocity = [0.0, 0.0, 0.0, 0.0]
+        }
+    } else if dt > 0.0 {
+        let limit: f64 = 0.5 / std.f64.max(std.f64.sqrt(spring.stiffness), spring.friction)
+        let count: f64 = std.f64.ceil(dt / limit)
+        if count.is_nan() || !(count >= -INT_LIMIT && count < INT_LIMIT) {
+            anim.value = goal
+            anim.velocity = [0.0, 0.0, 0.0, 0.0]
+        } else {
+            let steps: u64 = if count < 1.0 { 1u64 } else { count.to_u64() }
+            if steps > MAX_SUBSTEPS {
+                anim.value = goal
+                anim.velocity = [0.0, 0.0, 0.0, 0.0]
+            } else {
+                let h: f64 = dt / steps.to_f64()
+                let v: simd<f64, 4> = std.simd.f64x4.from_array(anim.value)
+                let vel: simd<f64, 4> = std.simd.f64x4.from_array(anim.velocity)
+                let g: simd<f64, 4> = std.simd.f64x4.from_array(goal)
+                let k: simd<f64, 4> = std.simd.f64x4.splat(spring.stiffness)
+                let f: simd<f64, 4> = std.simd.f64x4.splat(spring.friction)
+                let hv: simd<f64, 4> = std.simd.f64x4.splat(h)
+                let prev_v: [f64; 4] = anim.value
+                let prev_vel: [f64; 4] = anim.velocity
+                for _ in 0u64..steps {
+                    let disp: simd<f64, 4> = std.simd.f64x4.sub(g, v)
+                    let force: simd<f64, 4> = std.simd.f64x4.sub(
+                        std.simd.f64x4.mul(k, disp),
+                        std.simd.f64x4.mul(f, vel),
+                    )
+                    vel = std.simd.f64x4.add(vel, std.simd.f64x4.mul(force, hv))
+                    v = std.simd.f64x4.add(v, std.simd.f64x4.mul(vel, hv))
+                    let cur_v: [f64; 4] = std.simd.f64x4.to_array(v)
+                    let cur_vel: [f64; 4] = std.simd.f64x4.to_array(vel)
+                    if cur_v[0u64].to_bits() == prev_v[0u64].to_bits()
+                        && cur_v[1u64].to_bits() == prev_v[1u64].to_bits()
+                        && cur_v[2u64].to_bits() == prev_v[2u64].to_bits()
+                        && cur_v[3u64].to_bits() == prev_v[3u64].to_bits()
+                        && cur_vel[0u64].to_bits() == prev_vel[0u64].to_bits()
+                        && cur_vel[1u64].to_bits() == prev_vel[1u64].to_bits()
+                        && cur_vel[2u64].to_bits() == prev_vel[2u64].to_bits()
+                        && cur_vel[3u64].to_bits() == prev_vel[3u64].to_bits()
+                    {
+                        break
+                    }
+                    prev_v = cur_v
+                    prev_vel = cur_vel
+                }
+                anim.value = std.simd.f64x4.to_array(v)
+                anim.velocity = std.simd.f64x4.to_array(vel)
+            }
         }
     }
+    let diff: [f64; 4] = std.simd.f64x4.to_array(
+        std.simd.f64x4.abs(
+            std.simd.f64x4.sub(
+                std.simd.f64x4.from_array(anim.value),
+                std.simd.f64x4.from_array(goal),
+            ),
+        ),
+    )
+    let speed: [f64; 4] = std.simd.f64x4.to_array(
+        std.simd.f64x4.abs(std.simd.f64x4.from_array(anim.velocity)),
+    )
+    let settled: bool = for i in 0u64..4u64 {
+        if diff[i] >= 0.5 || speed[i] >= 10.0 { break false }
+    } else { true }
     let done: bool = settled || anim.age >= timeout
     if done {
         anim.value = goal

@@ -294,6 +294,7 @@ priv fn find_reference_doc(name: str) -> Option<Doc> {
     .None
 }
 
+@inline(always)
 priv fn is_ascii_ws(b: u8) -> bool {
     b == 32u8 || (b >= 9u8 && b <= 13u8)
 }
@@ -336,12 +337,48 @@ priv fn try_parse_fast(input: str) -> Option<Command> {
                 .None => .None,
             }
         }
+        if name == "move-window-to-workspace" {
+            if arg0 == "--follow" { return .None }
+            return match WorkspaceTarget.from_word(arg0) {
+                .Some(target) => .Some(.MoveWindowToWorkspace { target, follow: .Stay, window: .None }),
+                .None => .None,
+            }
+        }
+        if name == "layout" {
+            return match LayoutName.from_word(arg0) {
+                .Some(l) => .Some(.Layout { names: carapace.config.NonEmpty.one(l), window: .None }),
+                .None => .None,
+            }
+        }
         return parse_one_arg(name, arg0)
     }
+    let .Some((c0, c1)) = scan_ascii_word(input, mut pos) else { return .None }
+    if c0 < c1 { return .None }
+    let arg1: view str = input[b0..b1]
     if name == "resize" {
-        let .Some((c0, c1)) = scan_ascii_word(input, mut pos) else { return .None }
-        if c0 < c1 { return .None }
-        return parse_resize_args(arg0, input[b0..b1])
+        return parse_resize_args(arg0, arg1)
+    }
+    if name == "move-window-to-workspace" {
+        let target_w: view str = if arg0 == "--follow" && arg1 != "--follow" {
+            arg1
+        } else if arg1 == "--follow" && arg0 != "--follow" {
+            arg0
+        } else {
+            return .None
+        }
+        return match WorkspaceTarget.from_word(target_w) {
+            .Some(target) => .Some(.MoveWindowToWorkspace { target, follow: .Follow, window: .None }),
+            .None => .None,
+        }
+    }
+    if name == "layout" {
+        let .Some(l0) = LayoutName.from_word(arg0) else { return .None }
+        let .Some(l1) = LayoutName.from_word(arg1) else { return .None }
+        let ns: Vec<LayoutName> = [l0, l1]
+        return match carapace.config.NonEmpty.new(move ns) {
+            .Some(names) => .Some(.Layout { names: move names, window: .None }),
+            .None => .None,
+        }
     }
     .None
 }

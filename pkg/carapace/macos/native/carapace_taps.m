@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <os/lock.h>
 #import <pthread.h>
+#import <pthread/qos.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import "carapace_native.h"
@@ -198,6 +199,7 @@ static void tap_signal_ready(TapSessionCtx *ctx, bool ok) {
 }
 
 static void *tap_runloop_thread(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     TapSessionCtx *ctx = (TapSessionCtx *)arg;
     CFMachPortRef port = CGEventTapCreate(
         (CGEventTapLocation)ctx->location,
@@ -521,8 +523,6 @@ typedef struct {
 }
 
 - (void)tick:(CADisplayLink *)link {
-    CarapaceDisplayLinkTarget *keepSelf = self;
-    (void)keepSelf;
     CFTimeInterval ts = link.timestamp;
     CFTimeInterval dur = link.duration;
     double ts_ns = round(ts * 1000000000.0);
@@ -539,7 +539,6 @@ typedef struct {
         }
     }
     os_unfair_lock_unlock(&_lock);
-    carapace_mac_wake_main_runloop();
 }
 @end
 

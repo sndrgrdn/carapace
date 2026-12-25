@@ -125,6 +125,15 @@ pub fn DisplayModel.display(dm: DisplayModel, uuid: DisplayUuid) -> Option<Displ
     .None
 }
 
+pub fn DisplayModel.display_view(dm: DisplayModel, uuid: DisplayUuid) -> Option<view DisplayInfo> from { dm } {
+    for i in 0..dm.displays_list.len() {
+        if dm.displays_list[i].uuid == uuid {
+            return .Some(dm.displays_list[i])
+        }
+    }
+    .None
+}
+
 pub fn DisplayModel.main_or_first(dm: DisplayModel) -> Option<DisplayInfo> {
     main_or_first_display(dm.displays_list)
 }

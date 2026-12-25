@@ -111,7 +111,7 @@ pub fn Workspace.resize_to(
     size: carapace.types.Size,
     edges: Set<carapace.types.Direction>,
 ) -> bool {
-    match ws_transact(mut ws, { w => ws_resize_window_to(mut w, id, size, edges) }) {
+    match ws_transact_changed(mut ws, { w => ws_resize_window_to(mut w, id, size, edges) }) {
         .Ok(changed) => changed,
         .Err(_) => false,
     }
@@ -662,7 +662,7 @@ priv fn ws_resize_focused(
             return .Some(false)
         }
         let old_root: Container = ws.root.clone()
-        let old_frame: Option<carapace.types.Rect> = ws.tiled_layout().frames.get_cloned(focused)
+        let old_frame: Option<carapace.types.Rect> = layout.frames.get_cloned(focused)
         let other_sum: f64 = num_sum(others.view_of())
         if other_sum <= 0.0 {
             return .Some(false)

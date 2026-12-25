@@ -47,8 +47,8 @@ pub fn main() -> u8 {
             .Done(s) => s,
             .LaunchDaemon(paths) => {
                 let (vo, sc) = carapace.macos.assistive_technology()
-                let assistive_flag = std.sync.Atomic.new(vo || sc)
-                run_daemon_with_assistive(paths, home, assistive_flag)
+                let assistive_flag = std.sync.CachePadded.new(std.sync.Atomic.new(vo || sc))
+                run_daemon_with_assistive(paths, home, assistive_flag.value)
             }
         }
         status.code()

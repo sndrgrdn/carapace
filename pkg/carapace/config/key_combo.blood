@@ -211,24 +211,22 @@ priv fn modifier_by_name(name: str) -> Option<Modifiers> {
 }
 
 pub fn KeyCombo.parse(combo: str) -> KeyCombo fails { Error } {
-    let parts: Vec<view str> = carapace.types.split_text(combo, "-", false)
+    let bs: [u8] = combo
+    let n: u64 = bs.len()
     let modifiers: Modifiers = Modifiers.NONE
-    let first: u64 = 0u64
-    let n: u64 = parts.len()
-    while n > first + 1u64 {
-        let .Some(m) = modifier_by_name(parts[first]) else {
+    let pos: u64 = 0u64
+    while pos < n {
+        let dash: u64 = std.bytes.find_byte(bs, pos, n, '-')
+        if dash >= n {
+            break
+        }
+        let .Some(m) = modifier_by_name(combo[pos..dash]) else {
             break
         }
         modifiers = modifiers.union(m)
-        first += 1u64
+        pos = dash + 1u64
     }
-    let key_name: str = ""
-    for i in first..n {
-        if i > first {
-            key_name.push("-")
-        }
-        key_name.push(parts[i])
-    }
+    let key_name: view str = combo[pos..n]
     let .Some(key) = Key.from_name(key_name) else {
         fail Error.new("unknown key '$key_name' in '$combo', expected modifiers (alt, ctrl, cmd, shift, hyper, meh) and a key name")
     }
