@@ -85,10 +85,10 @@ pub fn bench_cmd_parse_workspace(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_layout_cached_hit_12w(mut b: std.perf.Bencher) -> u64 {
     let .Some(ws) = bench_make_nested_ws(12u64) else { return 0u64 }
-    let _ = ws.layout()
+    let _ = ws.layout_view()
     let acc: u64 = 0u64
     while b.step() {
-        let l = ws.layout()
+        let l = ws.layout_view()
         acc += l.order.len()
     }
     acc
@@ -101,7 +101,7 @@ pub fn bench_layout_cold_nested_12w(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         iter += 1u64
         let _ = ws.apply(.SetBounds(carapace.types.Rect.new(0.0, 0.0, 1728.0 + (iter % 2u64).to_f64(), 1080.0)))
-        let l = ws.layout()
+        let l = ws.layout_view()
         acc += l.order.len()
     }
     acc

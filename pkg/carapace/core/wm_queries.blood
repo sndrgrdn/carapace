@@ -24,12 +24,21 @@ priv fn Wm.window_space_of(wm: Wm, started: bool, wid: carapace.types.WindowId) 
 }
 
 priv fn window_list_opts(only: Option<[carapace.types.WindowId]>, known: Option<view WindowTable>, need_names: bool) -> Vec<WindowEntry> needs { Observe } {
-    if only is .Some(ids) && ids.is_empty() { return [] }
+    window_list_observed(only, known, need_names).0
+}
+
+priv fn window_list_observed(
+    only: Option<[carapace.types.WindowId]>,
+    known: Option<view WindowTable>,
+    need_names: bool,
+) -> (Vec<WindowEntry>, std.OrderedMap<carapace.types.WindowId, WindowInfo>) needs { Observe } {
+    if only is .Some(ids) && ids.is_empty() { return ([], std.OrderedMap.new()) }
     let dock = Apps.dock_pid()
     let own = Apps.own_pid()
     let names: std.OrderedMap<carapace.types.Pid, str> = std.OrderedMap.new()
     let listed = try { WindowServer.window_list(.All)? } catch { ObserveError.Unavailable | ObserveError.Gone => [] }
-    let out: Vec<WindowEntry> = []
+    let candidates: Vec<ListedWindow> = []
+    let unknown_ids: Vec<carapace.types.WindowId> = []
     for w in listed {
         if only is .Some(ids) {
             let found = for id in ids { if id == w.id { break true } } else { false }
@@ -38,12 +47,28 @@ priv fn window_list_opts(only: Option<[carapace.types.WindowId]>, known: Option<
         if w.level != 0 || !(w.alpha > 0.0) || Option.Some(w.pid) == dock || w.pid == own
             || !(w.frame.width() > 40.0 && w.frame.height() > 40.0)
         { continue }
+        let known_win = match known {
+            .Some(t) => t.get(w.id).is_some(),
+            .None => false,
+        }
+        if !known_win {
+            unknown_ids.push(w.id)
+        }
+        candidates.push(move w)
+    }
+    let observed: std.OrderedMap<carapace.types.WindowId, WindowInfo> = if unknown_ids.is_empty() {
+        std.OrderedMap.new()
+    } else {
+        try { WindowServer.windows_batch(unknown_ids.view_of())? } catch { ObserveError.Unavailable | ObserveError.Gone => std.OrderedMap.new() }
+    }
+    let out: Vec<WindowEntry> = []
+    for w in candidates {
         let ordered = match known {
             .Some(t) => match t.get(w.id) {
                 .Some(win) => win.ordered_in,
-                .None => match observe_window_opt(w.id) { .Some(inf) => inf.ordered_in, .None => false },
+                .None => match observed.get_view(w.id) { .Some(inf) => inf.ordered_in, .None => false },
             },
-            .None => match observe_window_opt(w.id) { .Some(inf) => inf.ordered_in, .None => false },
+            .None => match observed.get_view(w.id) { .Some(inf) => inf.ordered_in, .None => false },
         }
         if !ordered { continue }
         let app: str = if !need_names {
@@ -59,7 +84,7 @@ priv fn window_list_opts(only: Option<[carapace.types.WindowId]>, known: Option<
         }
         out.push(WindowEntry { id: w.id, pid: w.pid, app: move app, frame: w.frame })
     }
-    out
+    (move out, move observed)
 }
 
 priv fn matches_mon(ds: [DisplayInfo], foc: Option<DisplayInfo>, mons: carapace.config.NonEmpty<carapace.commands.MonitorSpec>, i: u64) -> bool {
@@ -208,12 +233,20 @@ pub fn Wm.cmd_list_windows(mut wm: Wm, move q: carapace.commands.WindowQuery, mu
         || q.format.uses(.WindowParentContainerLayout) || q.format.uses(.WindowLayout)
     let started = wm.lifecycle.started()
     let known: Option<view WindowTable> = if started { .Some(wm.coordinator.table) } else { .None }
-    let entries = if is_focused_only { window_list_opts(.Some(only_vec.view_of()), known, use_app) } else { window_list_opts(.None, known, use_app) }
+    let listed_pair = if is_focused_only { window_list_observed(.Some(only_vec.view_of()), known, use_app) } else { window_list_observed(.None, known, use_app) }
+    let entries = move listed_pair.0
+    let observed = move listed_pair.1
 
     let apps: std.OrderedMap<carapace.types.Pid, Option<AppInfo>> = std.OrderedMap.new()
     let rows: Vec<WindowRow> = []
     for w in entries {
-        let win_space = wm.window_space_of(started, w.id)
+        let win_space: Option<carapace.types.SpaceId> = if started && wm.coordinator.table.get(w.id) is .Some(x) && x.space.is_some() {
+            x.space
+        } else if observed.get_view(w.id) is .Some(inf) {
+            inf.space
+        } else {
+            wm.window_space_of(started, w.id)
+        }
         let n: Option<carapace.config.WorkspaceNumber> = if wm.is_excluded_native_space(win_space) { .None } else { wm.virtual_ws.workspace_of(w.id) }
         let Some(i) = window_display_idx(wm, ds, n, w.frame, win_space) else { continue }
         if !is_focused_only && !matches_mon(ds, foc_d, q.monitors, i) { continue }
@@ -356,7 +389,7 @@ pub fn Wm.debug_state(wm: Wm) -> str needs { Observe } {
                 o.field_u64("focused", match ws.focused() { .Some(id) => id.get().to_u64(), .None => 0 })
                 o.field_u64("fullscreen", match ws.fullscreen() { .Some(id) => id.get().to_u64(), .None => 0 })
                 o.field_object("expected", { mut eo =>
-                    ws.layout().frames.for_each { wid, f =>
+                    ws.layout_view().frames.for_each { wid, f =>
                         eo.key("${wid.get()}")
                         write_frame(mut eo, f)
                     }
