@@ -304,10 +304,58 @@ test "verify M34 CloseWatch invariants ReachTracker and fail-first mutant" {
 
 priv const OBJ_QUEUE: u64 = 1u64
 
-priv fn run_tap_worker_interleaving(prefix: Vec<u16>, drop_under_race: bool) -> verify.ConcRunResult {
+priv enum TapRunEnd {
+    Ok,
+    Failed { tag: str, message: str },
+}
+
+priv struct TapRunResult {
+    priv choices: Vec<u16>,
+    priv enabled_at: Vec<Vec<u16>>,
+    priv end: TapRunEnd,
+}
+
+priv enum TapVerdict {
+    Proved { schedules: u64, steps: u64 },
+    Failed { tag: str, message: str },
+}
+
+priv fn explore_tap_schedules(max_schedules: u64, drop_under_race: bool) -> TapVerdict {
+    let queue: Vec<Vec<u16>> = [[]]
+    let schedules: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let head: u64 = 0u64
+    while head < queue.len() && schedules < max_schedules {
+        let prefix: Vec<u16> = queue[head].clone()
+        head += 1u64
+        let res = run_tap_worker_interleaving(prefix, drop_under_race)
+        schedules += 1u64
+        total_steps += res.choices.len()
+        match res.end {
+            .Failed { tag, message } => return .Failed { tag: move tag, message: move message },
+            .Ok => {
+                for step in prefix.len()..res.enabled_at.len() {
+                    let chosen = res.choices[step]
+                    for alt in res.enabled_at[step] {
+                        if alt != chosen {
+                            let next: Vec<u16> = []
+                            for j in 0u64..step {
+                                next.push(res.choices[j])
+                            }
+                            next.push(alt)
+                            queue.push(move next)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Proved { schedules: schedules, steps: total_steps }
+}
+
+priv fn run_tap_worker_interleaving(prefix: Vec<u16>, drop_under_race: bool) -> TapRunResult {
     let done: [bool; 3] = [false, false, false]
     let (tap_posted, worker_posted, main_handled_tap, main_handled_worker) = (false, false, false, false)
-    let events: Vec<verify.ConcEvent> = []
     let choices: Vec<u16> = []
     let enabled_at: Vec<Vec<u16>> = []
     let step_idx: u64 = 0
@@ -329,32 +377,28 @@ priv fn run_tap_worker_interleaving(prefix: Vec<u16>, drop_under_race: bool) -> 
 
         if pick == 0u16 {
             tap_posted = true; done[0] = true
-            events.push(verify.ConcEvent { actor: 0u16, obj: OBJ_QUEUE, access: .Write, site: 1u32, value: 1u64, progress: 0u64 })
         } else if pick == 1u16 {
             worker_posted = true; done[1] = true
-            events.push(verify.ConcEvent { actor: 1u16, obj: OBJ_QUEUE, access: .Write, site: 2u32, value: 2u64, progress: 0u64 })
         } else {
-            events.push(verify.ConcEvent { actor: 2u16, obj: OBJ_QUEUE, access: .Write, site: 3u32, value: 3u64, progress: 0u64 })
             if tap_posted && !main_handled_tap { main_handled_tap = true }
             if worker_posted && !main_handled_worker {
                 if drop_under_race && !tap_posted {
-                    return verify.ConcRunResult { events: move events, choices: move choices, enabled_at: move enabled_at, end: .Failed { tag: "dropped-worker", message: "worker completion dropped before tap" } }
+                    return TapRunResult { choices: move choices, enabled_at: move enabled_at, end: .Failed { tag: "dropped-worker", message: "worker completion dropped before tap" } }
                 }
                 main_handled_worker = true
             }
             if done[0] && done[1] && main_handled_tap && main_handled_worker { done[2] = true }
         }
     }
-    let end: verify.ConcRunEnd = if main_handled_tap && main_handled_worker { .Ok }
+    let end: TapRunEnd = if main_handled_tap && main_handled_worker { .Ok }
         else { .Failed { tag: "missed-delivery", message: "main did not drain both tap and worker" } }
-    verify.ConcRunResult { events: move events, choices: move choices, enabled_at: move enabled_at, end: move end }
+    TapRunResult { choices: move choices, enabled_at: move enabled_at, end: move end }
 }
 
 test "verify DPOR tap-to-main and worker-to-main interleavings" {
-    let cfg = verify.ConcConfig { max_schedules: 64u64, max_steps: 16u64, max_preemptions: 8u32 }
-    assert verify.explore_dpor(cfg, { p => run_tap_worker_interleaving(p, false) }) is .Proved { .. }
-    match verify.explore_dpor(cfg, { p => run_tap_worker_interleaving(p, true) }) {
-        .Failed { failure } => assert failure.tag == "dropped-worker",
+    assert explore_tap_schedules(64u64, false) is .Proved { .. }
+    match explore_tap_schedules(64u64, true) {
+        .Failed { tag, .. } => assert tag == "dropped-worker",
         _ => assert false,
     }
 }

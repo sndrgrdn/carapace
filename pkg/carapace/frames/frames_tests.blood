@@ -1451,7 +1451,67 @@ priv fn check_dpor_deliveries(
     .None
 }
 
-priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRunResult {
+@derive(Copy)
+priv struct DporConfig {
+    priv max_schedules: u64,
+}
+
+priv enum DporRunEnd {
+    Ok,
+    Failed { tag: str, message: str },
+}
+
+priv struct DporRunResult {
+    priv choices: Vec<u16>,
+    priv enabled_at: Vec<Vec<u16>>,
+    priv end: DporRunEnd,
+}
+
+priv enum DporVerdict {
+    Proved { schedules: u64, steps: u64 },
+    Bounded { schedules: u64, steps: u64 },
+    Failed { tag: str, message: str, choices: Vec<u16> },
+}
+
+priv fn explore_dpor_local(cfg: DporConfig, mutant: DporMutant) -> DporVerdict {
+    let queue: Vec<Vec<u16>> = [[]]
+    let schedules: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let head: u64 = 0u64
+    while head < queue.len() {
+        if schedules >= cfg.max_schedules {
+            return .Bounded { schedules: schedules, steps: total_steps }
+        }
+        let prefix: Vec<u16> = queue[head].clone()
+        head += 1u64
+        let res = run_dpor_schedule(prefix, mutant)
+        schedules += 1u64
+        total_steps += res.choices.len()
+        match res.end {
+            .Failed { tag, message } => {
+                return .Failed { tag: move tag, message: move message, choices: move res.choices }
+            }
+            .Ok => {
+                for step in prefix.len()..res.enabled_at.len() {
+                    let chosen = res.choices[step]
+                    for alt in res.enabled_at[step] {
+                        if alt != chosen {
+                            let next: Vec<u16> = []
+                            for j in 0u64..step {
+                                next.push(res.choices[j])
+                            }
+                            next.push(alt)
+                            queue.push(move next)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Proved { schedules: schedules, steps: total_steps }
+}
+
+priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> DporRunResult {
     let p1: carapace.types.Pid = pid(1i32)
     let p2: carapace.types.Pid = pid(2i32)
     let w1: carapace.types.WindowId = wid(1u32)
@@ -1463,7 +1523,6 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
     let pc: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     let limits: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
 
-    let events: Vec<verify.ConcEvent> = []
     let choices: Vec<u16> = []
     let enabled_at: Vec<Vec<u16>> = []
     let last_actor: u16 = 0u16
@@ -1505,7 +1564,7 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
             last_actor = chosen
             step_idx += 1u64
 
-            let obj: u64 = if chosen == 0u16 {
+            if chosen == 0u16 {
                 let cur_pc: u8 = pc[0u64]
                 pc[0u64] = cur_pc + 1u8
                 let (perm, slow): (Option<Permit>, Set<carapace.types.Pid>) = io_state.with { s =>
@@ -1525,7 +1584,6 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
                     ws.insert(w1)
                     ws.insert(w2)
                     batch_windows.insert(b1, move ws)
-                    verify.SC_OBJ
                 } else {
                     let b2: u64 = sched.submit_with_priority(
                         [
@@ -1539,16 +1597,13 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
                     ws.insert(w2)
                     batch_windows.insert(b2, move ws)
                     sched.step([make_dpor_job(p1, w1, 220.0, false, perm)])
-                    verify.SC_OBJ
                 }
             } else if chosen == 1u16 {
                 pc[1u64] = pc[1u64] + 1u8
                 sched.drain_pid(p1)
-                verify.SC_OBJ
             } else if chosen == 2u16 {
                 pc[2u64] = pc[2u64] + 1u8
                 sched.drain_pid(p2)
-                verify.SC_OBJ
             } else {
                 let cur_pc: u8 = pc[3u64]
                 pc[3u64] = cur_pc + 1u8
@@ -1557,31 +1612,20 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
                         let _: bool = s.gate.transition(.Overview)
                         s.resp.record_call(p2, s.now, HANG_THRESHOLD, true)
                     }
-                    verify.SC_OBJ
                 } else {
                     sched.cancel()
                     io_state.with { s =>
                         let _: bool = s.gate.transition(.Layout)
                     }
-                    verify.SC_OBJ
                 }
             }
-
-            events.push(verify.ConcEvent {
-                actor: chosen,
-                obj: obj,
-                access: .Rmw,
-                site: chosen.to_u32() * 10u32 + pc[chosen.to_u64()].to_u32(),
-                value: 0u64,
-                progress: step_idx,
-            })
         }
 
         sched.drain_all()
     }
 
     let final_io: DporIoState = std.sync.Mutex.into_inner(move io_state)
-    let end: verify.ConcRunEnd = if final_io.gate.check_invariants().is_err() {
+    let end: DporRunEnd = if final_io.gate.check_invariants().is_err() {
         .Failed { tag: "gate-invariant", message: "FrameWrites invariant violated" }
     } else if final_io.resp.check_invariants().is_err() {
         .Failed { tag: "resp-invariant", message: "Responsiveness invariant violated" }
@@ -1601,17 +1645,15 @@ priv fn run_dpor_schedule(prefix: Vec<u16>, mutant: DporMutant) -> verify.ConcRu
         .Ok
     }
 
-    verify.ConcRunResult {
-        events: move events,
+    DporRunResult {
         choices: move choices,
         enabled_at: move enabled_at,
         end: move end,
-        pending: [],
     }
 }
 
-priv fn dpor_verdict_to_proof(v: verify.ConcVerdict) -> verify.Proof<u16> {
-    match v {
+priv fn dpor_verdict_to_proof(move v: DporVerdict) -> verify.Proof<u16> {
+    match move v {
         .Proved { schedules, steps } => verify.Proof.Proved {
             stats: verify.ProofStats.Graph {
                 states: schedules,
@@ -1628,42 +1670,26 @@ priv fn dpor_verdict_to_proof(v: verify.ConcVerdict) -> verify.Proof<u16> {
             depth: 0u32,
             reason: verify.StopReason.MaxStates,
         },
-        .Failed { failure } => verify.Proof.Violated {
-            id: verify.FailureId.invariant("dpor", verify.FailureKind.Custom(failure.tag.clone())),
-            detail: failure.message.clone(),
-            witness: verify.Witness.Trace { steps: failure.choices.clone(), root: .None },
+        .Failed { tag, message, choices } => verify.Proof.Violated {
+            id: verify.FailureId.invariant("dpor", verify.FailureKind.Custom(move tag)),
+            detail: move message,
+            witness: verify.Witness.Trace { steps: move choices, root: .None },
             secondary: [],
         },
     }
 }
 
 test "verify real FrameScheduler concurrency with DPOR" {
-    let cfg: verify.ConcConfig = verify.ConcConfig {
-        max_actors: 4u16,
-        max_preemptions: 12u32,
-        max_schedules: 4096u64,
-        max_steps: 32u64,
-    }
-    let verdict: verify.ConcVerdict = verify.explore_dpor(cfg, { prefix => run_dpor_schedule(prefix, .None) })
+    let cfg = DporConfig { max_schedules: 4096u64 }
+    let verdict = explore_dpor_local(cfg, .None)
     assert verdict is .Proved { .. }
 }
 
 test "verify FrameScheduler DPOR fail-first mutation gates" {
-    let cfg: verify.ConcConfig = verify.ConcConfig {
-        max_actors: 4u16,
-        max_preemptions: 12u32,
-        max_schedules: 4096u64,
-        max_steps: 32u64,
-    }
-    let drop_after: verify.Proof<u16> = dpor_verdict_to_proof(
-        verify.explore_dpor(cfg, { prefix => run_dpor_schedule(prefix, .DropAfterBatch) }),
-    )
-    let allow_revoked: verify.Proof<u16> = dpor_verdict_to_proof(
-        verify.explore_dpor(cfg, { prefix => run_dpor_schedule(prefix, .AllowRevokedPermit) }),
-    )
-    let pollute_min: verify.Proof<u16> = dpor_verdict_to_proof(
-        verify.explore_dpor(cfg, { prefix => run_dpor_schedule(prefix, .PolluteParkingMinimum) }),
-    )
+    let cfg = DporConfig { max_schedules: 4096u64 }
+    let drop_after: verify.Proof<u16> = dpor_verdict_to_proof(explore_dpor_local(cfg, .DropAfterBatch))
+    let allow_revoked: verify.Proof<u16> = dpor_verdict_to_proof(explore_dpor_local(cfg, .AllowRevokedPermit))
+    let pollute_min: verify.Proof<u16> = dpor_verdict_to_proof(explore_dpor_local(cfg, .PolluteParkingMinimum))
 
     let checks: Vec<verify.BreakVerdict> = [
         verify.breaks(

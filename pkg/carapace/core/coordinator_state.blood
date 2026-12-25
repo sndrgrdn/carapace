@@ -234,7 +234,15 @@ pub fn Coordinator.edit<T>(mut c: Coordinator, ws_num: carapace.config.Workspace
 }
 
 pub fn Coordinator.command_on<T>(mut c: Coordinator, id: carapace.types.WindowId, change: |mut carapace.layout.Workspace| -> T) -> Option<T> {
-    c.edit(c.workspace_of(id)?, { mut w => let _ = w.focus(id); change(mut w) })
+    let ws_num = c.workspace_of(id)?
+    let ws = c.workspaces.remove(ws_num)?
+    let before = ws.layout()
+    let _ = ws.focus(id)
+    let out = change(mut ws)
+    let needs_pass = ws.layout_view().requires_pass(before)
+    c.workspaces.insert(ws_num, move ws)
+    if needs_pass { c.mark_flush(ws_num, .Animate) }
+    .Some(move out)
 }
 
 pub fn Coordinator.workspace_focused(c: Coordinator, ws_num: carapace.config.WorkspaceNumber) -> Option<carapace.types.WindowId> { c.workspaces.get_view(ws_num)?.focused() }

@@ -410,7 +410,7 @@ test "verify chaos 2: wm-virtual-ws 21-action full Driver and fail-first cover m
     assert_sampled(run_virtual_ws_campaign("wm_virtual_ws", false, 2002, 16, mut rt), 16)
     rt.assert_all()
     let rt_bad = verify.ReachTracker.new()
-    assert_breaks_custom("drop_park_covers", run_virtual_ws_campaign("wm_virtual_ws_bad", true, 2002, 24, mut rt_bad), "missing_park_covers")
+    assert_breaks_custom("drop_park_covers", run_virtual_ws_campaign("wm_virtual_ws_bad", true, 2002, 64, mut rt_bad), "missing_park_covers")
 }
 
 priv fn run_anim_recovery_campaign(name: str, bug_skip_restart_launch: bool, seed: u64, trials: u64, mut reach: verify.ReachTracker) -> verify.Proof<verify.StepFrame> {
@@ -560,7 +560,7 @@ priv fn run_drags_faults_campaign(name: str, bug_leave_drag_active: bool, seed: 
 test "verify chaos 4: wm-drags-faults full Driver and fail-first stuck-drag mutant" {
     let rt = verify.ReachTracker.new()
     for tag in ["start_drag", "end_drag"] { rt.expect(.Reachable, tag) }
-    assert_sampled(run_drags_faults_campaign("wm_drags_faults", false, 4004, 16, mut rt), 16)
+    assert_sampled(run_drags_faults_campaign("wm_drags_faults", false, 4004, 48, mut rt), 48)
     rt.assert_all()
     let rt_bad = verify.ReachTracker.new()
     assert_breaks_custom("leave_drag_active", run_drags_faults_campaign("wm_drags_faults_bad", true, 4004, 24, mut rt_bad), "drag_stuck_active")
@@ -635,6 +635,7 @@ priv fn run_multidisplay_campaign(name: str, bug_orphan_leak: bool, seed: u64, t
         }
         let disp2_connected = true
         let split_cfg = true
+        let saved_disp2: Option<(DisplayUuid, SimDisplay)> = .None
 
         for _step in 0..tape.uint_span(7, 14) {
             let ids = h.d.world.window_ids_sorted()
@@ -648,8 +649,32 @@ priv fn run_multidisplay_campaign(name: str, bug_orphan_leak: bool, seed: u64, t
                 let flag = if tape.bool() { " --follow" } else { "" }
                 let _ = h.d.command("move-window-to-workspace --window-id ${ids[tape.pick(n)].get()}$flag ${tape.uint_span(1, 4)}")
             } else if op == 5 && n > 0 { h.d.world.apply(.Fullscreen(tape.pick(n), tape.bool())) }
-            else if op == 6 && disp2_connected { h.d.world.apply(.DisconnectDisplay(1)); disp2_connected = false; rt.reachable("disconnect_display2") }
-            else if op == 7 && !disp2_connected { h.d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY)); disp2_connected = true; rt.reachable("reconnect_display2") }
+            else if op == 6 && disp2_connected {
+                let dks = h.d.world.displays.keys()
+                if dks.len() > 1 {
+                    let u = dks[1].clone()
+                    saved_disp2 = h.d.world.displays.get_cloned(u).map { move d => (u.clone(), move d) }
+                }
+                h.d.world.apply(.DisconnectDisplay(1))
+                disp2_connected = false
+                rt.reachable("disconnect_display2")
+            }
+            else if op == 7 && !disp2_connected {
+                match move saved_disp2 {
+                    .Some((u, d)) => {
+                        let sv = h.d.world.ids.space
+                        h.d.world.ids.space += 1
+                        let sp = carapace.types.SpaceId.new(sv) ?? carapace.types.SpaceId.MAX
+                        h.d.world.spaces.insert(sp, (u.clone(), .User))
+                        h.d.world.displays.insert(u, SimDisplay { id: d.id, frame: CHAOS_SECOND_DISPLAY, main: false, spaces: [sp], current: sp })
+                        let _ = h.d.input(.ScreenParametersChanged)
+                    }
+                    .None => h.d.world.apply(.ConnectDisplay(CHAOS_SECOND_DISPLAY)),
+                }
+                saved_disp2 = .None
+                disp2_connected = true
+                rt.reachable("reconnect_display2")
+            }
             else if op == 8 {
                 let pe = PowerEvent.ALL[tape.pick(8)]
                 if pe == .ScreensDidSleep || pe == .WillSleep { h.d.world.displays_asleep = true }
