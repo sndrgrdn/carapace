@@ -24,8 +24,8 @@ export MACOSX_DEPLOYMENT_TARGET
 
 mkdir -p build
 if [[ "$CONFIG" == release ]]; then
-  BLOOD_CPU="${BLOOD_CPU:-native}" blood build carapace_cli.main --release --lto=thin --opt=s -o build/carapace
-  BLOOD_CPU="${BLOOD_CPU:-native}" blood build carapace_daemon.main --release --lto=thin -o build/carapace-daemon
+  BLOOD_CPU="${BLOOD_CPU:-apple-m1}" blood build carapace_cli.main --release --lto=full --opt=s -o build/carapace
+  BLOOD_CPU="${BLOOD_CPU:-apple-m1}" blood build carapace_daemon.main --release --lto=thin -o build/carapace-daemon
 else
   blood build carapace_cli.main --dev -o build/carapace
   blood build carapace_daemon.main --dev -o build/carapace-daemon
