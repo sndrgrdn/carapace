@@ -67,17 +67,32 @@ See [Getting started](docs/getting-started.md) for a step-by-step walkthrough of
 
 ## Documentation
 
-| Guide | Covers |
-|---|---|
-| [Getting started](docs/getting-started.md) | Installing Carapace, granting permissions, tiling, workspaces, and editing `carapace.toml`. |
-| [How-to guides](docs/how-to.md) | Trackpad swipes, status bar streams, display assignments, themes, rules, and recovery. |
-| [Configuration](docs/configuration.md) | Every TOML key, default value, and the [JSON Schema](docs/schemas/carapace.json). |
-| [Commands](docs/commands.md) | CLI commands, flags, queries, hook variables, and the raw socket protocol. |
-| [Events and triggers](docs/events.md) | Hooks, `subscribe` JSON streams, backpressure limits, and `trigger`. |
-| [Themes](docs/themes.md) | Border color formats, `[theme]` and `[themes]`, resolution order, and runtime overrides. |
-| [Concepts](docs/concepts.md) | Virtual workspaces, container trees, display patterns, focus repair, and rules. |
-| [Layouts](docs/layouts.md) | Dwindle placement, `tiles` and `accordion`, and workspace rotation. |
-| [Development](docs/development.md) | Package layout, `pkg/verify` models, [Border development](docs/border-development.md), [Architecture](docs/architecture/modules.md), and the Tart VM. |
+Documentation follows the [Diataxis](https://diataxis.fr/) structure.
+
+### Tutorial
+
+- [Getting started](docs/getting-started.md): Install Carapace, grant macOS permissions, arrange two windows, switch virtual workspaces, and edit `carapace.toml`.
+
+### How-to guides
+
+- [How-to guides](docs/how-to.md): Enable trackpad swipes, connect a status bar, reserve bar gaps, assign workspaces across displays, match macOS appearance, write window rules, and recover windows.
+
+### Reference
+
+- [Configuration](docs/configuration.md): Every TOML key, default value, and the [JSON Schema](docs/schemas/carapace.json).
+- [Commands](docs/commands.md): CLI commands, flags, queries, hook variables, and the Unix socket protocol.
+- [Events and triggers](docs/events.md): Hooks, `subscribe` JSON streams, backpressure limits, and `trigger`.
+- [Themes](docs/themes.md): Border color formats, `[theme]` and `[themes]`, resolution order, and runtime overrides.
+
+### Explanation
+
+- [Concepts](docs/concepts.md): Virtual workspaces, container trees, display patterns, focus repair, and rules.
+- [Layouts](docs/layouts.md): Dwindle placement, `tiles` and `accordion`, and workspace rotation.
+
+### Design and engineering
+
+- [Engineering design document](docs/architecture/blood-architecture.md): Context, goals, non-goals, Blood `0.0.22` package DAG, state machines, alternatives considered, and verification plan.
+- [Development](docs/development.md): Local workflow, `pkg/verify` proofs, benchmarks, [Border development](docs/border-development.md), [Module map](docs/architecture/modules.md), and the Tart VM.
 
 ## Identity and paths
 
