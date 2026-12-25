@@ -56,7 +56,6 @@ uint64_t carapace_mac_border_panel_create(uint32_t *out_wid) {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSMakeRect(-9999.0, -9999.0, 1.0, 1.0));
         if (panel == nil) return 0u;
         panel.opaque = NO;
-        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor clearColor];
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorStationary |
@@ -179,7 +178,6 @@ uint64_t carapace_mac_cover_panel_create(
         CarapaceOverlayPanel *panel = create_unconstrained_panel(cg_to_appkit_rect(x, y, w, h));
         if (panel == nil) return 0u;
         panel.opaque = YES;
-        panel.sharingType = NSWindowSharingNone;
         panel.level = (NSWindowLevel)level;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorStationary |
@@ -280,7 +278,6 @@ uint64_t carapace_mac_swipe_overlay_create(int32_t level) {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
         panel.opaque = YES;
-        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor blackColor];
         panel.level = (NSWindowLevel)level;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -368,7 +365,9 @@ void carapace_mac_swipe_overlay_show(
         CGRect root_r = CGRectMake(0.0, 0.0, w, h);
         root.frame = root_r;
         root.backgroundColor = black;
-        strip.frame = root_r;
+        strip.transform = CATransform3DIdentity;
+        strip.bounds = root_r;
+        strip.position = CGPointMake(w * 0.5, h * 0.5);
         apply_swipe_slot(prev_l, prev_kind, prev_img, scale, backdrop);
         apply_swipe_slot(curr_l, curr_kind, curr_img, scale, backdrop);
         apply_swipe_slot(next_l, next_kind, next_img, scale, backdrop);
@@ -377,6 +376,7 @@ void carapace_mac_swipe_overlay_show(
         next_l.frame = CGRectMake(w, 0.0, w, h);
         strip.transform = CATransform3DMakeTranslation(-off * w, 0.0, 0.0);
         [CATransaction commit];
+        [CATransaction flush];
         CGColorRelease(black);
         CGColorRelease(backdrop);
 
@@ -413,16 +413,19 @@ void carapace_mac_swipe_overlay_hide(uint64_t handle) {
     ov->has_last_offset = false;
     @autoreleasepool {
         CarapaceOverlayPanel *panel = (__bridge CarapaceOverlayPanel *)ov->panel_retained;
+        CALayer *strip = (__bridge CALayer *)ov->strip_retained;
         CALayer *prev_l = (__bridge CALayer *)ov->prev_retained;
         CALayer *curr_l = (__bridge CALayer *)ov->curr_retained;
         CALayer *next_l = (__bridge CALayer *)ov->next_retained;
         [panel orderOut:nil];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        strip.transform = CATransform3DIdentity;
         prev_l.contents = nil; prev_l.hidden = YES;
         curr_l.contents = nil; curr_l.hidden = YES;
         next_l.contents = nil; next_l.hidden = YES;
         [CATransaction commit];
+        [CATransaction flush];
         [panel setFrame:NSMakeRect(-9999.0, -9999.0, 1.0, 1.0) display:NO];
     }
     malloc_zone_pressure_relief(NULL, 0u);
@@ -456,7 +459,6 @@ uint64_t carapace_mac_placeholder_create(uint8_t is_target) {
         CarapaceOverlayPanel *panel = create_unconstrained_panel(NSZeroRect);
         if (panel == nil) return 0u;
         panel.opaque = NO;
-        panel.sharingType = NSWindowSharingNone;
         panel.backgroundColor = [NSColor clearColor];
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |

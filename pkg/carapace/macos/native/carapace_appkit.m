@@ -136,6 +136,7 @@ uint8_t carapace_mac_wait_runloop_once(double timeout_secs) {
     ensure_main_wake_source_installed();
     double wait_s = (isfinite(timeout_secs) && timeout_secs > 0.0) ? timeout_secs : 0.0;
     if (atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel)) {
+        (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, false);
         drain_appkit_events_nonblocking();
         return 1u;
     }
