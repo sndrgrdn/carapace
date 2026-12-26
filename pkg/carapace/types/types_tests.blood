@@ -63,7 +63,7 @@ test "unicode nfc and text helpers" {
     assert nfc("cafe\u{0301}") == "caf\u{00E9}" && text_equal("caf\u{00E9}", "cafe\u{0301}")
     assert nfc("\u{1100}\u{1161}\u{11A8}") == "\u{AC01}" && nfc("\u{AC01}") == "\u{AC01}"
     assert nfc("a\u{0323}\u{0307}") == nfc("a\u{0307}\u{0323}")
-    assert text_less("a\u{1039}", "a\u{1039}\u{093C}")
+    assert text_less("a\u{1039}\u{093C}", "a\u{1039}")
     assert character_count("cafe\u{0301}") == 4u64
     assert has_prefix("caf\u{00E9}!", "cafe\u{0301}") && !has_prefix("caf", "cafe")
 
@@ -231,4 +231,16 @@ test "budget zero heap allocs on hot geometry" {
 
 test "budget zero heap allocs on ASCII text_equal and text_compare" {
     assert hot_ascii_text_kernel("com.apple.Safari", "pl.maketheweb.cleanshotx")
+}
+
+test "text_compare preserves strict weak ordering across descending combining marks" {
+    let u = "x\u{035C}"
+    let v = "x\u{035C}\u{0300}"
+    let w = "x\u{0300}\u{035E}"
+    assert text_compare(u, v) == .Greater
+    assert text_compare(v, u) == .Less
+    assert text_compare(v, w) == .Less
+    assert text_compare(w, v) == .Greater
+    assert text_compare(u, w) == .Greater
+    assert text_compare(w, u) == .Less
 }

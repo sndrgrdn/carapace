@@ -148,7 +148,6 @@ pub fn text_equal(a: str, b: str) -> bool {
 pub fn text_compare(a: str, b: str) -> Ordering {
     if a == b { return .Equal }
     if is_ascii_str(a) && is_ascii_str(b) { return std.Ord.cmp(a, b) }
-    if a.starts_with(b) || b.starts_with(a) { return std.Ord.cmp(a.len(), b.len()) }
     std.Ord.cmp(nfc(a), nfc(b))
 }
 
