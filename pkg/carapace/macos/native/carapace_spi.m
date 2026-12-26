@@ -548,6 +548,15 @@ typedef struct {
     bool ordered_in;
 } SpiIterRow;
 
+static bool spi_iter_row_funcs_ready(const SpiTable *t) {
+    return t->iter_advance != NULL &&
+           t->iter_get_window_id != NULL &&
+           t->iter_get_parent_id != NULL &&
+           t->iter_get_tags != NULL &&
+           t->iter_get_attributes != NULL &&
+           t->iter_get_level != NULL;
+}
+
 static void spi_read_iter_row(int32_t cid, CFTypeRef it, SpiIterRow *out) {
     const SpiTable *t = spi_table();
     out->wid = t->iter_get_window_id(it);
@@ -589,7 +598,7 @@ uint32_t carapace_mac_spi_focused_window_in_spaces(int32_t cid, const uint64_t *
         t->copy_windows_with_options_and_tags == NULL ||
         t->window_query_windows == NULL ||
         t->window_query_result_copy_windows == NULL ||
-        t->iter_advance == NULL) {
+        !spi_iter_row_funcs_ready(t)) {
         return 0u;
     }
     int32_t owner = 0;
@@ -625,7 +634,7 @@ uint32_t carapace_mac_spi_focused_window_single_space(int32_t cid, uint64_t spac
     const SpiTable *t = spi_table();
     int32_t owner = 0;
     if (!spi_front_connection(cid, &owner)) return 0u;
-    if (t->get_window_list != NULL && t->window_query_windows != NULL && t->window_query_result_copy_windows != NULL && t->iter_advance != NULL) {
+    if (t->get_window_list != NULL && t->window_query_windows != NULL && t->window_query_result_copy_windows != NULL && spi_iter_row_funcs_ready(t)) {
         uint32_t buf[64];
         int32_t count = 0;
         if (t->get_window_list(cid, owner, 64, buf, &count) == 0 && count >= 0 && count < 64) {
@@ -674,7 +683,7 @@ uint32_t carapace_mac_spi_space_window_ids(
         t->copy_windows_with_options_and_tags == NULL ||
         t->window_query_windows == NULL ||
         t->window_query_result_copy_windows == NULL ||
-        t->iter_advance == NULL) {
+        !spi_iter_row_funcs_ready(t)) {
         return 0u;
     }
     int64_t sids[64];
@@ -743,7 +752,7 @@ uint32_t carapace_mac_spi_window_infos_batch(
     const SpiTable *t = spi_table();
     if (wids == NULL || wids_len == 0u || out_rows == NULL || out_cap == 0u ||
         t->window_query_windows == NULL || t->window_query_result_copy_windows == NULL ||
-        t->iter_get_count == NULL || t->iter_advance == NULL || t->iter_get_window_id == NULL) {
+        !spi_iter_row_funcs_ready(t) || t->iter_get_pid == NULL || t->iter_get_bounds == NULL) {
         return 0u;
     }
     uint64_t n = wids_len < out_cap ? wids_len : out_cap;
