@@ -16,7 +16,7 @@ lint *args='pkg/carapace apps/':
 build:
     mkdir -p build
     BLOOD_CPU="${BLOOD_CPU:-apple-m1}" blood build carapace_cli.main --release --lto=full --opt=s -o build/carapace
-    BLOOD_CPU="${BLOOD_CPU:-apple-m1}" blood build carapace_daemon.main --release --lto=full --opt=s -o build/carapace-daemon
+    BLOOD_CPU="${BLOOD_CPU:-apple-m1}" blood build carapace_daemon.main --release --lto=full -o build/carapace-daemon
 
 build-dev:
     mkdir -p build

@@ -531,6 +531,7 @@ pub fn Wm.show_workspace_inner(mut wm: Wm, n: carapace.config.WorkspaceNumber, f
         wm.recovery_mark_dirty(mut fx)
         wm.hooks_workspace_changed(outcome.display, outcome.from, outcome.to, mut fx)
         wm.ui_refresh(mut fx)
+        if abort_swipe { wm.swipe_warm_workspace(outcome.to, display, mut fx) }
     }
     if focus_window is .Some(w) {
         if wm.lifecycle.started() { wm.focus_id(w, mut fx) }

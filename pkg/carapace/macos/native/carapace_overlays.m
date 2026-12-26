@@ -4,7 +4,6 @@
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <fcntl.h>
-#import <malloc/malloc.h>
 #import <math.h>
 #import <os/lock.h>
 #import <stdbool.h>
@@ -426,9 +425,7 @@ void carapace_mac_swipe_overlay_hide(uint64_t handle) {
         next_l.contents = nil; next_l.hidden = YES;
         [CATransaction commit];
         [CATransaction flush];
-        [panel setFrame:NSMakeRect(-9999.0, -9999.0, 1.0, 1.0) display:NO];
     }
-    malloc_zone_pressure_relief(NULL, 0u);
 }
 
 void carapace_mac_swipe_overlay_destroy(uint64_t handle) {

@@ -16,6 +16,17 @@ pub fn Wm.swipe_clear_snapshots(mut wm: Wm, mut fx: Vec<Effect>) {
     fx.push(.ClearSwipeSnapshots)
 }
 
+pub fn Wm.swipe_warm_workspace(mut wm: Wm, workspace: carapace.config.WorkspaceNumber, display: DisplayInfo, mut fx: Vec<Effect>) needs { Observe } {
+    if !wm.swipe_interactive_available() || wm.display_suspension_error(display.uuid).is_some() { return }
+    let viewport = swipe_viewport(display.frame, display.visible_area)
+    if !(viewport.width() > 0.0 && viewport.height() > 0.0) { return }
+    let id = CaptureId.new(wm.tokens.issue())
+    fx.push(.CaptureWorkspace {
+        id: id, display: display.uuid.clone(), display_id: display.id, display_frame: display.frame,
+        viewport: viewport, scale: display.backing_scale, workspace: workspace,
+    })
+}
+
 pub fn Wm.swipe_sync_config(mut wm: Wm, mut fx: Vec<Effect>) needs { Observe } {
     let cfg = SwipeConfig.from_config(wm.config.swipe)
     cfg.interactive = wm.swipe_interactive_available()
