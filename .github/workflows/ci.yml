@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.22"
-  BLOOD_MACOS_ARM64_SHA256: "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4"
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_MACOS_ARM64_SHA256: "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
 
 jobs:
   macos:
@@ -81,8 +81,8 @@ jobs:
       - name: Release build and otool-check
         run: |
           mkdir -p build
-          blood build carapace_cli.main --release --lto=thin --opt=s -o build/carapace
-          blood build carapace_daemon.main --release --lto=thin --opt=s -o build/carapace-daemon
+          blood build carapace_cli.main --release --lto=full --opt=s -o build/carapace
+          blood build carapace_daemon.main --release --lto=full -o build/carapace-daemon
           for bin in build/carapace build/carapace-daemon; do
             bad=$(otool -L "$bin" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)
             if [ -n "$bad" ]; then echo "disallowed dylib in $bin: $bad"; exit 1; fi

@@ -84,13 +84,13 @@ class BundleTests(unittest.TestCase):
     def commands(self):
         return [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
 
-    def test_release_builds_with_thin_lto_opt_s(self):
+    def test_release_builds_with_full_lto(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [cmd for cmd in self.commands() if cmd[0] == "blood"]
         self.assertEqual(builds, [
-            ["blood", "build", "carapace_cli.main", "--release", "--lto=thin", "--opt=s", "-o", "build/carapace"],
-            ["blood", "build", "carapace_daemon.main", "--release", "--lto=thin", "--opt=s", "-o", "build/carapace-daemon"],
+            ["blood", "build", "carapace_cli.main", "--release", "--lto=full", "--opt=s", "-o", "build/carapace"],
+            ["blood", "build", "carapace_daemon.main", "--release", "--lto=full", "-o", "build/carapace-daemon"],
         ])
         app = self.root / "build/Carapace.app/Contents"
         self.assertEqual((app / "MacOS/carapace").read_text(), "arm64")

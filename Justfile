@@ -41,7 +41,7 @@ ubsan-macos:
 scrub-test:
     BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 
-# Build and sign build/Carapace.app: release with thin LTO, or `just bundle --debug` for a dev bundle.
+# Build and sign build/Carapace.app: release with full LTO, or `just bundle --debug` for a dev bundle.
 bundle *flags:
     scripts/bundle.sh {{flags}}
 
