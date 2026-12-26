@@ -231,7 +231,10 @@ priv fn launch_daemon(
 
         let socket_opt: Option<SocketBridge> = match ready_ch.recv_timeout(2_000_000_000u64) {
             .Ok(ready) => { let sb = SocketBridge.from_ready(move ready); sb.open(); .Some(move sb) }
-            .Err(_) => .None,
+            .Err(_) => {
+                write_log_line(carapace.core.LogLine.plain(.Warning, "socket: IPC server failed to start; CLI commands will not reach daemon"))
+                .None
+            }
         }
 
         let exe_path: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => std.sys.Env.arg(0u64) ?? "carapace-daemon" }
@@ -258,7 +261,6 @@ priv fn launch_daemon(
         let worker_msgs: Vec<WorkerMsg> = []
         let running = true
         let quit_deadline_ns: Option<u64> = .None
-        let last_housekeeping_ns: u64 = 0u64
 
         carapace.macos.finish_launching()
         let _ = app_machine.step(.DidFinishLaunching)
@@ -271,8 +273,6 @@ priv fn launch_daemon(
             } else { 0.0 }
             let _ = carapace.macos.wait_runloop_once(wait_s)
             let now_ns = carapace.macos.uptime_nanos()
-            let do_housekeeping = last_housekeeping_ns == 0u64 || now_ns >= last_housekeeping_ns + 50_000_000u64
-            if do_housekeeping { last_housekeeping_ns = now_ns }
 
             if app_delegate is .Some(dg) {
                 while dg.pop() is .Some(dev) {
@@ -284,7 +284,7 @@ priv fn launch_daemon(
                 write_log_line(carapace.core.LogLine.plain(.Warning, "driver: stopping without the core's exit"))
                 running = false
             }
-            if do_housekeeping && sig_watcher is .Some(sw) {
+            if sig_watcher is .Some(sw) {
                 if (try { sw.wait(.Some(0i64))? } catch { carapace.macos.OsError { .. } => .TimedOut }) is .Signals(sigs) {
                     for s in sigs {
                         for act in app_machine.step(.Signal(s.number())) {
@@ -339,11 +339,9 @@ priv fn launch_daemon(
             swipe_comp.poll(mut events)
             ui.poll_events(mut events, mut warnings)
 
-            if do_housekeeping {
-                if move std.mem.replace(mut cfg_watch, .None) is .Some(cw) {
-                    if cw.poll() is .Some(res) { events.push(.ConfigChanged(move res)) }
-                    if move std.mem.replace(mut cfg_watch, .Some(move cw)) is .Some(old) { old.close() }
-                }
+            if move std.mem.replace(mut cfg_watch, .None) is .Some(cw) {
+                if cw.poll() is .Some(res) { events.push(.ConfigChanged(move res)) }
+                if move std.mem.replace(mut cfg_watch, .Some(move cw)) is .Some(old) { old.close() }
             }
             if move std.mem.replace(mut socket_opt, .None) is .Some(sb) {
                 sb.poll_commands(req_ch, left_ch, mut cmd_tokens, mut events)
@@ -459,6 +457,7 @@ priv fn launch_daemon(
         }
 
         std.sync.Channel.close(raw_req_ch)
+        std.sync.Channel.close(req_ch)
         std.sync.Channel.close(frame_ch0); std.sync.Channel.close(frame_ch1)
         std.sync.Channel.close(frame_ch2); std.sync.Channel.close(frame_ch3)
         std.sync.Channel.close(ax_ch)
@@ -476,7 +475,12 @@ priv fn launch_daemon(
         if move appearance_obs is .Some(ao) { ao.close() }
         if move watchdog is .Some(wd) { let _wd_res = try wd.shutdown_and_wait() }
         if move app_delegate is .Some(dg) { dg.close() }
-        socket_task.join(); socket_wake_task.join()
+        socket_wake_task.join()
+        while req_ch.try_recv() is .Ok(req) {
+            let SocketReq { client, .. } = move req
+            reply_no_reply(move client)
+        }
+        socket_task.join()
         frame_task0.join(); frame_task1.join(); frame_task2.join(); frame_task3.join()
         ax_task.join(); focus_task.join(); io_task.join()
     }

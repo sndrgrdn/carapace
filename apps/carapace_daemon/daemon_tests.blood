@@ -637,3 +637,66 @@ test "SwipeCompositor clears workspace snapshots and bumps generation" {
         comp.close()
     }
 }
+
+test "socket shutdown drains queued requests before joining server task" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, carapace.macos.MacBridges } {
+        let td = try { std.r#test.TempDir.new_in("/tmp", "gsd")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let sock_path = std.path.join(td.path(), "s")
+        let ready_ch: std.sync.Channel<SocketReady> = std.sync.Channel.new(1u64)
+        let raw_req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+        let req_ch: std.sync.Channel<SocketReq> = std.sync.Channel.unbounded()
+        let left_ch: std.sync.Channel<carapace.socket.SubscriberId> = std.sync.Channel.unbounded()
+        let reply_out_ch: std.sync.Channel<Option<carapace.socket.Reply>> = std.sync.Channel.new(1u64)
+
+        scope {
+            let srv_task = fork { run_socket_server_task(carapace.socket.ServerConfig.new(sock_path.clone()), ready_ch.sink(), raw_req_ch.sink(), left_ch.sink()) }
+            let wake_task = fork { run_socket_wake_relay(raw_req_ch, req_ch) }
+            if move ready_ch.recv_timeout(5_000_000_000u64) is .Ok(ready) {
+                let bridge = SocketBridge.from_ready(move ready)
+                bridge.open()
+
+                let client = fork {
+                    let s = reply_out_ch.sink()
+                    let _ = s.send(carapace.socket.send_to_app("list-monitors", sock_path.clone()))
+                    std.sync.Sink.release(move s)
+                }
+
+                if move req_ch.recv_timeout(5_000_000_000u64) is .Ok(queued) {
+                    let s = req_ch.sink()
+                    if s.send(move queued) is .Err(.Full { item } | .Closed { item }) {
+                        let SocketReq { client: c, .. } = move item
+                        reply_no_reply(move c)
+                    }
+                    std.sync.Sink.release(move s)
+                } else { assert false }
+
+                std.sync.Channel.close(raw_req_ch)
+                std.sync.Channel.close(req_ch)
+                bridge.close()
+                wake_task.join()
+                while req_ch.try_recv() is .Ok(req) {
+                    let SocketReq { client: c, .. } = move req
+                    reply_no_reply(move c)
+                }
+                srv_task.join()
+                assert reply_out_ch.recv_timeout(5_000_000_000u64) == .Ok(.Some(.Error(carapace.socket.NO_REPLY)))
+                client.join()
+            } else {
+                std.sync.Channel.close(raw_req_ch)
+                std.sync.Channel.close(req_ch)
+                wake_task.join()
+                srv_task.join()
+                assert false
+            }
+        }
+        std.sync.Channel.close_drain(move ready_ch, { move r =>
+            let SocketReady { stopper: s0, publisher: p0 } = move r
+            carapace.socket.Stopper.close(move s0); carapace.socket.Publisher.close(move p0)
+        })
+        std.sync.Channel.close_drain(move raw_req_ch, { move req => let SocketReq { client, .. } = move req; reply_no_reply(move client) })
+        std.sync.Channel.close_drain(move req_ch, { move req => let SocketReq { client, .. } = move req; reply_no_reply(move client) })
+        std.sync.Channel.release(move left_ch)
+        std.sync.Channel.release(move reply_out_ch)
+        assert (try td.close()).is_ok()
+    }
+}
