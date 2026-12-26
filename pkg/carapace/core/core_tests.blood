@@ -478,3 +478,47 @@ test "decode_minimums UTF-8 BOM and decode_entry invalid geometry and IDs" {
     let bad_trailing = std.bytes.of_str("{\"pid\":10,\"launched\":1700000000,\"windows\":[]} trailing")
     assert decode_journal(bad_trailing.view_of()).is_none()
 }
+
+test "swipe_warm_workspace requires enabled started lifecycle and positive finite scale" {
+    let d = Driver.new(WorldConfig.default())
+    d.world.apply(.WriteConfig("workspaces = 3\n[animations]\nenabled = false\n[swipe]\nenabled = true\nanimate = true\n"))
+    d.world.apply(.GrantAccessibility)
+    d.world.apply(.GrantScreenCapture)
+    let _ = d.launch()
+    assert d.settle_ms(400) is .Ok(())
+
+    let .Some(disp) = d.wm.workspace_display(ws(1)) else { assert false; return }
+    let fx_ok = provide {
+        SimClock(d.world), SimWindowServer(d.world), SimDisplays(d.world),
+        SimPointer(d.world), SimApps(d.world), SimSettings(d.world), SimAxQuery(d.world),
+    } {
+        let out: Vec<Effect> = []
+        d.wm.swipe_warm_workspace(ws(2), disp, mut out)
+        out
+    }
+    assert fx_ok.len() == 1u64 && fx_ok[0] is .CaptureWorkspace { .. }
+
+    let bad_disp = disp.clone()
+    bad_disp.backing_scale = 0.0
+    let fx_zero = provide {
+        SimClock(d.world), SimWindowServer(d.world), SimDisplays(d.world),
+        SimPointer(d.world), SimApps(d.world), SimSettings(d.world), SimAxQuery(d.world),
+    } {
+        let out: Vec<Effect> = []
+        d.wm.swipe_warm_workspace(ws(2), bad_disp, mut out)
+        out
+    }
+    assert fx_zero.is_empty()
+
+    let _ = d.command("enable off")
+    assert d.settle_ms(200) is .Ok(())
+    let fx_disabled = provide {
+        SimClock(d.world), SimWindowServer(d.world), SimDisplays(d.world),
+        SimPointer(d.world), SimApps(d.world), SimSettings(d.world), SimAxQuery(d.world),
+    } {
+        let out: Vec<Effect> = []
+        d.wm.swipe_warm_workspace(ws(2), disp, mut out)
+        out
+    }
+    assert fx_disabled.is_empty()
+}

@@ -122,8 +122,7 @@ test "budget zero heap allocs on SwipeRecognizer steady-state frame" {
         let t2 = SwipeTouch { id: SwipeTouchId { raw: 3 }, x: 0.50 + dx, y: 0.54, phase: .Active, resting: false }
         let _ = rec.step_frame(1000 + step * 16, dev, [t0, t1, t2])
     }
-    let _ = budget_swipe_steady_frame(mut rec, 1080, 0.025)
-    assert true
+    assert budget_swipe_steady_frame(mut rec, 1080, 0.025)
 }
 
 test "budget zero heap allocs on VirtualWorkspaces.for_each_window" {

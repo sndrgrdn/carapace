@@ -17,7 +17,8 @@ pub fn Wm.swipe_clear_snapshots(mut wm: Wm, mut fx: Vec<Effect>) {
 }
 
 pub fn Wm.swipe_warm_workspace(mut wm: Wm, workspace: carapace.config.WorkspaceNumber, display: DisplayInfo, mut fx: Vec<Effect>) needs { Observe } {
-    if !wm.swipe_interactive_available() || wm.display_suspension_error(display.uuid).is_some() { return }
+    if !wm.enablement.is_enabled() || !wm.lifecycle.started() || !wm.swipe_interactive_available() || wm.display_suspension_error(display.uuid).is_some() { return }
+    if !(display.backing_scale.is_finite() && display.backing_scale > 0.0) { return }
     let viewport = swipe_viewport(display.frame, display.visible_area)
     if !(viewport.width() > 0.0 && viewport.height() > 0.0) { return }
     let id = CaptureId.new(wm.tokens.issue())
